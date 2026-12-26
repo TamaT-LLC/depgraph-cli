@@ -1008,7 +1008,7 @@ impl State {
             let closest_package = candidate
                 .ancestors()
                 .find_map(|directory| package_uses.get(directory));
-            match closest_package {
+            let package_index = match closest_package {
                 Some(PackageUse::Vendored) => continue,
                 Some(PackageUse::Unlisted) => {
                     let ledger_path = confined_skipped_ledger_path(
@@ -1019,8 +1019,9 @@ impl State {
                     self.mark_file_skipped(&ledger_path, UNLISTED_PACKAGE_REASON);
                     continue;
                 }
-                Some(PackageUse::Built) | None => {}
-            }
+                Some(PackageUse::Built(index)) => Some(*index),
+                None => None,
+            };
             if metadata.file_type().is_symlink() {
                 let original = relative_path(&root, &candidate);
                 let ledger_path = confined_skipped_ledger_path(&root, &candidate, &original);
@@ -1036,14 +1037,14 @@ impl State {
                     &original,
                 );
             } else if metadata.is_file() {
-                paths.push(candidate);
+                paths.push((candidate, package_index));
             }
         }
         paths.sort();
 
         let mut canonical_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         let mut sources = Vec::with_capacity(paths.len());
-        for abs_path in paths {
+        for (abs_path, package_index) in paths {
             let original_rel_path = relative_path(&self.root, &abs_path);
             let source_result =
                 canonical_file_within_cached(&self.root, &abs_path, &mut canonical_dirs).and_then(
@@ -1058,7 +1059,6 @@ impl State {
                 skipped_ledger_path(&original_rel_path)
             };
             self.ensure_file_coverage(&rel_path);
-            let package_index = package_for_path(packages, &abs_path);
             let package_locator = package_index.map(|index| package_locator(&packages[index]));
             let file_id = self.id(
                 "file",
@@ -2072,7 +2072,7 @@ impl State {
                     self.insert_node(GraphNode {
                         id: module_id.clone(),
                         kind: "module".into(),
-                        locator: format!("rust-module:{}:{scope}::", package.module_package_name),
+                        locator: format!("rust-module:{}:{scope}::", package.module_package_name()),
                         display_name: Some(target.name.clone()),
                         properties: properties(json!({
                             "language": "rust",
@@ -2501,7 +2501,8 @@ impl State {
                         kind: "module".into(),
                         locator: format!(
                             "rust-module:{}:{}::{canonical_name}",
-                            package.module_package_name, context.scope
+                            package.module_package_name(),
+                            context.scope
                         ),
                         display_name: Some(canonical_name.clone()),
                         properties: properties(json!({
@@ -5032,9 +5033,9 @@ fn rust_profile(
         .into_iter()
         .collect();
     let profile_packages = cargo
-        .profile_packages
+        .packages
         .iter()
-        .map(|index| &cargo.packages[*index]);
+        .filter(|package| package.is_in_primary_workspace);
     let identity_features: Vec<_> = expanded_features(profile_packages, &selection.rust_features)
         .into_iter()
         .collect();
@@ -5341,19 +5342,11 @@ fn inferred_module_contexts(package: &Package, source_rel_path: &str) -> BTreeSe
     contexts
 }
 
-fn package_for_path(packages: &[Package], path: &Path) -> Option<usize> {
-    packages
-        .iter()
-        .enumerate()
-        .filter(|(_, package)| path.starts_with(&package.dir))
-        .max_by_key(|(_, package)| package.dir.components().count())
-        .map(|(index, _)| index)
-}
-
 /// What the workspaces do with the package of a manifest.
 #[derive(Clone, Copy)]
 enum PackageUse {
-    Built,
+    /// With the index of the package.
+    Built(usize),
     Vendored,
     Unlisted,
 }
@@ -5375,7 +5368,8 @@ fn package_uses(cargo: &CargoWorkspaces) -> HashMap<&Path, PackageUse> {
         cargo
             .packages
             .iter()
-            .map(|package| (package.dir.as_path(), PackageUse::Built)),
+            .enumerate()
+            .map(|(index, package)| (package.dir.as_path(), PackageUse::Built(index))),
     );
     uses
 }

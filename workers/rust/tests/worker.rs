@@ -4699,6 +4699,37 @@ fn issue_795_a_vendored_package_is_not_the_primary_workspace() {
 }
 
 #[test]
+fn issue_795_the_primary_workspace_turns_on_features_through_a_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    write_independent_package(
+        &app,
+        "app",
+        "[dependencies]\nmiddle = { path = \"../middle\" }\n",
+    );
+    let middle = temp.path().join("middle");
+    write_independent_package(
+        &middle,
+        "middle",
+        "[dependencies]\nleaf = { path = \"../leaf\", features = [\"extra\"] }\n[workspace]\n",
+    );
+    fs::write(
+        middle.join("src/lib.rs"),
+        "pub fn run() { leaf::extra(); }\n",
+    )
+    .unwrap();
+    let leaf = temp.path().join("leaf");
+    write_independent_package(&leaf, "leaf", "[features]\nextra = []\n[workspace]\n");
+    fs::write(
+        leaf.join("src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\npub fn extra() {}\n",
+    )
+    .unwrap();
+    let result = scan(temp.path()).unwrap();
+    assert!(files_with_resolved_calls(&result).contains("middle/src/lib.rs"));
+}
+
+#[test]
 fn issue_795_a_dependency_below_a_package_keeps_all_its_targets() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(

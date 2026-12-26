@@ -1,9 +1,9 @@
 use crate::{
-    cargo_mirror::CargoInputMirror,
+    cargo_mirror::{CargoInputMirror, DocumentIndex},
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        normalize_feature_map, normalize_path, package_feature_resolver, slash_path,
-        workspace_cfg_profile_overrides, workspace_document_resolver,
+        non_member_packages, normalize_feature_map, normalize_path, package_feature_resolver,
+        slash_path, workspace_cfg_profile_overrides, workspace_document_resolver,
     },
     toolchain::RustToolchainCommands,
 };
@@ -496,7 +496,7 @@ impl CargoMetadata {
                 })
                 .collect::<Result<Vec<_>>>()?;
             packages.push(Package {
-                name: package.name.clone(),
+                name: package.name,
                 version: package.version,
                 feature_resolver: package_feature_resolver(
                     document,
@@ -516,57 +516,30 @@ impl CargoMetadata {
                 workspace_member: true,
                 workspace_index: 0,
                 is_shared: false,
-                module_package_name: package.name,
+                is_in_primary_workspace: false,
                 from_metadata: true,
             });
         }
         // `cargo metadata --no-deps` omits path packages that are not workspace
         // members. Complete only the transitive, root-confined path closure
         // from manifests that passed the same admitted inventory preflight.
-        loop {
-            let included_dirs: BTreeSet<_> = packages
-                .iter()
-                .map(|package| normalize_path(&package.dir))
-                .collect();
-            let required_paths: BTreeSet<_> = packages
-                .iter()
-                .flat_map(Package::path_dependency_dirs)
-                .filter(|path| !included_dirs.contains(path))
-                .collect();
-            if required_paths.is_empty() {
-                break;
-            }
-            let mut added = false;
-            for path in required_paths {
-                let mut package = static_packages.get(&path).cloned().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "admitted path dependency has no readable confined package manifest"
-                    )
-                })?;
-                if !path.starts_with(root) {
-                    bail!("admitted path dependency is outside the scan root");
-                }
-                package.from_metadata = false;
-                package.workspace_member = false;
-                if let Some(workspace_resolver) = workspace_resolver {
-                    package.feature_resolver = workspace_resolver;
-                }
-                if let Some(document) = documents
-                    .iter()
-                    .find(|document| document.rel_path == package.manifest_path)
-                    && !active_documents
-                        .iter()
-                        .any(|active| active.rel_path == document.rel_path)
-                {
-                    active_documents.push(document.clone());
-                }
-                packages.push(package);
-                added = true;
-            }
-            if !added {
-                break;
-            }
+        let (non_members, missing) = non_member_packages(
+            &packages,
+            packages.iter().flat_map(Package::path_dependency_dirs),
+            static_packages,
+            workspace_resolver,
+        );
+        if !missing.is_empty() {
+            bail!("admitted path dependency has no readable confined package manifest");
         }
+        for package in &non_members {
+            active_documents.extend(
+                documents_by_path
+                    .get(&normalize_path(&root.join(&package.manifest_path)))
+                    .map(|document| (*document).clone()),
+            );
+        }
+        packages.extend(non_members);
         packages.sort_by(|left, right| left.rel_dir.cmp(&right.rel_dir));
         active_documents.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
         active_documents.dedup_by(|left, right| left.rel_path == right.rel_path);
@@ -590,18 +563,21 @@ pub(crate) fn run_cargo_metadata(
     root: &Path,
     manifest_path: &Path,
     documents: &[ManifestDocument],
+    index: &DocumentIndex,
     selected_toolchain: Option<&RustToolchainCommands>,
 ) -> Result<(CargoMetadata, LockIndex)> {
-    let workspace_directory = CargoInputMirror::workspace_directory(root, manifest_path, documents)
-        .context("resolve confined Cargo workspace inventory")?;
+    let workspace_directory =
+        CargoInputMirror::workspace_directory(root, manifest_path, documents, index)
+            .context("resolve confined Cargo workspace inventory")?;
     let lock = LockIndex::read(root, &workspace_directory);
     if lock.failure.is_some() {
         bail!("Cargo.lock failed safe metadata preflight");
     }
     // The mirror is materialized before tool resolution or process launch, so
     // rejected path-bearing input cannot reach `cargo metadata`.
-    let mirror = CargoInputMirror::materialize(root, manifest_path, documents, lock.source())
-        .context("preflight and materialize confined Cargo input")?;
+    let mirror =
+        CargoInputMirror::materialize(root, manifest_path, documents, index, lock.source())
+            .context("preflight and materialize confined Cargo input")?;
     let fallback_cargo;
     let fallback_rustc;
     let (cargo, rustc) = if let Some(toolchain) = selected_toolchain {

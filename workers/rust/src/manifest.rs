@@ -37,13 +37,25 @@ pub(crate) struct Package {
     /// No workspace has the package for itself; the packages that depend on it
     /// build it. Set with `workspace_index`.
     pub is_shared: bool,
-    /// The package name in the locators of its modules. Set with
-    /// `workspace_index`, because independent workspaces can repeat a name.
-    pub module_package_name: String,
+    /// The primary workspace builds the package. Only such packages identify the
+    /// repository and the profile, and no other workspace changes how they are
+    /// read, so that the IDs of the graph stay the same. Set with
+    /// `workspace_index`.
+    pub is_in_primary_workspace: bool,
     pub from_metadata: bool,
 }
 
 impl Package {
+    /// The name in the locators of its modules. Independent workspaces can
+    /// repeat a package name, so only the primary one uses it as it is.
+    pub fn module_package_name(&self) -> String {
+        if self.is_in_primary_workspace {
+            self.name.clone()
+        } else {
+            format!("{}#{}", self.name, self.rel_dir)
+        }
+    }
+
     pub fn path_dependency_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.dependencies
             .iter()
@@ -129,6 +141,41 @@ pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
             )
         })
         .collect()
+}
+
+/// The packages in `dirs` and all their path dependencies, apart from
+/// `packages`. A workspace builds them, but not as members, with its own
+/// resolver. The second value has the directories without a usable manifest.
+pub(crate) fn non_member_packages(
+    packages: &[Package],
+    dirs: impl IntoIterator<Item = PathBuf>,
+    static_packages: &BTreeMap<PathBuf, Package>,
+    workspace_resolver: Option<u8>,
+) -> (Vec<Package>, Vec<PathBuf>) {
+    let mut known_dirs: BTreeSet<_> = packages
+        .iter()
+        .map(|package| normalize_path(&package.dir))
+        .collect();
+    let mut pending: Vec<_> = dirs.into_iter().collect();
+    let mut non_members = Vec::new();
+    let mut missing = Vec::new();
+    while let Some(dir) = pending.pop() {
+        if known_dirs.contains(&dir) {
+            continue;
+        }
+        if let Some(package) = static_packages.get(&dir) {
+            pending.extend(package.path_dependency_dirs());
+            non_members.push(Package {
+                workspace_member: false,
+                feature_resolver: workspace_resolver.unwrap_or(package.feature_resolver),
+                ..package.clone()
+            });
+        } else {
+            missing.push(dir.clone());
+        }
+        known_dirs.insert(dir);
+    }
+    (non_members, missing)
 }
 
 pub(crate) fn parse_packages_by_dir(documents: &[ManifestDocument]) -> BTreeMap<PathBuf, Package> {
@@ -525,7 +572,7 @@ fn parse_package(
     let proc_macro = targets.iter().any(|target| target.proc_macro);
 
     Some(Package {
-        name: name.clone(),
+        name,
         version,
         feature_resolver: package_feature_resolver(document, &edition, workspace_resolver),
         edition,
@@ -541,7 +588,7 @@ fn parse_package(
         workspace_member: true,
         workspace_index: 0,
         is_shared: false,
-        module_package_name: name,
+        is_in_primary_workspace: false,
         from_metadata: false,
     })
 }
@@ -1100,13 +1147,12 @@ pub(crate) fn expanded_features<'a>(
     packages: impl IntoIterator<Item = &'a Package>,
     requested: &[String],
 ) -> BTreeSet<String> {
-    let mut packages = packages.into_iter().peekable();
-    let has_no_package = packages.peek().is_none();
     let mut expanded = BTreeSet::new();
     for package in packages {
         expanded.extend(expanded_named_features(package, requested, true));
     }
-    if has_no_package {
+    // Every package has at least its `default` feature.
+    if expanded.is_empty() {
         expanded.insert("default".to_owned());
         expanded.extend(
             requested

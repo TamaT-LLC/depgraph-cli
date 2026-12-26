@@ -5,10 +5,11 @@
 //! root of their own, and one repository can hold any number of them.
 
 use crate::{
+    cargo_mirror::DocumentIndex,
     manifest::{
-        ManifestDocument, Package, normalize_path, parse_packages_by_dir, patched_package_dirs,
-        select_static_documents, workspace_document_resolver, workspace_identity,
-        workspace_root_of,
+        ManifestDocument, Package, non_member_packages, normalize_path, parse_packages_by_dir,
+        patched_package_dirs, select_static_documents, workspace_document_resolver,
+        workspace_identity, workspace_root_of,
     },
     metadata::{LockFailure, LockIndex, apply_lock_versions, run_cargo_metadata},
     toolchain::RustToolchainCommands,
@@ -18,9 +19,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-
-/// The position of the primary workspace in `CargoWorkspaces::workspaces`.
-pub(crate) const PRIMARY_WORKSPACE_INDEX: usize = 0;
 
 pub(crate) struct CargoWorkspace {
     /// The manifest at the root of the workspace.
@@ -51,9 +49,6 @@ pub(crate) struct CargoWorkspaces {
     /// Identifies the repository by its primary workspace alone, so that a
     /// workspace beside it does not change the IDs of the graph.
     pub repository_identity: String,
-    /// The packages of the primary workspace, whose features identify the
-    /// profile for the same reason.
-    pub profile_packages: Vec<usize>,
 }
 
 struct ResolvedWorkspace {
@@ -91,7 +86,8 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut workspaces = Vec::new();
     let mut locks = Vec::new();
     let mut repository_identity = None;
-    let mut profile_package_dirs = BTreeSet::new();
+    let mut primary_package_dirs = BTreeSet::new();
+    let document_index = DocumentIndex::build(root, documents);
     let mut used_documents = BTreeMap::new();
     let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
     let shared_manifests = shared_manifests(&roots_by_manifest, &static_packages);
@@ -105,34 +101,25 @@ pub(crate) fn resolve_cargo_workspaces(
     // a cycle of dependencies.
     for workspace_root in roots.into_iter().chain(dependency_roots) {
         let root_path = workspace_root.rel_path.as_str();
-        if !root_paths.contains(root_path) && used_documents.contains_key(root_path) {
+        if shared_manifests.contains(root_path) && used_documents.contains_key(root_path) {
             continue;
         }
         let index = workspaces.len();
-        // Cargo does not look above a manifest that has a `[workspace]`.
-        let has_failed_ancestor =
-            workspace_root.value.get("workspace").is_none() && has_failed_ancestor(workspace_root);
-        let from_metadata = (!has_failed_ancestor)
-            .then(|| {
-                resolve_with_cargo(root, workspace_root, documents, &static_packages, toolchain)
-                    .ok()
-            })
-            .flatten();
-        let mut workspace = from_metadata.unwrap_or_else(|| {
-            let lock = if has_failed_ancestor {
-                // The manifest beside that lockfile may be the unreadable one.
-                LockIndex::read_nearest(root, &workspace_root.dir)
-            } else {
-                LockIndex::read(root, &workspace_root.dir)
-            };
-            resolve_from_manifests(workspace_root, documents, &static_packages, lock)
-        });
-        if index == PRIMARY_WORKSPACE_INDEX {
+        let mut workspace = resolve_workspace(
+            root,
+            workspace_root,
+            documents,
+            document_index.as_ref().ok(),
+            &static_packages,
+            toolchain,
+            &has_failed_ancestor,
+        );
+        if repository_identity.is_none() {
             repository_identity = Some(workspace_identity(
                 &workspace.packages,
                 &workspace.documents,
             ));
-            profile_package_dirs.extend(
+            primary_package_dirs.extend(
                 workspace
                     .packages
                     .iter()
@@ -173,35 +160,18 @@ pub(crate) fn resolve_cargo_workspaces(
 
     let mut packages = Vec::new();
     let mut package_lock_paths = Vec::new();
-    let mut profile_packages = Vec::new();
     for (index, ResolvedPackage { mut package, users }) in
         resolved_packages.into_values().enumerate()
     {
         for user in &users {
             workspaces[*user].packages.insert(index);
         }
-        let is_in_profile = profile_package_dirs.contains(&package.rel_dir);
-        let lock = if is_in_profile {
-            // The lockfile of another workspace must not change the IDs of what
-            // the primary one depends on.
-            locks.first()
-        } else {
-            // A package without a lockfile of its own is built with that of the
-            // workspace that depends on it.
-            std::iter::once(&package.workspace_index)
-                .chain(&users)
-                .map(|user| &locks[*user])
-                .find(|lock| lock.is_present())
-        };
+        package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
+        let lock = lock_of_package(&package, &users, &locks);
         if let Some(lock) = lock {
             apply_lock_versions(&mut package, lock);
         }
         package_lock_paths.push(lock.and_then(|lock| lock.path.clone()));
-        if is_in_profile {
-            profile_packages.push(index);
-        } else {
-            package.module_package_name = format!("{}#{}", package.name, package.rel_dir);
-        }
         packages.push(package);
     }
     let (vendored_documents, unlisted_documents) = documents
@@ -212,13 +182,29 @@ pub(crate) fn resolve_cargo_workspaces(
     CargoWorkspaces {
         workspaces,
         packages,
-        profile_packages,
         package_lock_paths,
         unlisted_documents,
         vendored_documents,
         documents: used_documents.into_values().collect(),
         repository_identity: repository_identity.unwrap_or_else(|| workspace_identity(&[], &[])),
     }
+}
+
+/// The lockfile that the dependency versions of a package come from.
+fn lock_of_package<'a>(
+    package: &Package,
+    users: &[usize],
+    locks: &'a [LockIndex],
+) -> Option<&'a LockIndex> {
+    if package.is_in_primary_workspace {
+        return locks.first();
+    }
+    // A package without a lockfile of its own is built with that of the
+    // workspace that depends on it.
+    std::iter::once(&package.workspace_index)
+        .chain(users)
+        .map(|user| &locks[*user])
+        .find(|lock| lock.is_present())
 }
 
 /// The manifests of packages without a `[workspace]` that another package
@@ -274,15 +260,55 @@ fn is_vendored(document: &ManifestDocument) -> bool {
     document.dir.join(".cargo-checksum.json").is_file()
 }
 
+/// Reads a workspace with `cargo metadata`, or else from its manifests.
+fn resolve_workspace(
+    root: &Path,
+    workspace_root: &ManifestDocument,
+    documents: &[ManifestDocument],
+    document_index: Option<&DocumentIndex>,
+    static_packages: &BTreeMap<PathBuf, Package>,
+    toolchain: Option<&RustToolchainCommands>,
+    has_failed_ancestor: impl Fn(&ManifestDocument) -> bool,
+) -> ResolvedWorkspace {
+    // Cargo does not look above a manifest that has a `[workspace]`.
+    if workspace_root.value.get("workspace").is_none() && has_failed_ancestor(workspace_root) {
+        // The manifest beside the lockfile may be the unreadable one.
+        let lock = LockIndex::read_nearest(root, &workspace_root.dir);
+        return resolve_from_manifests(workspace_root, documents, static_packages, lock);
+    }
+    document_index
+        .and_then(|index| {
+            resolve_with_cargo(
+                root,
+                workspace_root,
+                documents,
+                index,
+                static_packages,
+                toolchain,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            let lock = LockIndex::read(root, &workspace_root.dir);
+            resolve_from_manifests(workspace_root, documents, static_packages, lock)
+        })
+}
+
 fn resolve_with_cargo(
     root: &Path,
     workspace_root: &ManifestDocument,
     documents: &[ManifestDocument],
+    document_index: &DocumentIndex,
     static_packages: &BTreeMap<PathBuf, Package>,
     toolchain: Option<&RustToolchainCommands>,
 ) -> Result<ResolvedWorkspace> {
-    let (metadata, lock) =
-        run_cargo_metadata(root, &workspace_root.abs_path, documents, toolchain)?;
+    let (metadata, lock) = run_cargo_metadata(
+        root,
+        &workspace_root.abs_path,
+        documents,
+        document_index,
+        toolchain,
+    )?;
     if !normalize_path(metadata.workspace_root()).starts_with(root) {
         bail!("cargo metadata workspace root is outside the scan root");
     }
@@ -322,36 +348,24 @@ fn add_dependency_packages(
     documents: &[ManifestDocument],
     static_packages: &BTreeMap<PathBuf, Package>,
 ) {
-    let resolver = workspace_document_resolver(workspace_root);
-    let mut pending: Vec<_> = workspace
+    let dirs = workspace
         .packages
         .iter()
         .flat_map(Package::path_dependency_dirs)
-        .chain(patched_package_dirs(workspace_root))
-        .collect();
-    let mut known_dirs: BTreeSet<_> = workspace
-        .packages
-        .iter()
-        .map(|package| normalize_path(&package.dir))
-        .collect();
-    while let Some(dir) = pending.pop() {
-        if !known_dirs.insert(dir.clone()) {
-            continue;
-        }
-        let Some(package) = static_packages.get(&dir) else {
-            continue;
-        };
-        pending.extend(package.path_dependency_dirs());
+        .chain(patched_package_dirs(workspace_root));
+    let (non_members, _) = non_member_packages(
+        &workspace.packages,
+        dirs,
+        static_packages,
+        workspace_document_resolver(workspace_root),
+    );
+    for package in &non_members {
         workspace.documents.extend(
             documents
                 .iter()
                 .find(|document| document.rel_path == package.manifest_path)
                 .cloned(),
         );
-        workspace.packages.push(Package {
-            workspace_member: false,
-            feature_resolver: resolver.unwrap_or(package.feature_resolver),
-            ..package.clone()
-        });
     }
+    workspace.packages.extend(non_members);
 }
