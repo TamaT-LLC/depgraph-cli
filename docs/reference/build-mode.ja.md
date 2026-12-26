@@ -70,5 +70,24 @@ Next.jsではこの例で完結する。Next.js 16.2以降では、entrypoint自
 コピーして使えるNext.js向けスクリプトは[docs/examples/next-depgraph-build.mjs](../examples/next-depgraph-build.mjs)にもある。
 プランが無い場合（`depgraph`キー自体が無い、または`{"depgraph":{}}`のように`build`だけが欠ける場合）のエラーは雛形と`depgraph resolve --help`への案内を含む。`depgraph init`は`.depgraph.toml`だけを書き、`package.json`は変更しない。
 
+TanStackの観測モジュールはViteのプラグインである。`tanstack-start`はVite 7と8、`tanstack-router`はVite 6・7・8に対応する。Rsbuildのビルドには対応しない。entrypointは、プロジェクトのプラグインの後ろに観測モジュールを加える。
+
+```js
+// scripts/depgraph-build.mjs (TanStack Router)
+import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import { build } from "vite";
+
+const existingVitePlugins = tanstackRouter({ target: "react", autoCodeSplitting: true });
+const observer = await import(process.env.DEPGRAPH_OBSERVER);
+await build({
+  configFile: false,
+  plugins: [...existingVitePlugins, observer.default({ existingVitePlugins })],
+});
+```
+
+`existingVitePlugins`には、プラグインをViteの設定と同じ書き方で渡す。Promiseで書いたプラグインは、先に`await`する。読むのは名前だけで、同じ名前は2つ渡せない。一覧のプラグインは、Viteが解決した設定で観測モジュールより前になければならない。`apply`で開発サーバーに限ったものと、`apply`が関数のものは確かめない。Viteが`enforce`で並べ替えるため、一覧の中の順序は問わない。`tanstack-router`は一覧に`tanstack:router-generator`を必要とし、無ければ`web.tanstack_router_build_generator_plugin_missing`で止まる。ビルドの前に`src/routeTree.gen.ts`も読むので、このファイルはリポジトリに入れておく。`tanstack-start`は一覧なしの`observer.default()`で動く。
+
+サーバー側のビルドの`react`のように、チャンクが出力の外から読み込むモジュールは、外部のモジュールとして記録する。観測モジュールのフックが失敗したときは、最初の理由を表示する。
+
 ビルド監督、隔離、監査記録、フレームワーク観測の完全な契約は[英語版](build-mode.md)を参照する。
 コンパイラー精密モードは[コンパイラーパックとリリース検証](compiler-pack-and-release-verification.md)を参照する。

@@ -64,3 +64,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `package.json` の範囲だけで 1 系かどうかが決まらないときは、lockfile に入っている版で判定します。`>=1.0.0` や `^1.0.0 || ^2.0.0` のように 1 系より広い範囲も、入っている版が 1 系なら読みます。`npm:@tanstack/react-start@^1.170.0` と `workspace:^1.170.0` の範囲も読みます。
 - `package.json` からも lockfile からも版が決まらないときは、1 系として読み、`web.tanstack_start_version_unresolved` で報告します。lockfile がなく、版が `pnpm-workspace.yaml` の `catalog` にだけ書いてあるときも同じです。
 - 対象外の版を報告する `web.tanstack_start_version_unsupported` が、`scan` の結果に出るようになりました。
+
+## TanStack のビルドの観測を、実物の Vite 7 と Vite 8 で通す
+
+- `depgraph resolve --build` の `tanstack-start` と `tanstack-router` が、Vite 8 を受け付けます。`tanstack-start` は Vite 7 と 8、`tanstack-router` は Vite 6、7、8 に対応します。Rsbuild には対応しません。
+- `tanstack-start` は、Vite 7 でも実際のサーバー側のビルドで必ず失敗していました。`react` や `node:async_hooks` のように、出力に入らず外部のまま残る import を不正としていたためです。これからは外部のモジュールとして記録します。Vite 8 がチャンクを書くときに足すモジュールは、仮想モジュールとして記録します。
+- `tanstack-router` は、`\0vite/modulepreload-polyfill.js` のように `\0` で始まる ID を不正とし、`index.html` を入口にしたビルドで必ず失敗していました。これからは仮想モジュールとして読みます。
+- `existingVitePlugins` に、プロジェクトのプラグインの一覧を、Vite の設定と同じ書き方で渡せます。Vite が `enforce` で並べ替えると、これまでは `plugin_chain_invalid` で止まりました。
+- 観測が失敗したときは、最初の理由を表示します。これまで Vite 8 では、後から出る `web.tanstack_router_build_observation_incomplete` だけが見えました。
+- `tanstack-router` は、対応をうたっていた Vite 6 でも必ず `web.tanstack_router_build_vite_version_unsupported` で失敗していました。Vite 6 はフックに版を渡さないので、プロジェクトに入っている Vite の版を読みます。
+- 仮想モジュールの ID が、リポジトリの置き場所によらず同じになります。
