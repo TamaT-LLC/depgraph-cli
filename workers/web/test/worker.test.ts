@@ -3523,6 +3523,7 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "pages/api/service.js": "class Service { service() {} }\nconst service = () => new Service().service();\nexport default service;\n",
     "pages/api/job.js": "export default function job() { class Job { run() {} } new Job().run(); }\n",
     "pages/api/anonymous.js": "export default async () => { class Task { start() {} } new Task().start(); };\n",
+    "pages/api/class.js": "export default class Service { handle() {} }\n",
     "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
     "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
     "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
@@ -3555,6 +3556,7 @@ test("Next Pages Router API routes resolve their default export handler", async 
     "route_entry job -> next:pages:api-route:/api/job",
     "route_entry named -> next:pages:api-route:/api/named",
     "route_entry pages/api/anonymous.js -> next:pages:api-route:/api/anonymous",
+    "route_entry pages/api/class.js -> next:pages:api-route:/api/class",
     "route_entry renamed -> next:pages:api-route:/api/renamed",
     "route_entry service -> next:pages:api-route:/api/service",
     "route_entry shared -> next:pages:api-route:/api/shared",
@@ -3566,7 +3568,7 @@ test("Next Pages Router API routes resolve their default export handler", async 
   // An anonymous function has no name to link, and the class in its body is not the handler.
   assert.deepEqual(
     events.filter((event) => event.diagnostic?.code === "web.next_component_export_unresolved").map((event) => event.diagnostic.path),
-    ["pages/api/anonymous.js"],
+    ["pages/api/class.js", "pages/api/anonymous.js"],
   );
   // A Pages Router handler branches on the method at run time, so no edge claims one.
   const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));

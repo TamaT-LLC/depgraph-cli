@@ -578,7 +578,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const components: GraphNode[] = [];
     const exportsInOtherUnits: string[] = [];
     for (const exportName of nextEntryExportNames(entry)) {
-      const keys = exportedDefinitionKeys(entry.relativeFile, exportName);
+      // A page can be a class, but Next calls the default export of an API route.
+      const keys = exportedDefinitionKeys(entry.relativeFile, exportName)
+        .filter((key) => entry.entryKind !== "api-route" || definitions.get(key)?.owner.kind === "file");
       if (!keys.every(isDefinedInUnit)) exportsInOtherUnits.push(exportName);
       for (const key of keys.filter(isDefinedInUnit)) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
