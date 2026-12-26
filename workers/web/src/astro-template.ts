@@ -124,10 +124,21 @@ function addScript(collector: Collector, script: ElementNode): void {
   else addScriptSource(collector, source);
 }
 
-/** Whether the compiler outputs a script below `node` without processing it. */
-function leavesScriptsUnprocessed(node: AstroNode, isBelowUnprocessedElement: boolean): boolean {
-  if (node.type === "expression") return false;
-  return isBelowUnprocessedElement || (node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name));
+/** The elements at or above `node` that make the compiler output a script below them as it is. */
+function unprocessedAncestors(node: AstroNode, ancestors: readonly ElementNode[]): readonly ElementNode[] {
+  if (node.type === "expression") return [];
+  return node.type === "element" && UNPROCESSED_SCRIPT_ANCESTORS.has(node.name) ? [...ancestors, node] : ancestors;
+}
+
+/**
+ * Whether the element ends before the script. When a child has no closing tag,
+ * the compiler puts what follows the element below that child.
+ */
+function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, script: ElementNode): boolean {
+  const between = source
+    .slice(sourceOffset(startByteOffset(element)) + 1, sourceOffset(startByteOffset(script)))
+    .toLowerCase();
+  return between.split(`</${element.name}`).length > between.split(`<${element.name}`).length;
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */
@@ -151,13 +162,13 @@ function isScript(node: AstroNode): node is ElementNode {
   return node.type === "element" && node.name === "script";
 }
 
-function visit(collector: Collector, node: AstroNode, isBelowUnprocessedElement: boolean): void {
+function visit(collector: Collector, node: AstroNode, ancestors: readonly ElementNode[]): void {
   if (node.type === "expression") addCode(collector, "expression", textsBelow(node));
   attributesOf(node).forEach((attribute) => { addAttributeCode(collector, attribute); });
   if (!isScript(node)) {
-    const forChildren = leavesScriptsUnprocessed(node, isBelowUnprocessedElement);
+    const forChildren = unprocessedAncestors(node, ancestors);
     childrenOf(node).forEach((child) => { visit(collector, child, forChildren); });
-  } else if (!isBelowUnprocessedElement) {
+  } else if (ancestors.every((ancestor) => endsBefore(collector, ancestor, node))) {
     addScript(collector, node);
   }
 }
@@ -165,6 +176,6 @@ function visit(collector: Collector, node: AstroNode, isBelowUnprocessedElement:
 /** Finds the code outside the frontmatter that can load modules, in the order of the template. */
 export function collectAstroTemplateSources(root: RootNode, source: string): AstroTemplateSources {
   const collector: Collector = { code: [], scriptSources: [], source, sourceOffset: createByteOffsetReader(source) };
-  visit(collector, root, false);
+  visit(collector, root, []);
   return { code: collector.code, scriptSources: collector.scriptSources };
 }

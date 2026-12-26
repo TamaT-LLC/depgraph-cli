@@ -100,7 +100,10 @@ fn markup(
                 let name = take_until(text, at, ends_name);
                 skip_past(text, at, ">");
                 open_elements = open_elements.saturating_sub(usize::from(!is_void(name)));
-                if let Some(closed) = unprocessed_ancestors.iter().rposition(|open| *open == name) {
+                if let Some(closed) = unprocessed_ancestors
+                    .iter()
+                    .rposition(|open: &&str| open.eq_ignore_ascii_case(name))
+                {
                     unprocessed_ancestors.truncate(closed);
                 }
             }
@@ -992,6 +995,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
 {(() => { if (a) /'/.test(b); })()}
 {(() => { while (f(a)) /'/.exec(b); })()}{import("./after-condition")}
 <template><p>unclosed<script src="./in-template.js"></script><svg><script hoist defer src="./in-svg.js"></script></svg></template>
+<svg><path d="M0"></SVG><script src="./after-unclosed.ts"></script>
 <noscript>{ok && <script src="./in-expression.ts"></script>}</noscript><svg /><script src="./after-template.ts"></script>
 {fn(`a ${<b>Don't</b>} b`, import("./after-interpolation"))}
 {names.map((name) => /'s$/.test(name) ? name : import("./after-regex"))}
@@ -1056,6 +1060,7 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
                 "./after-tag",
                 "./after-template.ts",
                 "./after-type",
+                "./after-unclosed.ts",
                 "./after-void",
                 "./compared",
                 "./double.ts",
