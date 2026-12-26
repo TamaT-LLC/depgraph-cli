@@ -58,6 +58,7 @@ test("reads the routes directory from every config that can state it", async (co
     mts: { "vite.config.mts": routerPlugin(pages) },
     cts: { "vite.config.cts": routerPlugin(pages) },
     rsbuild: { "rsbuild.config.ts": routerPlugin(pages) },
+    "a quoted name": { "vite.config.ts": routerPlugin('{ "routesDirectory": "./src/pages" }') },
     json: { "tsr.config.json": '{"routesDirectory":"./src/pages"}' },
     "json below a plugin without options": { "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": routerPlugin() },
     "json that the plugin replaces": { "tsr.config.json": '{"routesDirectory":"./src/other"}', "vite.config.ts": routerPlugin(pages) },
@@ -90,12 +91,24 @@ test("compares the routes with the tree that the config of Start names", async (
   assert.equal(model.diagnostics.filter(({ code }) => code === "web.tanstack_route_tree_drift").length, 1);
 });
 
+test("finds the JavaScript tree that disableTypes writes", async (context) => {
+  const model = await scanFiles(context, {
+    ...router, ...routes("src/routes"), "src/tree.js": 'const a = { fullPath: "/gone" };',
+    "tsr.config.json": '{"disableTypes":true,"generatedRouteTree":"./src/tree.ts"}',
+  });
+  assert.equal(model.diagnostics.filter(({ code }) => code === "web.tanstack_route_tree_drift").length, 1);
+});
+
 test("a setting that only running the config can tell is reported with the route that it hides", async (context) => {
   const hidden = "src/pages/page.tsx: TanStack file routes were found outside the routes directory (src/routes, app/routes) and were not read as routes";
   for (const [files, message] of [
     [{ ...router, "vite.config.ts": routerPlugin("{ routesDirectory: directory() }") }, "vite.config.ts: TanStack routesDirectory is not a static string literal"],
     [{ ...router, "tsr.config.json": '{"routesDirectory":1}' }, "tsr.config.json: TanStack routesDirectory is not a static string literal"],
     [{ ...router, "tsr.config.json": "{ broken" }, "tsr.config.json: tsr.config.json is no readable JSON object; the default routes directory was assumed"],
+    [{ ...router, "tsr.config.json": '{"routesDirectory":"./src/routes"}', "vite.config.ts": routerPlugin("{ routesDirectory }") }, "vite.config.ts: TanStack routesDirectory is not a static string literal"],
+    [{ ...start, "vite.config.ts": startPlugin('{ srcDirectory: "../outside" }') }, "vite.config.ts: srcDirectory escapes the repository and was ignored"],
+    [{ ...start, "vite.config.ts": startPlugin('{ router: { routesDirectory: "/outside" } }') }, "vite.config.ts: routesDirectory escapes the repository and was ignored"],
+    [{ ...start, "vite.config.ts": startPlugin('{ srcDirectory: directory(), router: { routesDirectory: "pages" } }') }, "vite.config.ts: TanStack srcDirectory is not a static string literal"],
     [{ ...start, "vite.config.ts": startPlugin("{ srcDirectory: directory() }") }, "vite.config.ts: TanStack srcDirectory is not a static string literal"],
   ] as const) {
     const model = await scanFiles(context, { ...files, ...routes("src/pages") });

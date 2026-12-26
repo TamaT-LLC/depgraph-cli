@@ -13,17 +13,20 @@ export interface PlaceConfig {
   settings: ReadonlyMap<PlaceSetting, string | null>;
 }
 
-export interface AppliedSetting {
+/** A place that the configs of a package decide, with the setting that states it. */
+export interface StatedPlace {
   name: PlaceSetting;
-  value: string | null;
+  value: string;
   relativeFile: string;
+  /** The path from the package, or an absolute one. */
+  target: string;
 }
 
 export interface TanStackPlaces {
-  applied: AppliedSetting[];
-  /** Relative to the package. Null when no config states it. */
-  routesDirectory: string | null;
-  generatedRouteTree: string | null;
+  routes: StatedPlace | null;
+  generatedTree: StatedPlace | null;
+  /** The settings that only running their config can tell. */
+  unread: Array<{ name: PlaceSetting; relativeFile: string }>;
 }
 
 /** The defaults of `tanstackStart()`. */
@@ -43,20 +46,25 @@ export function readPlaceConfig(
   return { relativeFile, isStart, isBelowSource: isStart && !/\btsr\s*:/u.test(source), settings: new Map(settings) };
 }
 
+const below = (directory: string, value: string): string => (path.isAbsolute(value) ? value : path.join(directory, value));
+
 /** Joins what the configs of a package state. A later config replaces the settings of an earlier one. */
 export function tanStackPlaces(configs: readonly PlaceConfig[]): TanStackPlaces {
   const stated = new Map(configs.flatMap((config) => [...config.settings].map(([name, value]) => [name, { config, value }] as const)));
-  const sourceDirectory = stated.has("srcDirectory") ? stated.get("srcDirectory")!.value : START_SOURCE_DIRECTORY;
-  const placeOf = (name: PlaceSetting): string | null => {
-    const { config, value } = stated.get(name) ?? {};
-    if (!config || value === null || value === undefined) return null;
-    if (!config.isBelowSource) return value;
-    return sourceDirectory === null || path.isAbsolute(value) ? null : path.join(sourceDirectory, value);
+  const source = stated.get("srcDirectory");
+  const sourceDirectory = source ? source.value : START_SOURCE_DIRECTORY;
+  const literals = new Map([...stated].flatMap(([name, { config: { relativeFile }, value }]) => (
+    value === null ? [] : [[name, { value, relativeFile }] as const]
+  )));
+  const placeOf = (name: PlaceSetting, directory: string | null, child = "."): StatedPlace | null => {
+    const setting = literals.get(name);
+    if (!setting || directory === null) return null;
+    return { name, value: setting.value, relativeFile: setting.relativeFile, target: path.join(below(directory, setting.value), child) };
   };
-  const defaultRoutes = stated.has("srcDirectory") && sourceDirectory !== null ? path.join(sourceDirectory, START_ROUTES_DIRECTORY) : null;
+  const placeOfPlugin = (name: PlaceSetting): StatedPlace | null => placeOf(name, stated.get(name)?.config.isBelowSource ? sourceDirectory : ".");
   return {
-    applied: [...stated].map(([name, { config, value }]) => ({ name, value, relativeFile: config.relativeFile })),
-    routesDirectory: stated.has("routesDirectory") ? placeOf("routesDirectory") : defaultRoutes,
-    generatedRouteTree: placeOf("generatedRouteTree"),
+    routes: stated.has("routesDirectory") ? placeOfPlugin("routesDirectory") : placeOf("srcDirectory", ".", START_ROUTES_DIRECTORY),
+    generatedTree: placeOfPlugin("generatedRouteTree"),
+    unread: [...stated].filter(([, { value }]) => value === null).map(([name, { config }]) => ({ name, relativeFile: config.relativeFile })),
   };
 }

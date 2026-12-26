@@ -86,3 +86,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `useNavigate()` の変数を、それがある関数の中だけで見ます。これまでは、同じファイルの別の関数にある同じ名前の変数の呼び出しも、遷移とみなしていました。
 - `router.preloadRoute()` は画面を移らないので、出しません。
 - 別の解析単位にあるルート、リンク、`linkOptions` はたどりません。
+
+## TanStack のルートの場所を、公式の設定から読む
+
+- `tsr.config.json` の `routesDirectory`、`generatedRouteTree`、`virtualRouteConfig` (ファイルのパス) を読みます。同じ項目が Vite などのプラグインの設定にもあるときは、上流と同じくプラグインの側を使います。
+- `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
+- TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
+- TanStack に依存するパッケージにファイルルートが 1 つも見つからず、ほかの場所のファイルが `createFileRoute` のルートをエクスポートしているときは、`web.static_config_unresolved` の警告でそのファイルを示します。
