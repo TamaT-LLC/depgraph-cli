@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readExportedTanStackRoute } from "../src/tanstack-route-source";
+import { readExportedTanStackRoute, readStringSetting } from "../src/tanstack-route-source";
 
 const read = (source: string): readonly [string, string | null] | null | undefined => {
   const route = readExportedTanStackRoute(source, true);
@@ -66,4 +66,12 @@ test("an exported route that its declaration does not create is unknown", () => 
     "variable of a function": `function build() { const Route = createRoute({}); } const Route = ${route}; export { Route };`,
   };
   for (const [name, source] of Object.entries(cases)) assert.equal(read(source), undefined, name);
+});
+
+test("reads a string setting only where the config states it as a property", () => {
+  for (const [source, expected] of [
+    ['plugin({ dir: "a" })', "a"], ["plugin({ 'dir': 'a', })", "a"], ["plugin({ dir: `a` })", "a"],
+    ["plugin({ dir })", null], ['plugin({ dir: base + "a" })', null], ['plugin({ dir: "a" + base })', null], ["plugin({ dir: `${base}/a` })", null],
+    ['// dir: "a"\nplugin({})', undefined], ['import { dir } from "./dir"; plugin({})', undefined], ['plugin({ dirs: "a" })', undefined],
+  ] as const) assert.equal(readStringSetting(source, "dir"), expected, source);
 });

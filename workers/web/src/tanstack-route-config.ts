@@ -41,7 +41,10 @@ export function readPlaceConfig(
 ): PlaceConfig {
   const isStart = /\btanstackStart\b/u.test(source);
   const names: PlaceSetting[] = [...(isStart ? ["srcDirectory" as const] : []), "routesDirectory", "generatedRouteTree"];
-  const settings = names.map((name) => [name, settingOf(name)] as const).filter((entry): entry is [PlaceSetting, string | null] => entry[1] !== undefined);
+  const settings = names.flatMap((name) => {
+    const value = settingOf(name);
+    return value === undefined ? [] : [[name, value] as const];
+  });
   // The first releases had these settings in `tsr`, and only their defaults were below `srcDirectory`.
   return { relativeFile, isStart, isBelowSource: isStart && !/\btsr\s*:/u.test(source), settings: new Map(settings) };
 }

@@ -124,6 +124,8 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 /** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
 export type VirtualRouteConfigReference =
   | { kind: "inline" }
+  /** A value of a JSON config that is no path. */
+  | { kind: "unreadable" }
   /** A path that the config states, relative to the package. */
   | { kind: "path"; path: string }
   | { kind: "import"; specifier: string; exportName: string };
@@ -165,20 +167,35 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], value
   return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
 }
 
-/** The property name, which can have quotes. */
-const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
+/** The indexes of the values of a property in a config. That of `{ name }` is the name itself. */
+function propertyValues(tokens: Tokens, clauses: readonly ImportClause[], name: string): number[] {
+  const names: ReadonlySet<string> = new Set([name, `"${name}"`, `'${name}'`]);
+  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
+  return tokens
+    .flatMap(({ text }, index) => (names.has(text) && !isImported(index) ? [index] : []))
+    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property));
+}
 
 /** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
 export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
   if (!source.includes("virtualRouteConfig")) return [];
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
-  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
-  return tokens
-    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
-    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
-    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
+  return propertyValues(tokens, clauses, "virtualRouteConfig")
     .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
+}
+
+function stringAt(tokens: Tokens, index: number): string | null {
+  const string = literalOf(tokens[index]);
+  return string && VALUE_ENDS.has(kindAt(tokens, index + 1)) ? string.value : null;
+}
+
+/** Reads a string setting of a config file: null when it is no literal, and undefined when the file does not state it. */
+export function readStringSetting(source: string, name: string): string | null | undefined {
+  if (!source.includes(name)) return undefined;
+  const tokens = scanTypeScriptSyntaxTokens(source);
+  return propertyValues(tokens, importClauses(tokens), name).map((valueIndex) => stringAt(tokens, valueIndex))[0];
 }
 
 /**

@@ -3057,7 +3057,7 @@ export async function scan(
   }
 
   progress.start("route_discovery", { inventory_files: allFiles.length });
-  const routeDiscovery = await discoverRoutes(workspace, allFiles);
+  const routeDiscovery = await discoverRoutes(workspace, allFiles, analysisUnit?.unit_root);
   progress.complete("route_discovery", {
     frameworks: routeDiscovery.frameworks.length,
     routes: routeDiscovery.entries.length,
