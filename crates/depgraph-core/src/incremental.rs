@@ -506,6 +506,8 @@ fn classify_control_path(path: &str) -> ControlPath {
     match name {
         "Cargo.lock" => ControlPath::Lockfile("rust"),
         "go.sum" | "go.work" | "go.work.sum" => ControlPath::Lockfile("go"),
+        // Holds the catalogs that `catalog:` ranges read.
+        ".yarnrc.yml" => ControlPath::Config(Some("web")),
         "package-lock.json"
         | "npm-shrinkwrap.json"
         | "pnpm-lock.yaml"
@@ -514,8 +516,6 @@ fn classify_control_path(path: &str) -> ControlPath {
         | "bun.lockb" => ControlPath::Lockfile("web"),
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
-        // Holds the catalogs that `catalog:` ranges read.
-        ".yarnrc.yml" => ControlPath::Config(Some("web")),
         _ if name == "tsconfig.json"
             || name == "jsconfig.json"
             || name.starts_with("tsconfig.")
