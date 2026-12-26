@@ -461,23 +461,25 @@ function linkedPackageSelection(
   return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
 }
 
-/** Whether a package can publish a directory. Any path is inside the root and, often, inside the owner. */
-function canPublish(record: PackageRecord, { owner, name }: InstallRequest): boolean {
-  return record.name === name || (record !== owner && record.relativePath !== record.workspaceRoot);
+/**
+ * Whether a package can explain a link to a directory without one: it moved after
+ * the lockfile was written, or publishes that directory. Any path is inside the
+ * root and, often, inside the owner.
+ */
+function explainsMissingLink(record: PackageRecord, { owner, name }: InstallRequest, directory: string): boolean {
+  if (record.workspaceRoot !== owner.workspaceRoot) return false;
+  return record.name === name
+    || (record !== owner && record.relativePath !== record.workspaceRoot && isWithinRoot(record.absolutePath, directory));
 }
 
-/**
- * The selection for a `link:` to a directory without a package. A link into a
- * package means the directory that it publishes, which the other rules decide.
- */
+/** The selection for a `link:` to a directory without a package, unless the other rules can find one. */
 function missingLinkSelection(
   packages: readonly PackageRecord[],
   request: InstallRequest,
   version: string,
   directory: string,
 ): PackageInstallSelection | null {
-  const isPublishedDirectory = packages.some((record) => canPublish(record, request) && isWithinRoot(record.absolutePath, directory));
-  if (!version.startsWith("link:") || isPublishedDirectory) return null;
+  if (!version.startsWith("link:") || packages.some((record) => explainsMissingLink(record, request, directory))) return null;
   return {
     workspacePackages: [],
     externalInstances: [],

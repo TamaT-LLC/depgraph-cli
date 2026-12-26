@@ -2205,6 +2205,7 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
     ["catalog:", "catalog:", "link:../../nested/lib", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../gone", [], missing],
+    ["^1.0.0", "^1.0.0", "link:../moved", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
     ["catalog:", "catalog:", "link:../../../outside", [], missing],
     // An archive is an instance of the lockfile.
     ["catalog:", "catalog:", "file:lib.tgz", ["pnpm:lib@file:lib.tgz"], importer],
@@ -2222,7 +2223,7 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
       app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
       packages: version.includes("file:") ? [version.startsWith("file:") ? `lib@${version}` : version] : [],
       overrides: "overrides:\n  lib: workspace:*\n",
-      manifests: { "packages/lib": { name: "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" }, nested: { name: "nested", workspaces: ["lib"] }, "nested/lib": { name: "lib", version: "1.0.0" } },
+      manifests: { "packages/lib": { name: reason === missing ? "unrelated" : "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" }, nested: { name: "nested", workspaces: ["lib"] }, "nested/lib": { name: "lib", version: "1.0.0" } },
     });
     const label = `${declared} ${version}`;
     assert.deepEqual([...selection.workspacePackages, ...selection.externalInstances].map(({ locator }) => locator), targets, label);
