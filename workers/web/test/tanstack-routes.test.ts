@@ -733,10 +733,12 @@ test("code routes keep the base path in front of their URL", async (context) => 
 test("a navigation to a code route with an index route leads to the index route", async (context) => {
   const model = await scanWhole(await project(context, codeRoutesOf(
     ...postsRoutes,
-    "rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);",
-    'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); }',
+    'const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });',
+    "rootRoute.addChildren([homeRoute, postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    'export function Nav() { const navigate = useNavigate(); navigate({ to: "/posts" }); navigate({ to: "/" }); }',
   )));
-  assert.deepEqual(relations(model, "navigates_to"), ["Nav -> /posts/"]);
+  const targets = model.edges.filter((edge) => edge.kind === "navigates_to").map((edge) => model.nodes.find(({ id }) => id === edge.target)?.display_name);
+  assert.deepEqual(targets.sort(), ["tanstack-router:tanstack-code-route:/", "tanstack-router:tanstack-code-route:/posts/"]);
 });
 
 test("a code route without a literal position is reported", async (context) => {
@@ -804,7 +806,7 @@ test("a route registered below two layouts keeps the one parent that it declares
     'const a = createRoute({ getParentRoute: () => rootRoute, path: "a" });',
     'const b = createRoute({ getParentRoute: () => rootRoute, path: "b" });',
     'const home = createRoute({ getParentRoute: () => a, path: "home" });',
-    "rootRoute.addChildren([flag ? a.addChildren([home]) : b.addChildren([home])]);",
+    "rootRoute.addChildren([(flag ? a.addChildren([home]) : b.addChildren([home]))]);",
   )));
   assert.deepEqual(tanstackDiagnostics(model), []);
   assert.deepEqual(relations(model, "parent_route"), ["/a -> /", "/a/home -> /a", "/a/home -> /b", "/b -> /"]);

@@ -401,8 +401,9 @@ function unresolvedChild(node: Node): ChildRegistration {
 function childRegistration(child: Expression): ChildRegistration {
   const childName = routeReference(child);
   if (childName !== null) return { childNames: [childName], node: child, status: "resolved", reason: null };
-  if (!isConditionalExpression(child)) return unresolvedChild(child);
-  const candidates = [child.whenTrue, child.whenFalse].map(routeReference).filter((name) => name !== null);
+  const choice = unwrap(child);
+  if (!isConditionalExpression(choice)) return unresolvedChild(child);
+  const candidates = [choice.whenTrue, choice.whenFalse].map(routeReference).filter((name) => name !== null);
   if (candidates.length === 0) return unresolvedChild(child);
   return {
     childNames: [...new Set(candidates)].sort(compareUtf8),
@@ -420,10 +421,10 @@ function namedChildRegistration(item: Node): ChildRegistration {
 
 /** The children in a call of `addChildren`, which takes them as an array or as an object. */
 function childRegistrations(call: CallExpression): ChildRegistration[] {
-  const children = call.arguments[0];
-  if (children && isArrayLiteralExpression(children)) return children.elements.map(childRegistration);
-  if (children && isObjectLiteralExpression(children)) return children.properties.map(namedChildRegistration);
-  return [unresolvedChild(children ?? call)];
+  const children: Node = call.arguments[0] ?? call;
+  if (isArrayLiteralExpression(children)) return children.elements.map(childRegistration);
+  if (isObjectLiteralExpression(children)) return children.properties.map(namedChildRegistration);
+  return [unresolvedChild(children)];
 }
 
 /** The variable of the route that a method such as `addChildren` is called on. */
@@ -1083,7 +1084,8 @@ export function collectTanStackRouterSemanticDelta(
         condition("browser", { "tanstack.component": "lazy" }),
         "browser",
         "tanstack_lazy_module",
-        ...(module ? ["resolved", null] as const : ["unresolved", "tanstack_lazy_module_not_a_repository_file"] as const),
+        module ? "resolved" : "unresolved",
+        module ? null : "tanstack_lazy_module_not_a_repository_file",
       );
     }
   };
@@ -1214,7 +1216,7 @@ export function collectTanStackRouterSemanticDelta(
     const targets = exact?.filter((candidate) => candidate.node.properties.package_locator === owner.locator)
       .sort((left, right) => compareUtf8(left.node.id, right.node.id)) ?? [];
     // `/posts` shows the index route `/posts/` inside its parent. A file route keeps both as candidates, as before.
-    const indexes = targets.filter(({ declaration, pattern }) => declaration?.kind === "code" && pattern !== "/" && pattern.endsWith("/"));
+    const indexes = targets.filter(({ declaration }) => declaration?.kind === "code" && declaration.segment?.path === "/");
     return indexes.length > 0 ? indexes : targets;
   };
   const navigationSource = (relativePath: string, node: Node): GraphNode | null => {
