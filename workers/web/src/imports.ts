@@ -122,6 +122,8 @@ interface AliasLookup {
 interface ProjectAliasLookup extends AliasLookup {
   /** Whether every project finds a file, so that none falls back to ordinary resolution. */
   coversEveryProject: boolean;
+  /** Whether no project leaves it open where the import leads, by a config that is not read or an alias that it lacks. */
+  isNamedInEveryProject: boolean;
   /** Why the files are not certain to be the target, or `null` for one file that every project agrees on. */
   uncertainty: string | null;
 }
@@ -1144,10 +1146,9 @@ function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: Read
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
 }
 
-/** Whether an alias says where the import leads, and the scan has read the aliases of every project. */
-function namesTarget(alias: ProjectAliasLookup | null): boolean {
-  if (alias === null || alias.uncertainty === UNKNOWN_CONFIG_REASON) return false;
-  return alias.files.length > 0 || alias.missedBases.length > 0;
+/** Whether the alias says where an import leads. */
+function namesTarget({ files, missedBases }: AliasLookup): boolean {
+  return files.length > 0 || missedBases.length > 0;
 }
 
 /** Whether the name is a directory of `node_modules`. `@scope` holds packages, and `@/..` leads out of its scope. */
@@ -2720,6 +2721,7 @@ export class ModuleResolver {
       files,
       missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
+      isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
       uncertainty: aliasUncertainty(projects, coversEveryProject && files.length === 1),
     };
   }
@@ -3632,7 +3634,7 @@ export class ModuleResolver {
         targets: [],
         reason: unresolvedReason(INVALID_PACKAGE_NAME_REASON),
         // Unless an alias of the repository names its target, one that the scan did not read may.
-        unlocated: namesTarget(missedAlias) ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
+        unlocated: missedAlias?.isNamedInEveryProject ? NO_UNLOCATED_TARGETS : UNKNOWN_TARGETS,
       };
     }
     if (selection.workspacePackages.length === 0 && selection.externalInstances.length === 0) {

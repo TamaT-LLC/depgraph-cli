@@ -188,11 +188,13 @@ test("a project whose alias finds no file leaves the missing path of the other p
   assert.deepEqual(unlocated?.packages.map((entry) => [entry.package.name, entry.missingPaths.includes("packages/b/dist/x.ts")]), [["b", true]]);
 });
 
-test("the search for an alias that some project lacks ends unless a config is not read", async (context) => {
+test("the search for an alias ends only when every project names the target", async (context) => {
   const unread = { extends: "@example/tsconfig/server.json", include: ["src"] };
   for (const [server, specifier, complete] of [
-    [{ include: ["src"] }, "@/x", true],
-    [{ include: ["src"] }, "@/missing", true],
+    [{ include: ["src"], compilerOptions: aliasTo("./lib") }, "@/missing", true],
+    [{ include: ["src"] }, "@/x", false],
+    [{ include: ["src"] }, "@/missing", false],
+    [{ include: ["src"], compilerOptions: { paths: { "*": ["./generated/*"] } } }, "@/x", false],
     [unread, "@/x", false],
     [unread, "@/missing", false],
   ] as const) {
