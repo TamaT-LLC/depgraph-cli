@@ -13,7 +13,12 @@ const MAX_EXPANDED_LENGTH = 131_072;
  * Package managers, or their versions, disagree on extglobs and other groups,
  * ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, and a leading slash.
  */
-const AMBIGUOUS = /^\/|[\\(|]|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
+const AMBIGUOUS = /^\/|[\\(|]|\[(?:!|\[[:.=])/u;
+
+/** Whether braces hold a range such as `1..3`. One expression for both checks would backtrack. */
+function hasRange(pattern: string): boolean {
+  return (pattern.match(/\{[^{},]*\}/gu) ?? []).some((group) => group.includes(".."));
+}
 
 /** One part of a pattern. A repeating step matches any run of the values that it accepts. */
 interface Step<Value> {
@@ -136,7 +141,8 @@ function pathMatcher(segments: readonly string[]): (path: string) => boolean {
 function isUnsupported(pattern: string): boolean {
   return pattern.length > MAX_EXPANDED_LENGTH
     || pattern.split(/[[{]/u).length > MAX_BRACKETS + 1
-    || AMBIGUOUS.test(pattern);
+    || AMBIGUOUS.test(pattern)
+    || hasRange(pattern);
 }
 
 /** The paths of one pattern without its `!`, with `null` for each part that is not supported. */

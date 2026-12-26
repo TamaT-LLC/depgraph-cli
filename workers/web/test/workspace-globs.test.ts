@@ -27,6 +27,7 @@ test("hostile workspace patterns are bounded", () => {
     ["{a,b}".repeat(20), true],
     ["{".repeat(33), true],
     ["[".repeat(33), true],
+    [`{${".".repeat(131_000)}`, false],
     [`${"{".repeat(24)}${"{a,b}".repeat(8)}`, false],
     [`{${",".repeat(9_000)}}${"a".repeat(9_000)}`, true],
     [`${"*a".repeat(1_000)}b`, false],
