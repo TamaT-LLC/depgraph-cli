@@ -122,9 +122,14 @@ function hasBranches(target: readonly Token[]): boolean {
   });
 }
 
+/** Whether a computed URL ends with a `/` that no query or fragment holds. */
+function endsInDirectory(target: readonly Token[], expression: string): boolean {
+  return /\/["'`]$/u.test(expression) && !target.some(({ text }) => /^["'`}].*[?#]/su.test(text));
+}
+
 /** Whether the text at the start or the end of a computed URL shows that it leads away or names a directory. */
 function cannotComputeFileUrl(target: readonly Token[], expression: string): boolean {
-  const cannotName = (/^["'`]/u.test(expression) && leadsAway(expression.slice(1))) || /["'`}][^?#"'`}]*\/["'`]$/u.test(expression);
+  const cannotName = (/^["'`]/u.test(expression) && leadsAway(expression.slice(1))) || endsInDirectory(target, expression);
   return cannotName && !hasBranches(target);
 }
 

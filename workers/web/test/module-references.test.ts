@@ -57,6 +57,8 @@ test("module references keep a computed target as unresolved", () => {
     ['new URL(dev ? "./worker.ts" : base + "/", import.meta.url)', 'module_url {dev ? "./worker.ts" : base + "/"}'],
     ['new URL("/dev" === mode ? "./a.ts" : "./b.ts", import.meta.url)', 'module_url {"/dev" === mode ? "./a.ts" : "./b.ts"}'],
     ["new URL(`./${name}.ts?base=/`, import.meta.url)", "module_url {`./${name}.ts?base=/`}"],
+    ['new URL("./worker.ts?base=" + name + "/", import.meta.url)', 'module_url {"./worker.ts?base=" + name + "/"}'],
+    ["new URL(`./worker.ts#${name}/`, import.meta.url)", "module_url {`./worker.ts#${name}/`}"],
     ["import.meta.resolve(name)", "import_meta_resolve {name}"],
     ['require.resolve("dep", { paths: [name] })', 'require_resolve {"dep", { paths: [name] }}'],
   ] as const) assert.deepEqual(referencesOf(source), [expected], source);
@@ -82,6 +84,7 @@ test("module references leave out what names no file beside the module", () => {
     'new URL(`./fixtures/${dark ? `d${{}}` : "l"}/`, import.meta.url)',
     "new URL(`./fixtures/${name}/`, import.meta.url)",
     'new URL(name + "/", import.meta.url)',
+    'new URL(site?.name + "/", import.meta.url)',
     'import.meta.resolve("https://example.test/a.ts")',
     'import.meta.resolve("data:text/javascript,1")',
     'import.meta.resolve("./")',

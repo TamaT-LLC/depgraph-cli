@@ -226,7 +226,7 @@ fn collect_module_references(text: &str, references: &mut ModuleReferences) -> R
     code_tokens(text, &mut 0, false, 0, &mut tokens, &mut Vec::new())?;
     let starts = || {
         (0..tokens.len())
-            .filter(|&index| index == 0 || !tokens[index - 1].punct(b'.'))
+            .filter(|&index| !is_member(&tokens[..index]))
             .map(|index| &tokens[index..])
     };
     references
@@ -298,6 +298,12 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Whether the name after the tokens is one of a member, unlike what `...` spreads.
+fn is_member(before: &[Token<'_>]) -> bool {
+    let dots = before.iter().rev().take_while(|token| token.punct(b'.'));
+    dots.count() == 1
 }
 
 /// The module that `require.resolve` or `import.meta.resolve` names.

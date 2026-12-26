@@ -1177,6 +1177,8 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
         import.meta.resolve("lib/assets/");
         import.meta.resolve("../../my%20lib/src/worker.js");
         require.resolve("lib/required",);
+        [...require.resolve("lib/spread").split("/")];
+        loader.require.resolve("lib/member");
         new URL("../../lib/package.json", location.href);
         new URL("../package.json", import.meta.url.replace("dist", "src"));
         new URL("../../lib/", import.meta.url);
@@ -1231,6 +1233,7 @@ fn web_references_that_load_nothing_are_dependencies_of_the_unit() -> Result<()>
             ("lib/astro-template", Some(&lib.id)),
             ("lib/required", Some(&lib.id)),
             ("lib/resolved", Some(&lib.id)),
+            ("lib/spread", Some(&lib.id)),
         ])
     );
     Ok(())
