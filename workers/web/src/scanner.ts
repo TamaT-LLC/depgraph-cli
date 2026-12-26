@@ -5,6 +5,7 @@ import ts from "typescript";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
@@ -3174,8 +3175,7 @@ export async function scan(
   const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
   const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
-    const ext = path.extname(relative).toLowerCase();
-    const scanned = scanTypeScriptFileOnce(source, ext === ".tsx" || ext === ".jsx");
+    const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
     const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
     precompilerExtractions.set(relative, extraction);
     scannedCodeTokensByPath.set(relative, scanned.codeTokens);

@@ -1774,6 +1774,27 @@ const computed = import(name, { with: { type: "json" } });
   assert.equal(result.parseErrors.length, 0);
 });
 
+test("JavaScript files are read with the JSX lexical rules", () => {
+  const jsx = 'import { c } from "./c.js";\nexport const App = () => <p>Don\'t {c} it`s</p>; export const later = () => import("./d.js");\n';
+  const read = (file: string, source: string) => {
+    const { dependencies, parseErrors } = extractDependencies(`/repo/${file}`, file, source);
+    return { specifiers: dependencies.map((dependency) => dependency.specifier), errors: parseErrors.map((error) => error.message) };
+  };
+  for (const file of ["App.js", "App.mjs", "App.cjs", "App.jsx", "App.JS"]) {
+    assert.deepEqual(read(file, jsx), { specifiers: ["./c.js", "./d.js"], errors: [] }, file);
+    assert.ok(extractPotentialTypeScriptModuleSpecifiers(`/repo/${file}`, jsx).includes("./d.js"), file);
+  }
+  // `.ts` has no JSX: there `<T>value` is a type assertion.
+  assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
+
+  // A comparison is not an element, even when text later looks like its closing tag.
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n"]) {
+    const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
+    assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
+  }
+  assert.deepEqual(read("statement.js", 'import "./c.js"\n<p>it\'s</p>; import("./d.js")\n'), { specifiers: ["./c.js", "./d.js"], errors: [] });
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
