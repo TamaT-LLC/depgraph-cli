@@ -42,14 +42,6 @@ export interface WorkspaceScope {
   readonly overrides?: PnpmOverrides;
   readonly linkedPackages?: LinkedPackages;
   readonly placedInstalls: PlacedInstalls;
-  readonly yarn: YarnScope;
-}
-
-interface YarnScope {
-  /** By descriptor, such as `lib@npm:^1.0.0`. */
-  readonly installs: ReadonlyMap<string, LockInstance>;
-  readonly catalogs: Record<string, unknown>;
-  readonly resolutions: readonly [string, unknown][];
 }
 
 /** By `pnpmImporterKey`, the installed instance that the lockfile's own layout gives the importer. */
@@ -432,26 +424,12 @@ function lockedWorkspacePath(linked: LinkedPackage | undefined, request: Install
   return key === undefined ? null : linked.installs[key]!;
 }
 
-/** The instance that `yarn.lock` has for the declared range, after the catalogs and `resolutions` that Yarn applies to it. */
-function yarnPlacedInstall({ installs, catalogs, resolutions }: YarnScope, request: InstallRequest): PlacedInstall | undefined {
-  const { owner, name, installRange } = request;
-  const catalogRange = catalogRangeOf(catalogs, name, installRange);
-  const range = resolvedYarnRange(resolutions, owner.name, name, catalogRange);
-  if (range === null) return undefined;
-  const instance = yarnInstallKeys({ ...request, installRange: range }).map((key) => installs.get(key)).find((install) => install !== undefined);
-  return instance && { name, range: installRange, catalogRange, instance, isOverridden: isOutside(catalogRange, instance.version) };
-}
-
 /** The instance that the lockfile puts where the owner finds it, while the manifest still declares the same range. */
-function recordedInstall(scope: WorkspaceScope | undefined, { owner, name, installRange }: InstallRequest): PlacedInstall | undefined {
+function placedInstall(scope: WorkspaceScope | undefined, { owner, name, installRange }: InstallRequest): PlacedInstall | undefined {
   // Every lookup binds the semantic checkpoint to a lockfile fact, so look only where there can be an answer.
-  if (!["npm", "bun"].includes(owner.manager)) return undefined;
+  if (!["npm", "bun", "yarn"].includes(owner.manager)) return undefined;
   const placed = scope?.placedInstalls.get(pnpmImporterKey(importerPath(owner), name));
   return placed?.range === installRange ? placed : undefined;
-}
-
-function placedInstall(scope: WorkspaceScope | undefined, request: InstallRequest): PlacedInstall | undefined {
-  return scope?.manager === "yarn" ? yarnPlacedInstall(scope.yarn, request) : recordedInstall(scope, request);
 }
 
 function placedSelection(
@@ -1193,6 +1171,19 @@ function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedIns
   };
 }
 
+function yarnInstanceLookup(
+  installs: ReadonlyMap<string, LockInstance>,
+  catalogs: Record<string, unknown>,
+  resolutions: readonly [string, unknown][],
+): PlacedInstanceLookup {
+  return (_, importer, name) => {
+    const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
+    const range = resolvedYarnRange(resolutions, importer.name, name, catalogRangeOf(catalogs, name, installRange));
+    if (isPeerOnly || range === null) return null;
+    return yarnDescriptors(name, range).flatMap((key) => installs.get(key) ?? [])[0] ?? null;
+  };
+}
+
 /** Reads `catalog:` and `catalog:group`. Any other range, or one that the catalog lacks, stays as it is. */
 function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string {
   const group = range.match(/^catalog:(.*)$/u)?.[1]?.trim();
@@ -1350,7 +1341,11 @@ function yarnEntryDescriptors(entryKey: string): string[] {
 }
 
 function yarnEntryInstalls(entryKey: string, version: string, identity: string): [string, LockInstance][] {
-  return yarnEntryDescriptors(entryKey).map((key) => [key, { version, locator: `yarn:${descriptorName(key)}@${version}#${identity}` }]);
+  return yarnEntryDescriptors(entryKey).map((key) => [key, { version, locator: yarnLocator(descriptorName(key), version, identity) }]);
+}
+
+function yarnLocator(name: string, version: string, identity: string): string {
+  return `yarn:${name}@${version}#${identity}`;
 }
 
 function descriptorName(descriptor: string): string {
@@ -1455,6 +1450,7 @@ interface LockLoadResult {
   overrides?: PnpmOverrides;
   linkedPackages?: LinkedPackages;
   placedInstalls?: PlacedInstalls;
+  /** By descriptor, such as `lib@npm:^1.0.0`. */
   yarnInstalls?: ReadonlyMap<string, LockInstance>;
   invalidReason: string | null;
 }
@@ -1759,7 +1755,7 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
   let structurallyRecognized = source.trim() === "";
   let pnpmLines: readonly string[] = [];
   let linkedPackages: LinkedPackages = new Map();
-  let installsByDescriptor: ReadonlyMap<string, LockInstance> | undefined;
+  let yarnInstalls: ReadonlyMap<string, LockInstance> = new Map();
   if (manager === "pnpm") {
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
@@ -1779,15 +1775,15 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
     let version = "";
     let resolution = "";
     let resolved = "";
-    const yarnInstalls: NamedInstall[] = [];
+    const linkInstalls: NamedInstall[] = [];
     const yarnEntries: [string, LockInstance][] = [];
     const flush = (): void => {
       if (!version) return;
-      yarnInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
+      linkInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
       const nativeIdentity = resolution
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
-      for (const name of names) addLockInstance(result, name, version, `yarn:${name}@${version}#${nativeIdentity}`);
+      for (const name of names) addLockInstance(result, name, version, yarnLocator(name, version, nativeIdentity));
       if (names.length > 0) yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
     };
     for (const line of source.split(/\r?\n/u)) {
@@ -1811,30 +1807,40 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
       }
     }
     flush();
-    linkedPackages = linkedPackagesOf(yarnInstalls);
-    installsByDescriptor = yarnInstallsOf(yarnEntries);
+    linkedPackages = linkedPackagesOf(linkInstalls);
+    yarnInstalls = yarnInstallsOf(yarnEntries);
   }
   sortAllLockInstances(result);
   return {
     instances: result,
     linkedPackages,
-    ...(installsByDescriptor === undefined ? {} : { yarnInstalls: installsByDescriptor }),
+    yarnInstalls,
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
 }
 
-const NO_YARN: YarnScope = { installs: new Map(), catalogs: {}, resolutions: [] };
+/** `yarn.lock` does not say which importer an entry is for, so this follows the manifests of the scope, by their directory in it. */
+async function yarnPlacedInstalls(
+  directory: string,
+  installs: ReadonlyMap<string, LockInstance>,
+  manifests: ReadonlyMap<string, Record<string, unknown> | null>,
+): Promise<PlacedInstalls> {
+  const catalogs = parseYarnCatalogs(await readUtf8(directory, path.join(directory, ".yarnrc.yml")) ?? "");
+  const resolutions = objectEntries(manifests.get(".")?.resolutions);
+  return placedInstalls(lockedImporters([...manifests]), catalogs, yarnInstanceLookup(installs, catalogs, resolutions));
+}
 
-async function loadYarnScope(
-  root: string,
-  scopeRoot: string,
-  { yarnInstalls }: LockLoadResult,
-  manifest: Record<string, unknown> | null,
-): Promise<YarnScope> {
-  if (yarnInstalls === undefined) return NO_YARN;
-  const settings = await readUtf8(root, path.join(root, scopeRoot, ".yarnrc.yml"));
-  return { installs: yarnInstalls, catalogs: parseYarnCatalogs(settings ?? ""), resolutions: objectEntries(manifest?.resolutions) };
+async function currentInstalls(
+  directory: string,
+  manager: string,
+  loaded: LockLoadResult,
+  manifests: ReadonlyMap<string, Record<string, unknown> | null>,
+): Promise<PlacedInstalls> {
+  const { yarnInstalls = new Map() } = loaded;
+  return yarnInstalls.size > 0
+    ? yarnPlacedInstalls(directory, yarnInstalls, manifests)
+    : explainedInstalls(loaded.placedInstalls, manager, manifests.get(".") ?? null);
 }
 
 export async function discoverWorkspace(root: string, allFiles: string[]): Promise<Workspace> {
@@ -1911,6 +1917,8 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     if (!included) standalonePackagePaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
+  const scopeManifests = (scopeRoot: string) => new Map([...packageScopeRoots].filter(([, candidate]) => candidate === scopeRoot)
+    .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
   const { manager, lockfile, ambiguousLockfiles } = detectManager(rootManifest, relativeFiles);
   for (const ambiguous of ambiguousLockfiles) {
@@ -1966,6 +1974,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       // Replace same-name lock catalog entries so one PnP reference does not
       // appear twice under both a descriptor and an installed reference.
       for (const [name, instances] of pnpLoad.instances) lockInstances.set(name, instances);
+      delete lockLoad.yarnInstalls;
     }
   }
   // Keep package-manager metadata scoped to the workspace root which declares
@@ -1980,8 +1989,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
     linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
-    placedInstalls: explainedInstalls(lockLoad.placedInstalls, manager, rootManifest),
-    yarn: await loadYarnScope(root, ".", lockLoad, rootManifest),
+    placedInstalls: await currentInstalls(root, manager, lockLoad, scopeManifests(".")),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -2019,8 +2027,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
       linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
-      placedInstalls: explainedInstalls(loaded.placedInstalls, detected.manager, scopeManifest),
-      yarn: await loadYarnScope(root, workspaceRoot, loaded, scopeManifest),
+      placedInstalls: await currentInstalls(path.join(root, workspaceRoot), detected.manager, loaded, scopeManifests(workspaceRoot)),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
@@ -2045,7 +2052,6 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     overrides: lockfileReads.record(`overrides:${scope.root}`, scope.overrides ?? new Map<string, PnpmOverride[]>()),
     linkedPackages: lockfileReads.record(`linked-packages:${scope.root}`, scope.linkedPackages ?? new Map<string, LinkedPackage>()),
     placedInstalls: lockfileReads.record(`placed-installs:${scope.root}`, scope.placedInstalls),
-    yarn: { ...scope.yarn, installs: lockfileReads.record(`yarn-installs:${scope.root}`, scope.yarn.installs) },
   }));
   // No scope label can produce this one: scope labels start with `instances:`.
   const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);

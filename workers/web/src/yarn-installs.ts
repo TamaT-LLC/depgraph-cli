@@ -70,9 +70,8 @@ export function resolvedYarnRange(
 }
 
 function resolutionApplies(pattern: string, owner: string | null, name: string, declared: string): boolean {
-  const target = pattern.match(RESOLUTION_PATTERN)!.groups!;
-  const wanted = { parent: owner, range: declared, ...Object.fromEntries(Object.entries(target).filter(([, text]) => text !== undefined)) };
-  return target.name === name && wanted.parent === owner && withProtocol(wanted.range) === withProtocol(declared);
+  const { name: target, parent = owner, range = declared } = pattern.match(RESOLUTION_PATTERN)!.groups!;
+  return target === name && parent === owner && withProtocol(range) === withProtocol(declared);
 }
 
 /**

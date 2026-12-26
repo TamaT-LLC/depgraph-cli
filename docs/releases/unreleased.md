@@ -44,3 +44,4 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `catalog:` と `catalog:名前` は `.yarnrc.yml` の `catalog` と `catalogs` から範囲を読みます。そこにない名前と、`{ … }` のように 1 行に並べた書き方は読まず、これまでどおり候補を残します。
 - ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。鍵は `名前`、`名前@範囲`、`親/名前`、`**/名前` を読みます。
 - `yarn patch` で当てたパッチや、Yarn が `typescript` や `resolve` に自動で当てるパッチがあるときは、パッチ済みの項目だけを指します。
+- `.pnp.data.json` がルートにあるときは、その内容を一覧に使うので、これまでどおり候補から選びます。
