@@ -26,7 +26,7 @@ mod web_imports;
 mod web_resolution;
 mod workspace_globs;
 
-use workspace_globs::{workspace_globs, workspace_includes};
+use workspace_globs::{workspace_globs, workspace_includes, workspace_may_include};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -2031,7 +2031,7 @@ fn attach_web_workspace_manifests(
         scopes.insert(unit.id.clone(), scope.clone());
         // A pattern that was not applied may select this package, so its
         // result depends on the declaration too.
-        if is_member || globs.has_unsupported {
+        if is_member || workspace_may_include(globs, relative) {
             unit.manifest_paths.extend(paths.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
@@ -4212,7 +4212,11 @@ mod tests {
 
     #[test]
     fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
-        for (pattern, reads_declaration) in [("packages/@(a|b)", true), ("apps/*", false)] {
+        for (pattern, reads_declaration) in [
+            ("packages/@(a|b)", true),
+            ("!packages/@(a|b)", false),
+            ("apps/*", false),
+        ] {
             let root = tempfile::tempdir()?;
             let package = root.path().join("packages/a");
             fs::create_dir_all(&package)?;

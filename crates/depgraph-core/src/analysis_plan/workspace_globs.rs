@@ -3,8 +3,8 @@
 //! `fixtures/web-workspace-globs-v1.json`. The worker reports the patterns that
 //! are not supported and are ignored here.
 
-/// Each brace may be read to the end of the pattern.
-const MAX_BRACES: usize = 32;
+/// Each `{` and `[` may be read to the end of the pattern.
+const MAX_BRACKETS: usize = 32;
 /// The UTF-16 length that one pattern may grow to while its braces are expanded.
 const MAX_EXPANDED_LENGTH: usize = 131_072;
 
@@ -13,25 +13,27 @@ const MAX_EXPANDED_LENGTH: usize = 131_072;
 pub(super) struct WorkspaceGlobs {
     included: Vec<Vec<String>>,
     excluded: Vec<Vec<String>>,
-    /// Whether a pattern was ignored, at least in part.
-    pub(super) has_unsupported: bool,
+    /// Whether a pattern that is no exclusion was ignored, at least in part.
+    has_unsupported_inclusion: bool,
 }
 
 pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
     let mut globs = WorkspaceGlobs {
         included: Vec::new(),
         excluded: Vec::new(),
-        has_unsupported: false,
+        has_unsupported_inclusion: false,
     };
     for pattern in patterns {
-        let (paths, pattern) = match excluded_pattern(pattern) {
-            Some(pattern) => (&mut globs.excluded, pattern),
-            None => (&mut globs.included, pattern.as_str()),
+        let exclusion = excluded_pattern(pattern);
+        let is_exclusion = exclusion.is_some();
+        let paths = if is_exclusion {
+            &mut globs.excluded
+        } else {
+            &mut globs.included
         };
-        for path in expanded_paths(pattern) {
-            globs.has_unsupported |= path.is_none();
-            paths.extend(path);
-        }
+        let expanded = expanded_paths(exclusion.unwrap_or(pattern));
+        globs.has_unsupported_inclusion |= !is_exclusion && expanded.contains(&None);
+        paths.extend(expanded.into_iter().flatten());
     }
     globs
 }
@@ -46,10 +48,19 @@ fn excluded_pattern(pattern: &str) -> Option<&str> {
 /// Exclusions are absolute for ownership: a later positive pattern does not
 /// re-admit a package that the workspace declaration excludes.
 pub(super) fn workspace_includes(globs: &WorkspaceGlobs, path: &str) -> bool {
+    any_path_matches(&globs.included, path) && !any_path_matches(&globs.excluded, path)
+}
+
+/// Whether an unsupported pattern may select a directory that is not a member.
+pub(super) fn workspace_may_include(globs: &WorkspaceGlobs, path: &str) -> bool {
+    globs.has_unsupported_inclusion && !any_path_matches(&globs.excluded, path)
+}
+
+fn any_path_matches(patterns: &[Vec<String>], path: &str) -> bool {
     let path = path.split('/').collect::<Vec<_>>();
-    let matches =
-        |paths: &[Vec<String>]| paths.iter().any(|segments| segments_match(segments, &path));
-    matches(&globs.included) && !matches(&globs.excluded)
+    patterns
+        .iter()
+        .any(|segments| segments_match(segments, &path))
 }
 
 /// The paths of one pattern without its `!`, with `None` for each part that is
@@ -69,21 +80,20 @@ fn expanded_paths(pattern: &str) -> Vec<Option<Vec<String>>> {
     )
 }
 
-/// Package managers, or their versions, disagree on extglobs, ranges such as
-/// `{1..3}`, `[!a]`, `[[:alpha:]]`, and escapes.
+/// Package managers, or their versions, disagree on extglobs and other groups,
+/// ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, and a leading slash.
 fn is_unsupported(pattern: &str) -> bool {
     let has_range = pattern.split('{').skip(1).any(|rest| {
         rest.split_once('}')
             .is_some_and(|(inner, _)| !inner.contains(',') && inner.contains(".."))
     });
     pattern.encode_utf16().count() > MAX_EXPANDED_LENGTH
-        || pattern.matches('{').count() > MAX_BRACES
+        || pattern.matches(['{', '[']).count() > MAX_BRACKETS
+        || pattern.starts_with('/')
         || has_range
-        || [
-            "\\", "!(", "@(", "+(", "*(", "?(", "[!", "[[:", "[[.", "[[=",
-        ]
-        .iter()
-        .any(|syntax| pattern.contains(syntax))
+        || ["\\", "(", "|", "[!", "[[:", "[[.", "[[="]
+            .iter()
+            .any(|syntax| pattern.contains(syntax))
 }
 
 /// The start, the end and the choices of a group in braces.
@@ -272,7 +282,7 @@ fn segments_match(segments: &[String], path: &[&str]) -> bool {
 mod tests {
     use serde::Deserialize;
 
-    use super::{workspace_globs, workspace_includes};
+    use super::{excluded_pattern, expanded_paths, workspace_globs, workspace_includes};
 
     #[derive(Deserialize)]
     struct Table {
@@ -309,7 +319,9 @@ mod tests {
             assert_eq!(selected, members.iter().collect::<Vec<_>>(), "{patterns:?}");
             let ignored = patterns
                 .iter()
-                .filter(|pattern| workspace_globs(&[(*pattern).clone()]).has_unsupported)
+                .filter(|pattern| {
+                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern)).contains(&None)
+                })
                 .collect::<Vec<_>>();
             assert_eq!(ignored, unsupported.iter().collect::<Vec<_>>());
         }
@@ -322,6 +334,7 @@ mod tests {
         for (pattern, is_supported) in [
             ("{a,b}".repeat(20), false),
             ("{".repeat(33), false),
+            ("[".repeat(33), false),
             (format!("{}{}", "{".repeat(24), "{a,b}".repeat(8)), true),
             (
                 format!("{{{}}}{}", ",".repeat(9_000), "a".repeat(9_000)),
@@ -330,8 +343,8 @@ mod tests {
             (format!("{}b", "*a".repeat(1_000)), true),
             ("a".repeat(131_073), false),
         ] {
+            assert_eq!(!expanded_paths(&pattern).contains(&None), is_supported);
             let globs = workspace_globs(&[pattern]);
-            assert_eq!(!globs.has_unsupported, is_supported);
             assert!(!workspace_includes(&globs, &name));
         }
     }

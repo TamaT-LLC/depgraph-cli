@@ -1357,7 +1357,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
     if (included) continue;
     standalonePackagePaths.add(candidate.relative);
-    if (rule.globs.unsupported.length > 0) possibleMemberPaths.add(candidate.relative);
+    if (rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const repository = await repositoryIdentity(root, rootManifest, allFiles);

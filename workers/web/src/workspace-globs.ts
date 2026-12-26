@@ -4,16 +4,16 @@
  * `fixtures/web-workspace-globs-v1.json`.
  */
 
-/** Each brace may be read to the end of the pattern. */
-const MAX_BRACES = 32;
+/** Each `{` and `[` may be read to the end of the pattern. */
+const MAX_BRACKETS = 32;
 /** The characters that one pattern may grow to while its braces are expanded. */
 const MAX_EXPANDED_LENGTH = 131_072;
 
 /**
- * Package managers, or their versions, disagree on extglobs, ranges such as
- * `{1..3}`, `[!a]`, `[[:alpha:]]`, and escapes.
+ * Package managers, or their versions, disagree on extglobs and other groups,
+ * ranges such as `{1..3}`, `[!a]`, `[[:alpha:]]`, escapes, and a leading slash.
  */
-const AMBIGUOUS = /\\|[!@+*?]\(|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
+const AMBIGUOUS = /^\/|[\\(|]|\{[^{},]*\.\.[^{},]*\}|\[(?:!|\[[:.=])/u;
 
 /** One part of a pattern. A repeating step matches any run of the values that it accepts. */
 interface Step<Value> {
@@ -135,7 +135,7 @@ function pathMatcher(segments: readonly string[]): (path: string) => boolean {
 
 function isUnsupported(pattern: string): boolean {
   return pattern.length > MAX_EXPANDED_LENGTH
-    || pattern.split("{").length > MAX_BRACES + 1
+    || pattern.split(/[[{]/u).length > MAX_BRACKETS + 1
     || AMBIGUOUS.test(pattern);
 }
 
@@ -148,6 +148,8 @@ function patternPaths(pattern: string): readonly (readonly string[] | null)[] {
 export interface WorkspaceGlobs {
   /** Whether a directory, relative to the workspace root, is a member. */
   readonly includes: (path: string) => boolean;
+  /** Whether an unsupported pattern may select a directory that is not a member. */
+  readonly mayInclude: (path: string) => boolean;
   /** Patterns that were ignored, at least in part: too large, outside the workspace, or read differently by package managers. */
   readonly unsupported: readonly string[];
 }
@@ -165,8 +167,12 @@ export function workspaceGlobs(patterns: readonly string[]): WorkspaceGlobs {
     .filter(({ isExclusion }) => isExclusion === exclusion)
     .flatMap(({ paths }) => paths.filter((segments) => segments !== null).map(pathMatcher));
   const [included, excluded] = [matchersOf(false), matchersOf(true)];
+  const isExcluded = (path: string) => excluded.some((matches) => matches(path));
+  const unsupported = rules.filter(({ paths }) => paths.includes(null));
+  const hasUnsupportedInclusion = unsupported.some(({ isExclusion }) => !isExclusion);
   return {
-    includes: (path) => included.some((matches) => matches(path)) && !excluded.some((matches) => matches(path)),
-    unsupported: rules.filter(({ paths }) => paths.includes(null)).map(({ pattern }) => pattern),
+    includes: (path) => included.some((matches) => matches(path)) && !isExcluded(path),
+    mayInclude: (path) => hasUnsupportedInclusion && !isExcluded(path),
+    unsupported: unsupported.map(({ pattern }) => pattern),
   };
 }
