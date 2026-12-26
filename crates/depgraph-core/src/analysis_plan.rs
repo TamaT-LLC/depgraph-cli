@@ -2966,10 +2966,13 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     Ok(imports)
 }
 
+fn metadata_beside(root: &Path, source_path: &str, relative: &str) -> Option<fs::Metadata> {
+    let path = join_relative(parent_directory(source_path), relative)?;
+    fs::symlink_metadata(root.join(path)).ok()
+}
+
 fn is_existing_file(root: &Path, source_path: &str, relative: &str) -> bool {
-    join_relative(parent_directory(source_path), relative)
-        .and_then(|path| fs::symlink_metadata(root.join(path)).ok())
-        .is_some_and(|metadata| metadata.is_file())
+    metadata_beside(root, source_path, relative).is_some_and(|metadata| metadata.is_file())
 }
 
 /// What the Web worker can take for the file that a relative path names: the file
@@ -3032,13 +3035,18 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
         if !module.starts_with('.') {
             return vec![module];
         }
-        let named = module.split(['?', '#']).next().unwrap_or(&module);
-        let files = module_files(root, path, named);
-        if files.is_empty() {
-            vec![module]
-        } else {
-            files
-        }
+        let without_query = module.split(['?', '#']).next().unwrap_or(&module);
+        // A `#` or `?` can also belong to the name.
+        let files = [module.as_str(), without_query]
+            .into_iter()
+            .map(|named| module_files(root, path, named))
+            .find(|files| !files.is_empty());
+        // A directory can have an entry or an index file. Nothing else is named until
+        // it is there, so that the unit runs again when it appears.
+        files.unwrap_or_else(|| {
+            let directory = metadata_beside(root, path, without_query);
+            directory.map(|_| module.clone()).into_iter().collect()
+        })
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();

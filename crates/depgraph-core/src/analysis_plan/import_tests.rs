@@ -1321,7 +1321,8 @@ fn only_a_resolve_call_that_cannot_be_located_leaves_the_plan_unsure() -> Result
             r##"import.meta.resolve("../fixtures/plugin.js?x");"##,
             false,
         ),
-        (r##"require.resolve("../fixtures/missing");"##, true),
+        // The plan changes when the file appears.
+        (r##"require.resolve("../fixtures/missing");"##, false),
         (r##"require.resolve("../fixtures");"##, true),
     ] {
         let temp = tempfile::tempdir()?;
@@ -1346,26 +1347,39 @@ fn only_a_resolve_call_that_cannot_be_located_leaves_the_plan_unsure() -> Result
 }
 
 #[test]
-fn the_plan_changes_when_a_file_takes_the_place_of_a_resolved_one() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    write(
-        temp.path(),
-        "web/package.json",
-        r#"{"name":"web","version":"1.0.0"}"#,
-    )?;
-    write(
-        temp.path(),
-        "web/main.ts",
-        r#"require.resolve("../fixtures/plugin.js");"#,
-    )?;
-    write(temp.path(), "fixtures/plugin.js", "")?;
-    let references = || -> Result<_> {
-        let plan = plan(temp.path())?;
-        Ok(executable(&plan, "web").dependency_references.clone())
-    };
-    let before = references()?;
-    write(temp.path(), "fixtures/plugin.ts", "")?;
-    assert_ne!(references()?, before);
+fn the_plan_changes_when_a_file_that_a_resolve_call_names_appears() -> Result<()> {
+    for (specifier, before, added) in [
+        (
+            "../fixtures/plugin.js",
+            "fixtures/plugin.js",
+            "fixtures/plugin.ts",
+        ),
+        ("./a#b.js", "web/a.js", "web/a#b.js"),
+        ("./logo.png", "web/other.png", "web/logo.png"),
+        (
+            "../fixtures/logo.png",
+            "fixtures/other.png",
+            "fixtures/logo.png",
+        ),
+        ("./tools?x", "web/other.txt", "web/tools/index.txt"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "web/package.json",
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )?;
+        let call = format!(r#"require.resolve("{specifier}");"#);
+        write(temp.path(), "web/main.ts", &call)?;
+        write(temp.path(), before, "")?;
+        let references = || -> Result<_> {
+            let plan = plan(temp.path())?;
+            Ok(executable(&plan, "web").dependency_references.clone())
+        };
+        let first = references()?;
+        write(temp.path(), added, "")?;
+        assert_ne!(references()?, first, "{specifier}");
+    }
     Ok(())
 }
 
