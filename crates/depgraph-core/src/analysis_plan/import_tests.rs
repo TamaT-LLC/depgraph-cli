@@ -1165,11 +1165,17 @@ fn a_resolve_call_follows_root_dirs_and_module_suffixes_to_another_unit() -> Res
             r#"{"moduleSuffixes":[".ios"]}"#,
             "import.meta.resolve('../../../packages/one/native')",
         ),
+        // The file is there, so the options do not matter.
+        (
+            r#"{"rootDirs":["./src","../../packages/one"],"moduleSuffixes":[".ios",""]}"#,
+            "new URL('../../../packages/one/engine.wasm', import.meta.url)",
+        ),
     ] {
         let config = format!(r#"{{"compilerOptions":{options}}}"#);
         let plan = plan_with_web_configs(&[
             ("apps/web/tsconfig.json", &config),
             ("packages/one/native.ios.ts", "export const value = 1;"),
+            ("packages/one/engine.wasm", ""),
             ("apps/web/src/main.ts", call),
         ])?;
         let one = executable(&plan, "packages/one").id.clone();

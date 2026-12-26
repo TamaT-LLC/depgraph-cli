@@ -2767,7 +2767,12 @@ fn add_static_source_imports(
                     web_resolution::resolve_alias(&path_options, &specifier, files, units, named)
                 })
                 .flatten();
-            let in_root_dirs = (adapter == AnalysisAdapter::Web && specifier.starts_with('.'))
+            let names_existing_file = !is_loaded
+                && specifier.starts_with('.')
+                && is_existing_file(root, path, &specifier);
+            let in_root_dirs = (adapter == AnalysisAdapter::Web
+                && specifier.starts_with('.')
+                && !names_existing_file)
                 .then(|| {
                     web_resolution::resolve_in_root_dirs(&root_dirs, path, &specifier, files, units)
                 })
@@ -2840,11 +2845,7 @@ fn add_static_source_imports(
             // Without loading it, a source often names an asset or a fixture
             // outside every Web project. Nothing about a file that exists is unknown.
             let resolution = match resolution {
-                AnalysisDependencyResolution::Unknown
-                    if !is_loaded
-                        && specifier.starts_with('.')
-                        && is_existing_file(root, path, &specifier) =>
-                {
+                AnalysisDependencyResolution::Unknown if names_existing_file => {
                     AnalysisDependencyResolution::External
                 }
                 resolution => resolution,
