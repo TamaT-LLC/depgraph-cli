@@ -60,7 +60,7 @@ fn template_of(text: &str) -> &str {
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
 fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in ["import", "require"] {
+    for loader in ["import", "import.defer", "import.source", "require"] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
@@ -143,8 +143,18 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         if index > 0 && tokens[index - 1].punct(b'.') {
             continue;
         }
-        let rest = &tokens[index + 1..];
+        let mut rest = &tokens[index + 1..];
         let import = token.word("import");
+        // `import.defer(...)` and `import.source(...)` load a module like `import(...)`.
+        if import
+            && !jsdoc
+            && let [dot, phase, open, ..] = rest
+            && dot.punct(b'.')
+            && (phase.word("defer") || phase.word("source"))
+            && open.punct(b'(')
+        {
+            rest = &rest[2..];
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -510,6 +520,7 @@ mod tests {
         let imports = extract(
             r#"
             // import missing from 'comment-only';
+            /** @example await import.defer('jsdoc-example-only') */
             const example = "import missing from 'string-only'";
             const template = `import missing from 'template-only'`;
             const pattern = /import\("regex-only"\)/;
@@ -524,6 +535,9 @@ mod tests {
                 from './re-export';
             import './side-effect';
             const lazy = import('./lazy', { with: { type: 'json' } });
+            const deferred = import.defer('./deferred');
+            const source = import.source('./source.wasm', {});
+            const meta = import.meta('./meta-is-not-a-loader');
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -535,9 +549,11 @@ mod tests {
             imports,
             [
                 "./commonjs",
+                "./deferred",
                 "./lazy",
                 "./re-export",
                 "./side-effect",
+                "./source.wasm",
                 "./static-template",
                 "./template-expression",
                 "actual-package",
@@ -588,6 +604,15 @@ import Card from "./Card.astro";
                 "/src/root.ts?a=1&b=2"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_phase_imports_after_an_apostrophe_in_an_astro_template() -> Result<()> {
+        let imports = extract_astro(
+            r#"<p>Don't</p>{import.defer("./deferred")}{import.source('./source.wasm')}"#,
+        )?;
+        assert_eq!(imports, ["./deferred", "./source.wasm"]);
         Ok(())
     }
 

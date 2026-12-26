@@ -6,7 +6,6 @@ import {
   type CallExpression,
   createScanner,
   type ExportDeclaration,
-  type Identifier,
   type ImportDeclaration,
   type ImportEqualsDeclaration,
   type ImportTypeNode,
@@ -22,7 +21,7 @@ import {
   type TypeReferenceNode,
 } from "typescript/unstable/ast";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { importCallOpenIndex, scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
 import { aggregateConditions, canonicalizeCondition, type Condition } from "./types";
 import {
   isTypeUseTargetKind,
@@ -34,10 +33,10 @@ import {
   compareStrings,
   DependencyContractError,
   hasUnpairedSurrogate,
-  isAmbientRequireSymbol,
   isCanonicalRelativePath,
-  isLexicallyShadowedBinding,
+  isImportCallee,
   isModuleLoaderCall,
+  lexicalModuleLoader,
   MAX_AST_DEPTH,
   MAX_AST_NODES,
   MAX_CONDITION_DEPTH,
@@ -343,12 +342,9 @@ export function moduleCallValidationSpansFromSyntax(sourceFile: SourceFile): Typ
     if (count > MAX_AST_NODES) throw new DependencyContractError("dependency validation AST node limit exceeded");
     if (node.kind === SyntaxKind.CallExpression) {
       const call = node as Node & { readonly expression: Node; readonly arguments: readonly Node[] };
-      const isDynamicImport = call.expression.kind === SyntaxKind.ImportKeyword;
-      const isRequire = call.expression.kind === SyntaxKind.Identifier
-        && (call.expression as Identifier).text === "require"
-        && !isLexicallyShadowedBinding(call.expression, "require", true);
-      if (isDynamicImport || isRequire) {
-        const occurrence = moduleCallValidationOccurrence(call, sourceFile, isRequire);
+      const loader = lexicalModuleLoader(call.expression);
+      if (loader !== null) {
+        const occurrence = moduleCallValidationOccurrence(call, sourceFile, loader === "require");
         spans.set(JSON.stringify(occurrence), occurrence);
       }
     }
@@ -363,6 +359,17 @@ export function moduleCallValidationSpansFromSyntax(sourceFile: SourceFile): Typ
 
 export interface TypeScriptValidationQueryBudget {
   value: number;
+}
+
+/** The children of a node in source order, each once: the compiler can list a child again under another property. */
+function distinctChildren(node: Node, sourceFile: SourceFile): Iterable<Node> {
+  const children = new Map<string, Node>();
+  node.forEachChild((child) => {
+    const key = childTraversalKey(child, sourceFile);
+    if (!children.has(key)) children.set(key, child);
+    return undefined;
+  });
+  return children.values();
 }
 
 export async function moduleCallValidationSpans(
@@ -381,28 +388,12 @@ export async function moduleCallValidationSpans(
     visited.add(key);
     count += 1;
     if (count > MAX_AST_NODES) throw new DependencyContractError("dependency validation AST node limit exceeded");
-    if (node.kind === SyntaxKind.CallExpression) {
-      const call = node as Node & { readonly expression: Node; readonly arguments: readonly Node[] };
-      const isDynamicImport = call.expression.kind === SyntaxKind.ImportKeyword;
-      let isRequire = call.expression.kind === SyntaxKind.Identifier
-        && (call.expression as Identifier).text === "require"
-        && !isLexicallyShadowedBinding(call.expression, "require", true);
-      if (isRequire) {
-        const symbol = await querySymbol(checker, call.expression, counter, "validation require callee");
-        if (symbol !== undefined && !await isAmbientRequireSymbol(symbol, counter)) isRequire = false;
-      }
-      if (isDynamicImport || isRequire) {
-        const occurrence = moduleCallValidationOccurrence(call, sourceFile, isRequire);
-        spans.set(JSON.stringify(occurrence), occurrence);
-      }
+    if (node.kind === SyntaxKind.CallExpression && await isModuleLoaderCall(node as CallExpression, checker, counter)) {
+      const call = node as CallExpression;
+      const occurrence = moduleCallValidationOccurrence(call, sourceFile, !isImportCallee(call.expression));
+      spans.set(JSON.stringify(occurrence), occurrence);
     }
-    const children = new Map<string, Node>();
-    node.forEachChild((child) => {
-      const key = childTraversalKey(child, sourceFile);
-      if (!children.has(key)) children.set(key, child);
-      return undefined;
-    });
-    for (const child of children.values()) await visit(child, depth + 1);
+    for (const child of distinctChildren(node, sourceFile)) await visit(child, depth + 1);
   };
   try {
     await visit(sourceFile, 0);
@@ -436,18 +427,10 @@ export async function callValidationSpans(
     ) {
       const call = node as CallExpression | NewExpression | TaggedTemplateExpression;
       const callExpression = call.kind === SyntaxKind.CallExpression ? call as CallExpression : null;
-      const lexicalModuleLoader = callExpression !== null && (
-        callExpression.expression.kind === SyntaxKind.ImportKeyword
-        || (
-          callExpression.expression.kind === SyntaxKind.Identifier
-          && (callExpression.expression as Identifier).text === "require"
-          && !isLexicallyShadowedBinding(callExpression.expression, "require", true)
-        )
-      );
       const moduleLoader = callExpression !== null && (
         syntacticallyValid
           ? await isModuleLoaderCall(callExpression, checker, counter)
-          : lexicalModuleLoader
+          : lexicalModuleLoader(callExpression.expression) !== null
       );
       if (!moduleLoader) {
         const spanValue = nodeSpan(call, sourceFile);
@@ -539,13 +522,7 @@ async function typeUseValidationSpansWithCounter(
       const argument = importType.argument as Node & { readonly literal?: Node };
       await add(importType.qualifier, importType.isTypeOf ? "type_query" : "type_reference", argument.literal ?? argument);
     }
-    const children = new Map<string, Node>();
-    node.forEachChild((child) => {
-      const key = childTraversalKey(child, sourceFile);
-      if (!children.has(key)) children.set(key, child);
-      return undefined;
-    });
-    for (const child of children.values()) await visit(child, depth + 1);
+    for (const child of distinctChildren(node, sourceFile)) await visit(child, depth + 1);
     for (const jsDoc of node.jsDoc ?? []) await visit(jsDoc, depth + 1);
   };
   await visit(sourceFile, 0);
@@ -1449,6 +1426,12 @@ function jsDocImportTypeSyntaxCorrelates(
     && syntaxResolutionModeMatches(site, importTypeResolutionMode(tokens, moduleIndex));
 }
 
+/** Where the callee of a module call starts: at `import` for a phase such as `import.defer`. */
+function moduleCalleeIndex(tokens: readonly DependencyValidationToken[], openIndex: number): number {
+  const phaseImportIndex = openIndex - 3;
+  return importCallOpenIndex(tokens, phaseImportIndex) === openIndex ? phaseImportIndex : openIndex - 1;
+}
+
 function moduleLiteralSyntaxCorrelates(
   site: TypeScriptRawDependencySite,
   sourceText: string,
@@ -1473,10 +1456,10 @@ function moduleLiteralSyntaxCorrelates(
     || site.exportPath !== null
   ) return false;
   if (tokens[moduleIndex - 1]?.kind === SyntaxKind.OpenParenToken) {
-    const callee = tokens[moduleIndex - 2];
+    const calleeIndex = moduleCalleeIndex(tokens, moduleIndex - 1);
+    const callee = tokens[calleeIndex];
     const closeIndex = tokens[moduleIndex - 1]?.matchingIndex;
     if (closeIndex === null || closeIndex === undefined) return false;
-    const calleeIndex = moduleIndex - 2;
     if (
       tokens[calleeIndex - 1]?.kind === SyntaxKind.DotToken
       || tokens[calleeIndex - 1]?.kind === SyntaxKind.QuestionDotToken
@@ -1565,18 +1548,18 @@ function unresolvedCallModuleSyntaxCorrelates(
   ) return false;
   for (let calleeIndex = 0; calleeIndex + 1 < tokens.length; calleeIndex += 1) {
     const callee = tokens[calleeIndex]!;
-    const isImport = callee.kind === SyntaxKind.ImportKeyword;
+    const importOpenIndex = importCallOpenIndex(tokens, calleeIndex);
     const isRequire = (
       callee.kind === SyntaxKind.Identifier
       || callee.kind === SyntaxKind.RequireKeyword
     ) && callee.value === "require";
     if (
-      (!isImport && !isRequire)
+      (importOpenIndex === null && !isRequire)
       || tokens[calleeIndex - 1]?.kind === SyntaxKind.DotToken
       || tokens[calleeIndex - 1]?.kind === SyntaxKind.QuestionDotToken
-      || tokens[calleeIndex + 1]?.kind !== SyntaxKind.OpenParenToken
     ) continue;
-    const openIndex = calleeIndex + 1;
+    const openIndex = importOpenIndex ?? calleeIndex + 1;
+    if (tokens[openIndex]?.kind !== SyntaxKind.OpenParenToken) continue;
     const closeIndex = tokens[openIndex]?.matchingIndex;
     if (closeIndex === null || closeIndex === undefined) continue;
     if (

@@ -710,6 +710,29 @@ function isMetaProperty(tokens: readonly Token[], index: number): boolean {
   return tokens[index + 1]?.kind === SyntaxKind.DotToken;
 }
 
+/** The loading phases that can be called like `import()`. `import.meta` is not one of them. */
+export const IMPORT_CALL_PHASES: ReadonlySet<string> = new Set(["defer", "source"]);
+
+type ImportCallTokens = ReadonlyArray<Pick<Token, "kind" | "value">>;
+
+function isTokenKindAt(tokens: ImportCallTokens, index: number, kind: SyntaxKind): boolean {
+  return tokens[index]?.kind === kind;
+}
+
+function hasImportCallPhase(tokens: ImportCallTokens, importIndex: number): boolean {
+  const phase = tokens[importIndex + 2];
+  return phase !== undefined
+    && isTokenKindAt(tokens, importIndex + 1, SyntaxKind.DotToken)
+    && IMPORT_CALL_PHASES.has(phase.value);
+}
+
+/** Index of the `(` that calls `import`, `import.defer`, or `import.source` at `importIndex`. */
+export function importCallOpenIndex(tokens: ImportCallTokens, importIndex: number): number | null {
+  if (!isTokenKindAt(tokens, importIndex, SyntaxKind.ImportKeyword)) return null;
+  const openIndex = importIndex + (hasImportCallPhase(tokens, importIndex) ? 3 : 1);
+  return isTokenKindAt(tokens, openIndex, SyntaxKind.OpenParenToken) ? openIndex : null;
+}
+
 function isMethodDeclaration(tokens: readonly Token[], closeParen: number | null): boolean {
   return closeParen !== null && tokens[closeParen + 1]?.kind === SyntaxKind.OpenBraceToken;
 }
@@ -1079,20 +1102,17 @@ export function extractDependencies(
     const token = tokens[index]!;
     // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
     const isInsideClause = index < clauseEnd;
-    if (token.kind === SyntaxKind.ImportKeyword && (isMetaProperty(tokens, index) || isPropertyName(tokens, index))) {
-      // `import.meta` is a meta-property, and `exports.import` names a property.
-      // Neither is a declaration or dynamic import.
-      // Do not let a later `from`-shaped token in the same statement turn it
-      // into a synthetic dependency site.
-      continue;
-    }
-    if (token.kind === SyntaxKind.ImportKeyword && tokens[index + 1]?.kind === SyntaxKind.OpenParenToken) {
-      const close = matchingParen(tokens, index + 1);
-      if (isMethodDeclaration(tokens, close)) {
+    // `exports.import` names a property. It is neither a declaration nor a dynamic import.
+    if (token.kind === SyntaxKind.ImportKeyword && isPropertyName(tokens, index)) continue;
+    const importOpenIndex = importCallOpenIndex(tokens, index);
+    if (importOpenIndex !== null) {
+      const close = matchingParen(tokens, importOpenIndex);
+      // Only a bare `import(...) {` can be a method that is named `import`.
+      if (importOpenIndex === index + 1 && isMethodDeclaration(tokens, close)) {
         index = close!;
         continue;
       }
-      const expressionTokens = tokens.slice(index + 2, close ?? tokens.length);
+      const expressionTokens = tokens.slice(importOpenIndex + 1, close ?? undefined);
       // Import attributes/options are subsequent arguments. Resolution is
       // determined solely by the first argument, which remains literal for
       // `import("./data.json", { with: { type: "json" } })`.
@@ -1101,7 +1121,7 @@ export function extractDependencies(
         && (expressionTokens.length === 1 || expressionTokens[1]?.kind === SyntaxKind.CommaToken)
         ? first
         : null;
-      const expressionStart = expressionTokens[0]?.start ?? tokens[index + 1]!.end;
+      const expressionStart = expressionTokens[0]?.start ?? tokens[importOpenIndex]!.end;
       const expressionEnd = expressionTokens.at(-1)?.end ?? expressionStart;
       const end = close === null ? expressionEnd : tokens[close]!.end;
       const typeOnlyRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "import_type");
@@ -1120,6 +1140,10 @@ export function extractDependencies(
       if (close !== null) index = close;
       continue;
     }
+    // `import.meta` is a meta-property, not a declaration or dynamic import.
+    // Do not let a later `from`-shaped token in the same statement turn it
+    // into a synthetic dependency site.
+    if (token.kind === SyntaxKind.ImportKeyword && isMetaProperty(tokens, index)) continue;
     if (token.kind === SyntaxKind.ImportKeyword && !isInsideClause) {
       const first = tokens[index + 1];
       const parserRange = containingTypeOnlyRange(parserTypeOnlyRanges, token.start, "declaration");
