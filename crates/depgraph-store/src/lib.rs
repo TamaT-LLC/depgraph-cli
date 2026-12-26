@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::BTreeSet,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -629,12 +629,13 @@ impl Store {
     }
 
     /// スキャンした root の配下にある対象のために、検索先をその root に固定する。
-    /// 対象が root と同じでも配下でもなければ、固定せずに `false` を返す。
+    /// 固定したら、その root から見た対象の相対パスを返す。対象が root と同じでも
+    /// 配下でもなければ、固定せずに `None` を返す。
     pub fn try_restrict_to_enclosing_scan_root(
         &mut self,
         scan_id: &str,
         canonical_target: &Path,
-    ) -> Result<bool> {
+    ) -> Result<Option<PathBuf>> {
         let recorded: Option<String> = self
             .connection
             .query_row("SELECT root FROM scans WHERE id=?1", [scan_id], |row| {
@@ -642,17 +643,17 @@ impl Store {
             })
             .optional()?;
         let Some(recorded) = recorded else {
-            return Ok(false);
+            return Ok(None);
         };
         // 記録されたパスは開かず、対象の祖先と照合する。パスの成分で比べる
         // ため、`/repo` と `/repo-other` も区別できる。
         for ancestor in canonical_target.ancestors() {
             if Self::matches_recorded_root(ancestor, &recorded)? {
                 self.restrict_snapshot_reads_to_root(ancestor)?;
-                return Ok(true);
+                return Ok(Some(canonical_target.strip_prefix(ancestor)?.to_owned()));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// 明示的に選択された専用 Store の履歴を、移動済みの root でも読める
@@ -6841,7 +6842,10 @@ mod tests {
         assert!(reader.scan("alpha")?.is_none());
         for target in [&bravo, &bravo.join("app")] {
             let mut reader = Store::open_read_only(&path)?;
-            assert!(!reader.try_restrict_to_enclosing_scan_root("alpha", target)?);
+            assert_eq!(
+                reader.try_restrict_to_enclosing_scan_root("alpha", target)?,
+                None
+            );
         }
 
         // 差し替え先のスキャンは別 root への切り替えとして、元の履歴を退避する。
@@ -6916,23 +6920,27 @@ mod tests {
         let mut writer = Store::open(&path)?;
         writer.start_scan("base", &base.join("repo"), false)?;
         writer.start_scan("foreign", &base.join("foreign"), false)?;
-        for (target, inside) in [
-            ("repo", true),
-            ("repo/apps/web", true),
-            ("repo-other", false),
-            ("foreign", false),
-            ("", false),
+        for (target, relative) in [
+            ("repo", Some("")),
+            ("repo/apps/web", Some("apps/web")),
+            ("repo-other", None),
+            ("foreign", None),
+            ("", None),
         ] {
             let mut reader = Store::open_read_only(&path)?;
             let bound = reader.try_restrict_to_enclosing_scan_root("base", &base.join(target))?;
-            assert_eq!(bound, inside, "{target}");
+            assert_eq!(bound.as_deref(), relative.map(Path::new), "{target}");
+            let inside = relative.is_some();
             assert_eq!(reader.snapshot_roots_json.is_some(), inside, "{target}");
             assert!(reader.scan("base")?.is_some(), "{target}");
             // 固定した後は、対象の親としてスキャンした root だけが見える。
             assert_eq!(reader.scan("foreign")?.is_none(), inside, "{target}");
         }
         let mut reader = Store::open_read_only(&path)?;
-        assert!(!reader.try_restrict_to_enclosing_scan_root("missing", &base.join("repo"))?);
+        assert_eq!(
+            reader.try_restrict_to_enclosing_scan_root("missing", &base.join("repo"))?,
+            None
+        );
         Ok(())
     }
 

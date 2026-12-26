@@ -241,7 +241,7 @@ RustとWebの詳しい条件は[解析結果の完全性（英語）](../referen
 
 `file:src/app.ts` はファイルの相対パスに完全一致します。複数ファイルをまとめて調べるには、リポジトリからの相対パスを 1 行ずつ書いたファイルを `--paths-from` に指定します。標準入力から読む場合は `--paths-from -` を使います。
 
-`affected-tests` はテストを実行しません。JSON の `data.tests` にある `depth` と `reached_from` で変更からの距離と起点を確認できます。グラフにない変更テストなど、経路を示せないテストは `data.unmapped_test_files`、実行方法の候補は `data.run_hints` に入ります。影響を受けた Python の補助モジュールと、適用範囲に選べるテストのない `conftest.py` も `data.unmapped_test_files` に入りますが、単独では実行できないので `data.run_hints` には入りません。
+`affected-tests` はテストを実行しません。JSON の `data.tests` にある `depth` と `reached_from` で変更からの距離と起点を確認できます。グラフにない変更テストなど、経路を示せないテストは `data.unmapped_test_files`、実行方法の候補は `data.run_hints` に入ります。Cargo の候補の `manifest_path` は、`cargo test --manifest-path` に渡すパッケージの `Cargo.toml` です。影響を受けた Python の補助モジュールと、適用範囲に選べるテストのない `conftest.py` も `data.unmapped_test_files` に入りますが、単独では実行できないので `data.run_hints` には入りません。
 
 pytest は、テストが import していなくても `conftest.py` を読み込みます。そのため、変更の影響が `conftest.py` に届くと、同じディレクトリとその下のテストをすべて選びます。グラフの辺だけでは届かないか、`conftest.py` を通るほうが近いテストの `match_reason` は `conftest` です。fixture を使うかどうかでは絞り込みません。
 

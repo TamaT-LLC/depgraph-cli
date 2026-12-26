@@ -535,7 +535,8 @@ impl DependenciesResult {
 pub const RUST_SYNTAX_ONLY_ANALYSIS_MODE: &str = "syntax-only";
 
 /// Reason recorded when the core reran a Rust unit in syntax-only mode after
-/// the worker exceeded its memory limit. Matches the scan diagnostic code.
+/// the worker exceeded its memory limit or ended abnormally. Matches the scan
+/// diagnostic code.
 pub const RUST_SYNTAX_ONLY_FALLBACK_REASON: &str = "rust-hir-syntax-only-fallback";
 
 /// Maximum degraded profiles reported for one snapshot.
@@ -560,7 +561,7 @@ pub struct AnalysisDegradation {
 /// A Rust profile is degraded when its `rust_hir_mode` property is
 /// `syntax-only`. Its reasons are the profile coverage reasons that name the
 /// HIR fallback (`rust-hir-*`, such as `rust-hir-memory-budget` from the
-/// worker) and, when the core reran the unit after a worker memory failure,
+/// worker) and, when the core reran the unit after a full-mode failure,
 /// [`RUST_SYNTAX_ONLY_FALLBACK_REASON`].
 #[must_use]
 pub fn snapshot_analysis_degradations(snapshot: &GraphSnapshot) -> Vec<AnalysisDegradation> {

@@ -4,18 +4,19 @@ use crate::{
     RUST_SYSROOT_COMPONENT_VERSION, RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_SOURCE_LAYOUT,
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT,
     hir_project::{
-        HirProjectMode, HirProjectProfile, HirSyntaxFacts, InventorySource, ProjectModelErrorKind,
-        SafeProjectModel, build_safe_project_model_with_sysroot_owned,
+        COMPILER_CFG_ASSUMED, CUSTOM_CFG_UNSET, CfgPredicate, HirProjectMode, HirProjectProfile,
+        HirSyntaxFacts, InventorySource, PACKAGE_CFG_UNDETERMINED, ProjectModelError,
+        ProjectModelErrorKind, ProjectModelIssue, ReferencedFile, SafeProjectModel,
+        TARGET_KIND_UNSUPPORTED, build_safe_project_model_with_sysroot_owned,
+        declares_requested_feature, package_index_of_crate,
     },
     hir_semantic::{
         SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
     },
-    hir_sysroot::{RUST_SYSROOT_ROOT_ENV, load_attested_sysroot},
+    hir_sysroot::{AttestedSysroot, RUST_SYSROOT_ROOT_ENV, load_attested_sysroot},
     manifest::{
-        Dependency, ManifestDocument, Package, expanded_features, normalize_path, parse_packages,
-        select_static_documents, slash_path, workspace_identity,
+        Dependency, ManifestDocument, Package, expanded_features, normalize_path, slash_path,
     },
-    metadata::{LockIndex, apply_lock_versions, run_cargo_metadata},
     repository_inventory::RepositoryInventory,
     source::{
         CallOccurrenceKey, Occurrence, SourceSpan, TypeUseOccurrenceKey, collect_occurrences,
@@ -24,6 +25,7 @@ use crate::{
         RustToolchainSelection, TOOLCHAIN_REMEDIATION, TOOLCHAIN_SELECTION_CONTRACT,
         ToolchainProbeStatus, probe_rust_toolchain,
     },
+    workspaces::{CargoWorkspaces, PRIMARY_WORKSPACE_INDEX, resolve_cargo_workspaces},
 };
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
@@ -43,6 +45,8 @@ use std::{
     time::Instant,
 };
 use walkdir::{DirEntry, WalkDir};
+
+const UNLISTED_PACKAGE_REASON: &str = "the package is below a Cargo workspace that neither lists nor excludes it, so it was not analyzed";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileCoverage {
@@ -140,6 +144,29 @@ fn ordered_path_counts_digest(path_counts: &BTreeMap<String, u64>) -> String {
 struct ModuleContext {
     scope: String,
     path: Vec<String>,
+}
+
+/// Where rustc searches for the files of the modules that a file declares.
+/// It depends on how the file itself was loaded, not only on its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ChildModuleDirectory {
+    /// Beside the file: a crate root, an `x/mod.rs`, or a file that a `#[path]`
+    /// attribute names.
+    Beside,
+    /// In the directory named after the file: an `x.rs` that `mod x;` names.
+    NamedAfterFile,
+}
+
+struct ModuleFileCandidate {
+    rel_path: String,
+    child_directory: ChildModuleDirectory,
+}
+
+/// An out-of-line `mod` declaration that names an inventoried file.
+struct ModuleFileEdge {
+    file: ModuleFileCandidate,
+    /// Path of the declared module within the declaring file's module.
+    module_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -326,12 +353,17 @@ struct State {
     syntax_site_edges: BTreeMap<String, BTreeSet<String>>,
     syntax_type_nodes: BTreeMap<SyntaxTypeKey, Vec<SyntaxTypeCandidate>>,
     rust_prelude_policies: BTreeMap<usize, RustPreludePolicy>,
-    source_module_contexts: BTreeMap<(usize, String), BTreeSet<ModuleContext>>,
+    /// The modules that each file is, and how each of them loads the file. One
+    /// file can be both a crate root and the `x.rs` of a `mod x;`.
+    source_module_contexts:
+        BTreeMap<(usize, String), BTreeMap<ModuleContext, BTreeSet<ChildModuleDirectory>>>,
     dependency_resolutions: BTreeMap<(usize, String), TargetResolution>,
     semantic_type_use_occurrences: BTreeSet<TypeUseOccurrenceKey>,
     semantic_call_occurrences: BTreeSet<CallOccurrenceKey>,
     unsupported_syntax: u64,
     reasons: BTreeSet<String>,
+    /// Set when the scan runs without the HIR backend on request.
+    hir_skip: Option<&'static HirSkipRecord>,
     rust_release_gate: &'static str,
     inventory: Option<RepositoryInventory>,
 }
@@ -346,7 +378,47 @@ struct State {
 pub enum HirMode {
     #[default]
     Full,
+    /// The full analysis exceeded the worker memory budget.
     SyntaxOnly,
+    /// The full analysis ended the worker process, for example by a
+    /// rust-analyzer panic.
+    SyntaxOnlyAfterExit,
+}
+
+/// How a scan without the HIR backend records its cause.
+#[derive(Clone, Copy, Debug)]
+struct HirSkipRecord {
+    enable_gate: &'static str,
+    reason: &'static str,
+    diagnostic_code: &'static str,
+    cause: &'static str,
+    remediation: &'static str,
+}
+
+const MEMORY_BUDGET_SKIP: HirSkipRecord = HirSkipRecord {
+    enable_gate: "memory-budget-syntax-only",
+    reason: "rust-hir-memory-budget",
+    diagnostic_code: "RUST_HIR_MEMORY_BUDGET_SYNTAX_ONLY",
+    cause: "a full analysis exceeded the worker memory budget",
+    remediation: MEMORY_BUDGET_REMEDIATION,
+};
+
+const WORKER_EXIT_SKIP: HirSkipRecord = HirSkipRecord {
+    enable_gate: "worker-exit-syntax-only",
+    reason: "rust-hir-worker-exit",
+    diagnostic_code: "RUST_HIR_WORKER_EXIT_SYNTAX_ONLY",
+    cause: "a full analysis ended the worker abnormally",
+    remediation: "report the crash to depgraph with the Rust code that it analyzes",
+};
+
+impl HirMode {
+    fn skip_record(self) -> Option<&'static HirSkipRecord> {
+        match self {
+            Self::Full => None,
+            Self::SyntaxOnly => Some(&MEMORY_BUDGET_SKIP),
+            Self::SyntaxOnlyAfterExit => Some(&WORKER_EXIT_SKIP),
+        }
+    }
 }
 
 pub fn scan(root: &Path) -> Result<ScanResult> {
@@ -423,7 +495,7 @@ fn scan_with_shared_site_evidence(
     }
     let discovery_started = Instant::now();
     let toolchain_probe = probe_rust_toolchain(&root);
-    let declared_toolchain = declared_rust_toolchain(&root);
+    let declared_toolchain = declared_rust_toolchain(&root, &root);
     let hir_toolchain_status = match &declared_toolchain {
         RustToolchainDeclaration::Valid { channel, .. } if !is_rust_release_channel(channel) => {
             ToolchainProbeStatus::Unsupported
@@ -441,55 +513,25 @@ fn scan_with_shared_site_evidence(
         failures: discovery_failures,
         walked_rust_sources,
     } = discover_manifests(&root, inventory.as_ref())?;
-    let metadata_manifest = documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-        .or_else(|| documents.first())
-        .cloned();
-    let metadata_result = metadata_manifest.as_ref().and_then(|document| {
-        if cargo_ancestor_manifest_failed(&root, document, &discovery_failures) {
-            return None;
-        }
-        run_cargo_metadata(
-            &root,
-            &document.abs_path,
-            &documents,
-            toolchain_probe.commands(),
-        )
-        .and_then(|(metadata, lock)| {
-            let workspace_root = normalize_path(metadata.workspace_root());
-            if !workspace_root.starts_with(&root) {
-                bail!("cargo metadata workspace root is outside the scan root");
-            }
-            metadata
-                .into_packages(&root, &lock, &documents)
-                .map(|(packages, active_documents)| (packages, active_documents, lock))
-        })
-        .ok()
-    });
-    let metadata_succeeded = metadata_result.is_some();
-    let (packages, active_documents, lock) = metadata_result.unwrap_or_else(|| {
-        let active_documents = select_static_documents(&documents);
-        let workspace_root = active_documents
-            .iter()
-            .find(|document| document.value.get("workspace").is_some())
-            .map(|document| document.dir.as_path())
-            .unwrap_or(root.as_path());
-        let lock = LockIndex::read(&root, workspace_root);
-        let mut packages = parse_packages(&active_documents);
-        apply_lock_versions(&mut packages, &lock);
-        (packages, active_documents, lock)
-    });
-    let repository_identity = workspace_identity(&packages, &active_documents);
+    let cargo =
+        resolve_cargo_workspaces(&root, &documents, toolchain_probe.commands(), |document| {
+            cargo_ancestor_manifest_failed(&root, document, &discovery_failures)
+        });
+    let packages = &cargo.packages;
     let profile = rust_profile(
-        &packages,
+        &cargo,
         &toolchain_probe,
         hir_toolchain_status,
         declared_toolchain.channel(),
         declared_toolchain.status(),
         toolchain_remediation.as_deref(),
     );
-    let mut state = State::new(root.clone(), repository_identity, profile, inventory);
+    let mut state = State::new(
+        root.clone(),
+        cargo.repository_identity.clone(),
+        profile,
+        inventory,
+    );
     let mut performance = vec![ScanPhaseMetric {
         phase: "rust_discovery_metadata".into(),
         duration_ms: elapsed_ms(discovery_started),
@@ -497,41 +539,7 @@ fn scan_with_shared_site_evidence(
         bytes: 0,
     }];
 
-    match &declared_toolchain {
-        RustToolchainDeclaration::Valid { path, channel } if channel != RUST_TOOLCHAIN_BASELINE => {
-            let consequence = if hir_toolchain_status == ToolchainProbeStatus::Compatible {
-                state
-                    .reasons
-                    .insert("rust-toolchain-differs-from-baseline".into());
-                "HIR, when it runs, uses the baseline, so language and standard-library differences are not reflected and the result is not semantic-complete"
-            } else {
-                "static analysis continues on a best-effort basis"
-            };
-            state.add_diagnostic(
-                DiagnosticSeverity::Info,
-                "RUST_TOOLCHAIN_BEST_EFFORT",
-                &format!(
-                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; {consequence}"
-                ),
-                Some(path),
-                None,
-                &format!("toolchain:{channel}"),
-            );
-        }
-        RustToolchainDeclaration::Invalid { path, reason } => {
-            state.add_diagnostic(
-                DiagnosticSeverity::Warning,
-                "RUST_TOOLCHAIN_INVALID",
-                &format!(
-                    "repository toolchain declaration is not safely usable: {reason}; static analysis continues without HIR"
-                ),
-                Some(path),
-                None,
-                "toolchain:invalid",
-            );
-        }
-        RustToolchainDeclaration::Absent | RustToolchainDeclaration::Valid { .. } => {}
-    }
+    state.record_toolchain_declaration(&declared_toolchain, hir_toolchain_status);
     match hir_toolchain_status {
         ToolchainProbeStatus::Compatible => state.add_diagnostic(
             DiagnosticSeverity::Info,
@@ -565,23 +573,23 @@ fn scan_with_shared_site_evidence(
         }
     }
 
-    for document in &active_documents {
+    for document in &cargo.documents {
         state.ensure_file_coverage(&document.rel_path);
     }
-    if let Some(lock_path) = &lock.path {
+    for (lock_path, failure) in &cargo.lockfiles {
         state.ensure_file_coverage(lock_path);
-    }
-    if let Some(failure) = &lock.failure {
-        state.mark_file_skipped(&failure.path, &failure.reason);
-        state.unsupported_syntax += 1;
-        state.add_diagnostic(
-            DiagnosticSeverity::Error,
-            failure.code,
-            &failure.reason,
-            Some(&failure.path),
-            None,
-            &failure.path,
-        );
+        if let Some(failure) = failure {
+            state.mark_file_skipped(&failure.path, &failure.reason);
+            state.unsupported_syntax += 1;
+            state.add_diagnostic(
+                DiagnosticSeverity::Error,
+                failure.code,
+                &failure.reason,
+                Some(&failure.path),
+                None,
+                &failure.path,
+            );
+        }
     }
     for failure in discovery_failures {
         state.mark_file_skipped(&failure.path, &failure.reason);
@@ -604,72 +612,65 @@ fn scan_with_shared_site_evidence(
         None,
         "safe-scan",
     );
-    match metadata_manifest.as_ref() {
-        Some(document) if metadata_succeeded => {
+    for workspace in &cargo.workspaces {
+        let manifest_path = Some(workspace.manifest_path.as_str());
+        if workspace.metadata_succeeded {
             state.add_diagnostic(
                 DiagnosticSeverity::Info,
                 "CARGO_METADATA_FROZEN",
                 "cargo metadata completed against a confined input mirror with frozen, offline, no-deps settings",
-                Some(&document.rel_path),
+                manifest_path,
                 None,
                 "cargo-metadata-success",
             );
-        }
-        Some(document) => {
+        } else {
             state.reasons.insert("cargo-metadata-fallback".into());
-            state
-                .reasons
-                .insert("rust-hir-crate-graph-unavailable".into());
             state.add_diagnostic(
                 DiagnosticSeverity::Warning,
                 "CARGO_METADATA_FALLBACK",
                 "confined cargo metadata --frozen --offline was unavailable; static manifest parsing was used",
-                Some(&document.rel_path),
+                manifest_path,
                 None,
                 "cargo-metadata-fallback",
             );
-            state.add_diagnostic(
-                DiagnosticSeverity::Warning,
-                "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
-                "a confined Cargo crate graph was unavailable; HIR remains disabled and syntax analysis continues",
-                Some(&document.rel_path),
-                None,
-                "rust-hir-crate-graph-unavailable",
-            );
+            state.record_missing_crate_graph(&workspace.manifest_path);
         }
-        None => {
-            state.reasons.insert("manifest-not-found".into());
-            state.add_diagnostic(
-                DiagnosticSeverity::Warning,
-                "CARGO_MANIFEST_NOT_FOUND",
-                "No Cargo.toml was found; standalone Rust files were scanned",
-                None,
-                None,
-                "manifest-not-found",
-            );
-        }
+    }
+    for document in &cargo.unlisted_documents {
+        state.mark_file_skipped(&document.rel_path, UNLISTED_PACKAGE_REASON);
+        state.add_diagnostic(
+            DiagnosticSeverity::Warning,
+            "CARGO_PACKAGE_NOT_IN_WORKSPACE",
+            &format!(
+                "{UNLISTED_PACKAGE_REASON}; add the package to `members` or `exclude` of the workspace, or exclude its directory from the scan"
+            ),
+            Some(&document.rel_path),
+            None,
+            "cargo-package-not-in-workspace",
+        );
+    }
+    if cargo.workspaces.is_empty() {
+        state.reasons.insert("manifest-not-found".into());
+        state.add_diagnostic(
+            DiagnosticSeverity::Warning,
+            "CARGO_MANIFEST_NOT_FOUND",
+            "No Cargo.toml was found; standalone Rust files were scanned",
+            None,
+            None,
+            "manifest-not-found",
+        );
     }
 
     let syntax_started = Instant::now();
     let workspace_node = state.add_workspace_node()?;
-    state.add_packages(&packages, &workspace_node)?;
-    let inactive_manifest_dirs: Vec<_> = documents
-        .iter()
-        .filter(|document| {
-            !active_documents
-                .iter()
-                .any(|active| active.rel_path == document.rel_path)
-        })
-        .map(|document| document.dir.clone())
-        .collect();
-    let mut sources =
-        state.discover_sources(&packages, &inactive_manifest_dirs, walked_rust_sources)?;
-    state.add_targets(&packages)?;
-    state.add_manifest_dependencies(&packages, lock.path.as_deref())?;
-    state.add_unexecuted_build_capabilities(&packages)?;
-    state.index_modules(&packages, &sources)?;
+    state.add_packages(packages, &workspace_node)?;
+    let mut sources = state.discover_sources(&cargo, walked_rust_sources)?;
+    state.add_targets(packages)?;
+    state.add_manifest_dependencies(&cargo)?;
+    state.add_unexecuted_build_capabilities(packages)?;
+    state.index_modules(packages, &sources)?;
     state.index_module_bindings(&sources);
-    state.index_syntax_types(&packages, &sources)?;
+    state.index_syntax_types(packages, &sources)?;
     let source_bytes = sources
         .iter()
         .filter_map(|source| source.text.as_ref())
@@ -682,14 +683,8 @@ fn scan_with_shared_site_evidence(
         bytes: source_bytes,
     });
     let hir_project_started = Instant::now();
-    let hir_model = state.build_hir_project_model(
-        &packages,
-        &mut sources,
-        metadata_succeeded,
-        metadata_manifest.is_some(),
-        hir_toolchain_status,
-        hir_mode,
-    );
+    let hir_model =
+        state.build_hir_project_model(&cargo, &mut sources, hir_toolchain_status, hir_mode);
     let hir_project_items = hir_model
         .as_ref()
         .map(|model| {
@@ -714,7 +709,7 @@ fn scan_with_shared_site_evidence(
     });
     if let Some(model) = hir_model {
         let hir_semantic_started = Instant::now();
-        state.extract_hir_semantics(&packages, &sources, model, semantic_extractor);
+        state.extract_hir_semantics(packages, &sources, model, semantic_extractor);
         let semantic_items = state
             .profile
             .properties
@@ -729,7 +724,7 @@ fn scan_with_shared_site_evidence(
         });
     }
     let source_finish_started = Instant::now();
-    state.extract_source_dependencies(&packages, &sources)?;
+    state.extract_source_dependencies(packages, &sources)?;
     let mut result = state.finish()?;
     performance.push(ScanPhaseMetric {
         phase: "rust_source_graph_finalize".into(),
@@ -851,6 +846,7 @@ impl State {
             semantic_call_occurrences: BTreeSet::new(),
             unsupported_syntax: 0,
             reasons: BTreeSet::new(),
+            hir_skip: None,
             rust_release_gate: configured_rust_release_gate(),
             inventory,
         }
@@ -860,7 +856,7 @@ impl State {
         self.flush_aggregated_diagnostics();
         let fallback_summary = syntax_fallback_summary(
             self.sites.values(),
-            &hir_required_remediation(&self.profile.properties),
+            &hir_required_remediation(self.hir_skip, &self.profile.properties),
         );
         let summary_count = |class: &str| {
             fallback_summary
@@ -945,7 +941,12 @@ impl State {
         coverage.reasons.sort();
         coverage.reasons.dedup();
 
-        let syntax_complete = coverage.files_skipped == 0 && coverage.unsupported_syntax == 0;
+        // Cargo refuses to build an unlisted package, so its files are missing
+        // from no build that the graph describes.
+        let syntax_complete = coverage.unsupported_syntax == 0
+            && files.iter().all(|file| {
+                !file.skipped || file.reason.as_deref() == Some(UNLISTED_PACKAGE_REASON)
+            });
         if syntax_complete {
             coverage
                 .completeness
@@ -1033,10 +1034,10 @@ impl State {
 
     fn discover_sources(
         &mut self,
-        packages: &[Package],
-        inactive_manifest_dirs: &[PathBuf],
+        cargo: &CargoWorkspaces,
         walked_rust_sources: Option<Vec<PathBuf>>,
     ) -> Result<Vec<SourceUnit>> {
+        let packages = &cargo.packages;
         let mut paths = Vec::new();
         let root = self.root.clone();
         let candidate_paths = if let Some(inventory) = &self.inventory {
@@ -1055,14 +1056,28 @@ impl State {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .context("walk Rust source tree")?
         };
+        let package_uses = package_uses(cargo);
         for candidate in candidate_paths {
-            if candidate.extension() != Some(OsStr::new("rs"))
-                || inactive_manifest_dirs
-                    .iter()
-                    .any(|directory| candidate.starts_with(directory))
-            {
+            if candidate.extension() != Some(OsStr::new("rs")) {
                 continue;
             }
+            let closest_package = candidate
+                .ancestors()
+                .find_map(|directory| package_uses.get(directory));
+            let package_index = match closest_package {
+                Some(PackageUse::Vendored) => continue,
+                Some(PackageUse::Unlisted) => {
+                    let ledger_path = confined_skipped_ledger_path(
+                        &root,
+                        &candidate,
+                        &relative_path(&root, &candidate),
+                    );
+                    self.mark_file_skipped(&ledger_path, UNLISTED_PACKAGE_REASON);
+                    continue;
+                }
+                Some(PackageUse::Built(index)) => Some(*index),
+                Some(PackageUse::NoPackage) | None => None,
+            };
             let metadata = match fs::symlink_metadata(&candidate) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1086,14 +1101,14 @@ impl State {
                     &original,
                 );
             } else if metadata.is_file() {
-                paths.push(candidate);
+                paths.push((candidate, package_index));
             }
         }
         paths.sort();
 
         let mut canonical_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         let mut sources = Vec::with_capacity(paths.len());
-        for abs_path in paths {
+        for (abs_path, package_index) in paths {
             let original_rel_path = relative_path(&self.root, &abs_path);
             let source_result =
                 canonical_file_within_cached(&self.root, &abs_path, &mut canonical_dirs).and_then(
@@ -1108,7 +1123,6 @@ impl State {
                 skipped_ledger_path(&original_rel_path)
             };
             self.ensure_file_coverage(&rel_path);
-            let package_index = package_for_path(packages, &abs_path);
             let package_locator = package_index.map(|index| package_locator(&packages[index]));
             let file_id = self.id(
                 "file",
@@ -1213,76 +1227,153 @@ impl State {
     /// Records why HIR was skipped so the degradation stays machine readable
     /// in the profile, the coverage reasons, and a warning diagnostic.
     ///
-    /// The syntax-only marks are recorded whenever the worker runs in
-    /// `SyntaxOnly` mode, even when an earlier HIR enable gate already
+    /// The syntax-only marks are recorded whenever the worker runs without
+    /// HIR, even when an earlier HIR enable gate already
     /// stopped the project model. `preserve_gate_state` keeps that gate's
     /// own `rust_hir_project_model` and `rust_hir_enable_gate` values so the
     /// more specific reason is not overwritten.
-    fn skip_hir_for_memory_budget(&mut self, preserve_gate_state: bool) {
+    fn skip_hir(&mut self, skip: &'static HirSkipRecord, preserve_gate_state: bool) {
+        self.hir_skip = Some(skip);
         self.profile
             .properties
             .insert("rust_hir_mode".into(), Value::String("syntax-only".into()));
         if !preserve_gate_state {
-            for (property, value) in [
-                ("rust_hir_project_model", "not-invoked"),
-                ("rust_hir_enable_gate", "memory-budget-syntax-only"),
-            ] {
-                self.profile
-                    .properties
-                    .insert(property.into(), Value::String(value.into()));
-            }
+            self.set_hir_gate("not-invoked", skip.enable_gate);
         }
-        self.reasons.insert("rust-hir-memory-budget".into());
+        self.reasons.insert(skip.reason.into());
         self.add_diagnostic(
             DiagnosticSeverity::Warning,
-            "RUST_HIR_MEMORY_BUDGET_SYNTAX_ONLY",
+            skip.diagnostic_code,
             &format!(
-                "rust-analyzer HIR semantic analysis was skipped because a full analysis exceeded the worker memory budget; syntax analysis continues without HIR imports, types, or calls; {MEMORY_BUDGET_REMEDIATION}"
+                "rust-analyzer HIR semantic analysis was skipped because {}; syntax analysis continues without HIR imports, types, or calls; {}",
+                skip.cause, skip.remediation
             ),
             None,
             None,
-            "rust-hir-memory-budget",
+            skip.reason,
         );
     }
 
+    fn record_toolchain_declaration(
+        &mut self,
+        declaration: &RustToolchainDeclaration,
+        hir_toolchain_status: ToolchainProbeStatus,
+    ) {
+        match declaration {
+            RustToolchainDeclaration::Valid { path, channel }
+                if channel != RUST_TOOLCHAIN_BASELINE =>
+            {
+                let consequence = if hir_toolchain_status == ToolchainProbeStatus::Compatible {
+                    self.reasons
+                        .insert("rust-toolchain-differs-from-baseline".into());
+                    "HIR, when it runs, uses the baseline, so language and standard-library differences are not reflected and the result is not semantic-complete"
+                } else {
+                    "static analysis continues on a best-effort basis"
+                };
+                self.add_diagnostic(
+                DiagnosticSeverity::Info,
+                "RUST_TOOLCHAIN_BEST_EFFORT",
+                &format!(
+                    "repository declares Rust {channel} rather than the verified {RUST_TOOLCHAIN_BASELINE} baseline; {consequence}"
+                ),
+                Some(path),
+                None,
+                &format!("toolchain:{channel}"),
+            );
+            }
+            RustToolchainDeclaration::Invalid { path, reason } => {
+                self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                "RUST_TOOLCHAIN_INVALID",
+                &format!(
+                    "repository toolchain declaration is not safely usable: {reason}; static analysis continues without HIR"
+                ),
+                Some(path),
+                None,
+                "toolchain:invalid",
+            );
+            }
+            RustToolchainDeclaration::Absent | RustToolchainDeclaration::Valid { .. } => {}
+        }
+    }
+
+    /// Returns the workspaces whose own toolchain declaration HIR cannot
+    /// represent. The declaration of the scan root applies to the whole scan
+    /// and is not looked at here.
+    fn workspaces_with_unsupported_toolchain(
+        &mut self,
+        cargo: &CargoWorkspaces,
+        hir_toolchain_status: ToolchainProbeStatus,
+    ) -> BTreeSet<usize> {
+        let mut unsupported = BTreeSet::new();
+        for (index, workspace) in cargo.workspaces.iter().enumerate() {
+            let declaration = nested_rust_toolchain(&self.root, &workspace.manifest_path);
+            self.record_toolchain_declaration(&declaration, hir_toolchain_status);
+            let Some(reason) = declaration.rejection_reason() else {
+                continue;
+            };
+            unsupported.insert(index);
+            self.reasons.insert("rust-hir-unsupported".into());
+            self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                "RUST_HIR_TOOLCHAIN_UNSUPPORTED",
+                &format!(
+                    "{reason}; HIR is disabled for the Cargo workspaces below it and syntax analysis continues"
+                ),
+                declaration.path(),
+                None,
+                "rust-hir-toolchain:workspace",
+            );
+        }
+        unsupported
+    }
+
     /// Applies the HIR enable gates (toolchain, edition, crate graph) and
-    /// records the stopping gate's state. Returns `true` when HIR is blocked.
+    /// returns the workspaces that pass, by index. When none does, HIR is
+    /// blocked and the stopping gate's state is recorded.
     fn apply_hir_enable_gates(
         &mut self,
-        packages: &[Package],
-        metadata_succeeded: bool,
+        cargo: &CargoWorkspaces,
         hir_toolchain_status: ToolchainProbeStatus,
-    ) -> bool {
+    ) -> BTreeSet<usize> {
         if hir_toolchain_status != ToolchainProbeStatus::Compatible {
-            self.profile.properties.insert(
-                "rust_hir_project_model".into(),
-                Value::String("not-invoked".into()),
-            );
-            self.profile.properties.insert(
-                "rust_hir_enable_gate".into(),
-                Value::String("toolchain-unsupported".into()),
-            );
-            return true;
+            self.set_hir_gate("not-invoked", "toolchain-unsupported");
+            return BTreeSet::new();
         }
-        if let Some((path, edition)) = packages.iter().find_map(|package| {
-            package
-                .targets
-                .iter()
-                .find(|target| !supported_rust_edition(&target.edition))
-                .map(|target| (target.src_path.as_str(), target.edition.as_str()))
-                .or_else(|| {
-                    (!supported_rust_edition(&package.edition))
-                        .then_some((package.manifest_path.as_str(), package.edition.as_str()))
-                })
-        }) {
-            self.profile.properties.insert(
-                "rust_hir_project_model".into(),
-                Value::String("unsupported".into()),
-            );
-            self.profile.properties.insert(
-                "rust_hir_enable_gate".into(),
-                Value::String("input-unsupported".into()),
-            );
+        let unsupported_toolchains =
+            self.workspaces_with_unsupported_toolchain(cargo, hir_toolchain_status);
+        let unsupported_editions: BTreeMap<_, _> = cargo
+            .packages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, package)| Some((index, unsupported_edition(package)?)))
+            .collect();
+        let workspaces_with_unsupported_editions: BTreeSet<_> = unsupported_editions
+            .keys()
+            .flat_map(|index| &cargo.packages[*index].user_workspaces)
+            .copied()
+            .collect();
+        let passing: BTreeSet<_> = cargo
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(index, workspace)| {
+                workspace.metadata_succeeded
+                    && !unsupported_toolchains.contains(index)
+                    && !workspaces_with_unsupported_editions.contains(index)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if passing.is_empty() {
+            if !unsupported_toolchains.is_empty() {
+                self.set_hir_gate("not-invoked", "toolchain-unsupported");
+            } else if unsupported_editions.is_empty() {
+                self.set_hir_gate("unavailable", "crate-graph-unavailable");
+            } else {
+                self.set_hir_gate("unsupported", "input-unsupported");
+            }
+        }
+        for (path, edition) in unsupported_editions.into_values() {
             self.reasons.insert("rust-hir-unsupported".into());
             self.add_diagnostic(
                 DiagnosticSeverity::Warning,
@@ -1292,34 +1383,24 @@ impl State {
                 None,
                 &format!("unsupported-edition:{edition}"),
             );
-            return true;
         }
-        if !metadata_succeeded {
-            self.profile.properties.insert(
-                "rust_hir_project_model".into(),
-                Value::String("unavailable".into()),
-            );
-            self.profile.properties.insert(
-                "rust_hir_enable_gate".into(),
-                Value::String("crate-graph-unavailable".into()),
-            );
-            return true;
-        }
-        false
+        passing
     }
 
     fn build_hir_project_model(
         &mut self,
-        packages: &[Package],
+        cargo: &CargoWorkspaces,
         sources: &mut [SourceUnit],
-        metadata_succeeded: bool,
-        manifest_found: bool,
         hir_toolchain_status: ToolchainProbeStatus,
         hir_mode: HirMode,
     ) -> Option<SafeProjectModel> {
-        let crate_graph_source = if metadata_succeeded {
+        let crate_graph_source = if cargo
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.metadata_succeeded)
+        {
             "confined-cargo-metadata"
-        } else if manifest_found {
+        } else if !cargo.workspaces.is_empty() {
             "static-manifest-fallback"
         } else {
             "none"
@@ -1329,27 +1410,170 @@ impl State {
             Value::String(crate_graph_source.into()),
         );
 
-        let gate_blocked =
-            self.apply_hir_enable_gates(packages, metadata_succeeded, hir_toolchain_status);
-        if hir_mode == HirMode::SyntaxOnly {
-            self.skip_hir_for_memory_budget(gate_blocked);
+        let workspaces = self.apply_hir_enable_gates(cargo, hir_toolchain_status);
+        if let Some(skip) = hir_mode.skip_record() {
+            self.skip_hir(skip, workspaces.is_empty());
             return None;
         }
-        if gate_blocked {
+        if workspaces.is_empty() {
             return None;
         }
+        let mut sysroot = self.load_sysroot();
+        let model = match self.build_model_of_workspaces(cargo, &workspaces, sources, &mut sysroot)
+        {
+            Err(error) if workspaces.len() > 1 => self.build_model_of_usable_workspaces(
+                cargo,
+                &workspaces,
+                sources,
+                &mut sysroot,
+                error,
+            ),
+            result => result,
+        };
+        match model {
+            Ok(model) => {
+                for source in sources {
+                    source.text = None;
+                    source.hir_syntax_facts = None;
+                }
+                self.record_hir_project_model(&model);
+                Some(model)
+            }
+            Err(error) => {
+                self.record_hir_project_error(&error, true);
+                None
+            }
+        }
+    }
 
-        let inventory: Vec<_> = sources
-            .iter_mut()
+    /// Leaves out the workspaces that the model cannot represent, so that they
+    /// do not take HIR away from the others. `error` is that of all together.
+    fn build_model_of_usable_workspaces(
+        &mut self,
+        cargo: &CargoWorkspaces,
+        workspaces: &BTreeSet<usize>,
+        sources: &mut [SourceUnit],
+        sysroot: &mut Option<AttestedSysroot>,
+        mut error: ProjectModelError,
+    ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
+        let mut usable = BTreeSet::new();
+        for workspace in workspaces {
+            match self.probe_workspace(cargo, *workspace, sources) {
+                Ok(()) => {
+                    usable.insert(*workspace);
+                }
+                Err(error) => self.record_hir_project_error(&error, false),
+            }
+        }
+        let mut is_untried = usable.len() < workspaces.len();
+        while usable.len() > 1 {
+            if is_untried {
+                match self.build_model_of_workspaces(cargo, &usable, sources, sysroot) {
+                    Ok(model) => return Ok(model),
+                    Err(usable_error) => error = usable_error,
+                }
+            }
+            // They fail only in combination.
+            self.record_hir_project_error(&error, false);
+            for workspace in conflicting_workspaces(cargo, &usable, error.path.as_deref()) {
+                usable.remove(&workspace);
+                self.record_missing_crate_graph(&cargo.workspaces[workspace].manifest_path);
+            }
+            is_untried = true;
+        }
+        if usable.is_empty() {
+            return Err(error);
+        }
+        self.build_model_of_workspaces(cargo, &usable, sources, sysroot)
+    }
+
+    /// Checks whether a workspace has a model on its own.
+    fn probe_workspace(
+        &self,
+        cargo: &CargoWorkspaces,
+        workspace: usize,
+        sources: &[SourceUnit],
+    ) -> std::result::Result<(), ProjectModelError> {
+        let (packages, model_indices) = model_packages(cargo, &BTreeSet::from([workspace]));
+        let inventory = sources
+            .iter()
             .filter_map(|source| {
-                source.text.take().map(|text| InventorySource {
+                Some(InventorySource {
                     rel_path: source.rel_path.clone(),
-                    package_index: source.package_index,
-                    text,
-                    syntax_facts: source.hir_syntax_facts.take(),
+                    referenced_files: self.referenced_files(source),
+                    package_index: Some(*model_indices.get(&source.package_index?)?),
+                    text: source.text.clone()?,
+                    syntax_facts: source.hir_syntax_facts.clone(),
                 })
             })
             .collect();
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            None,
+            &self.hir_project_profile(cargo, &packages),
+            Path::new(""),
+        )
+        .map(drop)
+    }
+
+    fn build_model_of_workspaces(
+        &self,
+        cargo: &CargoWorkspaces,
+        workspaces: &BTreeSet<usize>,
+        sources: &mut [SourceUnit],
+        sysroot: &mut Option<AttestedSysroot>,
+    ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
+        let (packages, model_indices) = model_packages(cargo, workspaces);
+        // A single workspace is the last attempt, so nothing needs the inputs
+        // again and they are not held in memory twice.
+        let is_last_attempt = workspaces.len() == 1;
+        let inventory = sources
+            .iter_mut()
+            .filter_map(|source| {
+                let package_index = *model_indices.get(&source.package_index?)?;
+                let referenced_files = self.referenced_files(source);
+                let (text, syntax_facts) = if is_last_attempt {
+                    (source.text.take(), source.hir_syntax_facts.take())
+                } else {
+                    (source.text.clone(), source.hir_syntax_facts.clone())
+                };
+                Some(InventorySource {
+                    rel_path: source.rel_path.clone(),
+                    package_index: Some(package_index),
+                    referenced_files,
+                    text: text?,
+                    syntax_facts,
+                })
+            })
+            .collect();
+        let sysroot = if is_last_attempt {
+            sysroot.take()
+        } else {
+            sysroot.clone()
+        };
+        build_safe_project_model_with_sysroot_owned(
+            &packages,
+            inventory,
+            sysroot,
+            &self.hir_project_profile(cargo, &packages),
+            Path::new(""),
+        )
+    }
+
+    fn hir_project_profile(
+        &self,
+        cargo: &CargoWorkspaces,
+        model_packages: &[Package],
+    ) -> HirProjectProfile {
+        let is_declared = |packages: &[Package], feature: &str| {
+            packages
+                .iter()
+                .filter(|package| package.is_analysis_root)
+                .any(|package| declares_requested_feature(package, feature))
+        };
+        // A feature of a workspace that is not in the model is no error of the
+        // others.
         let requested_features = self
             .profile
             .properties
@@ -1358,6 +1582,9 @@ impl State {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .filter(|feature| {
+                is_declared(model_packages, feature) || !is_declared(&cargo.packages, feature)
+            })
             .map(str::to_owned)
             .collect();
         let mode = match self.profile.command.as_deref() {
@@ -1365,12 +1592,15 @@ impl State {
             Some("build") => HirProjectMode::Build,
             Some("check") | None | Some(_) => HirProjectMode::Check,
         };
-        let project_profile = HirProjectProfile {
+        HirProjectProfile {
             target_triple: self.profile.target.clone().unwrap_or_default(),
             mode,
             requested_features,
-        };
-        let sysroot = match load_attested_sysroot(
+        }
+    }
+
+    fn load_sysroot(&mut self) -> Option<AttestedSysroot> {
+        match load_attested_sysroot(
             self.rust_release_gate == RELEASE_GATE_VERIFIED,
             std::env::var_os(RUST_SYSROOT_ROOT_ENV).as_deref(),
         ) {
@@ -1403,107 +1633,124 @@ impl State {
                 );
                 None
             }
+        }
+    }
+
+    fn record_hir_project_model(&mut self, model: &SafeProjectModel) {
+        let _ = model.database();
+        let snapshot = model.snapshot();
+        let file_count = snapshot
+            .files
+            .iter()
+            .filter(|file| !file.path.starts_with("rust-sysroot/"))
+            .count() as u64;
+        let crate_count = snapshot.crates.len() as u64;
+        let sysroot_crate_count = snapshot.sysroot_crates.len() as u64;
+        let external_count = snapshot.externals.len() as u64;
+        self.set_hir_gate("ready", "semantic-emission-pending");
+        self.profile.properties.insert(
+            "rust_hir_project_file_count".into(),
+            Value::from(file_count),
+        );
+        self.profile.properties.insert(
+            "rust_hir_project_crate_count".into(),
+            Value::from(crate_count),
+        );
+        self.profile.properties.insert(
+            "rust_hir_sysroot_crate_count".into(),
+            Value::from(sysroot_crate_count),
+        );
+        self.profile.properties.insert(
+            "rust_hir_project_external_count".into(),
+            Value::from(external_count),
+        );
+        self.add_diagnostic(
+            DiagnosticSeverity::Info,
+            "RUST_HIR_PROJECT_MODEL_READY",
+            &format!(
+                "safe Rust project model admitted {file_count} inventory files, {crate_count} local crates, and {sysroot_crate_count} attested sysroot crates"
+            ),
+            None,
+            None,
+            "rust-hir-project-model-ready",
+        );
+        if external_count != 0 {
+            self.reasons
+                .insert("rust-hir-external-definition-unavailable".into());
+            let unavailable = if sysroot_crate_count == 0 {
+                "external dependency and sysroot crate definitions"
+            } else {
+                "external dependency definitions"
+            };
+            self.add_diagnostic(
+                DiagnosticSeverity::Warning,
+                "RUST_HIR_EXTERNAL_DEFINITION_UNAVAILABLE",
+                &format!(
+                    "{external_count} {unavailable} were recorded as sentinels and were not loaded"
+                ),
+                None,
+                None,
+                "rust-hir-external-definition-unavailable",
+            );
+        }
+        self.record_project_model_issues(&snapshot.issues);
+    }
+
+    /// Records why the model could not be built. `blocks_hir` tells that no
+    /// workspace is left to build it from.
+    fn record_hir_project_error(&mut self, error: &ProjectModelError, blocks_hir: bool) {
+        let (project_model, enable_gate, reason, code, identity) = match error.kind {
+            ProjectModelErrorKind::UnsupportedInput => (
+                "unsupported",
+                "input-unsupported",
+                "rust-hir-unsupported",
+                "RUST_HIR_INPUT_UNSUPPORTED",
+                "rust-hir-input-unsupported",
+            ),
+            ProjectModelErrorKind::Incomplete => (
+                "unavailable",
+                "crate-graph-unavailable",
+                "rust-hir-crate-graph-unavailable",
+                "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
+                "rust-hir-project-model-unavailable",
+            ),
         };
-        match build_safe_project_model_with_sysroot_owned(
-            packages,
-            inventory,
-            sysroot,
-            &project_profile,
-            Path::new(""),
-        ) {
-            Ok(model) => {
-                let _ = model.database();
-                let snapshot = model.snapshot();
-                let file_count = snapshot
-                    .files
-                    .iter()
-                    .filter(|file| !file.path.starts_with("rust-sysroot/"))
-                    .count() as u64;
-                let crate_count = snapshot.crates.len() as u64;
-                let sysroot_crate_count = snapshot.sysroot_crates.len() as u64;
-                let external_count = snapshot.externals.len() as u64;
-                self.profile.properties.insert(
-                    "rust_hir_project_model".into(),
-                    Value::String("ready".into()),
-                );
-                self.profile.properties.insert(
-                    "rust_hir_enable_gate".into(),
-                    Value::String("semantic-emission-pending".into()),
-                );
-                self.profile.properties.insert(
-                    "rust_hir_project_file_count".into(),
-                    Value::from(file_count),
-                );
-                self.profile.properties.insert(
-                    "rust_hir_project_crate_count".into(),
-                    Value::from(crate_count),
-                );
-                self.profile.properties.insert(
-                    "rust_hir_sysroot_crate_count".into(),
-                    Value::from(sysroot_crate_count),
-                );
-                self.profile.properties.insert(
-                    "rust_hir_project_external_count".into(),
-                    Value::from(external_count),
-                );
-                self.add_diagnostic(
-                    DiagnosticSeverity::Info,
-                    "RUST_HIR_PROJECT_MODEL_READY",
-                    &format!(
-                        "safe Rust project model admitted {file_count} inventory files, {crate_count} local crates, and {sysroot_crate_count} attested sysroot crates"
-                    ),
-                    None,
-                    None,
-                    "rust-hir-project-model-ready",
-                );
-                if external_count != 0 {
-                    self.reasons
-                        .insert("rust-hir-external-definition-unavailable".into());
-                    let unavailable = if sysroot_crate_count == 0 {
-                        "external dependency and sysroot crate definitions"
-                    } else {
-                        "external dependency definitions"
-                    };
-                    self.add_diagnostic(
-                        DiagnosticSeverity::Warning,
-                        "RUST_HIR_EXTERNAL_DEFINITION_UNAVAILABLE",
-                        &format!(
-                            "{external_count} {unavailable} were recorded as sentinels and were not loaded"
-                        ),
-                        None,
-                        None,
-                        "rust-hir-external-definition-unavailable",
-                    );
-                }
-                Some(model)
-            }
-            Err(error) => {
-                match error.kind {
-                    ProjectModelErrorKind::UnsupportedInput => {
-                        self.profile.properties.insert(
-                            "rust_hir_project_model".into(),
-                            Value::String("unsupported".into()),
-                        );
-                        self.profile.properties.insert(
-                            "rust_hir_enable_gate".into(),
-                            Value::String("input-unsupported".into()),
-                        );
-                        self.reasons.insert("rust-hir-unsupported".into());
-                        self.add_diagnostic(
-                            DiagnosticSeverity::Warning,
-                            "RUST_HIR_INPUT_UNSUPPORTED",
-                            &error.reason,
-                            error.path.as_deref(),
-                            None,
-                            "rust-hir-input-unsupported",
-                        );
-                    }
-                    ProjectModelErrorKind::Incomplete => {
-                        self.record_hir_project_unavailable(error.path.as_deref(), &error.reason);
-                    }
-                }
-                None
-            }
+        if blocks_hir {
+            self.set_hir_gate(project_model, enable_gate);
+        }
+        self.reasons.insert(reason.into());
+        self.add_diagnostic(
+            DiagnosticSeverity::Warning,
+            code,
+            &error.reason,
+            error.path.as_deref(),
+            None,
+            identity,
+        );
+    }
+
+    /// Records that a workspace is not in the project model.
+    fn record_missing_crate_graph(&mut self, manifest_path: &str) {
+        self.reasons
+            .insert("rust-hir-crate-graph-unavailable".into());
+        self.add_diagnostic(
+            DiagnosticSeverity::Warning,
+            "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
+            "a confined Cargo crate graph was unavailable; HIR remains disabled for the packages of this manifest and syntax analysis continues",
+            Some(manifest_path),
+            None,
+            "rust-hir-crate-graph-unavailable",
+        );
+    }
+
+    fn set_hir_gate(&mut self, project_model: &str, enable_gate: &str) {
+        for (key, value) in [
+            ("rust_hir_project_model", project_model),
+            ("rust_hir_enable_gate", enable_gate),
+        ] {
+            self.profile
+                .properties
+                .insert(key.into(), Value::String(value.into()));
         }
     }
 
@@ -1516,9 +1763,23 @@ impl State {
     ) {
         let extracted = (|| -> Result<(SemanticDelta, BTreeMap<String, SemanticCrateContext>)> {
             let contexts = self.semantic_crate_contexts(packages, &model)?;
+            // A file of a package that the model left out is loaded only for the
+            // packages that include it. Its occurrences keep their syntax sites,
+            // which also stand for the package that owns the file.
+            let loaded_packages: BTreeSet<usize> = model
+                .snapshot()
+                .crates
+                .iter()
+                .filter_map(|krate| package_index_of_crate(packages, &krate.key))
+                .collect();
             let occurrences_by_path = sources
                 .iter()
-                .filter(|source| source.parsed)
+                .filter(|source| {
+                    source.parsed
+                        && source
+                            .package_index
+                            .is_some_and(|package_index| loaded_packages.contains(&package_index))
+                })
                 .map(|source| (source.rel_path.as_str(), source.occurrences.as_slice()))
                 .collect();
             let delta =
@@ -1666,16 +1927,9 @@ impl State {
     ) -> Result<BTreeMap<String, SemanticCrateContext>> {
         let mut contexts = BTreeMap::new();
         for krate in &model.snapshot().crates {
-            let (package_index, package) = packages
-                .iter()
-                .enumerate()
-                .find(|(_, package)| {
-                    krate
-                        .key
-                        .strip_prefix(&package.manifest_path)
-                        .is_some_and(|suffix| suffix.starts_with('#'))
-                })
+            let package_index = package_index_of_crate(packages, &krate.key)
                 .with_context(|| format!("map semantic crate {} to Cargo package", krate.key))?;
+            let package = &packages[package_index];
             let scope = format!("{}:{}", krate.target_kind, krate.target_name);
             let mut module_nodes = BTreeMap::new();
             let mut ambiguous_module_paths = BTreeSet::new();
@@ -1701,6 +1955,7 @@ impl State {
                 krate.key.clone(),
                 SemanticCrateContext {
                     package_locator: package_locator(package),
+                    is_in_primary_workspace: package.is_in_primary_workspace,
                     module_nodes,
                     ambiguous_module_paths,
                     cfg: krate.cfg.clone(),
@@ -1850,25 +2105,31 @@ impl State {
         }
     }
 
-    fn record_hir_project_unavailable(&mut self, path: Option<&str>, reason: &str) {
-        self.profile.properties.insert(
-            "rust_hir_project_model".into(),
-            Value::String("unavailable".into()),
-        );
-        self.profile.properties.insert(
-            "rust_hir_enable_gate".into(),
-            Value::String("crate-graph-unavailable".into()),
-        );
-        self.reasons
-            .insert("rust-hir-crate-graph-unavailable".into());
-        self.add_diagnostic(
-            DiagnosticSeverity::Warning,
-            "RUST_HIR_CRATE_GRAPH_UNAVAILABLE",
-            reason,
-            path,
-            None,
-            "rust-hir-project-model-unavailable",
-        );
+    /// Reports what the ready project model left out or assumed. The other
+    /// issues of the model already have a diagnostic of their own.
+    fn record_project_model_issues(&mut self, issues: &[ProjectModelIssue]) {
+        for issue in issues {
+            let severity = match issue.code.as_str() {
+                PACKAGE_CFG_UNDETERMINED | TARGET_KIND_UNSUPPORTED => {
+                    self.reasons
+                        .insert("rust-hir-project-model-incomplete".into());
+                    DiagnosticSeverity::Warning
+                }
+                CUSTOM_CFG_UNSET | COMPILER_CFG_ASSUMED => {
+                    self.reasons.insert("rust-hir-cfg-assumed".into());
+                    DiagnosticSeverity::Info
+                }
+                _ => continue,
+            };
+            self.add_diagnostic(
+                severity,
+                &issue.code,
+                &issue.reason,
+                issue.path.as_deref(),
+                None,
+                &format!("{}:{}", issue.code, issue.reason),
+            );
+        }
     }
 
     fn add_targets(&mut self, packages: &[Package]) -> Result<()> {
@@ -1886,7 +2147,7 @@ impl State {
                     Some(&package_locator(package)),
                     Some(&target.src_path),
                     Some(&self.profile.id),
-                    &format!("{}:{}", target.kind, target.name),
+                    &target_scope(target),
                 );
                 self.insert_node(GraphNode {
                     id: target_id.clone(),
@@ -1938,7 +2199,7 @@ impl State {
                     self.insert_node(GraphNode {
                         id: module_id.clone(),
                         kind: "module".into(),
-                        locator: format!("rust-module:{}:{scope}::", package.name),
+                        locator: format!("rust-module:{}:{scope}::", package.module_package_name()),
                         display_name: Some(target.name.clone()),
                         properties: properties(json!({
                             "language": "rust",
@@ -1954,10 +2215,11 @@ impl State {
                         scope: scope.clone(),
                         path: Vec::new(),
                     };
-                    self.source_module_contexts
-                        .entry((package_index, target.src_path.clone()))
-                        .or_default()
-                        .insert(root_context);
+                    self.record_module_context(
+                        (package_index, target.src_path.clone()),
+                        root_context,
+                        ChildModuleDirectory::Beside,
+                    );
                     self.module_nodes
                         .entry(ModuleKey {
                             package_index,
@@ -1987,7 +2249,7 @@ impl State {
                         &format!("Cargo target source {} was not found", target.src_path),
                         Some(&package.manifest_path),
                         None,
-                        &format!("{}:{}", target.kind, target.name),
+                        &target_scope(target),
                     );
                 }
             }
@@ -1995,11 +2257,8 @@ impl State {
         Ok(())
     }
 
-    fn add_manifest_dependencies(
-        &mut self,
-        packages: &[Package],
-        lock_path: Option<&str>,
-    ) -> Result<()> {
+    fn add_manifest_dependencies(&mut self, cargo: &CargoWorkspaces) -> Result<()> {
+        let packages = &cargo.packages;
         let package_by_dir: BTreeMap<_, _> = packages
             .iter()
             .enumerate()
@@ -2009,6 +2268,7 @@ impl State {
             let Some(source) = self.package_nodes.get(&package_index).cloned() else {
                 continue;
             };
+            let lock_path = cargo.package_lock_paths[package_index].as_ref();
             for dependency in &package.dependencies {
                 let resolution =
                     self.resolve_manifest_dependency(package, &package_by_dir, dependency)?;
@@ -2027,7 +2287,7 @@ impl State {
                     if let Some(lock_path) = lock_path {
                         evidence
                             .properties
-                            .insert("lock_path".into(), Value::String(lock_path.to_owned()));
+                            .insert("lock_path".into(), Value::String(lock_path.clone()));
                     }
                 }
                 self.add_site(
@@ -2051,6 +2311,9 @@ impl State {
         package_by_dir: &BTreeMap<PathBuf, usize>,
         dependency: &Dependency,
     ) -> Result<TargetResolution> {
+        // Two packages can leave the version out in different ways, and both
+        // get the same external node.
+        let version = dependency.version.as_deref().unwrap_or("*");
         if let Some(path) = &dependency.path
             && let Some(index) = package_by_dir.get(&normalize_path(path))
             && let Some(target) = self.package_nodes.get(index)
@@ -2073,11 +2336,10 @@ impl State {
             let locator = format!(
                 "cargo-path:{}@{}#outside-{}",
                 dependency.package,
-                dependency.version.as_deref().unwrap_or("*"),
+                version,
                 &digest[..16]
             );
-            let target =
-                self.external_node(&locator, &dependency.package, dependency.version.as_deref())?;
+            let target = self.external_node(&locator, &dependency.package, Some(version))?;
             self.add_diagnostic(
                 DiagnosticSeverity::Info,
                 "EXTERNAL_PATH_DEPENDENCY",
@@ -2093,11 +2355,7 @@ impl State {
         }
         // Name-only dependencies are registry/external dependencies. A local
         // workspace package is only selected when Cargo's path form identified it.
-        let mut locator = format!(
-            "cargo:{}@{}",
-            dependency.package,
-            dependency.version.as_deref().unwrap_or("*")
-        );
+        let mut locator = format!("cargo:{}@{}", dependency.package, version);
         if let Some(source) = &dependency.source
             && !source.starts_with("registry+")
         {
@@ -2105,8 +2363,7 @@ impl State {
             let digest = identity.rsplit(':').next().expect("stable ID has a digest");
             locator.push_str(&format!("#source-{}", &digest[..16]));
         }
-        let target =
-            self.external_node(&locator, &dependency.package, dependency.version.as_deref())?;
+        let target = self.external_node(&locator, &dependency.package, Some(version))?;
         if dependency.locked {
             Ok(external(target))
         } else {
@@ -2132,6 +2389,7 @@ impl State {
                     .expect("package node exists");
                 let span = default_span();
                 let evidence = source_evidence(build_script, span, "build script not executed");
+                let known_sites = self.sites.len();
                 let unknown = self.unknown_node(
                     "build_script_output",
                     build_script,
@@ -2148,7 +2406,10 @@ impl State {
                     unresolved(unknown, "safe scan does not execute build scripts"),
                     evidence.clone(),
                 )?;
-                self.increment_file_site(build_script);
+                // Packages can share one build script, which is then one site.
+                if self.sites.len() > known_sites {
+                    self.increment_file_site(build_script);
+                }
                 self.reasons.insert("build-script-not-executed".into());
                 self.add_diagnostic(
                     DiagnosticSeverity::Warning,
@@ -2216,15 +2477,66 @@ impl State {
             {
                 continue;
             }
-            self.source_module_contexts
-                .entry(key)
-                .or_default()
-                .extend(inferred_module_contexts(
-                    &packages[package_index],
-                    &source.rel_path,
-                ));
+            let child_directory = child_directory_from_file_name(&source.rel_path);
+            for context in inferred_module_contexts(&packages[package_index], &source.rel_path) {
+                self.record_module_context(key.clone(), context, child_directory);
+            }
         }
         self.propagate_module_contexts(sources);
+    }
+
+    /// The inventory files that the literal `include!` calls and `#[path]`
+    /// attributes of a source file name. rust-analyzer lists the files of all
+    /// other modules, but those of function bodies only on demand. There a
+    /// module needs a `#[path]`, which is relative to the directory of the file
+    /// unless an inline module surrounds it. That case, and modules that such a
+    /// file declares in turn, are not listed.
+    fn referenced_files(&self, source: &SourceUnit) -> Vec<ReferencedFile> {
+        let directory = Path::new(&source.rel_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        source
+            .occurrences
+            .iter()
+            .filter_map(|occurrence| {
+                let (path, condition) = match occurrence {
+                    Occurrence::Module {
+                        inline: false,
+                        inline_ancestors,
+                        path_override: Some(path),
+                        condition,
+                        ..
+                    } if inline_ancestors.is_empty() => (path, condition),
+                    Occurrence::Include {
+                        macro_name,
+                        argument: Some(path),
+                        condition,
+                        ..
+                    } if macro_name == "include" => (path, condition),
+                    _ => return None,
+                };
+                let path = slash_path(&normalize_path(&directory.join(path)));
+                self.file_nodes.contains_key(&path).then(|| ReferencedFile {
+                    path,
+                    condition: CfgPredicate::from_condition(condition),
+                })
+            })
+            .collect()
+    }
+
+    /// Returns whether this way of loading the file was not known yet.
+    fn record_module_context(
+        &mut self,
+        file: (usize, String),
+        context: ModuleContext,
+        child_directory: ChildModuleDirectory,
+    ) -> bool {
+        self.source_module_contexts
+            .entry(file)
+            .or_default()
+            .entry(context)
+            .or_default()
+            .insert(child_directory)
     }
 
     fn propagate_module_contexts(&mut self, sources: &[SourceUnit]) {
@@ -2234,72 +2546,88 @@ impl State {
                 sources_by_key.insert((package_index, source.rel_path.as_str()), index);
             }
         }
-        let mut outgoing_cache: HashMap<usize, Vec<(String, Vec<String>, String)>> = HashMap::new();
+        let mut outgoing_cache: HashMap<(usize, ChildModuleDirectory), Vec<ModuleFileEdge>> =
+            HashMap::new();
         let mut worklist = VecDeque::new();
         for ((package_index, rel_path), contexts) in &self.source_module_contexts {
-            for context in contexts {
-                worklist.push_back((
-                    (*package_index, rel_path.clone()),
-                    context.clone(),
-                    vec![rel_path.clone()],
-                ));
+            for (context, child_directories) in contexts {
+                for child_directory in child_directories {
+                    worklist.push_back((
+                        (*package_index, rel_path.clone()),
+                        context.clone(),
+                        *child_directory,
+                        vec![rel_path.clone()],
+                    ));
+                }
             }
         }
-        while let Some(((package_index, rel_path), context, ancestry)) = worklist.pop_front() {
+        while let Some(((package_index, rel_path), context, child_directory, ancestry)) =
+            worklist.pop_front()
+        {
             let Some(&source_index) = sources_by_key.get(&(package_index, rel_path.as_str()))
             else {
                 continue;
             };
-            let edges = outgoing_cache.entry(source_index).or_insert_with(|| {
-                let source = &sources[source_index];
-                let mut edges = Vec::new();
-                for occurrence in &source.occurrences {
-                    let Occurrence::Module {
-                        name,
-                        inline: false,
-                        inline_ancestors,
-                        path_override,
-                        ..
-                    } = occurrence
-                    else {
-                        continue;
-                    };
-                    let (_, candidates) = module_file_candidates(
-                        &source.rel_path,
-                        name,
-                        inline_ancestors,
-                        path_override.as_deref(),
-                    );
-                    for candidate in candidates {
-                        let candidate = slash_path(&normalize_path(&candidate));
-                        if self.file_nodes.contains_key(&candidate) {
-                            edges.push((candidate, inline_ancestors.clone(), name.clone()));
+            let edges = outgoing_cache
+                .entry((source_index, child_directory))
+                .or_insert_with(|| {
+                    let source = &sources[source_index];
+                    let mut edges = Vec::new();
+                    for occurrence in &source.occurrences {
+                        let Occurrence::Module {
+                            name,
+                            inline: false,
+                            inline_ancestors,
+                            inline_ancestor_paths,
+                            path_override,
+                            ..
+                        } = occurrence
+                        else {
+                            continue;
+                        };
+                        for file in module_file_candidates(
+                            &source.rel_path,
+                            child_directory,
+                            name,
+                            inline_ancestors,
+                            inline_ancestor_paths,
+                            path_override.as_deref(),
+                        ) {
+                            if self.file_nodes.contains_key(&file.rel_path) {
+                                let mut module_path = inline_ancestors.clone();
+                                module_path.push(name.clone());
+                                edges.push(ModuleFileEdge { file, module_path });
+                            }
                         }
                     }
-                }
-                edges
-            });
-            for (candidate, inline_ancestors, name) in edges.iter() {
+                    edges
+                });
+            for edge in edges.iter() {
+                let candidate = &edge.file.rel_path;
                 if *candidate == rel_path || ancestry.iter().any(|visited| visited == candidate) {
                     continue;
                 }
                 let mut path = context.path.clone();
-                path.extend(inline_ancestors.iter().cloned());
-                path.push(name.clone());
+                path.extend(edge.module_path.iter().cloned());
                 let child = ModuleContext {
                     scope: context.scope.clone(),
                     path,
                 };
-                if self
-                    .source_module_contexts
-                    .entry((package_index, candidate.clone()))
-                    .or_default()
-                    .insert(child.clone())
-                {
+                let child_file = (package_index, candidate.clone());
+                if self.record_module_context(
+                    child_file.clone(),
+                    child.clone(),
+                    edge.file.child_directory,
+                ) {
                     let mut child_ancestry = Vec::with_capacity(ancestry.len() + 1);
                     child_ancestry.extend(ancestry.iter().cloned());
                     child_ancestry.push(candidate.clone());
-                    worklist.push_back(((package_index, candidate.clone()), child, child_ancestry));
+                    worklist.push_back((
+                        child_file,
+                        child,
+                        edge.file.child_directory,
+                        child_ancestry,
+                    ));
                 }
             }
         }
@@ -2311,7 +2639,7 @@ impl State {
             let Some(file_node) = self.file_nodes.get(rel_path) else {
                 continue;
             };
-            for context in contexts {
+            for context in contexts.keys() {
                 self.module_body_files
                     .entry(ModuleKey {
                         package_index: *package_index,
@@ -2340,9 +2668,9 @@ impl State {
                     name,
                     inline,
                     inline_ancestors,
-                    path_override: _,
                     condition,
                     span,
+                    ..
                 } = occurrence
                 else {
                     continue;
@@ -2352,7 +2680,7 @@ impl State {
                     .get(&(package_index, source.rel_path.clone()))
                     .cloned()
                     .unwrap_or_default();
-                for context in contexts {
+                for context in contexts.into_keys() {
                     let mut module_path = context.path.clone();
                     module_path.extend(inline_ancestors.iter().cloned());
                     module_path.push(name.clone());
@@ -2369,7 +2697,8 @@ impl State {
                         kind: "module".into(),
                         locator: format!(
                             "rust-module:{}:{}::{canonical_name}",
-                            package.name, context.scope
+                            package.module_package_name(),
+                            context.scope
                         ),
                         display_name: Some(canonical_name.clone()),
                         properties: properties(json!({
@@ -2500,7 +2829,7 @@ impl State {
                     }
                     _ => continue,
                 };
-                for context in contexts {
+                for context in contexts.keys() {
                     let mut path = context.path.clone();
                     path.extend(inline_ancestors.iter().cloned());
                     let bindings = self
@@ -2775,7 +3104,7 @@ impl State {
                 else {
                     continue;
                 };
-                for context in &contexts {
+                for context in contexts.keys() {
                     let mut type_path = context.path.clone();
                     type_path.extend(inline_ancestors.iter().cloned());
                     type_path.push(name.clone());
@@ -3027,6 +3356,7 @@ impl State {
                         name,
                         inline: false,
                         inline_ancestors,
+                        inline_ancestor_paths,
                         path_override,
                         condition,
                         span,
@@ -3035,6 +3365,7 @@ impl State {
                             source,
                             name,
                             inline_ancestors,
+                            inline_ancestor_paths,
                             path_override.as_deref(),
                             *span,
                         )?;
@@ -3554,7 +3885,7 @@ impl State {
             return Ok(None);
         };
         let mut targets = BTreeMap::<String, GraphNode>::new();
-        for context in &contexts {
+        for context in contexts.keys() {
             let mut type_path;
             let mut cursor;
             match first {
@@ -3701,7 +4032,7 @@ impl State {
             // is not a module at all.
             let explicit_root = matches!(first, "crate" | "self" | "super");
             let own_file = self.file_nodes.get(path).cloned();
-            for context in contexts {
+            for context in contexts.into_keys() {
                 let mut module_path;
                 let mut cursor;
                 match first {
@@ -3840,20 +4171,53 @@ impl State {
         (!files.is_empty()).then_some((files, hops))
     }
 
+    /// Every way the file is loaded, or its file name when it is not known to be
+    /// part of a module tree.
+    fn child_directories_of(&self, source: &SourceUnit) -> BTreeSet<ChildModuleDirectory> {
+        let directories: BTreeSet<_> = source
+            .package_index
+            .and_then(|package_index| {
+                self.source_module_contexts
+                    .get(&(package_index, source.rel_path.clone()))
+            })
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .copied()
+            .collect();
+        if directories.is_empty() {
+            BTreeSet::from([child_directory_from_file_name(&source.rel_path)])
+        } else {
+            directories
+        }
+    }
+
     fn resolve_module_file(
         &mut self,
         source: &SourceUnit,
         name: &str,
         inline_ancestors: &[String],
+        inline_ancestor_paths: &[Option<String>],
         path_override: Option<&str>,
         span: SourceSpan,
     ) -> Result<(String, TargetResolution)> {
-        let (specifier, candidates) =
-            module_file_candidates(&source.rel_path, name, inline_ancestors, path_override);
-        let target_ids: Vec<_> = candidates
-            .iter()
-            .map(|candidate| slash_path(&normalize_path(candidate)))
-            .filter_map(|candidate| self.file_nodes.get(&candidate).cloned())
+        let specifier = path_override.unwrap_or(name).to_owned();
+        let target_ids: Vec<_> = self
+            .child_directories_of(source)
+            .into_iter()
+            .flat_map(|child_directory| {
+                module_file_candidates(
+                    &source.rel_path,
+                    child_directory,
+                    name,
+                    inline_ancestors,
+                    inline_ancestor_paths,
+                    path_override,
+                )
+            })
+            .filter_map(|candidate| self.file_nodes.get(&candidate.rel_path).cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let resolution = match target_ids.len() {
             0 => {
@@ -4662,6 +5026,79 @@ fn cargo_ancestor_manifest_failed(
     }
 }
 
+/// The first path of the package whose edition HIR does not support.
+fn unsupported_edition(package: &Package) -> Option<(&str, &str)> {
+    package
+        .targets
+        .iter()
+        .map(|target| (target.src_path.as_str(), target.edition.as_str()))
+        .chain([(package.manifest_path.as_str(), package.edition.as_str())])
+        .find(|(_, edition)| !supported_rust_edition(edition))
+}
+
+/// The workspaces to leave out when they have no model together, so that one of
+/// those that use the package of the failing path stays. When the path does not
+/// tell, only the first workspace stays.
+fn conflicting_workspaces(
+    cargo: &CargoWorkspaces,
+    workspaces: &BTreeSet<usize>,
+    failing_path: Option<&str>,
+) -> Vec<usize> {
+    let users = failing_path.and_then(|path| {
+        let package = cargo
+            .packages
+            .iter()
+            .filter(|package| {
+                package.rel_dir == "." || Path::new(path).starts_with(&package.rel_dir)
+            })
+            .max_by_key(|package| package.dir.components().count())?;
+        let users: Vec<_> = workspaces
+            .iter()
+            .copied()
+            .filter(|workspace| package.user_workspaces.contains(workspace))
+            .collect();
+        (users.len() > 1).then_some(users)
+    });
+    users
+        .unwrap_or_else(|| workspaces.iter().copied().collect())
+        .split_off(1)
+}
+
+/// The packages of some workspaces as the project model takes them, and the
+/// position there of each package of `cargo`.
+fn model_packages(
+    cargo: &CargoWorkspaces,
+    workspaces: &BTreeSet<usize>,
+) -> (Vec<Package>, BTreeMap<usize, usize>) {
+    let has_primary = workspaces.contains(&PRIMARY_WORKSPACE_INDEX);
+    let mut packages = Vec::new();
+    let mut model_indices = BTreeMap::new();
+    for (index, package) in cargo.packages.iter().enumerate() {
+        let mut users = package.user_workspaces.iter().copied();
+        let Some(user) = users.find(|workspace| workspaces.contains(workspace)) else {
+            continue;
+        };
+        let model_package = if workspaces.contains(&package.workspace_index) {
+            package.clone()
+        } else {
+            // Without its own workspace it is only a path dependency, unless it
+            // is shared and so has none.
+            Package {
+                is_analysis_root: package.is_analysis_root && package.is_shared,
+                is_shared: package.is_shared || !has_primary || !package.is_in_primary_workspace,
+                workspace_index: user,
+                ..package.built_with(&cargo.workspaces[user].build_settings)
+            }
+        };
+        model_indices.insert(index, packages.len());
+        packages.push(Package {
+            is_in_primary_workspace: package.is_in_primary_workspace && has_primary,
+            ..model_package
+        });
+    }
+    (packages, model_indices)
+}
+
 fn supported_rust_edition(edition: &str) -> bool {
     matches!(edition, "2015" | "2018" | "2021" | "2024")
 }
@@ -4825,7 +5262,7 @@ fn rust_release_gate_from_env_value(value: Option<&OsStr>) -> &'static str {
 }
 
 fn rust_profile(
-    packages: &[Package],
+    cargo: &CargoWorkspaces,
     toolchain_probe: &RustToolchainSelection,
     hir_toolchain_status: ToolchainProbeStatus,
     declared_toolchain: Option<&str>,
@@ -4858,7 +5295,14 @@ fn rust_profile(
         _ => "check",
     }
     .into();
-    let features: Vec<_> = expanded_features(packages, &selection.rust_features)
+    let all_features = expanded_features(&cargo.packages, &selection.rust_features);
+    let profile_packages = cargo
+        .packages
+        .iter()
+        .filter(|package| package.is_in_primary_workspace);
+    // The features identify the profile, also for the traces that name it, so
+    // the other workspaces do not count.
+    let features: Vec<_> = expanded_features(profile_packages, &selection.rust_features)
         .into_iter()
         .collect();
     let host_target = compiled_host_target();
@@ -4875,7 +5319,6 @@ fn rust_profile(
         &selection.rust_targets,
         &selection.rust_mode,
     );
-    let expanded_profile_features = features.clone();
     let mut profile_properties = properties(json!({
         "analysis": "syntax",
         "analysis_backend": "static-syntax",
@@ -4916,7 +5359,7 @@ fn rust_profile(
         "effective_target": selected_target,
         "host_target": host_target,
         "requested_features": selection.rust_features,
-        "expanded_features": expanded_profile_features,
+        "expanded_features": all_features,
         "configured_targets": selection.rust_targets,
         "rust_mode": selection.rust_mode,
         "build_scripts_executed": false,
@@ -5056,39 +5499,60 @@ fn target_scope(target: &crate::manifest::Target) -> String {
     format!("{}:{}", target.kind, target.name)
 }
 
-fn module_file_candidates(
-    source_rel_path: &str,
-    name: &str,
-    inline_ancestors: &[String],
-    path_override: Option<&str>,
-) -> (String, Vec<PathBuf>) {
-    let source_path = Path::new(source_rel_path);
-    let parent = source_path.parent().unwrap_or(Path::new(""));
-    if let Some(path_override) = path_override {
-        return (
-            path_override.to_owned(),
-            vec![normalize_path(&parent.join(path_override))],
-        );
-    }
-    let file_name = source_path
+fn child_directory_from_file_name(source_rel_path: &str) -> ChildModuleDirectory {
+    match Path::new(source_rel_path)
         .file_name()
         .and_then(OsStr::to_str)
-        .unwrap_or("");
-    let mut base = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        parent.to_path_buf()
-    } else {
-        parent.join(source_path.file_stem().unwrap_or_default())
-    };
-    for inline in inline_ancestors {
-        base.push(inline);
+    {
+        Some("lib.rs" | "main.rs" | "mod.rs") => ChildModuleDirectory::Beside,
+        _ => ChildModuleDirectory::NamedAfterFile,
     }
-    (
-        name.to_owned(),
-        vec![
-            base.join(format!("{name}.rs")),
-            base.join(name).join("mod.rs"),
-        ],
-    )
+}
+
+/// The files that rustc would read for an out-of-line `mod` declaration.
+///
+/// A `#[path]` directly in a file, on a declaration or on an inline module, is
+/// relative to the directory of the file even when the file has a directory
+/// named after it.
+fn module_file_candidates(
+    source_rel_path: &str,
+    child_directory: ChildModuleDirectory,
+    name: &str,
+    inline_ancestors: &[String],
+    inline_ancestor_paths: &[Option<String>],
+    path_override: Option<&str>,
+) -> Vec<ModuleFileCandidate> {
+    let source_path = Path::new(source_rel_path);
+    let mut directory = source_path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let outermost_path = inline_ancestor_paths
+        .first()
+        .map_or(path_override, Option::as_deref);
+    if child_directory == ChildModuleDirectory::NamedAfterFile && outermost_path.is_none() {
+        directory.extend(source_path.file_stem());
+    }
+    for (ancestor, ancestor_path) in inline_ancestors.iter().zip(inline_ancestor_paths) {
+        directory.push(ancestor_path.as_deref().unwrap_or(ancestor));
+    }
+    let candidate = |path: PathBuf, child_directory| ModuleFileCandidate {
+        rel_path: slash_path(&normalize_path(&path)),
+        child_directory,
+    };
+    if let Some(path_override) = path_override {
+        return vec![candidate(
+            directory.join(path_override),
+            ChildModuleDirectory::Beside,
+        )];
+    }
+    vec![
+        candidate(
+            directory.join(format!("{name}.rs")),
+            ChildModuleDirectory::NamedAfterFile,
+        ),
+        candidate(
+            directory.join(name).join("mod.rs"),
+            ChildModuleDirectory::Beside,
+        ),
+    ]
 }
 
 fn inferred_module_contexts(package: &Package, source_rel_path: &str) -> BTreeSet<ModuleContext> {
@@ -5164,13 +5628,40 @@ fn inferred_module_contexts(package: &Package, source_rel_path: &str) -> BTreeSe
     contexts
 }
 
-fn package_for_path(packages: &[Package], path: &Path) -> Option<usize> {
-    packages
-        .iter()
-        .enumerate()
-        .filter(|(_, package)| path.starts_with(&package.dir))
-        .max_by_key(|(_, package)| package.dir.components().count())
-        .map(|(index, _)| index)
+/// What the workspaces do with the package of a manifest.
+#[derive(Clone, Copy)]
+enum PackageUse {
+    /// With the index of the package.
+    Built(usize),
+    Vendored,
+    Unlisted,
+    /// The manifest has no package, only a workspace.
+    NoPackage,
+}
+
+/// How each package is used, by its directory.
+fn package_uses(cargo: &CargoWorkspaces) -> HashMap<&Path, PackageUse> {
+    let mut uses = HashMap::new();
+    // The packages come last, because most of these manifests have one.
+    for (documents, package_use) in [
+        (&cargo.documents, PackageUse::NoPackage),
+        (&cargo.vendored_documents, PackageUse::Vendored),
+        (&cargo.unlisted_documents, PackageUse::Unlisted),
+    ] {
+        uses.extend(
+            documents
+                .iter()
+                .map(|document| (document.dir.as_path(), package_use)),
+        );
+    }
+    uses.extend(
+        cargo
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| (package.dir.as_path(), PackageUse::Built(index))),
+    );
+    uses
 }
 
 fn package_locator(package: &Package) -> String {
@@ -5408,29 +5899,26 @@ fn rust_prelude_type(name: &str, edition: &str, policy: RustPreludePolicy) -> bo
 
 /// Chooses the `hir_required` remediation from the recorded HIR state.
 ///
-/// A syntax-only run needs the memory budget raised before HIR can return;
-/// when the toolchain is also incompatible, both causes must be fixed, so
-/// both remediations are reported with the memory budget first. The
-/// toolchain part reuses the declaration-specific
-/// `rust_hir_toolchain_remediation` recorded in the profile.
-fn hir_required_remediation(properties: &Properties) -> String {
-    let syntax_only =
-        properties.get("rust_hir_mode").and_then(Value::as_str) == Some("syntax-only");
-    if !syntax_only {
+/// The cause of a syntax-only run must be fixed before HIR can return; when
+/// the toolchain is also incompatible, both remediations are reported with
+/// the one for the syntax-only run first. The toolchain part reuses the
+/// declaration-specific `rust_hir_toolchain_remediation` in the profile.
+fn hir_required_remediation(hir_skip: Option<&HirSkipRecord>, properties: &Properties) -> String {
+    let Some(HirSkipRecord { remediation, .. }) = hir_skip.copied() else {
         return TOOLCHAIN_REMEDIATION.to_owned();
-    }
+    };
     let toolchain_compatible = properties
         .get("rust_hir_toolchain_status")
         .and_then(Value::as_str)
         == Some("compatible");
     if toolchain_compatible {
-        return MEMORY_BUDGET_REMEDIATION.to_owned();
+        return remediation.to_owned();
     }
     let toolchain_remediation = properties
         .get("rust_hir_toolchain_remediation")
         .and_then(Value::as_str)
         .unwrap_or(TOOLCHAIN_REMEDIATION);
-    format!("{MEMORY_BUDGET_REMEDIATION}; also {toolchain_remediation}")
+    format!("{remediation}; also {toolchain_remediation}")
 }
 
 fn syntax_fallback_summary<'a>(
@@ -5539,7 +6027,7 @@ fn properties(value: Value) -> Properties {
     serde_json::from_value(value).expect("properties are always a JSON object")
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum RustToolchainDeclaration {
     Absent,
     Valid { path: String, channel: String },
@@ -5646,16 +6134,28 @@ fn has_digits(text: &str, count: std::ops::RangeInclusive<usize>) -> bool {
     count.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
+/// The toolchain declaration closest to a manifest, below the scan root.
+fn nested_rust_toolchain(root: &Path, manifest_path: &str) -> RustToolchainDeclaration {
+    root.join(manifest_path)
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != root && directory.starts_with(root))
+        .map(|directory| declared_rust_toolchain(root, directory))
+        .find(|declaration| *declaration != RustToolchainDeclaration::Absent)
+        .unwrap_or(RustToolchainDeclaration::Absent)
+}
+
+fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclaration {
     // Rustup prefers the name without an extension when both exist.
     for name in ["rust-toolchain", "rust-toolchain.toml"] {
-        let candidate = root.join(name);
+        let candidate = directory.join(name);
+        let path = relative_path(root, &candidate);
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "metadata could not be read".into(),
                 };
             }
@@ -5664,14 +6164,14 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
             Ok(canonical) => canonical,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "path could not be resolved".into(),
                 };
             }
         };
         if !canonical.starts_with(root) || !canonical.is_file() {
             return RustToolchainDeclaration::Invalid {
-                path: name.to_owned(),
+                path,
                 reason: "path resolves outside the scan root or is not a regular file".into(),
             };
         }
@@ -5679,7 +6179,7 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
             Ok(source) => source,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "file is unreadable or is not UTF-8".into(),
                 };
             }
@@ -5690,7 +6190,7 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
                 Ok(parsed) => parsed,
                 Err(_) => {
                     return RustToolchainDeclaration::Invalid {
-                        path: name.to_owned(),
+                        path,
                         reason: "TOML is malformed".into(),
                     };
                 }
@@ -5705,7 +6205,7 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
                 Some(channel) => channel.to_owned(),
                 None => {
                     return RustToolchainDeclaration::Invalid {
-                        path: name.to_owned(),
+                        path,
                         reason: "toolchain.channel is missing or empty".into(),
                     };
                 }
@@ -5715,12 +6215,12 @@ fn declared_rust_toolchain(root: &Path) -> RustToolchainDeclaration {
         };
         if declared.is_empty() {
             return RustToolchainDeclaration::Invalid {
-                path: name.to_owned(),
+                path,
                 reason: "toolchain channel is empty".into(),
             };
         }
         return RustToolchainDeclaration::Valid {
-            path: name.to_owned(),
+            path,
             channel: declared,
         };
     }
@@ -7129,6 +7629,46 @@ pub fn consume(_: Local) {}
                     |remediation| remediation.starts_with("declare a Rust release channel")
                 )
         );
+    }
+
+    #[test]
+    fn issue_797_syntax_only_mode_after_a_worker_exit_names_its_own_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        write_complete_semantic_fixture(temp.path());
+
+        let result = scan_with_inventory_and_semantic_extractor(
+            temp.path(),
+            None,
+            semantic_extractor_must_not_run,
+            HirMode::SyntaxOnlyAfterExit,
+        )
+        .unwrap();
+
+        let properties = &result.profile.properties;
+        assert_eq!(properties["rust_hir_mode"], "syntax-only");
+        assert_eq!(properties["rust_hir_status"], "not-invoked");
+        let reasons = &result.coverage.reasons;
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "rust-hir-worker-exit")
+        );
+        assert!(
+            reasons
+                .iter()
+                .all(|reason| reason != "rust-hir-memory-budget")
+        );
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "RUST_HIR_WORKER_EXIT_SYNTAX_ONLY")
+            .expect("syntax-only diagnostic");
+        assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+        for text in [&diagnostic.message, &hir_required_remediation(&result)] {
+            assert!(text.contains("report the crash"), "{text}");
+            assert!(!text.contains("max_worker_memory_bytes"), "{text}");
+        }
+        assert!(result.nodes.iter().any(|node| node.kind == "module"));
     }
 
     #[test]

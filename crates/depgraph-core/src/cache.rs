@@ -413,6 +413,7 @@ pub(crate) fn validate_scan_cache_hit_inputs(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCacheInput {
     pub base_snapshot_id: String,
+    pub root_in_scan: String,
     pub adapter: String,
     pub adapter_version: String,
     pub adapter_artifact_digest: String,
@@ -431,6 +432,7 @@ pub struct BuildCacheInput {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CompilerPreciseCacheInput {
     pub base_snapshot_id: String,
+    pub root_in_scan: String,
     pub profile_selection_plan_id: String,
     pub repository_content_digest: String,
     pub source_root_digest: String,
@@ -461,6 +463,10 @@ pub struct CompilerPreciseCachedEvidence {
     pub validated_output_digest: String,
 }
 
+fn root_in_scan_digest(root_in_scan: &str) -> String {
+    digest_bytes("build-root-in-scan-v1", root_in_scan.as_bytes())
+}
+
 pub fn build_cache_key(input: &BuildCacheInput) -> CacheKey {
     CacheKey::new(
         CacheLayer::Build,
@@ -483,6 +489,10 @@ pub fn build_cache_key(input: &BuildCacheInput) -> CacheKey {
             ),
             ("profile".to_owned(), input.profile_id.clone()),
             ("protocol".to_owned(), input.protocol_version.clone()),
+            (
+                "root_in_scan".to_owned(),
+                root_in_scan_digest(&input.root_in_scan),
+            ),
             ("source".to_owned(), input.source_root_digest.clone()),
             (
                 "staging_metadata".to_owned(),
@@ -564,6 +574,10 @@ pub fn compiler_precise_cache_key(input: &CompilerPreciseCacheInput) -> CacheKey
             (
                 "repository_content".to_owned(),
                 input.repository_content_digest.clone(),
+            ),
+            (
+                "root_in_scan".to_owned(),
+                root_in_scan_digest(&input.root_in_scan),
             ),
             (
                 "rustc".to_owned(),
@@ -2284,6 +2298,7 @@ mod tests {
     fn build_input() -> BuildCacheInput {
         BuildCacheInput {
             base_snapshot_id: "snapshot:base".to_owned(),
+            root_in_scan: "apps/app".to_owned(),
             adapter: "rust-build-observer".to_owned(),
             adapter_version: "1.0".to_owned(),
             adapter_artifact_digest: "sha256:adapter".to_owned(),
@@ -2303,6 +2318,7 @@ mod tests {
     fn compiler_cache_input() -> CompilerPreciseCacheInput {
         CompilerPreciseCacheInput {
             base_snapshot_id: "snapshot:safe".to_owned(),
+            root_in_scan: "apps/app".to_owned(),
             profile_selection_plan_id: "profile-plan:sha256:plan".to_owned(),
             repository_content_digest: "sha256:repository".to_owned(),
             source_root_digest: "sha256:source-closure".to_owned(),
@@ -2337,8 +2353,9 @@ mod tests {
         assert!(!original.dimensions.contains_key("run_id"));
         assert!(!original.dimensions.contains_key("validated_output"));
 
-        let mutations: [fn(&mut BuildCacheInput); 14] = [
+        let mutations: [fn(&mut BuildCacheInput); 15] = [
             |value| value.base_snapshot_id.push_str("-changed"),
+            |value| value.root_in_scan.push_str("-changed"),
             |value| value.adapter.push_str("-changed"),
             |value| value.adapter_version.push_str("-changed"),
             |value| value.adapter_artifact_digest.push_str("-changed"),
@@ -2762,8 +2779,9 @@ mod tests {
         assert!(!original.dimensions.contains_key("run_id"));
         assert!(!original.dimensions.contains_key("validated_output"));
 
-        let mutations: [fn(&mut CompilerPreciseCacheInput); 21] = [
+        let mutations: [fn(&mut CompilerPreciseCacheInput); 22] = [
             |value| value.base_snapshot_id.push_str("-changed"),
+            |value| value.root_in_scan.push_str("-changed"),
             |value| value.profile_selection_plan_id.push_str("-changed"),
             |value| value.repository_content_digest.push_str("-changed"),
             |value| value.source_root_digest.push_str("-changed"),

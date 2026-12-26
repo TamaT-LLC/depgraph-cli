@@ -10,19 +10,28 @@
 use crate::{
     RUST_TOOLCHAIN_BASELINE,
     hir_sysroot::AttestedSysroot,
-    manifest::{Dependency, DependencyKind, Package, Target, expanded_named_features},
+    manifest::{
+        Dependency, DependencyKind, Package, Target, expanded_named_features, is_library_kind,
+    },
+    source::{
+        cfg_conditions, cfg_name, expr_attributes, foreign_item_attributes, impl_item_attributes,
+        item_attributes, pat_attributes, trait_item_attributes,
+    },
+    workspaces::PRIMARY_WORKSPACE_INDEX,
 };
+use depgraph_protocol::Condition;
 use proc_macro2::TokenStream;
-use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Symbol};
+use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Crate, Module, Symbol, db::DefDatabase as _};
 use ra_ap_ide_db::{
     RootDatabase,
     base_db::{
-        Crate as BaseCrate, CrateDisplayName, CrateGraphBuilder, CrateName, CrateOrigin,
-        CrateWorkspaceData, DependencyBuilder, Env, FileId, FileSet, LangCrateOrigin, SourceRoot,
-        VfsPath,
+        Crate as BaseCrate, CrateBuilderId, CrateDisplayName, CrateGraphBuilder, CrateName,
+        CrateOrigin, CrateWorkspaceData, DependencyBuilder, Env, FileChange, FileId, FileSet,
+        LangCrateOrigin, SourceRoot, VfsPath,
     },
     span::Edition,
 };
+use ra_ap_syntax::{AstNode as _, ast::HasAttrs as _};
 use ra_ap_vfs::AbsPathBuf;
 use serde::Serialize;
 #[cfg(test)]
@@ -42,6 +51,8 @@ use triomphe::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HirSyntaxFacts {
     Parsed {
+        /// The condition that the file's own `#![cfg(..)]` attributes set.
+        condition: CfgPredicate,
         cfg_items: Vec<CfgValidationItem>,
         sysroot: CrateRootSysrootFacts,
     },
@@ -56,6 +67,34 @@ pub(crate) enum CfgPredicate {
     Any(Vec<CfgPredicate>),
     Not(Box<CfgPredicate>),
     Invalid(String),
+}
+
+impl CfgPredicate {
+    /// Reads back a condition that `source::condition_from_meta` made from a
+    /// cfg predicate.
+    pub(crate) fn from_condition(condition: &Condition) -> Self {
+        let cfg_name = |key: &str| cfg_name(key).map(str::to_owned);
+        let from_all =
+            |conditions: &[Condition]| conditions.iter().map(Self::from_condition).collect();
+        let predicate = match condition {
+            Condition::All { conditions } => Some(Self::All(from_all(conditions))),
+            Condition::Any { conditions } => Some(Self::Any(from_all(conditions))),
+            Condition::Not { condition } => {
+                Some(Self::Not(Box::new(Self::from_condition(condition))))
+            }
+            Condition::Defined { key } => cfg_name(key).map(Self::Flag),
+            Condition::Eq { key, value } => {
+                cfg_name(key)
+                    .zip(value.as_str())
+                    .map(|(key, value)| Self::KeyValue {
+                        key,
+                        value: value.to_owned(),
+                    })
+            }
+            Condition::In { .. } => None,
+        };
+        predicate.unwrap_or_else(|| Self::Invalid("condition is not a cfg predicate".into()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,17 +127,7 @@ enum SysrootCrateAttr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SysrootExternCrate {
     name: String,
-    cfg_checks: Vec<ExternCrateCfgAttr>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ExternCrateCfgAttr {
-    Cfg(CfgPredicate),
-    CfgAttr {
-        predicate: CfgPredicate,
-        nested: Vec<ExternCrateCfgAttr>,
-    },
-    Invalid(String),
+    condition: CfgPredicate,
 }
 
 impl HirSyntaxFacts {
@@ -119,16 +148,13 @@ impl HirSyntaxFacts {
             };
             let name = extern_crate.ident.to_string();
             if matches!(name.as_str(), "alloc" | "core" | "std") {
-                let cfg_checks = extern_crate
-                    .attrs
-                    .iter()
-                    .filter_map(|attribute| parse_extern_crate_cfg_attr(&attribute.meta))
-                    .collect();
-                sysroot_extern_crates.push(SysrootExternCrate { name, cfg_checks });
+                let condition = CfgPredicate::All(attribute_predicates(&extern_crate.attrs));
+                sysroot_extern_crates.push(SysrootExternCrate { name, condition });
             }
         }
 
         Self::Parsed {
+            condition: CfgPredicate::All(attribute_predicates(&syntax.attrs)),
             cfg_items: cfg_collector.items,
             sysroot: CrateRootSysrootFacts {
                 crate_attrs,
@@ -145,37 +171,138 @@ impl HirSyntaxFacts {
     }
 }
 
+/// Collects every cfg predicate below the conditions of the code that holds it,
+/// because a predicate in code that is not compiled has no effect.
 struct CfgValidationCollector {
     items: Vec<CfgValidationItem>,
 }
 
-impl syn::visit::Visit<'_> for CfgValidationCollector {
-    fn visit_attribute(&mut self, attribute: &Attribute) {
-        if attribute.path().is_ident("cfg") {
-            let item = match attribute.meta.require_list() {
-                Ok(list) => parse_cfg_tokens_item("cfg", list.tokens.clone()),
-                Err(_) => CfgValidationItem::Invalid("source cfg attribute is malformed".into()),
-            };
-            self.items.push(item);
-        } else if attribute.path().is_ident("cfg_attr") {
-            let item = match attribute.meta.require_list() {
-                Ok(list) => parse_cfg_tokens_item("cfg_attr", list.tokens.clone()),
-                Err(_) => {
-                    CfgValidationItem::Invalid("source cfg_attr attribute is malformed".into())
-                }
-            };
-            self.items.push(item);
+impl CfgValidationCollector {
+    /// Visits code whose attributes also apply to each other: when one `cfg`
+    /// is false, the others are never evaluated.
+    fn visit_conditional(&mut self, attributes: &[Attribute], visit: impl FnOnce(&mut Self)) {
+        let predicates = attribute_predicates(attributes);
+        if predicates.is_empty() {
+            return visit(self);
+        }
+        let outer = std::mem::take(&mut self.items);
+        visit(self);
+        let nested = std::mem::replace(&mut self.items, outer);
+        self.items.push(CfgValidationItem::CfgAttr {
+            predicate: CfgPredicate::All(predicates),
+            nested,
+        });
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for CfgValidationCollector {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_file(this, node));
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        self.visit_conditional(item_attributes(node), |this| {
+            syn::visit::visit_item(this, node);
+        });
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        self.visit_conditional(impl_item_attributes(node), |this| {
+            syn::visit::visit_impl_item(this, node);
+        });
+    }
+
+    fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
+        self.visit_conditional(trait_item_attributes(node), |this| {
+            syn::visit::visit_trait_item(this, node);
+        });
+    }
+
+    fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
+        self.visit_conditional(foreign_item_attributes(node), |this| {
+            syn::visit::visit_foreign_item(this, node);
+        });
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_field(this, node));
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_variant(this, node));
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_local(this, node));
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        self.visit_conditional(&node.attrs, |this| {
+            syn::visit::visit_stmt_macro(this, node);
+        });
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_arm(this, node));
+    }
+
+    fn visit_bare_fn_arg(&mut self, node: &'ast syn::BareFnArg) {
+        self.visit_conditional(&node.attrs, |this| {
+            syn::visit::visit_bare_fn_arg(this, node);
+        });
+    }
+
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        self.visit_conditional(&node.attrs, |this| syn::visit::visit_field_pat(this, node));
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        self.visit_conditional(pat_attributes(node), |this| {
+            syn::visit::visit_pat(this, node)
+        });
+    }
+
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        self.visit_conditional(&node.attrs, |this| {
+            syn::visit::visit_field_value(this, node);
+        });
+    }
+
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        self.visit_conditional(expr_attributes(node), |this| {
+            syn::visit::visit_expr(this, node);
+        });
+    }
+
+    fn visit_attribute(&mut self, attribute: &'ast Attribute) {
+        for name in ["cfg", "cfg_attr"] {
+            if attribute.path().is_ident(name) {
+                self.items.push(match attribute.meta.require_list() {
+                    Ok(list) => parse_cfg_tokens_item(name, list.tokens.clone()),
+                    Err(_) => {
+                        CfgValidationItem::Invalid(format!("source {name} attribute is malformed"))
+                    }
+                });
+            }
         }
         syn::visit::visit_attribute(self, attribute);
     }
 
-    fn visit_macro(&mut self, mac: &syn::Macro) {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if mac.path.is_ident("cfg") {
             self.items
                 .push(parse_cfg_tokens_item("cfg", mac.tokens.clone()));
         }
         syn::visit::visit_macro(self, mac);
     }
+}
+
+/// The predicates that must hold for code with these attributes to compile.
+fn attribute_predicates(attributes: &[Attribute]) -> Vec<CfgPredicate> {
+    cfg_conditions(attributes)
+        .iter()
+        .map(CfgPredicate::from_condition)
+        .collect()
 }
 
 fn parse_cfg_tokens_item(name: &str, tokens: TokenStream) -> CfgValidationItem {
@@ -285,44 +412,6 @@ fn parse_sysroot_crate_attr(meta: &Meta) -> Option<SysrootCrateAttr> {
     })
 }
 
-fn parse_extern_crate_cfg_attr(meta: &Meta) -> Option<ExternCrateCfgAttr> {
-    let Meta::List(list) = meta else {
-        return None;
-    };
-    if list.path.is_ident("cfg") {
-        return Some(match list.parse_args::<Meta>() {
-            Ok(predicate) => ExternCrateCfgAttr::Cfg(parse_cfg_predicate(&predicate)),
-            Err(_) => ExternCrateCfgAttr::Invalid("extern crate cfg predicate is malformed".into()),
-        });
-    }
-    if !list.path.is_ident("cfg_attr") {
-        return None;
-    }
-    let nested = match list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
-        Ok(nested) => nested,
-        Err(_) => {
-            return Some(ExternCrateCfgAttr::Invalid(
-                "extern crate cfg_attr predicate is malformed".into(),
-            ));
-        }
-    };
-    if nested.len() < 2 {
-        return Some(ExternCrateCfgAttr::Invalid(
-            "extern crate cfg_attr requires a predicate and attribute".into(),
-        ));
-    }
-    let predicate = parse_cfg_predicate(nested.first().expect("length checked"));
-    let nested_attrs = nested
-        .iter()
-        .skip(1)
-        .filter_map(parse_extern_crate_cfg_attr)
-        .collect();
-    Some(ExternCrateCfgAttr::CfgAttr {
-        predicate,
-        nested: nested_attrs,
-    })
-}
-
 fn parse_cfg_predicate(meta: &Meta) -> CfgPredicate {
     match meta {
         Meta::Path(path) => match path.get_ident() {
@@ -372,9 +461,18 @@ fn parse_cfg_predicate(meta: &Meta) -> CfgPredicate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InventorySource {
     pub rel_path: String,
+    /// The package whose directory holds the file.
     pub package_index: Option<usize>,
+    pub referenced_files: Vec<ReferencedFile>,
     pub text: String,
     pub syntax_facts: Option<HirSyntaxFacts>,
+}
+
+/// A file of the inventory that a literal `#[path]` or `include!` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReferencedFile {
+    pub path: String,
+    pub condition: CfgPredicate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -447,6 +545,9 @@ pub(crate) enum ExternalCrateKind {
     Registry,
     Git,
     OutsideOrUnmodeledPath,
+    /// A repository package that the model left out because of its cfg. A use
+    /// of it is a lost local edge, not an external dependency.
+    LeftOutPackage,
     Sysroot,
     BuildDependency,
     ProcMacro,
@@ -458,6 +559,18 @@ pub(crate) struct ExternalCrateSnapshot {
     pub name: String,
     pub kind: ExternalCrateKind,
 }
+
+/// Issue code of a package left out of the model because of its cfg.
+pub(crate) const PACKAGE_CFG_UNDETERMINED: &str = "RUST_HIR_PACKAGE_CFG_UNDETERMINED";
+/// Issue code of a target left out of the model because of its kind.
+pub(crate) const TARGET_KIND_UNSUPPORTED: &str = "RUST_HIR_TARGET_KIND_UNSUPPORTED";
+/// Issue code of a loaded package whose custom cfg names are taken as unset.
+pub(crate) const CUSTOM_CFG_UNSET: &str = "RUST_HIR_CUSTOM_CFG_UNSET";
+/// Issue code of a loaded package whose cfg names only a compiler newer than
+/// the analyzed baseline sets.
+pub(crate) const COMPILER_CFG_ASSUMED: &str = "RUST_HIR_COMPILER_CFG_ASSUMED";
+
+const ATOMIC_PRIMITIVE_ALIGNMENT: &str = "target_has_atomic_primitive_alignment";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) struct ProjectModelIssue {
@@ -592,53 +705,138 @@ impl TargetCfg {
         result.dedup();
         result
     }
+}
 
-    fn has_flag(&self, flag: &str, test: bool) -> std::result::Result<bool, String> {
+/// Flags that rustc and Cargo define, including `sanitize`, which rustc also
+/// sets as a key. Those that `TargetCfg::flags` does not
+/// hold are set only for tools and modes other than the check, build, and
+/// test profiles modeled here.
+fn is_compiler_flag(name: &str) -> bool {
+    matches!(
+        name,
+        "clippy"
+            | "debug_assertions"
+            | "doc"
+            | "docsrs"
+            | "doctest"
+            | "false"
+            | "miri"
+            | "proc_macro"
+            | "rust_analyzer"
+            | "rustfmt"
+            | "sanitize"
+            | "test"
+            | "true"
+            | "unix"
+            | "windows"
+    )
+}
+
+/// Compiler-defined cfg names whose value the safe profile does not model.
+/// They are never assumed to be unset, because rustc may set them.
+fn is_unmodeled_compiler_cfg(name: &str) -> bool {
+    name.starts_with("target_")
+        || name.starts_with("sanitizer_")
+        || matches!(
+            name,
+            "contract_checks"
+                | "fmt_debug"
+                | "overflow_checks"
+                | "panic"
+                | "relocation_model"
+                | "ub_checks"
+        )
+}
+
+/// Why a cfg predicate has no value in the safe project model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CfgEvaluationError {
+    /// The predicate is valid, but its value depends on input that the safe
+    /// scan does not have, such as build-script output.
+    Undetermined(String),
+    Malformed(String),
+}
+
+impl CfgEvaluationError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Undetermined(reason) | Self::Malformed(reason) => reason,
+        }
+    }
+}
+
+type CfgResult<T> = std::result::Result<T, CfgEvaluationError>;
+
+/// The cfg environment of one crate instance.
+#[derive(Clone, Copy)]
+struct CfgScope<'a> {
+    target_cfg: &'a TargetCfg,
+    features: &'a BTreeSet<String>,
+    test: bool,
+    /// The package has a build script, whose `cargo::rustc-cfg` output is
+    /// unknown because a safe scan does not run it.
+    build_script: bool,
+}
+
+impl CfgScope<'_> {
+    fn flag_value(&self, flag: &str) -> CfgResult<CfgValue> {
         match flag {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            "test" => Ok(test),
-            "unix" | "windows" | "debug_assertions" => Ok(self.flags.contains(flag)),
-            // These compiler-controlled cfg flags are known to be absent from
-            // the safe check/build/test profiles represented here.
-            "doc" | "doctest" | "miri" | "proc_macro" | "sanitize" => Ok(false),
-            _ => Err(format!(
-                "custom cfg flag {flag} is unavailable without build-script output"
-            )),
+            "true" => Ok(true.into()),
+            "test" => Ok(self.test.into()),
+            _ if is_compiler_flag(flag) => Ok(self.target_cfg.flags.contains(flag).into()),
+            _ => self.custom_cfg_value("flag", flag),
         }
     }
 
-    fn has_value(
-        &self,
-        key: &str,
-        value: &str,
-        features: &BTreeSet<String>,
-    ) -> std::result::Result<bool, String> {
+    fn key_value(&self, key: &str, value: &str) -> CfgResult<CfgValue> {
         if key == "feature" {
-            return Ok(features.contains(value));
+            return Ok(self.features.contains(value).into());
         }
-        if !matches!(
-            key,
-            "target_arch"
-                | "target_vendor"
-                | "target_os"
-                | "target_env"
-                | "target_family"
-                | "target_pointer_width"
-                | "target_endian"
-                | "target_abi"
-                | "target_has_atomic"
-                | "target_feature"
-                | "panic"
-        ) {
-            return Err(format!(
-                "cfg key {key} is unavailable without compiler or build-script output"
-            ));
+        match self.target_cfg.values.get(key) {
+            Some(values) => {
+                let mut result = CfgValue::from(values.contains(value));
+                if key == ATOMIC_PRIMITIVE_ALIGNMENT {
+                    result.assumed.newer_compiler.insert(key.to_owned());
+                }
+                Ok(result)
+            }
+            None if is_compiler_flag(key) => Ok(false.into()),
+            None => self.custom_cfg_value("key", key),
         }
-        Ok(self
-            .values
-            .get(key)
-            .is_some_and(|values| values.contains(value)))
+    }
+
+    /// A custom cfg comes from a build script or from `RUSTFLAGS`. The safe
+    /// profile has no `RUSTFLAGS`, so without a build script it is unset.
+    fn custom_cfg_value(&self, kind: &str, name: &str) -> CfgResult<CfgValue> {
+        if is_unmodeled_compiler_cfg(name) {
+            return Err(CfgEvaluationError::Undetermined(format!(
+                "cfg {kind} {name} is set by the compiler and is not modeled by the safe scan"
+            )));
+        }
+        if self.build_script {
+            return Err(CfgEvaluationError::Undetermined(format!(
+                "custom cfg {kind} {name} is unavailable without build-script output"
+            )));
+        }
+        let mut unset = CfgValue::from(false);
+        unset.assumed.custom.insert(name.to_owned());
+        Ok(unset)
+    }
+}
+
+/// The value of a cfg predicate and the assumptions that it depends on.
+struct CfgValue {
+    value: bool,
+    assumed: AssumedCfgNames,
+}
+
+impl From<bool> for CfgValue {
+    /// A value that depends on no assumption.
+    fn from(value: bool) -> Self {
+        Self {
+            value,
+            assumed: AssumedCfgNames::default(),
+        }
     }
 }
 
@@ -709,7 +907,6 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let total_started = Instant::now();
     let planning_started = Instant::now();
     let target_cfg = supported_target_cfg(&profile.target_triple)?;
-    let proc_macro_cwd = inert_proc_macro_cwd();
     if packages.is_empty() {
         return Err(ProjectModelError::incomplete(
             None,
@@ -722,7 +919,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         "dev"
     };
     if let Some(package) = packages.iter().find(|package| {
-        package.workspace_member && package.cfg_profile_overrides.contains(cargo_profile)
+        package.is_analysis_root && package.cfg_profile_overrides.contains(cargo_profile)
     }) {
         return Err(ProjectModelError::unsupported(
             Some(&package.manifest_path),
@@ -755,9 +952,14 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         &target_cfg,
         &proc_macro_packages,
     )?;
-    let excluded_packages: BTreeSet<_> = (0..packages.len())
+    let mut excluded_packages: BTreeSet<_> = (0..packages.len())
         .filter(|index| proc_macro_packages.contains(index) || !active_packages.contains(index))
         .collect();
+    for source in &mut inventory {
+        source
+            .syntax_facts
+            .get_or_insert_with(|| HirSyntaxFacts::parse_str(&source.text));
+    }
     let mut performance = vec![ProjectModelPhaseMetric {
         phase: "rust_hir_model_planning",
         duration_ms: elapsed_ms(planning_started),
@@ -769,7 +971,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let (
         file_set,
         sysroot_file_set,
-        file_text,
+        mut file_text,
         file_snapshots,
         files_by_path,
         sysroot_files_by_path,
@@ -789,6 +991,217 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         bytes: vfs_bytes,
     });
     let crate_graph_started = Instant::now();
+    let inputs = CrateGraphInputs {
+        packages,
+        inventory: &inventory,
+        profile,
+        target_cfg: &target_cfg,
+        package_features: &package_features,
+        has_sysroot,
+        file_snapshots: &file_snapshots,
+        files_by_path: &files_by_path,
+        sysroot_files_by_path: &sysroot_files_by_path,
+        admitted_inventory_indices: &admitted_inventory_indices,
+    };
+    let mut undetermined_packages = BTreeMap::new();
+    let mut assembly = assemble_crates(&inputs, &excluded_packages, &undetermined_packages)?;
+    performance.push(ProjectModelPhaseMetric {
+        phase: "rust_hir_crate_graph",
+        duration_ms: elapsed_ms(crate_graph_started),
+        items: (assembly.crates.len() + assembly.sysroot_crates.len()) as u64,
+        bytes: 0,
+    });
+    let database_apply_started = Instant::now();
+    let mut change = ChangeWithProcMacros::default();
+    change.set_roots(vec![
+        SourceRoot::new_local(file_set),
+        SourceRoot::new_library(sysroot_file_set),
+    ]);
+    let mut original_texts = FileChange::default();
+    for ((file_id, text), inventory_index) in file_text.iter_mut().zip(&admitted_inventory_indices)
+    {
+        if file_cfg_is_uncertain(&inputs, &assembly.pending, &inventory[*inventory_index]) {
+            let module_text = without_file_cfg(text);
+            original_texts.change_file(*file_id, Some(std::mem::replace(text, module_text)));
+        }
+    }
+    for (file_id, text) in file_text {
+        change.change_file(file_id, Some(text));
+    }
+    let mut database = RootDatabase::default();
+    let mut instances = install_crates(&mut database, change, &mut assembly);
+    // An item behind an undetermined cfg can shadow or replace any other item
+    // of its crate, so no resolution inside that crate would be exact. For
+    // simplicity the whole package of such a crate is left out.
+    // Only rust-analyzer knows which files a crate compiles, so the crate
+    // graph is installed first and then again without those packages. It lists
+    // no file that its own `#![cfg(..)]` disables, so such an attribute with an
+    // uncertain value is taken out of the text until all files are known.
+    let assumed_cfgs = loop {
+        let report = inspect_compiled_cfgs(&inputs, &database, &assembly, &instances)?;
+        if report.undetermined.is_empty() {
+            break report.assumed;
+        }
+        for (package_index, undetermined) in report.undetermined {
+            excluded_packages.insert(package_index);
+            undetermined_packages.insert(package_index, undetermined);
+        }
+        assembly = assemble_crates(&inputs, &excluded_packages, &undetermined_packages)?;
+        instances = install_crates(
+            &mut database,
+            ChangeWithProcMacros::default(),
+            &mut assembly,
+        );
+    };
+    original_texts.apply(&mut database);
+    let CrateAssembly {
+        crates,
+        sysroot_crates,
+        externals,
+        mut issues,
+        ..
+    } = assembly;
+    issues.extend(
+        undetermined_packages
+            .iter()
+            .map(|(package_index, undetermined)| ProjectModelIssue {
+                code: PACKAGE_CFG_UNDETERMINED.into(),
+                path: Some(undetermined.path.clone()),
+                reason: format!(
+                    "package {} was not loaded by the safe project model: {}",
+                    packages[*package_index].name, undetermined.reason
+                ),
+            }),
+    );
+    issues.extend(assumed_cfg_issues(
+        &inputs,
+        &excluded_packages,
+        assumed_cfgs,
+    ));
+    issues.sort();
+    issues.dedup();
+    let snapshot = ProjectModelSnapshot {
+        target_triple: profile.target_triple.clone(),
+        mode: profile.mode,
+        files: file_snapshots,
+        crates,
+        sysroot_crates,
+        externals,
+        issues,
+    };
+    performance.push(ProjectModelPhaseMetric {
+        phase: "rust_hir_database_apply",
+        duration_ms: elapsed_ms(database_apply_started),
+        items: snapshot.files.len() as u64,
+        bytes: vfs_bytes,
+    });
+    performance.push(ProjectModelPhaseMetric {
+        phase: "rust_hir_project_total",
+        duration_ms: elapsed_ms(total_started),
+        items: (snapshot.files.len() + snapshot.crates.len() + snapshot.sysroot_crates.len())
+            as u64,
+        bytes: vfs_bytes,
+    });
+    Ok(SafeProjectModel {
+        database,
+        snapshot,
+        crate_instances: instances.local,
+        sysroot_crate_instances: instances.sysroot,
+        performance,
+    })
+}
+
+/// The parts of the project model that stay the same when a package is left out.
+struct CrateGraphInputs<'a> {
+    packages: &'a [Package],
+    inventory: &'a [InventorySource],
+    profile: &'a HirProjectProfile,
+    target_cfg: &'a TargetCfg,
+    package_features: &'a [BTreeSet<String>],
+    has_sysroot: bool,
+    file_snapshots: &'a [VfsFileSnapshot],
+    files_by_path: &'a BTreeMap<String, FileId>,
+    sysroot_files_by_path: &'a BTreeMap<String, FileId>,
+    admitted_inventory_indices: &'a [usize],
+}
+
+impl CrateGraphInputs<'_> {
+    fn cfg_scope(&self, krate: &PendingCrate) -> CfgScope<'_> {
+        CfgScope {
+            target_cfg: self.target_cfg,
+            features: &self.package_features[krate.package_index],
+            test: krate.test,
+            build_script: self.packages[krate.package_index].build_script.is_some(),
+        }
+    }
+}
+
+/// The crates of every package that is not excluded.
+struct CrateAssembly {
+    graph: CrateGraphBuilder,
+    pending: Vec<PendingCrate>,
+    builder_ids: BTreeMap<String, CrateBuilderId>,
+    sysroot_builder_ids: BTreeMap<String, CrateBuilderId>,
+    crates: Vec<CrateSnapshot>,
+    sysroot_crates: Vec<SysrootCrateSnapshot>,
+    externals: Vec<ExternalCrateSnapshot>,
+    issues: Vec<ProjectModelIssue>,
+}
+
+/// The installed rust-analyzer crates by crate key.
+struct CrateInstances {
+    local: BTreeMap<String, BaseCrate>,
+    sysroot: BTreeMap<String, BaseCrate>,
+}
+
+/// Installs the crate graph in place of an earlier one.
+fn install_crates(
+    database: &mut RootDatabase,
+    mut change: ChangeWithProcMacros,
+    assembly: &mut CrateAssembly,
+) -> CrateInstances {
+    change.set_crate_graph(std::mem::take(&mut assembly.graph));
+    debug_assert!(change.proc_macros.is_none());
+    let crate_id_map = change
+        .source_change
+        .apply(database)
+        .expect("safe project model always installs a crate graph");
+    let instances = |builder_ids: &BTreeMap<String, CrateBuilderId>| {
+        builder_ids
+            .iter()
+            .map(|(key, builder_id)| {
+                let krate = crate_id_map
+                    .get(builder_id)
+                    .copied()
+                    .expect("every crate builder ID is installed");
+                (key.clone(), krate)
+            })
+            .collect()
+    };
+    CrateInstances {
+        local: instances(&assembly.builder_ids),
+        sysroot: instances(&assembly.sysroot_builder_ids),
+    }
+}
+
+fn assemble_crates(
+    inputs: &CrateGraphInputs<'_>,
+    excluded_packages: &BTreeSet<usize>,
+    undetermined_packages: &BTreeMap<usize, UndeterminedCfg>,
+) -> std::result::Result<CrateAssembly, ProjectModelError> {
+    let CrateGraphInputs {
+        packages,
+        inventory,
+        profile,
+        target_cfg,
+        package_features,
+        has_sysroot,
+        file_snapshots,
+        files_by_path,
+        sysroot_files_by_path,
+        admitted_inventory_indices,
+    } = *inputs;
+    let proc_macro_cwd = inert_proc_macro_cwd();
     let mut issues = Vec::new();
     let mut externals = Vec::new();
     let mut pending = Vec::new();
@@ -798,7 +1211,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         }
         let features = &package_features[package_index];
         for target in sorted_targets(package) {
-            if !package.workspace_member && target.kind != "lib" {
+            if !package.is_analysis_root && target.kind != "lib" {
                 continue;
             }
             if target.kind == "custom-build" {
@@ -819,21 +1232,18 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             }
             if !supported_target_kind(&target.kind) {
-                return Err(ProjectModelError::unsupported(
-                    Some(&target.src_path),
-                    format!(
-                        "Cargo target kind {} is not supported by the safe project model",
+                issues.push(ProjectModelIssue {
+                    code: TARGET_KIND_UNSUPPORTED.into(),
+                    path: Some(target.src_path.clone()),
+                    reason: format!(
+                        "Cargo target kind {} was not loaded by the safe project model",
                         target.kind
                     ),
-                ));
-            }
-            if !target_selected_for_profile(package, target, profile) {
+                });
                 continue;
             }
-            if target
-                .required_features
-                .iter()
-                .any(|required| !features.contains(required))
+            if !target_selected_for_profile(package, target, profile)
+                || !target_required_features_are_enabled(target, features)
             {
                 continue;
             }
@@ -852,93 +1262,61 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                         "Cargo target crate root is missing from the admitted source inventory",
                     )
                 })?;
-            let test = profile.mode == HirProjectMode::Test
-                && target.test
-                && matches!(target.kind.as_str(), "example" | "test" | "bench");
-            let dev_dependencies = profile.mode == HirProjectMode::Test
-                && package.workspace_member
-                && matches!(target.kind.as_str(), "example" | "test" | "bench");
             let key = crate_key(package, target);
             let root_file_index = root_file_id.index() as usize;
             let inventory_index = admitted_inventory_indices[root_file_index];
             let root_file_raw = file_snapshots[root_file_index].file_id;
             debug_assert_eq!(file_snapshots[root_file_index].path, target.src_path);
-            let sysroot_dependencies = crate_sysroot_dependencies(
-                &mut inventory[inventory_index],
-                &file_text[root_file_index].1,
-                package_index,
-                &target.src_path,
-                &target_cfg,
-                features,
+            for CrateTestMode {
                 test,
-            )?;
-            pending.push(PendingCrate {
-                package_index,
-                key: key.clone(),
-                target: target.clone(),
-                root_file_id,
-                root_file_raw,
-                edition,
-                cfg: target_cfg.ra_options(features, test),
-                cfg_snapshot: target_cfg.snapshot(features, test),
-                test,
+                unit_test_harness,
                 dev_dependencies,
-                sysroot_dependencies,
-            });
-            if profile.mode == HirProjectMode::Test
-                && package.workspace_member
-                && matches!(target.kind.as_str(), "lib" | "bin")
-                && target.test
+            } in crate_test_modes(package, target, profile)
             {
                 let sysroot_dependencies = crate_sysroot_dependencies(
-                    &mut inventory[inventory_index],
-                    &file_text[root_file_index].1,
+                    &inventory[inventory_index],
                     package_index,
                     &target.src_path,
-                    &target_cfg,
-                    features,
-                    true,
+                    CfgScope {
+                        target_cfg,
+                        features,
+                        test,
+                        build_script: package.build_script.is_some(),
+                    },
                 )?;
                 pending.push(PendingCrate {
                     package_index,
-                    key: format!("{key}#unit-test"),
+                    key: if unit_test_harness {
+                        format!("{key}#unit-test")
+                    } else {
+                        key.clone()
+                    },
                     target: target.clone(),
                     root_file_id,
                     root_file_raw,
                     edition,
-                    cfg: target_cfg.ra_options(features, true),
-                    cfg_snapshot: target_cfg.snapshot(features, true),
-                    test: true,
-                    dev_dependencies: true,
+                    cfg: target_cfg.ra_options(features, test),
+                    cfg_snapshot: target_cfg.snapshot(features, test),
+                    test,
+                    dev_dependencies,
                     sysroot_dependencies,
                 });
             }
         }
     }
     if pending.is_empty() {
+        if let Some(undetermined) = undetermined_packages.values().next() {
+            return Err(ProjectModelError::unsupported(
+                Some(&undetermined.path),
+                undetermined.reason.clone(),
+            ));
+        }
         return Err(ProjectModelError::incomplete(
             None,
             "confined Cargo metadata contains no supported crate targets",
         ));
     }
     pending.sort_by(|left, right| left.key.cmp(&right.key));
-    let mut test_contexts: BTreeMap<usize, BTreeSet<bool>> = BTreeMap::new();
-    for krate in &pending {
-        test_contexts
-            .entry(krate.package_index)
-            .or_default()
-            .insert(krate.test);
-    }
-    validate_inventory_cfg(
-        &mut inventory,
-        &files_by_path,
-        &file_text,
-        &forbidden_roots,
-        &excluded_packages,
-        &package_features,
-        &test_contexts,
-        &target_cfg,
-    )?;
 
     let mut graph = CrateGraphBuilder::default();
     let workspace_data = Arc::new(CrateWorkspaceData {
@@ -1078,7 +1456,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             }
             if dependency.kind == DependencyKind::Development
-                && (!package.workspace_member || !krate.dev_dependencies)
+                && (!package.is_analysis_root || !krate.dev_dependencies)
             {
                 continue;
             }
@@ -1088,7 +1466,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
             {
                 continue;
             }
-            match dependency_applies(dependency, &profile.target_triple, &target_cfg) {
+            match dependency_applies(dependency, &profile.target_triple, target_cfg) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(reason) => {
@@ -1123,25 +1501,22 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             };
             let Some(dependency_key) = lib_crates.get(&dependency_package) else {
-                if packages[dependency_package]
+                let proc_macro = packages[dependency_package]
                     .targets
                     .iter()
-                    .any(|target| target.proc_macro)
-                {
-                    externals.push(ExternalCrateSnapshot {
-                        from_crate: krate.key.clone(),
-                        name: dependency.alias.clone(),
-                        kind: ExternalCrateKind::ProcMacro,
-                    });
-                    continue;
-                }
-                return Err(ProjectModelError::incomplete(
-                    Some(&package.manifest_path),
-                    format!(
-                        "local path dependency {} has no supported library crate",
-                        dependency.alias
-                    ),
-                ));
+                    .any(|target| target.proc_macro);
+                externals.push(ExternalCrateSnapshot {
+                    from_crate: krate.key.clone(),
+                    name: dependency.alias.clone(),
+                    kind: if proc_macro {
+                        ExternalCrateKind::ProcMacro
+                    } else if undetermined_packages.contains_key(&dependency_package) {
+                        ExternalCrateKind::LeftOutPackage
+                    } else {
+                        ExternalCrateKind::OutsideOrUnmodeledPath
+                    },
+                });
+                continue;
             };
             dependencies.insert(CrateDependencySnapshot {
                 name: dependency.alias.replace('-', "_"),
@@ -1213,10 +1588,8 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
             reason: "no core-attested bundled Rust sysroot was available".into(),
         });
     }
-    issues.sort();
-    issues.dedup();
 
-    let crate_snapshots = pending
+    let crates = pending
         .iter()
         .map(|krate| {
             let package = &packages[krate.package_index];
@@ -1245,77 +1618,15 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
             }
         })
         .collect();
-
-    let snapshot = ProjectModelSnapshot {
-        target_triple: profile.target_triple.clone(),
-        mode: profile.mode,
-        files: file_snapshots,
-        crates: crate_snapshots,
+    Ok(CrateAssembly {
+        graph,
+        pending,
+        builder_ids,
+        sysroot_builder_ids,
+        crates,
         sysroot_crates,
         externals,
         issues,
-    };
-    performance.push(ProjectModelPhaseMetric {
-        phase: "rust_hir_crate_graph",
-        duration_ms: elapsed_ms(crate_graph_started),
-        items: (snapshot.crates.len() + snapshot.sysroot_crates.len()) as u64,
-        bytes: 0,
-    });
-    let database_apply_started = Instant::now();
-    let mut change = ChangeWithProcMacros::default();
-    change.set_roots(vec![
-        SourceRoot::new_local(file_set),
-        SourceRoot::new_library(sysroot_file_set),
-    ]);
-    for (file_id, text) in file_text {
-        change.change_file(file_id, Some(text));
-    }
-    change.set_crate_graph(graph);
-    let mut database = RootDatabase::default();
-    debug_assert!(change.proc_macros.is_none());
-    let crate_id_map = change
-        .source_change
-        .apply(&mut database)
-        .expect("safe project model always installs a crate graph");
-    let crate_instances = builder_ids
-        .into_iter()
-        .map(|(key, builder_id)| {
-            let krate = crate_id_map
-                .get(&builder_id)
-                .copied()
-                .expect("every safe crate builder ID is installed");
-            (key, krate)
-        })
-        .collect();
-    let sysroot_crate_instances = sysroot_builder_ids
-        .into_iter()
-        .map(|(key, builder_id)| {
-            let krate = crate_id_map
-                .get(&builder_id)
-                .copied()
-                .expect("every sysroot crate builder ID is installed");
-            (key, krate)
-        })
-        .collect();
-    performance.push(ProjectModelPhaseMetric {
-        phase: "rust_hir_database_apply",
-        duration_ms: elapsed_ms(database_apply_started),
-        items: snapshot.files.len() as u64,
-        bytes: vfs_bytes,
-    });
-    performance.push(ProjectModelPhaseMetric {
-        phase: "rust_hir_project_total",
-        duration_ms: elapsed_ms(total_started),
-        items: (snapshot.files.len() + snapshot.crates.len() + snapshot.sysroot_crates.len())
-            as u64,
-        bytes: vfs_bytes,
-    });
-    Ok(SafeProjectModel {
-        database,
-        snapshot,
-        crate_instances,
-        sysroot_crate_instances,
-        performance,
     })
 }
 
@@ -1324,13 +1635,10 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 fn crate_sysroot_dependencies(
-    source: &mut InventorySource,
-    source_text: &str,
+    source: &InventorySource,
     package_index: usize,
     root_path: &str,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
+    scope: CfgScope<'_>,
 ) -> std::result::Result<BTreeSet<String>, ProjectModelError> {
     if source.package_index != Some(package_index) || source.rel_path != root_path {
         return Err(ProjectModelError::incomplete(
@@ -1338,27 +1646,25 @@ fn crate_sysroot_dependencies(
             "Cargo target crate root is missing from the admitted source inventory",
         ));
     }
-    let facts = source
-        .syntax_facts
-        .get_or_insert_with(|| HirSyntaxFacts::parse_str(source_text));
-    let HirSyntaxFacts::Parsed { sysroot, .. } = facts else {
+    let Some(HirSyntaxFacts::Parsed {
+        condition, sysroot, ..
+    }) = &source.syntax_facts
+    else {
         return Err(ProjectModelError::incomplete(
             Some(root_path),
             "Rust crate root attributes could not be safely inventoried",
         ));
     };
+    if evaluate_cfg_predicate(condition, scope) == Ok(false) {
+        // The crate is empty, so its other attributes have no effect.
+        return Ok(BTreeSet::from(["core".to_owned(), "std".to_owned()]));
+    }
     let mut no_std = false;
     let mut no_core = false;
     for attribute in &sysroot.crate_attrs {
-        apply_sysroot_crate_attr(
-            attribute,
-            target_cfg,
-            features,
-            test,
-            &mut no_std,
-            &mut no_core,
-        )
-        .map_err(|reason| ProjectModelError::unsupported(Some(root_path), reason))?;
+        apply_sysroot_crate_attr(attribute, scope, &mut no_std, &mut no_core).map_err(|error| {
+            ProjectModelError::unsupported(Some(root_path), error.into_reason())
+        })?;
     }
     if no_core {
         return Err(ProjectModelError::unsupported(
@@ -1372,8 +1678,8 @@ fn crate_sysroot_dependencies(
         dependencies.insert("std".into());
     }
     for extern_crate in &sysroot.sysroot_extern_crates {
-        if extern_crate_cfg_attrs_are_active(&extern_crate.cfg_checks, target_cfg, features, test)
-            .map_err(|reason| ProjectModelError::unsupported(Some(root_path), reason))?
+        if provisional_cfg_value(&extern_crate.condition, scope)
+            .map_err(|error| ProjectModelError::unsupported(Some(root_path), error.into_reason()))?
         {
             dependencies.insert(extern_crate.name.clone());
         }
@@ -1383,12 +1689,10 @@ fn crate_sysroot_dependencies(
 
 fn apply_sysroot_crate_attr(
     attr: &SysrootCrateAttr,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
+    scope: CfgScope<'_>,
     no_std: &mut bool,
     no_core: &mut bool,
-) -> std::result::Result<(), String> {
+) -> CfgResult<()> {
     match attr {
         SysrootCrateAttr::NoCore => {
             *no_core = true;
@@ -1398,18 +1702,11 @@ fn apply_sysroot_crate_attr(
             *no_std = true;
             Ok(())
         }
-        SysrootCrateAttr::Invalid(reason) => Err(reason.clone()),
+        SysrootCrateAttr::Invalid(reason) => Err(CfgEvaluationError::Malformed(reason.clone())),
         SysrootCrateAttr::CfgAttr { predicate, nested } => {
-            if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+            if provisional_cfg_value(predicate, scope)? {
                 for nested_attribute in nested {
-                    apply_sysroot_crate_attr(
-                        nested_attribute,
-                        target_cfg,
-                        features,
-                        test,
-                        no_std,
-                        no_core,
-                    )?;
+                    apply_sysroot_crate_attr(nested_attribute, scope, no_std, no_core)?;
                 }
             }
             Ok(())
@@ -1417,42 +1714,12 @@ fn apply_sysroot_crate_attr(
     }
 }
 
-fn extern_crate_cfg_attrs_are_active(
-    attrs: &[ExternCrateCfgAttr],
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
-) -> std::result::Result<bool, String> {
-    for attr in attrs {
-        if !extern_crate_cfg_attr_is_active(attr, target_cfg, features, test)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn extern_crate_cfg_attr_is_active(
-    attr: &ExternCrateCfgAttr,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
-) -> std::result::Result<bool, String> {
-    match attr {
-        ExternCrateCfgAttr::Cfg(predicate) => {
-            evaluate_cfg_predicate(predicate, target_cfg, features, test)
-        }
-        ExternCrateCfgAttr::Invalid(reason) => Err(reason.clone()),
-        ExternCrateCfgAttr::CfgAttr { predicate, nested } => {
-            if !evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
-                return Ok(true);
-            }
-            for nested_attribute in nested {
-                if !extern_crate_cfg_attr_is_active(nested_attribute, target_cfg, features, test)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+/// The value of a predicate in a crate root. `inspect_compiled_cfgs` leaves out
+/// the package if that value is undetermined, so until then any value will do.
+fn provisional_cfg_value(predicate: &CfgPredicate, scope: CfgScope<'_>) -> CfgResult<bool> {
+    match evaluate_cfg_predicate(predicate, scope) {
+        Err(CfgEvaluationError::Undetermined(_)) => Ok(false),
+        value => value,
     }
 }
 
@@ -1475,6 +1742,41 @@ fn sha256_hex(bytes: &[u8]) -> String {
         output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+/// Whether the value of the file's own `#![cfg(..)]` attributes is undetermined
+/// or assumed for one of the crates.
+fn file_cfg_is_uncertain(
+    inputs: &CrateGraphInputs<'_>,
+    crates: &[PendingCrate],
+    source: &InventorySource,
+) -> bool {
+    let Some(HirSyntaxFacts::Parsed { condition, .. }) = &source.syntax_facts else {
+        return false;
+    };
+    // Most files have no cfg of their own.
+    if matches!(condition, CfgPredicate::All(predicates) if predicates.is_empty()) {
+        return false;
+    }
+    crates.iter().any(|krate| {
+        evaluate_cfg(condition, inputs.cfg_scope(krate))
+            .map_or(true, |result| !result.assumed.is_empty())
+    })
+}
+
+/// Removes the `#![cfg(..)]` and `#![cfg_attr(..)]` attributes of a file.
+fn without_file_cfg(text: &str) -> String {
+    let file = ra_ap_syntax::SourceFile::parse(text, Edition::CURRENT).tree();
+    let mut text = text.to_owned();
+    let cfg_attributes: Vec<_> = file
+        .attrs()
+        .filter(|attribute| matches!(attribute.simple_name().as_deref(), Some("cfg" | "cfg_attr")))
+        .map(|attribute| attribute.syntax().text_range())
+        .collect();
+    for range in cfg_attributes.into_iter().rev() {
+        text.replace_range(std::ops::Range::<usize>::from(range), "");
+    }
+    text
 }
 
 fn build_vfs(
@@ -1635,7 +1937,51 @@ fn sorted_dependencies(package: &Package) -> Vec<&Dependency> {
 }
 
 fn supported_target_kind(kind: &str) -> bool {
-    matches!(kind, "lib" | "bin" | "example" | "test" | "bench")
+    has_unit_test_harness(kind) || is_test_unit_kind(kind)
+}
+
+/// Whether Cargo builds the target a second time to run its unit tests.
+fn has_unit_test_harness(kind: &str) -> bool {
+    kind == "bin" || is_library_kind(kind)
+}
+
+fn is_test_unit_kind(kind: &str) -> bool {
+    matches!(kind, "example" | "test" | "bench")
+}
+
+/// How one crate instance of a target is built.
+struct CrateTestMode {
+    /// `cfg(test)` is set.
+    test: bool,
+    /// The instance is the unit-test harness of a library or binary, which
+    /// Cargo builds in addition to the target itself.
+    unit_test_harness: bool,
+    dev_dependencies: bool,
+}
+
+/// The crate instances that the model adds for a loaded target.
+fn crate_test_modes(
+    package: &Package,
+    target: &Target,
+    profile: &HirProjectProfile,
+) -> Vec<CrateTestMode> {
+    let test_enabled = profile.mode == HirProjectMode::Test && target.test;
+    let is_test_unit = is_test_unit_kind(&target.kind);
+    let mut modes = vec![CrateTestMode {
+        test: test_enabled && is_test_unit,
+        unit_test_harness: false,
+        dev_dependencies: profile.mode == HirProjectMode::Test
+            && package.is_analysis_root
+            && is_test_unit,
+    }];
+    if test_enabled && package.is_analysis_root && has_unit_test_harness(&target.kind) {
+        modes.push(CrateTestMode {
+            test: true,
+            unit_test_harness: true,
+            dev_dependencies: true,
+        });
+    }
+    modes
 }
 
 fn target_selected_for_profile(
@@ -1643,13 +1989,11 @@ fn target_selected_for_profile(
     target: &Target,
     profile: &HirProjectProfile,
 ) -> bool {
-    if !package.workspace_member && target.kind != "lib" {
+    if !package.is_analysis_root && target.kind != "lib" {
         return false;
     }
     match profile.mode {
-        HirProjectMode::Check | HirProjectMode::Build => {
-            !matches!(target.kind.as_str(), "example" | "test" | "bench")
-        }
+        HirProjectMode::Check | HirProjectMode::Build => !is_test_unit_kind(&target.kind),
         HirProjectMode::Test => !matches!(target.kind.as_str(), "test" | "bench") || target.test,
     }
 }
@@ -1666,7 +2010,7 @@ fn workspace_package_has_selected_target(
     features: &BTreeSet<String>,
     profile: &HirProjectProfile,
 ) -> bool {
-    package.workspace_member
+    package.is_analysis_root
         && package.targets.iter().any(|target| {
             target.kind != "custom-build"
                 && !target.proc_macro
@@ -1681,15 +2025,24 @@ fn workspace_package_uses_dev_dependencies(
     profile: &HirProjectProfile,
 ) -> bool {
     profile.mode == HirProjectMode::Test
-        && package.workspace_member
+        && package.is_analysis_root
         && package.targets.iter().any(|target| {
             target.kind != "custom-build"
                 && !target.proc_macro
                 && target_selected_for_profile(package, target, profile)
                 && target_required_features_are_enabled(target, features)
-                && (matches!(target.kind.as_str(), "example" | "test" | "bench")
-                    || (matches!(target.kind.as_str(), "lib" | "bin") && target.test))
+                && (is_test_unit_kind(&target.kind)
+                    || (has_unit_test_harness(&target.kind) && target.test))
         })
+}
+
+/// The package whose targets `crate_key` names with this key.
+pub(crate) fn package_index_of_crate(packages: &[Package], crate_key: &str) -> Option<usize> {
+    packages.iter().position(|package| {
+        crate_key
+            .strip_prefix(&package.manifest_path)
+            .is_some_and(|suffix| suffix.starts_with('#'))
+    })
 }
 
 fn crate_key(package: &Package, target: &Target) -> String {
@@ -1718,7 +2071,7 @@ fn resolve_package_features(
         .iter()
         .enumerate()
         .map(|(index, package)| {
-            let selected = package.workspace_member && !proc_macro_packages.contains(&index);
+            let selected = package.is_analysis_root && !proc_macro_packages.contains(&index);
             let requested = if selected {
                 requested_for_package(package, requested)
             } else {
@@ -1744,17 +2097,9 @@ fn resolve_package_features(
         if feature.is_empty() {
             continue;
         }
-        let admitted = match feature.split_once('/') {
-            Some((owner, feature)) => packages.iter().enumerate().any(|(index, package)| {
-                selected_workspace_packages.contains(&index)
-                    && package.name == owner
-                    && declared_features(package).contains(feature)
-            }),
-            None => packages.iter().enumerate().any(|(index, package)| {
-                selected_workspace_packages.contains(&index)
-                    && declared_features(package).contains(feature)
-            }),
-        };
+        let admitted = selected_workspace_packages
+            .iter()
+            .any(|index| declares_requested_feature(&packages[*index], feature));
         if !admitted {
             return Err(ProjectModelError::unsupported(
                 None,
@@ -1790,6 +2135,9 @@ fn resolve_package_features(
         .enumerate()
         .map(|(index, package)| (package.dir.clone(), index))
         .collect();
+    // The plain dependencies that the primary workspace builds. They are known
+    // once the features are settled from its edges alone.
+    let mut primary_dependencies: Option<BTreeSet<usize>> = None;
     loop {
         let before_features = resolved.clone();
         let before_active = active_packages.clone();
@@ -1803,7 +2151,13 @@ fn resolve_package_features(
                 let Some(dependency_index) = packages_by_dir.get(path).copied() else {
                     continue;
                 };
-                if dependency.kind == DependencyKind::Development && !package.workspace_member {
+                if dependency.kind == DependencyKind::Development && !package.is_analysis_root {
+                    continue;
+                }
+                let is_primary_edge = edge_workspaces(package, dependency)
+                    .contains(&PRIMARY_WORKSPACE_INDEX)
+                    && package.is_in_primary_workspace;
+                if primary_dependencies.is_none() && !is_primary_edge {
                     continue;
                 }
                 if proc_macro_packages.contains(&dependency_index) {
@@ -1844,9 +2198,26 @@ fn resolve_package_features(
                 if !active_packages.contains(&dependency_index) {
                     continue;
                 }
+                // The package is analyzed as its own workspace builds it, or
+                // else as the primary one does. An edge of another workspace
+                // must not change its cfg, unless the package is shared. The
+                // edges of the primary workspace always count, so that the
+                // calls it makes with the features it turns on are resolved.
+                let dependency_package = &packages[dependency_index];
+                let is_built_without_this_edge = if dependency_package.is_analysis_root {
+                    !edge_workspaces(package, dependency)
+                        .contains(&dependency_package.workspace_index)
+                } else {
+                    primary_dependencies
+                        .as_ref()
+                        .is_some_and(|built| built.contains(&dependency_index))
+                };
+                if is_built_without_this_edge && !is_primary_edge && !dependency_package.is_shared {
+                    continue;
+                }
                 let feature_edge = match dependency.kind {
                     DependencyKind::Build => package.feature_resolver == 1,
-                    DependencyKind::Development if !package.workspace_member => false,
+                    DependencyKind::Development if !package.is_analysis_root => false,
                     DependencyKind::Development => {
                         package.feature_resolver == 1
                             || workspace_package_uses_dev_dependencies(
@@ -1887,10 +2258,42 @@ fn resolve_package_features(
             }
         }
         if resolved == before_features && active_packages == before_active {
-            break;
+            if primary_dependencies.is_some() {
+                break;
+            }
+            primary_dependencies = Some(
+                active_packages
+                    .iter()
+                    .copied()
+                    .filter(|index| {
+                        packages[*index].is_in_primary_workspace
+                            && !packages[*index].is_analysis_root
+                    })
+                    .collect(),
+            );
         }
     }
     Ok((resolved, active_packages))
+}
+
+/// The workspaces that build a dependency of a package. Only the workspace that
+/// has the package as a member builds its development dependencies.
+fn edge_workspaces<'a>(package: &'a Package, dependency: &Dependency) -> &'a [usize] {
+    if dependency.kind == DependencyKind::Development {
+        std::slice::from_ref(&package.workspace_index)
+    } else {
+        &package.user_workspaces
+    }
+}
+
+/// Whether a requested `feature` or `package/feature` is one of the package.
+pub(crate) fn declares_requested_feature(package: &Package, requested: &str) -> bool {
+    match requested.split_once('/') {
+        Some((name, feature)) => {
+            package.name == name && declared_features(package).contains(feature)
+        }
+        None => declared_features(package).contains(requested),
+    }
 }
 
 fn declared_features(package: &Package) -> BTreeSet<String> {
@@ -1925,111 +2328,313 @@ fn requested_for_package(package: &Package, requested: &[String]) -> Vec<String>
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_inventory_cfg(
-    inventory: &mut [InventorySource],
-    files_by_path: &BTreeMap<String, FileId>,
-    file_text: &[(FileId, String)],
-    forbidden_roots: &BTreeSet<String>,
-    excluded_packages: &BTreeSet<usize>,
-    package_features: &[BTreeSet<String>],
-    test_contexts: &BTreeMap<usize, BTreeSet<bool>>,
-    target_cfg: &TargetCfg,
-) -> std::result::Result<(), ProjectModelError> {
-    for source in inventory {
-        let Some(package_index) = source.package_index else {
-            continue;
-        };
-        if forbidden_roots.contains(&source.rel_path) || excluded_packages.contains(&package_index)
-        {
-            continue;
-        }
-        let Some(contexts) = test_contexts.get(&package_index) else {
-            continue;
-        };
-        let facts = source.syntax_facts.get_or_insert_with(|| {
-            let text = files_by_path
-                .get(&source.rel_path)
-                .map(|file_id| file_text[file_id.index() as usize].1.as_str())
-                .unwrap_or(source.text.as_str());
-            HirSyntaxFacts::parse_str(text)
-        });
-        let HirSyntaxFacts::Parsed { cfg_items, .. } = facts else {
-            return Err(ProjectModelError::incomplete(
-                Some(&source.rel_path),
-                "Rust source cfg could not be safely inventoried",
-            ));
-        };
-        if cfg_items.is_empty() {
-            continue;
-        }
-        let features = &package_features[package_index];
-        for test in contexts {
-            for item in cfg_items.iter() {
-                if let Err(reason) = validate_cfg_item(item, target_cfg, features, *test) {
-                    return Err(ProjectModelError::unsupported(
+struct UndeterminedCfg {
+    path: String,
+    reason: String,
+}
+
+/// What the source cfg predicates say about each package.
+#[derive(Default)]
+struct SourceCfgReport {
+    /// The first predicate whose value is undetermined. Which items such a
+    /// package compiles is unknown.
+    undetermined: BTreeMap<usize, UndeterminedCfg>,
+    assumed: BTreeMap<usize, AssumedCfgNames>,
+}
+
+/// Validates the cfg predicates of the files that the installed crates compile.
+fn inspect_compiled_cfgs(
+    inputs: &CrateGraphInputs<'_>,
+    database: &RootDatabase,
+    assembly: &CrateAssembly,
+    instances: &CrateInstances,
+) -> std::result::Result<SourceCfgReport, ProjectModelError> {
+    let mut report = SourceCfgReport::default();
+    let crates_by_base: BTreeMap<_, _> = Crate::all(database)
+        .into_iter()
+        .map(|krate| (krate.base(), krate))
+        .collect();
+    for krate in &assembly.pending {
+        let hir_crate = crates_by_base[&instances.local[&krate.key]];
+        let scope = inputs.cfg_scope(krate);
+        for source_index in compiled_files(inputs, database, hir_crate, scope) {
+            let source = &inputs.inventory[source_index];
+            // Only the compiling package cannot be loaded with a file of another
+            // package. Its owner has a model without the file.
+            let is_own_file = source.package_index == Some(krate.package_index);
+            let mut leave_out_package = |reason: String| {
+                report
+                    .undetermined
+                    .entry(krate.package_index)
+                    .or_insert_with(|| UndeterminedCfg {
+                        path: source.rel_path.clone(),
+                        reason,
+                    });
+            };
+            let Some(HirSyntaxFacts::Parsed { cfg_items, .. }) = &source.syntax_facts else {
+                let reason = "Rust source cfg could not be safely inventoried";
+                if is_own_file {
+                    return Err(ProjectModelError::incomplete(
                         Some(&source.rel_path),
                         reason,
                     ));
                 }
+                leave_out_package(reason.into());
+                continue;
+            };
+            let assumed = report.assumed.entry(krate.package_index).or_default();
+            for item in cfg_items {
+                match validate_cfg_item(item, scope, assumed) {
+                    Ok(()) => {}
+                    Err(CfgEvaluationError::Malformed(reason)) if is_own_file => {
+                        return Err(ProjectModelError::unsupported(
+                            Some(&source.rel_path),
+                            reason,
+                        ));
+                    }
+                    Err(error) => leave_out_package(error.into_reason()),
+                }
             }
         }
     }
-    Ok(())
+    Ok(report)
 }
 
+/// The inventory indexes of the files that a crate compiles: those of its
+/// modules, and those that `include!` calls and function bodies name. A file
+/// that only its own `#![cfg(..)]` disables is listed too, because that
+/// predicate is evaluated.
+fn compiled_files(
+    inputs: &CrateGraphInputs<'_>,
+    database: &RootDatabase,
+    krate: Crate,
+    scope: CfgScope<'_>,
+) -> BTreeSet<usize> {
+    let inventory_index = |file_id: FileId| {
+        inputs
+            .admitted_inventory_indices
+            .get(file_id.index() as usize)
+            .copied()
+    };
+    let is_disabled = |source_index: usize| {
+        matches!(
+            &inputs.inventory[source_index].syntax_facts,
+            Some(HirSyntaxFacts::Parsed { condition, .. })
+                if evaluate_cfg_predicate(condition, scope) == Ok(false)
+        )
+    };
+    let module_file = |module: Module| {
+        let file_id = module
+            .definition_source_file_id(database)
+            .original_file(database)
+            .file_id(database);
+        inventory_index(file_id)
+    };
+    // Two files can each provide a module of the same name and choose between
+    // themselves with `#![cfg(..)]`. `Module::children` keeps only one of them.
+    let module_files = krate.modules(database).into_iter().filter_map(|module| {
+        let source_index = module_file(module)?;
+        let below_disabled_file = module
+            .path_to_root(database)
+            .into_iter()
+            .filter_map(module_file)
+            .any(|ancestor| ancestor != source_index && is_disabled(ancestor));
+        (!below_disabled_file).then_some(source_index)
+    });
+    let included = database.include_macro_invoc(krate.base());
+    let included_files = included
+        .iter()
+        .filter_map(|(_, file_id)| inventory_index(file_id.file_id(database)));
+    let mut pending: Vec<usize> = module_files.chain(included_files).collect();
+    let mut compiled = BTreeSet::new();
+    while let Some(source_index) = pending.pop() {
+        if !compiled.insert(source_index) || is_disabled(source_index) {
+            continue;
+        }
+        pending.extend(
+            inputs.inventory[source_index]
+                .referenced_files
+                .iter()
+                .filter(|file| evaluate_cfg_predicate(&file.condition, scope) != Ok(false))
+                .filter_map(|file| inputs.files_by_path.get(&file.path))
+                .filter_map(|file_id| inventory_index(*file_id)),
+        );
+    }
+    compiled
+}
+
+fn collect_assumed_dependency_cfgs(
+    package: &Package,
+    features: &BTreeSet<String>,
+    profile: &HirProjectProfile,
+    target_cfg: &TargetCfg,
+    assumed: &mut AssumedCfgNames,
+) {
+    let uses_dev_dependencies = workspace_package_uses_dev_dependencies(package, features, profile);
+    for dependency in &package.dependencies {
+        let used = match dependency.kind {
+            DependencyKind::Normal => true,
+            DependencyKind::Development => uses_dev_dependencies,
+            DependencyKind::Build => false,
+        };
+        if !used || !optional_dependency_enabled(package, dependency, features) {
+            continue;
+        }
+        // Malformed predicates are rejected where the dependency is used.
+        if let Some(Ok(Some(predicate))) = dependency
+            .target
+            .as_deref()
+            .map(parse_cargo_target_predicate)
+            && let Ok(result) = evaluate_cfg(&predicate, dependency_cfg_scope(target_cfg))
+        {
+            assumed.extend(result.assumed);
+        }
+    }
+}
+
+/// Reports the cfg names that each loaded package assumes a value of, in its
+/// sources or in its dependency conditions.
+fn assumed_cfg_issues(
+    inputs: &CrateGraphInputs<'_>,
+    excluded_packages: &BTreeSet<usize>,
+    mut assumed_cfgs: BTreeMap<usize, AssumedCfgNames>,
+) -> Vec<ProjectModelIssue> {
+    let mut issues = Vec::new();
+    for (package_index, package) in inputs.packages.iter().enumerate() {
+        if excluded_packages.contains(&package_index) {
+            continue;
+        }
+        let mut assumed = assumed_cfgs.remove(&package_index).unwrap_or_default();
+        collect_assumed_dependency_cfgs(
+            package,
+            &inputs.package_features[package_index],
+            inputs.profile,
+            inputs.target_cfg,
+            &mut assumed,
+        );
+        for (code, names, assumption) in [
+            (
+                CUSTOM_CFG_UNSET,
+                assumed.custom,
+                "custom cfg names are evaluated as unset, because RUSTFLAGS and Cargo configuration are not read".to_owned(),
+            ),
+            (
+                COMPILER_CFG_ASSUMED,
+                assumed.newer_compiler,
+                format!(
+                    "cfg names that Rust {RUST_TOOLCHAIN_BASELINE} does not set are evaluated as a newer compiler sets them"
+                ),
+            ),
+        ] {
+            if !names.is_empty() {
+                issues.push(ProjectModelIssue {
+                    code: code.into(),
+                    path: Some(package.manifest_path.clone()),
+                    reason: format!(
+                        "package {}: {assumption}: {}",
+                        package.name,
+                        names.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// Names whose cfg value a loaded package takes from an assumption, limited to
+/// those that can change which code or dependency the package uses.
+#[derive(Default)]
+struct AssumedCfgNames {
+    custom: BTreeSet<String>,
+    newer_compiler: BTreeSet<String>,
+}
+
+impl AssumedCfgNames {
+    fn is_empty(&self) -> bool {
+        self.custom.is_empty() && self.newer_compiler.is_empty()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.custom.extend(other.custom);
+        self.newer_compiler.extend(other.newer_compiler);
+    }
+}
+
+/// Checks the predicates of an item and adds the assumptions they depend on.
 fn validate_cfg_item(
     item: &CfgValidationItem,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
-) -> std::result::Result<(), String> {
+    scope: CfgScope<'_>,
+    assumed: &mut AssumedCfgNames,
+) -> CfgResult<()> {
     match item {
         CfgValidationItem::Cfg(predicate) => {
-            evaluate_cfg_predicate(predicate, target_cfg, features, test)?;
+            assumed.extend(evaluate_cfg(predicate, scope)?.assumed);
             Ok(())
         }
         CfgValidationItem::CfgAttr { predicate, nested } => {
-            if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
+            let result = evaluate_cfg(predicate, scope)?;
+            assumed.extend(result.assumed);
+            if result.value {
                 for nested_item in nested {
-                    validate_cfg_item(nested_item, target_cfg, features, test)?;
+                    validate_cfg_item(nested_item, scope, assumed)?;
                 }
             }
             Ok(())
         }
-        CfgValidationItem::Invalid(reason) => Err(reason.clone()),
+        CfgValidationItem::Invalid(reason) => Err(CfgEvaluationError::Malformed(reason.clone())),
     }
 }
 
-fn evaluate_cfg_predicate(
-    predicate: &CfgPredicate,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
-) -> std::result::Result<bool, String> {
+fn evaluate_cfg_predicate(predicate: &CfgPredicate, scope: CfgScope<'_>) -> CfgResult<bool> {
+    evaluate_cfg(predicate, scope).map(|result| result.value)
+}
+
+fn evaluate_cfg(predicate: &CfgPredicate, scope: CfgScope<'_>) -> CfgResult<CfgValue> {
     match predicate {
-        CfgPredicate::Flag(key) => target_cfg.has_flag(key, test),
-        CfgPredicate::KeyValue { key, value } => target_cfg.has_value(key, value, features),
-        CfgPredicate::All(predicates) => {
-            for predicate in predicates {
-                if !evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
-                    return Ok(false);
+        CfgPredicate::Flag(key) => scope.flag_value(key),
+        CfgPredicate::KeyValue { key, value } => scope.key_value(key, value),
+        CfgPredicate::All(predicates) => evaluate_cfg_operands(predicates, false, scope),
+        CfgPredicate::Any(predicates) => evaluate_cfg_operands(predicates, true, scope),
+        CfgPredicate::Not(predicate) => evaluate_cfg(predicate, scope).map(|result| CfgValue {
+            value: !result.value,
+            ..result
+        }),
+        CfgPredicate::Invalid(reason) => Err(CfgEvaluationError::Malformed(reason.clone())),
+    }
+}
+
+/// Evaluates the operands of `all` (`deciding` is `false`) or `any`
+/// (`deciding` is `true`). One operand with the deciding value settles the
+/// operator, even when an earlier operand is undetermined. When that operand
+/// depends on no assumption, neither does the operator.
+fn evaluate_cfg_operands(
+    predicates: &[CfgPredicate],
+    deciding: bool,
+    scope: CfgScope<'_>,
+) -> CfgResult<CfgValue> {
+    let mut undetermined = None;
+    let mut operator = CfgValue::from(!deciding);
+    for predicate in predicates {
+        match evaluate_cfg(predicate, scope) {
+            Ok(operand) => {
+                if operand.value == deciding {
+                    if operand.assumed.is_empty() {
+                        return Ok(operand);
+                    }
+                    operator.value = deciding;
                 }
+                operator.assumed.extend(operand.assumed);
             }
-            Ok(true)
-        }
-        CfgPredicate::Any(predicates) => {
-            for predicate in predicates {
-                if evaluate_cfg_predicate(predicate, target_cfg, features, test)? {
-                    return Ok(true);
-                }
+            Err(error @ CfgEvaluationError::Undetermined(_)) => {
+                undetermined.get_or_insert(error);
             }
-            Ok(false)
+            Err(error @ CfgEvaluationError::Malformed(_)) => return Err(error),
         }
-        CfgPredicate::Not(predicate) => Ok(!evaluate_cfg_predicate(
-            predicate, target_cfg, features, test,
-        )?),
-        CfgPredicate::Invalid(reason) => Err(reason.clone()),
+    }
+    match undetermined {
+        Some(error) if operator.value != deciding => Err(error),
+        _ => Ok(operator),
     }
 }
 
@@ -2095,8 +2700,29 @@ fn dependency_applies(
     let Some(target) = dependency.target.as_deref() else {
         return Ok(true);
     };
-    if !target.starts_with("cfg(") {
+    let Some(predicate) = parse_cargo_target_predicate(target)? else {
         return Ok(target == target_triple);
+    };
+    evaluate_cfg_predicate(&predicate, dependency_cfg_scope(target_cfg))
+        .map_err(CfgEvaluationError::into_reason)
+}
+
+/// Cargo evaluates dependency conditions with the compiler's own cfg values
+/// and `RUSTFLAGS`, never with features, `test`, or build-script output.
+fn dependency_cfg_scope(target_cfg: &TargetCfg) -> CfgScope<'_> {
+    static NO_FEATURES: BTreeSet<String> = BTreeSet::new();
+    CfgScope {
+        target_cfg,
+        features: &NO_FEATURES,
+        test: false,
+        build_script: false,
+    }
+}
+
+/// The predicate of a `cfg(...)` dependency target, or `None` for a triple.
+fn parse_cargo_target_predicate(target: &str) -> std::result::Result<Option<CfgPredicate>, String> {
+    if !target.starts_with("cfg(") {
+        return Ok(None);
     }
     let inner = target
         .strip_prefix("cfg(")
@@ -2105,7 +2731,7 @@ fn dependency_applies(
     let meta = syn::parse_str::<Meta>(inner)
         .map_err(|_| format!("target predicate {target} is malformed"))?;
     validate_cargo_target_predicate(&meta)?;
-    evaluate_cfg_meta(&meta, target_cfg, &BTreeSet::new(), false)
+    Ok(Some(parse_cfg_predicate(&meta)))
 }
 
 fn validate_cargo_target_predicate(meta: &Meta) -> std::result::Result<(), String> {
@@ -2115,12 +2741,12 @@ fn validate_cargo_target_predicate(meta: &Meta) -> std::result::Result<(), Strin
                 .get_ident()
                 .map(ToString::to_string)
                 .ok_or_else(|| "qualified Cargo target cfg paths are not supported".to_owned())?;
-            if matches!(key.as_str(), "unix" | "windows" | "true" | "false") {
-                Ok(())
-            } else {
+            if matches!(key.as_str(), "debug_assertions" | "proc_macro" | "test") {
                 Err(format!(
                     "Cargo target dependency predicate cfg({key}) is not a target-only cfg"
                 ))
+            } else {
+                Ok(())
             }
         }
         Meta::NameValue(name_value) => {
@@ -2129,12 +2755,12 @@ fn validate_cargo_target_predicate(meta: &Meta) -> std::result::Result<(), Strin
                 .get_ident()
                 .map(ToString::to_string)
                 .ok_or_else(|| "qualified Cargo target cfg keys are not supported".to_owned())?;
-            if key.starts_with("target_") || key == "panic" {
-                Ok(())
-            } else {
+            if key == "feature" {
                 Err(format!(
                     "Cargo target dependency cfg key {key} is not target-only"
                 ))
+            } else {
+                Ok(())
             }
         }
         Meta::List(list) => {
@@ -2160,71 +2786,6 @@ fn validate_cargo_target_predicate(meta: &Meta) -> std::result::Result<(), Strin
                 validate_cargo_target_predicate(meta)?;
             }
             Ok(())
-        }
-    }
-}
-
-fn evaluate_cfg_meta(
-    meta: &Meta,
-    target_cfg: &TargetCfg,
-    features: &BTreeSet<String>,
-    test: bool,
-) -> std::result::Result<bool, String> {
-    match meta {
-        Meta::Path(path) => {
-            let key = path
-                .get_ident()
-                .map(ToString::to_string)
-                .ok_or_else(|| "qualified cfg paths are not supported".to_owned())?;
-            target_cfg.has_flag(&key, test)
-        }
-        Meta::NameValue(name_value) => {
-            let key = name_value
-                .path
-                .get_ident()
-                .map(ToString::to_string)
-                .ok_or_else(|| "qualified cfg keys are not supported".to_owned())?;
-            let Expr::Lit(ExprLit {
-                lit: Lit::Str(value),
-                ..
-            }) = &name_value.value
-            else {
-                return Err("cfg values must be string literals".into());
-            };
-            target_cfg.has_value(&key, &value.value(), features)
-        }
-        Meta::List(list) => {
-            let operator = list
-                .path
-                .get_ident()
-                .map(ToString::to_string)
-                .ok_or_else(|| "qualified cfg operators are not supported".to_owned())?;
-            let nested = list
-                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .map_err(|_| format!("cfg operator {operator} has malformed arguments"))?;
-            match operator.as_str() {
-                "all" => {
-                    for meta in &nested {
-                        if !evaluate_cfg_meta(meta, target_cfg, features, test)? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                }
-                "any" => {
-                    for meta in &nested {
-                        if evaluate_cfg_meta(meta, target_cfg, features, test)? {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                "not" if nested.len() == 1 => {
-                    Ok(!evaluate_cfg_meta(&nested[0], target_cfg, features, test)?)
-                }
-                "not" => Err("cfg not() requires exactly one argument".into()),
-                _ => Err(format!("cfg operator {operator} is not supported")),
-            }
         }
     }
 }
@@ -2328,7 +2889,14 @@ fn supported_target_cfg(target: &str) -> std::result::Result<TargetCfg, ProjectM
         ),
         ("target_endian".into(), BTreeSet::from(["little".into()])),
         ("target_abi".into(), BTreeSet::from([String::new()])),
-        ("target_has_atomic".into(), atomic_values),
+        ("target_has_atomic".into(), atomic_values.clone()),
+        // Every supported target aligns its atomics like the primitive types.
+        // Rust 1.93.1 has the unstable `equal` name; later versions renamed it.
+        (
+            "target_has_atomic_equal_alignment".into(),
+            atomic_values.clone(),
+        ),
+        (ATOMIC_PRIMITIVE_ALIGNMENT.into(), atomic_values),
         (
             "target_feature".into(),
             target_features
@@ -2405,14 +2973,28 @@ mod tests {
             proc_macro: false,
             cfg_profile_overrides: BTreeSet::new(),
             workspace_member: true,
+            user_workspaces: vec![0],
+            workspace_index: 0,
+            is_shared: false,
+            is_analysis_root: true,
+            is_in_primary_workspace: true,
             from_metadata: true,
         }
+    }
+
+    fn flag_value(scope: CfgScope<'_>, name: &str) -> CfgResult<bool> {
+        scope.flag_value(name).map(|result| result.value)
+    }
+
+    fn key_value(scope: CfgScope<'_>, key: &str, value: &str) -> CfgResult<bool> {
+        scope.key_value(key, value).map(|result| result.value)
     }
 
     fn source(package_index: Option<usize>, path: &str, text: &str) -> InventorySource {
         InventorySource {
             rel_path: path.into(),
             package_index,
+            referenced_files: Vec::new(),
             text: text.into(),
             syntax_facts: None,
         }
@@ -2903,7 +3485,7 @@ mod tests {
             "dep",
             vec![target("dep", "lib", "dep/src/lib.rs")],
         );
-        dep.workspace_member = false;
+        dep.is_analysis_root = false;
         let packages = vec![active, inactive, dep];
         let inventory = vec![
             source(Some(0), "active/src/lib.rs", "pub fn active() {}\n"),
@@ -3108,7 +3690,7 @@ mod tests {
     fn nonmember_path_dependency_defaults_follow_the_incoming_edge() {
         let (mut packages, inventory) = fixture();
         packages[1].from_metadata = false;
-        packages[1].workspace_member = false;
+        packages[1].is_analysis_root = false;
         packages[0]
             .dependencies
             .iter_mut()
@@ -3173,7 +3755,7 @@ mod tests {
             "inactive",
             vec![target("inactive_lib", "lib", "inactive/src/lib.rs")],
         );
-        inactive.workspace_member = false;
+        inactive.is_analysis_root = false;
         inactive.from_metadata = false;
         packages.push(inactive);
         inventory.push(source(
@@ -3410,10 +3992,8 @@ mod tests {
             },
             neutral.path(),
         )
-        .err()
         .unwrap();
-        assert_eq!(mixed_test_cfg.kind, ProjectModelErrorKind::UnsupportedInput);
-        assert!(mixed_test_cfg.reason.contains("non_test_generated"));
+        assert_only_app_is_left_out(&mixed_test_cfg, "app/src/lib.rs", "non_test_generated");
 
         for malformed in [
             "#[cfg_attr(unix)] fn malformed() {}\n",
@@ -3449,7 +4029,7 @@ mod tests {
             .unwrap()
             .text
             .push_str("#[cfg(project_generated)] fn generated() {}\n");
-        let unsupported_cfg = build_safe_project_model(
+        let undetermined_cfg = build_safe_project_model(
             &packages,
             &custom_cfg,
             &HirProjectProfile {
@@ -3459,13 +4039,8 @@ mod tests {
             },
             neutral.path(),
         )
-        .err()
         .unwrap();
-        assert_eq!(
-            unsupported_cfg.kind,
-            ProjectModelErrorKind::UnsupportedInput
-        );
-        assert!(unsupported_cfg.reason.contains("project_generated"));
+        assert_only_app_is_left_out(&undetermined_cfg, "app/src/lib.rs", "project_generated");
 
         let mut macro_cfg = inventory.clone();
         macro_cfg
@@ -3474,7 +4049,7 @@ mod tests {
             .unwrap()
             .text
             .push_str("const _: bool = cfg!(expression_generated);\n");
-        let unsupported_macro_cfg = build_safe_project_model(
+        let undetermined_macro_cfg = build_safe_project_model(
             &packages,
             &macro_cfg,
             &HirProjectProfile {
@@ -3484,16 +4059,11 @@ mod tests {
             },
             neutral.path(),
         )
-        .err()
         .unwrap();
-        assert_eq!(
-            unsupported_macro_cfg.kind,
-            ProjectModelErrorKind::UnsupportedInput
-        );
-        assert!(
-            unsupported_macro_cfg
-                .reason
-                .contains("expression_generated")
+        assert_only_app_is_left_out(
+            &undetermined_macro_cfg,
+            "app/src/lib.rs",
+            "expression_generated",
         );
 
         let mut missing_root = inventory.clone();
@@ -3610,7 +4180,7 @@ mod tests {
             .expect("app lib")
             .text
             .push_str("const _: bool = cfg!(pre_extracted_custom);\n");
-        let err = build_safe_project_model(
+        let model = build_safe_project_model(
             &packages,
             &with_facts(&custom_cfg_inv),
             &HirProjectProfile {
@@ -3620,9 +4190,392 @@ mod tests {
             },
             neutral.path(),
         )
-        .err()
-        .expect("custom cfg! must fail closed with pre-extracted facts");
-        assert_eq!(err.kind, ProjectModelErrorKind::UnsupportedInput);
-        assert!(err.reason.contains("pre_extracted_custom"));
+        .unwrap();
+        assert_only_app_is_left_out(&model, "app/src/lib.rs", "pre_extracted_custom");
+    }
+
+    fn check_profile() -> HirProjectProfile {
+        HirProjectProfile {
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            mode: HirProjectMode::Check,
+            requested_features: Vec::new(),
+        }
+    }
+
+    fn build_model(
+        packages: &[Package],
+        inventory: &[InventorySource],
+        profile: &HirProjectProfile,
+    ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
+        build_safe_project_model(packages, inventory, profile, Path::new(""))
+    }
+
+    fn loaded_packages(model: &SafeProjectModel) -> BTreeSet<&str> {
+        model
+            .snapshot()
+            .crates
+            .iter()
+            .map(|krate| krate.package.as_str())
+            .collect()
+    }
+
+    fn assert_only_app_is_left_out(model: &SafeProjectModel, path: &str, cfg_name: &str) {
+        assert_eq!(loaded_packages(model), BTreeSet::from(["dep"]));
+        let left_out: Vec<_> = model
+            .snapshot()
+            .issues
+            .iter()
+            .filter(|issue| issue.code == PACKAGE_CFG_UNDETERMINED)
+            .collect();
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].path.as_deref(), Some(path));
+        assert!(left_out[0].reason.contains(cfg_name));
+    }
+
+    /// `user` depends on `provided`; neither has a build script.
+    fn user_and_provided(
+        user_source: &str,
+        provided_kind: &str,
+    ) -> (Vec<Package>, Vec<InventorySource>) {
+        let mut user = package(
+            "user",
+            "2024",
+            "user",
+            vec![target("user", "lib", "user/src/lib.rs")],
+        );
+        user.dependencies = vec![dependency(
+            "provided",
+            Some("provided"),
+            DependencyKind::Normal,
+            None,
+        )];
+        let provided = package(
+            "provided",
+            "2024",
+            "provided",
+            vec![target("provided", provided_kind, "provided/src/lib.rs")],
+        );
+        let inventory = vec![
+            source(Some(0), "user/src/lib.rs", user_source),
+            source(Some(1), "provided/src/lib.rs", "pub fn f() {}\n"),
+        ];
+        (vec![user, provided], inventory)
+    }
+
+    #[test]
+    fn issue_797_known_tool_flags_are_unset_even_with_a_build_script() {
+        let target_cfg = supported_target_cfg("x86_64-unknown-linux-gnu").unwrap();
+        let features = BTreeSet::new();
+        for build_script in [false, true] {
+            let scope = CfgScope {
+                target_cfg: &target_cfg,
+                features: &features,
+                test: false,
+                build_script,
+            };
+            for flag in [
+                "clippy",
+                "doc",
+                "docsrs",
+                "doctest",
+                "miri",
+                "proc_macro",
+                "rust_analyzer",
+                "rustfmt",
+                "sanitize",
+            ] {
+                assert_eq!(flag_value(scope, flag), Ok(false), "{flag}");
+            }
+            assert_eq!(key_value(scope, "sanitize", "address"), Ok(false));
+            assert_eq!(flag_value(scope, "unix"), Ok(true));
+            assert_eq!(flag_value(scope, "debug_assertions"), Ok(true));
+        }
+    }
+
+    #[test]
+    fn issue_797_custom_cfg_is_unset_only_without_a_build_script() {
+        let target_cfg = supported_target_cfg("x86_64-unknown-linux-gnu").unwrap();
+        let features = BTreeSet::new();
+        let scope = |build_script| CfgScope {
+            target_cfg: &target_cfg,
+            features: &features,
+            test: false,
+            build_script,
+        };
+        assert_eq!(flag_value(scope(false), "loom"), Ok(false));
+        assert_eq!(key_value(scope(false), "backend", "fast"), Ok(false));
+        assert!(matches!(
+            flag_value(scope(true), "loom"),
+            Err(CfgEvaluationError::Undetermined(reason)) if reason.contains("loom")
+        ));
+        assert!(matches!(
+            key_value(scope(true), "backend", "fast"),
+            Err(CfgEvaluationError::Undetermined(reason)) if reason.contains("backend")
+        ));
+        // rustc sets these itself, so the missing build script proves nothing.
+        for name in ["ub_checks", "overflow_checks", "target_thread_local"] {
+            assert!(matches!(
+                flag_value(scope(false), name),
+                Err(CfgEvaluationError::Undetermined(_))
+            ));
+        }
+        assert!(matches!(
+            key_value(scope(false), "target_object_format", "elf"),
+            Err(CfgEvaluationError::Undetermined(_))
+        ));
+    }
+
+    #[test]
+    fn issue_797_atomic_alignment_cfg_follows_the_target_table() {
+        let features = BTreeSet::new();
+        for (triple, has_128) in [
+            ("x86_64-unknown-linux-gnu", false),
+            ("aarch64-unknown-linux-gnu", true),
+            ("x86_64-apple-darwin", true),
+            ("aarch64-apple-darwin", true),
+            ("x86_64-pc-windows-msvc", true),
+        ] {
+            let target_cfg = supported_target_cfg(triple).unwrap();
+            let scope = CfgScope {
+                target_cfg: &target_cfg,
+                features: &features,
+                test: false,
+                build_script: true,
+            };
+            let key = "target_has_atomic_primitive_alignment";
+            for width in ["8", "16", "32", "64", "ptr"] {
+                assert_eq!(key_value(scope, key, width), Ok(true), "{triple} {width}");
+            }
+            assert_eq!(key_value(scope, key, "128"), Ok(has_128), "{triple} 128");
+        }
+    }
+
+    #[test]
+    fn issue_797_a_deciding_operand_settles_an_undetermined_predicate() {
+        let target_cfg = supported_target_cfg("x86_64-unknown-linux-gnu").unwrap();
+        let features = BTreeSet::new();
+        let scope = CfgScope {
+            target_cfg: &target_cfg,
+            features: &features,
+            test: false,
+            build_script: true,
+        };
+        let evaluate = |predicate: &str| {
+            evaluate_cfg_predicate(
+                &parse_cfg_predicate(&syn::parse_str::<Meta>(predicate).unwrap()),
+                scope,
+            )
+        };
+        assert_eq!(evaluate("all(generated, windows)"), Ok(false));
+        assert_eq!(evaluate("any(generated, unix)"), Ok(true));
+        assert_eq!(evaluate("not(all(generated, windows))"), Ok(true));
+        for undetermined in [
+            "all(generated, unix)",
+            "any(generated, windows)",
+            "not(generated)",
+        ] {
+            assert!(
+                matches!(
+                    evaluate(undetermined),
+                    Err(CfgEvaluationError::Undetermined(reason)) if reason.contains("generated")
+                ),
+                "{undetermined}"
+            );
+        }
+        assert!(matches!(
+            evaluate("all(generated, version(\"1\"))"),
+            Err(CfgEvaluationError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn issue_797_packages_without_build_scripts_record_their_unset_custom_cfg() {
+        let (mut packages, inventory) = user_and_provided(
+            "#[cfg(loom)] pub fn g() {}\n#[cfg(any(backend = \"fast\", docsrs))] pub fn h() {}\n",
+            "lib",
+        );
+        packages[0].dependencies.push(dependency(
+            "loom",
+            None,
+            DependencyKind::Normal,
+            Some("cfg(loom)"),
+        ));
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert_eq!(
+            loaded_packages(&model),
+            BTreeSet::from(["provided", "user"])
+        );
+        assert!(
+            model
+                .snapshot()
+                .externals
+                .iter()
+                .all(|external| external.name != "loom")
+        );
+        let unset: Vec<_> = model
+            .snapshot()
+            .issues
+            .iter()
+            .filter(|issue| issue.code == CUSTOM_CFG_UNSET)
+            .collect();
+        assert_eq!(unset.len(), 1);
+        assert_eq!(unset[0].path.as_deref(), Some("user/Cargo.toml"));
+        assert!(unset[0].reason.ends_with(": backend, loom"));
+    }
+
+    #[test]
+    fn issue_797_dependents_of_a_left_out_package_keep_a_sentinel() {
+        let (mut packages, mut inventory) = user_and_provided("pub fn u() {}\n", "lib");
+        packages[1].build_script = Some("provided/build.rs".into());
+        inventory[1]
+            .text
+            .push_str("#[cfg(generated)] pub fn g() {}\n");
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert_eq!(loaded_packages(&model), BTreeSet::from(["user"]));
+        assert_eq!(
+            model
+                .snapshot()
+                .externals
+                .iter()
+                .filter(|external| external.kind == ExternalCrateKind::LeftOutPackage)
+                .map(|external| external.name.as_str())
+                .collect::<Vec<_>>(),
+            ["provided"]
+        );
+
+        packages.truncate(1);
+        packages[0].build_script = Some("user/build.rs".into());
+        packages[0].dependencies.clear();
+        inventory.truncate(1);
+        inventory[0].text = "#[cfg(generated)] pub fn g() {}\n".into();
+        let error = build_model(&packages, &inventory, &check_profile())
+            .err()
+            .expect("a model without any loaded package is unsupported");
+        assert_eq!(error.kind, ProjectModelErrorKind::UnsupportedInput);
+        assert!(error.reason.contains("generated"));
+    }
+
+    #[test]
+    fn issue_797_a_shared_file_is_checked_for_every_package_that_compiles_it() {
+        let (mut packages, mut inventory) = user_and_provided(
+            "#[path = \"../../provided/src/shared.rs\"] mod shared;\n",
+            "lib",
+        );
+        let shared = source(
+            Some(1),
+            "provided/src/shared.rs",
+            "#[cfg(generated)] pub fn g() {}\n",
+        );
+        inventory[1] = source(Some(1), "provided/src/lib.rs", "mod shared;\n");
+        inventory.push(shared);
+
+        let mut user_has_build_script = packages.clone();
+        user_has_build_script[0].build_script = Some("user/build.rs".into());
+        let model = build_model(&user_has_build_script, &inventory, &check_profile()).unwrap();
+        assert_eq!(loaded_packages(&model), BTreeSet::from(["provided"]));
+
+        packages[1].build_script = Some("provided/build.rs".into());
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert_eq!(loaded_packages(&model), BTreeSet::from(["user"]));
+    }
+
+    #[test]
+    fn issue_797_files_that_choose_themselves_for_one_module_are_both_followed() {
+        let (packages, mut inventory) = user_and_provided(
+            "#[path = \"native.rs\"] mod imp;\n#[path = \"fallback.rs\"] mod imp;\n",
+            "lib",
+        );
+        for (path, text) in [
+            ("user/src/native.rs", "#![cfg(not(loom))]\nmod detail;\n"),
+            ("user/src/fallback.rs", "#![cfg(loom)]\n"),
+            ("user/src/detail.rs", "#[cfg(has_x)] pub fn x() {}\n"),
+        ] {
+            inventory.push(source(Some(0), path, text));
+        }
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        let unset: Vec<_> = model
+            .snapshot()
+            .issues
+            .iter()
+            .filter(|issue| issue.code == CUSTOM_CFG_UNSET)
+            .map(|issue| issue.reason.rsplit(": ").next().unwrap())
+            .collect();
+        assert_eq!(unset, ["has_x, loom"]);
+    }
+
+    #[test]
+    fn issue_797_a_file_that_its_own_cfg_disables_is_no_module_of_the_model() {
+        let (packages, mut inventory) = user_and_provided("mod imp;\n", "lib");
+        inventory.push(source(
+            Some(0),
+            "user/src/imp.rs",
+            "#![cfg(loom)]\npub fn x() {}\n",
+        ));
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert!(
+            model
+                .snapshot()
+                .issues
+                .iter()
+                .any(|issue| issue.code == CUSTOM_CFG_UNSET && issue.reason.ends_with(": loom"))
+        );
+        let module_counts: Vec<_> = Crate::all(model.database())
+            .into_iter()
+            .map(|krate| krate.modules(model.database()).len())
+            .collect();
+        assert_eq!(module_counts, [1, 1]);
+    }
+
+    #[test]
+    fn issue_798_unlinkable_libraries_are_loaded_without_dependents() {
+        for kind in ["cdylib", "staticlib"] {
+            let (packages, inventory) = user_and_provided("pub fn u() {}\n", kind);
+            for (mode, crate_count) in [(HirProjectMode::Check, 2), (HirProjectMode::Test, 4)] {
+                let profile = HirProjectProfile {
+                    mode,
+                    ..check_profile()
+                };
+                let mut packages = packages.clone();
+                packages[1].targets[0].test = true;
+                let model = build_model(&packages, &inventory, &profile).unwrap();
+                assert_eq!(model.snapshot().crates.len(), crate_count, "{kind}");
+                assert_eq!(
+                    model
+                        .snapshot()
+                        .crates
+                        .iter()
+                        .filter(|krate| krate.target_kind == kind)
+                        .count(),
+                    crate_count / 2
+                );
+                assert!(
+                    model
+                        .snapshot()
+                        .crates
+                        .iter()
+                        .all(|krate| krate.dependencies.is_empty())
+                );
+                assert!(model.snapshot().externals.iter().any(|external| {
+                    external.name == "provided"
+                        && external.kind == ExternalCrateKind::OutsideOrUnmodeledPath
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_798_an_unknown_target_kind_leaves_out_only_that_target() {
+        let (packages, inventory) = user_and_provided("pub fn u() {}\n", "future-kind");
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert_eq!(loaded_packages(&model), BTreeSet::from(["user"]));
+        let left_out: Vec<_> = model
+            .snapshot()
+            .issues
+            .iter()
+            .filter(|issue| issue.code == TARGET_KIND_UNSUPPORTED)
+            .collect();
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].path.as_deref(), Some("provided/src/lib.rs"));
+        assert!(left_out[0].reason.contains("future-kind"));
     }
 }

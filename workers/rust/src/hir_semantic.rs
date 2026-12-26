@@ -8,7 +8,7 @@
 use crate::{
     ADAPTER_VERSION, EXTRACTOR as SOURCE_EXTRACTOR, RUST_ANALYZER_CRATE_VERSION,
     RUST_ANALYZER_REVISION, RUST_SYSROOT_COMPONENT_VERSION,
-    hir_project::SafeProjectModel,
+    hir_project::{ExternalCrateKind, SafeProjectModel},
     scanner::OccurrenceIndex,
     source::{
         CallOccurrenceKey, CallSyntaxKind, Occurrence, SourceSpan, TypeUseContext,
@@ -40,6 +40,7 @@ const EXTRACTOR: &str = "rust-analyzer-hir";
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticCrateContext {
     pub package_locator: String,
+    pub is_in_primary_workspace: bool,
     pub module_nodes: BTreeMap<Vec<String>, String>,
     pub ambiguous_module_paths: BTreeSet<Vec<String>>,
     pub cfg: Vec<String>,
@@ -539,6 +540,9 @@ pub(crate) fn extract_semantic_delta(
         .collect();
     let mut external_crates: HashMap<String, HashMap<String, String>> = HashMap::new();
     for external in &model.snapshot().externals {
+        if external.kind == ExternalCrateKind::LeftOutPackage {
+            continue;
+        }
         let kind = serde_json::to_value(external.kind)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -1264,7 +1268,7 @@ impl Extractor<'_> {
         let mut unambiguous_files = Vec::new();
         for (raw_file_id, path) in files {
             let file_id = FileId::from_raw(raw_file_id);
-            let modules: Vec<_> = self
+            let mut modules: Vec<_> = self
                 .sema
                 .file_to_module_defs(file_id)
                 .filter(|module| {
@@ -1272,15 +1276,27 @@ impl Extractor<'_> {
                         .contains_key(&module.krate(self.db).base())
                 })
                 .collect();
+            if modules.len() > 1 {
+                // A `#[path]` in another workspace must not change what is
+                // known of the primary one.
+                modules.retain(|module| {
+                    self.crate_keys_by_base
+                        .get(&module.krate(self.db).base())
+                        .and_then(|key| self.contexts.get(key))
+                        .is_some_and(|context| context.is_in_primary_workspace)
+                });
+                let reason = if modules.len() == 1 {
+                    "local/reference HIR identity was only emitted for the primary workspace because other workspaces also include the file"
+                } else {
+                    "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
+                };
+                self.issue(
+                    "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS",
+                    Some(path.clone()),
+                    reason.into(),
+                );
+            }
             if modules.len() != 1 {
-                if modules.len() > 1 {
-                    self.issue(
-                        "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS",
-                        Some(path),
-                        "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
-                            .into(),
-                    );
-                }
                 continue;
             }
             let module = modules.into_iter().next().expect("one module");
