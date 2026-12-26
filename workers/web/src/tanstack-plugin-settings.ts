@@ -1,6 +1,6 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens } from "./imports";
-import { kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { importClauses, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
@@ -32,9 +32,8 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
 
 /** The names behind `import { tanstackStart as start }`. */
 function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
-  return new Map(tokens.flatMap(({ text }, index) => (
-    PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? [[tokens[index + 2]?.text ?? "", text] as const] : []
-  )));
+  const names = tokens.map(({ text }, index) => ({ text, index })).filter(({ text, index }) => PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword);
+  return new Map(names.map(({ text, index }) => [tokens[index + 2]?.text ?? "", text]));
 }
 
 interface PluginCall {
@@ -90,23 +89,33 @@ function isInPlace({ options }: PluginCall): boolean {
     && !["router", "tsr"].some((name) => hasNamedObject(options, name));
 }
 
+function withoutImports(tokens: Tokens): Tokens {
+  const clauses = importClauses(tokens);
+  return tokens.filter((_, index) => !clauses.some(({ start, end }) => index >= start && index < end));
+}
+
+/** The values of a property. That of `{ name }` is null. */
+function stringsOf(tokens: Tokens, name: string): Array<string | null> {
+  return [...(hasShorthand(tokens, name) ? [null] : []), ...valueIndexes(tokens, name).map((index) => stringAt(tokens, index))];
+}
+
 /**
- * Reads the settings of the plugin from the tokens of a config module. Unless each call states its options in place, a
- * property anywhere in the file counts. Options from another module are not read.
+ * Reads the settings of the plugin from the tokens of a config module. The options that the call states come first. When
+ * it names other objects, a property anywhere in the file counts too. Options from another module are not read.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   const calls = pluginCalls(tokens);
-  const isScoped = calls.length > 0 && calls.every(isInPlace);
-  const options = isScoped ? calls.flatMap((call) => call.options) : tokens.slice(tokens.findLastIndex(({ kind }) => kind === SyntaxKind.FromKeyword) + 1);
+  const options = calls.flatMap((call) => call.options);
+  const others = calls.length > 0 && calls.every(isInPlace) ? [] : withoutImports(tokens);
   return {
     isStart: calls.some(({ name }) => /start/iu.test(name)),
-    has: (name) => calls.some((call) => hasProperty(call.options, name)) || (!isScoped && hasObject(tokens, name)),
+    has: (name) => hasProperty(options, name) || hasObject(others, name),
     stringOf: (name) => {
-      const values = valueIndexes(options, name).map((index) => stringAt(options, index));
-      const [value = calls.length > 0 && hasShorthand(options, name) ? null : undefined] = values;
-      // A type or another object can have the name too.
-      return values.find((string) => string !== null) ?? value;
+      const stated = stringsOf(options, name);
+      if (stated.length > 0) return stated.at(-1);
+      const named = stringsOf(others, name);
+      return named.find((value) => value !== null) ?? named[0];
     },
   };
 }

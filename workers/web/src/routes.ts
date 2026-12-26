@@ -1112,7 +1112,7 @@ function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
 
 /** The search reads all files of a package, so only the units of that package do it. */
 async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
-  const searched = [...packages].filter(([record]) => unitRoot === null || record.relativePath === unitRoot);
+  const searched = [...packages].filter(([record, config]) => (unitRoot === null || record.relativePath === unitRoot) && !hasVirtualRoutes(config));
   const diagnostics = await Promise.all(searched.map(([record, config]) => misplacedFileRoute(record, fileIndex, workspace, config)));
   return diagnostics.flat();
 }
@@ -1132,7 +1132,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    if (!tanstack.entries.some(isStatedFileRoute) && !hasVirtualRoutes(config)) unplacedPackages.set(record, config);
+    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);
