@@ -4345,6 +4345,8 @@ test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (c
     "required.json": '{"list":[1]}',
     "documented.json": '{"list":[1]}',
     "u.ts": "export function u(): void {}",
+    "tagged.json": '{"list":[1]}',
+    "tagged.js": '/**\n * @import {\n *   list\n * } from "./tagged.json"\n */\n/** @type {list} */\nexport const value = null;',
     "documented.js": '/** @type {import("./documented.json")} */\nexport const value = null;',
     "index.ts": [
       'import mapped from "#data";',
@@ -4361,12 +4363,14 @@ test("the compiler gets the JSON that JSDoc, an alias, or a map names", async (c
   });
   assert.deepEqual(outcomes, [
     "type_use default 10 -> required.json",
+    "type_use list 6 -> tagged.json",
     "web_import #data 1 -> mapped.json",
     "web_import #modes 9 -> required.json",
     "web_import #u 5 -> symbol",
     "web_import $config 2 -> aliased.json",
     "web_import ./documented.json 1 -> documented.json",
     "web_import ./package.json 4 -> package.json",
+    "web_import ./tagged.json 3 -> tagged.json",
     "web_import config/aliased.json 3 -> aliased.json",
   ]);
   // The manifest that `index.ts` imports does not change what `#u` means to the compiler.
@@ -4390,6 +4394,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
     "note.txt": "note",
     "reexported.txt": "note",
     "note.md": "note",
+    "env.md": "note",
     "code.wasm": "",
     "other.ts": "export default 1;",
     "index.ts": [
@@ -4408,6 +4413,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
       "export const values = [note, markdown, raw, source, gone, rooted, exact, hidden, mapped];",
       "go();",
       'export { default as reexported } from "./reexported.txt";',
+      'export { default as env } from "@notes/env";',
     ].join("\n"),
   });
   assert.deepEqual(outcomes, [
@@ -4425,6 +4431,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
     "web_import @/note.md 10 -> note.md",
     "web_import @notes/note 11 -> note.md",
     "web_reexport ./reexported.txt 15 -> reexported.txt",
+    "web_reexport @notes/env 16 -> env.md",
   ]);
   assert.deepEqual(calls, ["call go 14 -> symbol"]);
 });

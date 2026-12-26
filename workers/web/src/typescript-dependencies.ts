@@ -1718,7 +1718,7 @@ function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, 
 function mayNameAsset(moduleSpecifier: string, targets: readonly TypeScriptRawDependencyTarget[], { definitions }: DefinitionIndex): boolean {
   const sourceName = `${path.posix.basename(moduleSpecifier)}.`;
   const sources = targets.flatMap((target) => target.kind === "definition" ? [path.posix.basename(definitions.get(target.key)!.relativePath)] : []);
-  if (sources.some((source) => source.startsWith(sourceName))) return false;
+  if (sources.some((source) => source.startsWith(sourceName) && !/\.d\.[cm]?ts$/u.test(source))) return false;
   return sources.length > 0 || (path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier));
 }
 
