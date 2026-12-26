@@ -1936,7 +1936,7 @@ pub(crate) const JAPANESE_INSTALL_GUIDE_PATH: &str = "docs/guide/install.md";
 const ENGLISH_INSTALL_GUIDE_PATH: &str = "docs/guide/install.en.md";
 pub(crate) const JAPANESE_COMPATIBILITY_GUIDE_PATH: &str = "docs/guide/compatibility.md";
 // Installation examples and support statements track the verified public release.
-const PUBLISHED_STABLE_RELEASE_VERSION: &str = "0.6.4";
+const PUBLISHED_STABLE_RELEASE_VERSION: &str = "0.8.0";
 
 /// The Japanese user-facing documents and the English documents they must stay
 /// synchronized with. The README is the entry point; detailed shared contract
@@ -2842,7 +2842,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         "@tamat-llc/depgraph",
         "@tamat-llc/depgraph-win32-x64",
         "npm Trusted Publishing",
-        "release-post-publish-evidence-v0.7.8.json",
+        "release-post-publish-evidence-v0.8.0.json",
         "stable-v0.5.0-packaged-smoke-v1",
         "| Packaged MCP smoke | `mcp-package-smoke-v3` |",
         "| Code-health finding | `depgraph-health-finding-v1` |",
@@ -3046,10 +3046,10 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         "`mcp-package-smoke-v3`",
         "`depgraph-agent-host-config-v1`",
         "`maintenance-ref-pinned`",
-        "maintenance=\"$(git ls-remote origin refs/heads/release/0.7 | awk '{print $1}')\"",
+        "maintenance=\"$(git ls-remote origin refs/heads/release/0.8 | awk '{print $1}')\"",
         "git merge-base --is-ancestor \"$maintenance\" \"$candidate\"",
-        "git push origin \"$candidate:refs/heads/release/0.7\"",
-        "test \"$candidate\" = \"$(git ls-remote origin refs/heads/release/0.7 | awk '{print $1}')\"",
+        "git push origin \"$candidate:refs/heads/release/0.8\"",
+        "test \"$candidate\" = \"$(git ls-remote origin refs/heads/release/0.8 | awk '{print $1}')\"",
         AGENT_DOGFOOD_REPORT_SHA256,
         "release-post-publish-evidence-v0.5.0.json",
         "`tar`、`zip`とそのtransitive closure",
@@ -3223,8 +3223,8 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         "cargo xtask compiler-pack-package --channel-manifest channel-rust-nightly-2026-07-17.toml",
         "cargo xtask verify-compiler-pack-assets compiler-artifacts",
         "needs: [quality, compiler-precise-hostile, benchmark, package, verify-assets, compiler-pack, verify-compiler-packs]",
-        "name: Bind the stable candidate to main, release/0.7, and exact Full CI",
-        "if [[ \"$GITHUB_REF_NAME\" == \"v0.7.8\" ]]",
+        "name: Bind the stable candidate to main, release/0.8, and exact Full CI",
+        "if [[ \"$GITHUB_REF_NAME\" == \"v0.8.0\" ]]",
         "api_source_tree=\"$(gh api",
         "test \"$source_tree\" = \"$api_source_tree\"",
         "DEPGRAPH_RELEASE_SOURCE_TREE=$source_tree",
@@ -3259,7 +3259,7 @@ pub(crate) fn verify_project_metadata(root: &Path) -> Result<()> {
         "ci_run_id=\"$(jq -r '.workflow_results.full_ci_run_id // empty' artifacts/stable-release-gate.json)\"",
         "gh release upload \"$GITHUB_REF_NAME\" \"$evidence\"",
         "cmp --silent \"$evidence\"",
-        "git ls-remote origin refs/heads/release/0.7",
+        "git ls-remote origin refs/heads/release/0.8",
         "trusted_evidence_sha256",
         "scripts/release-post-publish-canary.sh",
         "post-publish/canary",

@@ -9,8 +9,8 @@
 `depgraph` is a CLI that turns your code's dependencies into a graph and
 answers questions such as "what could this change break?" and "why does this
 file depend on that one?", with the source locations that prove each answer.
-It covers Rust, Go, and TypeScript/JavaScript, and puts Next.js, Astro, and
-TanStack routes into the same graph. It runs on your machine and does not
+It covers Rust, Go, TypeScript/JavaScript, and Python, and puts Next.js, Astro,
+and TanStack routes into the same graph. It runs on your machine and does not
 execute your project's code.
 
 ## What it helps with
@@ -76,12 +76,15 @@ Replace `src/lib/cart.ts` and the other paths with files in your repository.
 | What uses this file? | `depgraph dependents path:src/app.ts --transitive` |
 | Why does A depend on B? | `depgraph why path:src/app.ts path:src/lib/db.ts` |
 | What does my change affect? | `depgraph impact path:src/app.ts --changed origin/main` |
+| What depended on deleted code? | `depgraph deleted-impact --base-scan-id name:before --target-scan-id current` |
+| Which tests are affected? | `depgraph affected-tests --changed origin/main` |
 | What could not be analyzed? | `depgraph unresolved` |
 | Is the analysis healthy? | `depgraph doctor` |
 | Can I share the graph? | `depgraph export --format mermaid > graph.mmd` |
 
 Commands take a *selector* that names what you want to look at:
 
+- `file:src/app.ts` selects a file by exact repository-relative path.
 - `path:src/app.ts` selects a file by its repository-relative path.
 - `package:example` selects a workspace package by name.
 - `id:<stable-id>` selects a node by the exact ID that depgraph printed,
@@ -148,6 +151,7 @@ repository, or run project code. Privileged profiles, manual configuration with
 | Rust | Cargo workspace/package/target, module, import, re-export, symbol, type, type-use, exact call, candidate call |
 | Go | workspace, module, package variant, build constraint, import, symbol, type, generic instance, direct call, candidate call, cgo boundary |
 | TypeScript and JavaScript | npm/pnpm/Yarn/Bun workspace, package, file, TypeScript/JavaScript symbol/type/import/re-export/type-use, exact call, candidate call |
+| Python | package dependency declarations (`pyproject.toml`, `setup.cfg`, `requirements*.txt`), file, top-level functions and classes, statically analyzed imports (uses `python3` 3.11 or later; does not execute or import project code; Windows is not supported) |
 | Next.js | App Router and Pages Router, route component, render relation, parent route, client/server boundary, statically resolvable dynamic component |
 | Astro | page, endpoint, component, hydration boundary, frontmatter import, content collection, asset |
 | TanStack Router | file route, code route, virtual route, generated route tree, loader, `beforeLoad`, lazy route, context, route mask |
@@ -162,8 +166,9 @@ reported as a candidate set or as unresolved, with the reason. See
 
 ## Installation
 
-`v0.7.8` provides Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
-x86-64 packages. Intel macOS is not supported.
+`v0.8.0` provides Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
+x86-64 packages. macOS requires macOS 13 or later because the Go worker is
+built with Go 1.27. Intel macOS is not supported.
 
 - **Homebrew** (macOS Apple Silicon / Linux): `brew install tamat-llc/tap/depgraph`
 - **npm** (Node.js 24 or later): `npm i -g @tamat-llc/depgraph`
@@ -210,10 +215,10 @@ anything. See the
 
 ## Project status and public collaboration
 
-The supported line is currently anchored by the published `v0.6.4` Release.
+The supported line is currently anchored by the published `v0.8.0` Release.
 Changes on `main` after that tag are development changes. See the
-[`v0.7.8` release notes](docs/releases/v0.7.8.md) (Japanese) for the next
-release and migration steps.
+[`v0.8.0` release notes](docs/releases/v0.8.0.md) (Japanese) for the changes
+in `v0.8.0` and migration steps.
 Product support is best effort, without response-time or resolution-time SLAs.
 
 Follow [SUPPORT.md](SUPPORT.md) for usage questions and bug reports. Read
