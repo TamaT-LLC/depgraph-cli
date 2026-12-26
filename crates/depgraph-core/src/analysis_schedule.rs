@@ -1073,10 +1073,13 @@ fn is_web_route_config_path(path: &str) -> bool {
 
 /// Styles that the Web worker checks for references that it does not follow.
 fn is_web_style_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        ["css", "less", "sass", "scss"]
-            .iter()
-            .any(|style| extension.eq_ignore_ascii_case(style))
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // A name such as `.css` has no extension for the worker.
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && ["css", "less", "sass", "scss"]
+                .iter()
+                .any(|style| extension.eq_ignore_ascii_case(style))
     })
 }
 
@@ -2102,6 +2105,7 @@ mod tests {
             ("app/a.ts", "import './a.css';"),
             ("app/b.ts", "export const b = 1;"),
             ("app/a.css", "@import './b.css';"),
+            ("app/.css", "@import './b.css';"),
             ("app/notes.txt", "note"),
             ("outside.scss", "@use './b';"),
         ] {

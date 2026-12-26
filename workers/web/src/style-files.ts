@@ -6,10 +6,12 @@ const STYLE_EXTENSIONS = new Set([".css", ".less", ".sass", ".scss"]);
 
 // A string without its closing quote ends with the line.
 const STRING = String.raw`"(?:\\[^]|[^"\\\r\n])*(?:"|(?=[\r\n])|$)|'(?:\\[^]|[^'\\\r\n])*(?:'|(?=[\r\n])|$)`;
-// A list can go on after a comma, as in `@import "a",\n  "b"`. A variable of Less, such as `@config: 1px`, is not a rule.
-const REFERENCE_RULE = String.raw`@(?:import|use|forward|reference|plugin|config)(?![\w-]|\s*:)\s*((?:${STRING}|url\([^)"']*|,\s*|[^;{}"',\r\n])*)`;
-// Comments, strings, and URLs come first, so that nothing inside them starts a rule.
-const STYLE_TOKEN = new RegExp(String.raw`/\*[^]*?(?:\*/|$)|//[^\r\n]*|${STRING}|\burl\([^)]*|${REFERENCE_RULE}`, "giu");
+const URL_CALL = String.raw`\burl\(\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^)]*)`;
+// Strings and URLs come first, so that a comment does not start inside them.
+const COMMENT = new RegExp(String.raw`${STRING}|${URL_CALL}|(/\*[^]*?(?:\*/|$)|//[^\r\n]*)`, "giu");
+// A rule starts a statement, unlike a variable of Less such as `@config`. Its list can go on after a comma, as in `@import "a",\n  "b"`.
+const REFERENCE_RULE = String.raw`(?<=(?:^|[;{}\r\n])\s*)@(?:import|use|forward|reference|plugin|config)(?![\w-]|\s*:)\s*((?:${STRING}|${URL_CALL}|,\s*|[^;{}"',\r\n])*)`;
+const STYLE_TOKEN = new RegExp(`${STRING}|${URL_CALL}|${REFERENCE_RULE}`, "giu");
 const SPECIFIER = /["']([^"']+)["']|\burl\(\s*([^"')\s]+)/giu;
 const OUTSIDE_REPOSITORY = /^(?:(?!pkg:)[a-z][a-z\d+.-]*:|\/\/)/iu;
 
@@ -19,7 +21,8 @@ export function isStyleFile(file: string): boolean {
 
 /** Whether a style names another file or a package, such as with `@import "./theme.css"`. A URL and a module of Sass itself do not count. */
 export function namesOtherFiles(style: string): boolean {
-  const lists = [...style.matchAll(STYLE_TOKEN)].flatMap(([, list]) => list ?? []);
+  const code = style.replace(COMMENT, (token: string, comment?: string) => comment === undefined ? token : " ");
+  const lists = [...code.matchAll(STYLE_TOKEN)].flatMap(([, list]) => list ?? []);
   const specifiers = lists.flatMap((list) => [...list.matchAll(SPECIFIER)].map(([, quoted, url]) => quoted ?? url!));
   return specifiers.some((specifier) => !OUTSIDE_REPOSITORY.test(specifier));
 }
