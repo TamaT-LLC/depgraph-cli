@@ -75,9 +75,10 @@ test("the paths of Start are relative to its source directory", async (context) 
     // The first releases of the plugin.
     ['{ tsr: { routesDirectory: "web/pages" } }', "web/pages"],
     ['{ tsr: { srcDirectory: "web" } }', "web/routes"],
+    ['{ "tsr": { routesDirectory: "web/pages" } }', "web/pages"],
     ['{ tsr: { srcDirectory: "web", routesDirectory: "app/pages" } }', "app/pages"],
   ] as const) {
-    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": startPlugin(options), "tsr.config.json": '{"routesDirectory":"ignored"}' });
+    const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
     assert.deepEqual(routeFiles(model), inDirectory(directory), options);
   }
 });
@@ -115,7 +116,7 @@ test("a setting that only running the config can tell is reported with the route
     assert.deepEqual(routeFiles(model), []);
     assert.deepEqual(configDiagnostics(model), [hidden, message].sort());
   }
-  assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages") })), [hidden]);
+  assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
 });
 
 test("tsr.config.json matters only to a package with TanStack", async (context) => {

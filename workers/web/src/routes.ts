@@ -4,9 +4,9 @@ import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, type PlaceConfig, type StatedPlace } from "./tanstack-route-config";
+import { readPluginSettings } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
-  readStringSetting,
   readVirtualRouteConfigs,
   scanCertainComments,
   type ExportedTanStackRoute,
@@ -442,7 +442,7 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
     const value = settings[name];
     return value === undefined || typeof value === "string" ? value : null;
   };
-  return { places: readPlaceConfig(relativeFile, "", settingOf), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+  return { places: readPlaceConfig(relativeFile, { isStart: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
 }
 
 /** The places from all configs of a package. The plugin in a config module has the last word. */
@@ -539,7 +539,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
         diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack basepath=${tanstackBasePath || "/"}`, path: relativeFile });
       } else if (hasProperty(source, "basepath") || hasProperty(source, "basePath")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack basepath is not a static string literal", path: relativeFile });
-      placeConfigs.push(readPlaceConfig(relativeFile, source, (setting) => readStringSetting(rawSource, setting)));
+      placeConfigs.push(readPlaceConfig(relativeFile, readPluginSettings(rawSource)));
     }
   }
   const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);
@@ -1098,6 +1098,11 @@ async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileInd
   return [];
 }
 
+/** Whether a file among the routes creates one. A helper there has an entry too. */
+function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
+  return routeId !== undefined || routeVariable !== undefined;
+}
+
 /** The search reads all files of a package, so only the units of that package do it. */
 async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
   const searched = [...packages].filter(([record]) => unitRoot === null || record.relativePath === unitRoot);
@@ -1120,7 +1125,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[], u
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
-    if (!tanstack.entries.some(isTanStackFileRoute)) unplacedPackages.set(record, config);
+    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);

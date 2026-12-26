@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { PluginSettings } from "./tanstack-plugin-settings";
 
 /** The settings of TanStack that say where the routes are. */
 export type PlaceSetting = "srcDirectory" | "routesDirectory" | "generatedRouteTree";
@@ -33,20 +34,14 @@ export interface TanStackPlaces {
 const START_SOURCE_DIRECTORY = "src";
 const START_ROUTES_DIRECTORY = "routes";
 
-/** Reads the settings of a config module. `settingOf` gives undefined for a setting that the module does not state. */
-export function readPlaceConfig(
-  relativeFile: string,
-  source: string,
-  settingOf: (name: PlaceSetting) => string | null | undefined,
-): PlaceConfig {
-  const isStart = /\btanstackStart\b/u.test(source);
+export function readPlaceConfig(relativeFile: string, { isStart, stringOf, has }: PluginSettings): PlaceConfig {
   const names: PlaceSetting[] = [...(isStart ? ["srcDirectory" as const] : []), "routesDirectory", "generatedRouteTree"];
   const settings = names.flatMap((name) => {
-    const value = settingOf(name);
+    const value = stringOf(name);
     return value === undefined ? [] : [[name, value] as const];
   });
   // The first releases had these settings in `tsr`, and only their defaults were below `srcDirectory`.
-  return { relativeFile, isStart, isBelowSource: isStart && !/\btsr\s*:/u.test(source), settings: new Map(settings) };
+  return { relativeFile, isStart, isBelowSource: isStart && !has("tsr"), settings: new Map(settings) };
 }
 
 const below = (directory: string, value: string): string => (path.isAbsolute(value) ? value : path.join(directory, value));

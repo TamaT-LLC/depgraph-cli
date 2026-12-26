@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readExportedTanStackRoute, readStringSetting } from "../src/tanstack-route-source";
+import { readPluginSettings } from "../src/tanstack-plugin-settings";
+import { readExportedTanStackRoute } from "../src/tanstack-route-source";
 
 const read = (source: string): readonly [string, string | null] | null | undefined => {
   const route = readExportedTanStackRoute(source, true);
@@ -68,11 +69,14 @@ test("an exported route that its declaration does not create is unknown", () => 
   for (const [name, source] of Object.entries(cases)) assert.equal(read(source), undefined, name);
 });
 
-test("reads a string setting only where the config states it as a property", () => {
+test("reads a string setting only where the config gives it to the plugin", () => {
+  const plugin = (options: string): string => `export default { plugins: [tanstackRouter(${options})] };`;
   for (const [source, expected] of [
-    ['plugin({ dir: "a" })', "a"], ["plugin({ 'dir': 'a', })", "a"], ["plugin({ dir: `a` })", "a"],
-    ["plugin({ dir })", null], ["plugin({ dir: dir })", null], ["plugin({ a: { b: [1] }, dir, c: f({}) })", null],
-    ["const { dir } = base; watch(dir, 1); const list = [dir, 2]; plugin({})", undefined], ['plugin({ dir: "a" as const })', "a"], ['plugin({ dir: "a" satisfies string })', "a"], ['const make = (dir: string) => dir; const { dir } = base; plugin({ dir: "a" })', "a"], ['plugin({ dir: base + "a" })', null], ['plugin({ dir: "a" + base })', null], ["plugin({ dir: `${base}/a` })", null],
-    ['// dir: "a"\nplugin({})', undefined], ['import { dir } from "./dir"; plugin({})', undefined], ['plugin({ dirs: "a" })', undefined],
-  ] as const) assert.equal(readStringSetting(source, "dir"), expected, source);
+    [plugin('{ dir: "a" }'), "a"], [plugin("{ 'dir': 'a', }"), "a"], [plugin("{ dir: `a` }"), "a"], [plugin('{ dir: "a" as const }'), "a"],
+    [plugin("{ dir }"), null], [plugin("{ a: { b: [1] }, dir, c: f({}) }"), null], [plugin('{ dir: base + "a" }'), null],
+    [plugin('{ dir: "a" + base }'), null], [plugin("{ dir: `${base}/a` }"), null], [plugin('{ dirs: "a", option: "dir" }'), undefined],
+    [`// dir: "a"\n${plugin("{}")}`, undefined], [`const log = (dir: string) => dir; const { dir } = base; watch({ dir }); ${plugin("")}`, undefined],
+    [`const other = { dir: "b" }; ${plugin('{ dir: "a" }')}`, "a"], [`const options = { dir: "a" }; ${plugin("options")}`, "a"], [`const options = { dir: "a" }; ${plugin("{ ...options }")}`, "a"],
+    ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
+  ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
 });

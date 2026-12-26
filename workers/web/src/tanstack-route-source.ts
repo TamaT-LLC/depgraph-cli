@@ -1,8 +1,8 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 
-type Tokens = readonly TypeScriptSyntaxToken[];
-type Kinds = ReadonlySet<SyntaxKind | undefined>;
+export type Tokens = readonly TypeScriptSyntaxToken[];
+export type Kinds = ReadonlySet<SyntaxKind | undefined>;
 
 /** The route that a file exports for the TanStack generator to put in the route tree. */
 export interface ExportedTanStackRoute {
@@ -36,7 +36,7 @@ const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenPar
 const COMMENT_KINDS: Kinds = new Set([SyntaxKind.SingleLineCommentTrivia, SyntaxKind.MultiLineCommentTrivia]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
-function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
+export function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
   return tokens[index]?.kind;
 }
 
@@ -81,7 +81,7 @@ function exportedRouteVariable(tokens: Tokens): ExportedVariable | undefined {
     .find((variable) => variable !== undefined);
 }
 
-function literalOf(token: TypeScriptSyntaxToken | undefined): ExportedTanStackRoute["literal"] {
+export function literalOf(token: TypeScriptSyntaxToken | undefined): ExportedTanStackRoute["literal"] {
   return STRING_KINDS.has(token?.kind) ? { value: token!.value, startOffset: token!.start + 1 } : null;
 }
 
@@ -167,26 +167,6 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], value
   return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
 }
 
-const OPENERS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken]);
-const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken]);
-
-/** The first bracket around a position, among the tokens in reading order from it. */
-function enclosingBracket(tokens: Tokens, inner: Kinds, outer: Kinds): TypeScriptSyntaxToken | undefined {
-  let depth = 0;
-  return tokens.find(({ kind }) => {
-    if (inner.has(kind)) depth += 1;
-    else if (outer.has(kind)) depth -= 1;
-    return depth < 0;
-  });
-}
-
-/** Whether `{ name }` around a name is an object, and no call `f(name)` and no pattern `const { name } = value`. */
-function isShorthand(tokens: Tokens, index: number): boolean {
-  if (enclosingBracket(tokens.slice(0, index).toReversed(), CLOSERS, OPENERS)?.kind !== SyntaxKind.OpenBraceToken) return false;
-  const end = enclosingBracket(tokens.slice(index + 1), OPENERS, CLOSERS);
-  return kindAt(tokens, tokens.indexOf(end!) + 1) !== SyntaxKind.EqualsToken;
-}
-
 /** The indexes of the values of a property in a config. That of `{ name }` is the name itself. */
 function propertyValues(tokens: Tokens, clauses: readonly ImportClause[], name: string): number[] {
   const names: ReadonlySet<string> = new Set([name, `"${name}"`, `'${name}'`]);
@@ -194,8 +174,7 @@ function propertyValues(tokens: Tokens, clauses: readonly ImportClause[], name: 
   return tokens
     .flatMap(({ text }, index) => (names.has(text) && !isImported(index) ? [index] : []))
     .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
-    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
-    .filter((valueIndex) => !names.has(tokens[valueIndex]?.text ?? "") || isShorthand(tokens, valueIndex));
+    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property));
 }
 
 /** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
@@ -205,22 +184,6 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   const clauses = importClauses(tokens);
   return propertyValues(tokens, clauses, "virtualRouteConfig")
     .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
-}
-
-const STRING_ENDS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
-
-function stringAt(tokens: Tokens, index: number): string | null {
-  const string = literalOf(tokens[index]);
-  return string && STRING_ENDS.has(kindAt(tokens, index + 1)) ? string.value : null;
-}
-
-/** Reads a string setting of a config file: null when it is no literal, and undefined when the file does not state it. */
-export function readStringSetting(source: string, name: string): string | null | undefined {
-  if (!source.includes(name)) return undefined;
-  const tokens = scanTypeScriptSyntaxTokens(source);
-  const values = propertyValues(tokens, importClauses(tokens), name).map((valueIndex) => stringAt(tokens, valueIndex));
-  // A parameter or a destructured variable can have the name too.
-  return values.find((value) => value !== null) ?? values[0];
 }
 
 /**
