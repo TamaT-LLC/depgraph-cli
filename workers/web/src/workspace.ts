@@ -1843,12 +1843,12 @@ async function loadLockInstances(root: string, manager: string, lockfile: string
 type ScopeManifests = ReadonlyMap<string, Record<string, unknown> | null>;
 
 /** `yarn.lock` does not say which importer an entry is for, so this follows the manifests of the scope, by their directory in it. */
-async function yarnPlacedInstalls(directory: string, { yarnInstalls = new Map(), yarnLockVersion = 0 }: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
-  const catalogs = parseYarnCatalogs(await readUtf8(directory, path.join(directory, ".yarnrc.yml")));
+async function yarnPlacedInstalls(root: string, settings: string | null, { yarnInstalls = new Map(), yarnLockVersion = 0 }: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
+  const catalogs = parseYarnCatalogs(settings === null ? null : await readUtf8(root, path.join(root, settings)));
   // Yarn 4 writes 8 and later.
   const resolutions = { entries: objectEntries(manifests.get(".")?.resolutions), isRangeVerbatim: yarnLockVersion < 8 };
   const lookup = yarnInstanceLookup(yarnInstalls, catalogs, resolutions);
-  return placedInstalls(lockedImporters(withDevPrecedence(manifests)), catalogs, lookup);
+  return placedInstalls(lockedImporters(yarnManifests(manifests)), catalogs, lookup);
 }
 
 /** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
@@ -1857,18 +1857,23 @@ function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests):
   return explainedInstalls(placed, "yarn", manifests.get("."));
 }
 
-/** From Yarn 2, `devDependencies` win where another section lists the package too. */
-function withDevPrecedence(manifests: ScopeManifests): [string, Record<string, unknown>][] {
+/**
+ * From Yarn 2, `devDependencies` win where another section lists the package
+ * too, and a package without a name gets one that no resolution spells.
+ */
+function yarnManifests(manifests: ScopeManifests): [string, Record<string, unknown>][] {
   return [...manifests].flatMap(([local, manifest]) => (manifest === null ? [] : [[local, {
+    name: "",
     ...manifest,
     optionalDependencies: Object.fromEntries([manifest.optionalDependencies, manifest.devDependencies].flatMap(objectEntries)),
   }]]));
 }
 
-async function currentInstalls(directory: string, manager: string, loaded: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
+/** `settings` is the `.yarnrc.yml` in the inventory, because an edit of any other file does not reach a cached scan. */
+async function currentInstalls(root: string, settings: string | null, manager: string, loaded: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
   const { yarnInstalls, yarnLockVersion } = loaded;
   if (!yarnInstalls?.size) return explainedInstalls(loaded.placedInstalls, manager, manifests.get("."));
-  return yarnLockVersion === 0 ? yarnClassicInstalls(yarnInstalls, manifests) : yarnPlacedInstalls(directory, loaded, manifests);
+  return yarnLockVersion === 0 ? yarnClassicInstalls(yarnInstalls, manifests) : yarnPlacedInstalls(root, settings, loaded, manifests);
 }
 
 export async function discoverWorkspace(root: string, allFiles: string[]): Promise<Workspace> {
@@ -1945,6 +1950,10 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     if (!included) standalonePackagePaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
+  const yarnSettings = (scopeRoot: string) => {
+    const file = normalizeRelative(path.join(scopeRoot, ".yarnrc.yml"));
+    return relativeFiles.has(file) ? file : null;
+  };
   const scopeManifests = (scopeRoot: string) => new Map([...packageScopeRoots].filter(([, candidate]) => candidate === scopeRoot)
     .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
@@ -2017,7 +2026,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
     linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
-    placedInstalls: await currentInstalls(root, manager, lockLoad, scopeManifests(".")),
+    placedInstalls: await currentInstalls(root, yarnSettings("."), manager, lockLoad, scopeManifests(".")),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -2055,7 +2064,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
       linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
-      placedInstalls: await currentInstalls(path.join(root, workspaceRoot), detected.manager, loaded, scopeManifests(workspaceRoot)),
+      placedInstalls: await currentInstalls(root, yarnSettings(workspaceRoot), detected.manager, loaded, scopeManifests(workspaceRoot)),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);

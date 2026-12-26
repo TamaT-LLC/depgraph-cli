@@ -18,6 +18,8 @@ interface WorkspaceFixture {
   root?: Manifest;
   /** The settings file of the package manager and its content. */
   settings?: readonly [string, string];
+  /** A file that is there, but that the inventory left out. */
+  unlisted?: string;
 }
 
 /** The manifest of `@fx/app` when neither a test nor a lockfile says otherwise. */
@@ -31,7 +33,7 @@ const LINKED = {
   reason: null,
 };
 
-async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, settings, directory = "." }: WorkspaceFixture) {
+async function discoverFixture(context: TestContext, { lock, app, lib, root: rootManifest, settings, unlisted, directory = "." }: WorkspaceFixture) {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-linked-workspace-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = new Map([
@@ -46,7 +48,7 @@ async function discoverFixture(context: TestContext, { lock, app, lib, root: roo
     await mkdir(path.dirname(files[index]!), { recursive: true });
     await writeFile(files[index]!, content);
   }
-  return discoverWorkspace(root, files);
+  return discoverWorkspace(root, files.filter((file) => path.basename(file) !== unlisted));
 }
 
 async function selectLib(context: TestContext, fixture: WorkspaceFixture) {
@@ -392,12 +394,13 @@ interface YarnCase {
   root?: Manifest;
   app?: Manifest;
   lock?: string;
+  unlisted?: string;
 }
 
-async function selectYarn(context: TestContext, name: string, { settings = YARNRC, root = YARN_ROOT, app = YARN_APP, lock = YARN_4_LOCK }: YarnCase = {}) {
+async function selectYarn(context: TestContext, name: string, { settings = YARNRC, root = YARN_ROOT, app = YARN_APP, lock = YARN_4_LOCK, unlisted }: YarnCase = {}) {
   const settingsFile = [".yarnrc.yml", settings] as const;
-  const workspace = await discoverFixture(context, { lock: ["yarn.lock", lock], root, app, settings: settingsFile });
-  const owner = workspace.packages.find((record) => record.name === "@fx/app")!;
+  const workspace = await discoverFixture(context, { lock: ["yarn.lock", lock], root, app, settings: settingsFile, unlisted });
+  const owner = workspace.packages.find((record) => record.relativePath === "packages/app")!;
   const { externalInstances, ...selection } = selectPackageInstallCandidates(workspace, owner, name);
   return { ...selection, externalInstances: externalInstances.map(({ locator }) => locator) };
 }
@@ -429,6 +432,7 @@ test("Yarn takes the entry of yarn.lock that the range leads to", async (context
 test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lack the range", async (context) => {
   const cases: [string, YarnCase][] = [
     ["is-number", { settings: "" }],
+    ["is-number", { unlisted: ".yarnrc.yml" }],
     ["is-number", { settings: "catalog:\n  is-number: ^8.0.0\n" }],
     ["is-number", { settings: "catalog: { is-number: ^7.0.0 }\n" }],
     ["is-odd", { root: {} }],
@@ -437,6 +441,8 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
     ["is-odd", { app: { dependencies: { "is-odd": "catalog:" } }, settings: "catalog:\n  is-odd: ^3.0.1\n", root: { resolutions: { "is-odd@npm:^3.0.1": "3.0.0" } } }],
     // Before Yarn 4, only the same text matches.
     ["is-odd", { root: { resolutions: { "is-odd@npm:^3.0.1": "3.0.0" } }, lock: YARN_4_LOCK.replace("version: 10", "version: 6") }],
+    // Yarn names a package without a name after its directory and a hash.
+    ["is-odd", { root: { resolutions: { "app/is-odd": "3.0.0" } }, app: { name: undefined, dependencies: { "is-odd": "^3.0.1" } } }],
     // Only for the dependency of another package, or for another range.
     ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
     ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
