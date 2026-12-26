@@ -38,7 +38,7 @@ import { definitionLookup } from "./tanstack-definitions";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
-import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, routeOption, tagRoot } from "./tanstack-route-options";
+import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, memberRootName, routeOption } from "./tanstack-route-options";
 import { isFunctionNode, isLocalName } from "./tanstack-start-syntax";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
@@ -1119,9 +1119,11 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
-  const isExternalName = (relativePath: string, name: Identifier | null): boolean => (
-    name !== null && importSites.get(fileNameKey({ relativePath, name: name.text }))?.status === "external"
-  );
+  /** Whether a value like `Outlet` or `React.Fragment` comes from a package, whose code is not in the graph. */
+  const isExternal = (relativePath: string, value: Node): boolean => {
+    const root = memberRootName(value);
+    return root !== null && importSites.get(fileNameKey({ relativePath, name: root.text }))?.status === "external";
+  };
   const addComponent = (route: SemanticRoute, declaration: RouteDeclaration, option: ComponentOption, value: Node): void => {
     const { relativePath } = declaration;
     const componentKind = declaration.kind === "lazy-file" ? "tanstack-lazy-route-component" : "tanstack-route-component";
@@ -1138,7 +1140,7 @@ export function collectTanStackRouterSemanticDelta(
     }
     // A function without a name has no component of its own, so the route renders what the function renders.
     for (const tag of componentTags(value)) {
-      if (!isExternalName(relativePath, tagRoot(tag))) addRendered(route, declaration, option, tag, componentFor(tag));
+      if (!isExternal(relativePath, tag)) addRendered(route, declaration, option, tag, componentFor(tag));
     }
   };
   const addHook = (route: SemanticRoute, { relativePath }: RouteDeclaration, option: string, kind: string, value: Node): void => {
@@ -1158,15 +1160,19 @@ export function collectTanStackRouterSemanticDelta(
     );
   };
   for (const [declaration, route] of routeForDeclaration) {
-    const { options } = declaration;
+    const { options, relativePath } = declaration;
     if (!options) continue;
-    for (const option of COMPONENT_OPTIONS) {
+    const ownOption = (option: string): Node | null => {
       const value = routeOption(options, option);
-      if (value && isLazyRouteComponent(declaration.relativePath, value)) addLazyModules(route, declaration.relativePath, value);
+      return value && !isExternal(relativePath, value) ? value : null;
+    };
+    for (const option of COMPONENT_OPTIONS) {
+      const value = ownOption(option);
+      if (value && isLazyRouteComponent(relativePath, value)) addLazyModules(route, relativePath, value);
       else if (value) addComponent(route, declaration, option, value);
     }
     for (const [option, kind] of HOOK_OPTIONS) {
-      const value = routeOption(options, option);
+      const value = ownOption(option);
       if (value) addHook(route, declaration, option, kind, value);
     }
   }

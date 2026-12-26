@@ -35,9 +35,9 @@ export function routeOption(options: ObjectLiteralExpression, name: string): Nod
   return value && !isTurnedOff(value) ? value : null;
 }
 
-/** The name in front of a tag like `Posts.Page`. */
-export function tagRoot(tag: Expression): Identifier | null {
-  if (isPropertyAccessExpression(tag)) return tagRoot(tag.expression);
+/** The name in front of `Posts.Page`, or the name itself. */
+export function memberRootName(tag: Node): Identifier | null {
+  if (isPropertyAccessExpression(tag)) return memberRootName(tag.expression);
   return isIdentifier(tag) ? tag : null;
 }
 

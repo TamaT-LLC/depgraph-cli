@@ -138,7 +138,7 @@ test("an option without one definition is recorded as unresolved, and never lead
     ...parts,
     "src/routes/about.tsx": route(
       'import { Outlet } from "@tanstack/react-router"; import { missing } from "../api"; import { load } from "../gone";',
-      "component: Outlet, pendingComponent: wrap(Outlet), errorComponent: false, notFoundComponent: undefined, loader: missing, context: load, beforeLoad: wrap(load)",
+      "component: Outlet, shellComponent: missing, pendingComponent: wrap(Outlet), errorComponent: false, notFoundComponent: undefined, loader: missing, context: load, beforeLoad: wrap(load)",
       "function wrap<Value>(value: Value): Value { return value; }",
     ),
   }));
@@ -146,8 +146,8 @@ test("an option without one definition is recorded as unresolved, and never lead
     "before_load before_load -> tanstack_route_hook_definition_unresolved",
     "context loads -> tanstack_route_hook_definition_unresolved",
     "loader loads -> tanstack_route_hook_definition_unresolved",
-    "route_component renders -> tanstack_route_component_definition_unresolved",
     "route_pending_component renders -> tanstack_route_component_definition_unresolved",
+    "route_shell_component renders -> tanstack_route_component_definition_unresolved",
   ]);
 });
 

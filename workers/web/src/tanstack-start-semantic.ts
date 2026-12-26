@@ -708,11 +708,10 @@ export function collectTanStackStartSemanticDelta(
   }
 
   const { declaredRoutes, treeRouteIds } = routeResult;
-  const sourcePathOf = (id: string): JsonValue | undefined => nodes.get(id)?.properties.source_path;
   // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
   const ownComponents = new Set<string>();
-  for (const { kind, source, target } of edges.values()) {
-    if (kind === "renders" && sourcePathOf(source) === sourcePathOf(target)) ownComponents.add(target);
+  for (const { kind, target, evidence: [place] } of edges.values()) {
+    if (kind === "renders" && place?.path === nodes.get(target)?.properties.source_path) ownComponents.add(target);
   }
   const routeNodesByPath = new Map<string, GraphNode[]>();
   const componentsByDefinitionId = new Map<string, GraphNode>();
