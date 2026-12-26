@@ -861,7 +861,7 @@ function isVirtualSubtreeFile(file: string): boolean {
 
 function repositoryModule(fileIndex: RouteFileIndex, target: string): string | null {
   // A declaration file states no value, and the compiler has no AST of a JSON file.
-  const candidates = fileBaseCandidates(target).filter((file) => /(?<!\.d)\.[cm]?[jt]sx?$/u.test(file));
+  const candidates = fileBaseCandidates(target, true, false).filter((file) => /(?<!\.d)\.[cm]?[jt]sx?$/u.test(file));
   return candidates.find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 

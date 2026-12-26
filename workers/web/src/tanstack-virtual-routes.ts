@@ -184,13 +184,21 @@ function listedExports(statement: Statement): Array<[string, string]> {
     : [];
 }
 
+/** Whether a statement can export any name: `export * from "./tree"` or `export const { routes } = trees`. */
+function exportsUnknownNames(statement: Statement): boolean {
+  if (isExportDeclaration(statement)) return !statement.exportClause;
+  return isVariableStatement(statement) && statement.declarationList.declarations.some(({ name }) => !isIdentifier(name));
+}
+
 /** The expressions that a file exports, by exported name. It is undefined when the file does not state it. */
 function exportedExpressions({ statements }: SourceFile, { constants }: VirtualRouteReader): Map<string, Expression | undefined> {
   const defaults = statements.filter(isExportAssignment).map(({ expression }) => ["default", expression] as const);
   const named = statements
     .flatMap((statement) => [...exportedConstants(statement), ...listedExports(statement)])
     .map(([exportedName, localName]) => [exportedName, constants.get(localName)] as const);
-  return new Map([...defaults, ...named]);
+  // The generator prefers this name, so another export is not chosen in its place.
+  const unknown = statements.filter(exportsUnknownNames).map(() => ["routes", undefined] as const);
+  return new Map([...defaults, ...unknown, ...named]);
 }
 
 function importedVariables(sourceFile: SourceFile): Set<string> {

@@ -776,7 +776,8 @@ export function collectTanStackRouterSemanticDelta(
     );
   }
 
-  for (const entry of input.entries.filter((candidate) => candidate.generated && !sourcePatterns.has(packagePattern(candidate)))) {
+  const generatedOnlyEntries = input.entries.filter((entry) => entry.generated && !sourcePatterns.has(packagePattern(entry)));
+  for (const entry of generatedOnlyEntries) {
     const owner = input.ownerForPath(entry.relativeFile);
     const node = addNode(routeNode(
       framework,
@@ -1117,11 +1118,15 @@ export function collectTanStackRouterSemanticDelta(
       reason,
     );
   };
-  const fileRoutePatterns = new Set(input.entries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`));
-  /** A virtual route and the file route of its file are one route, and the file defines it. */
-  const isNavigable = ({ isPathless }: VirtualRoute, { pattern }: SemanticRoute, file: GraphNode | null): boolean => (
-    !isPathless && !fileRoutePatterns.has(`${String(file?.properties.path)}\0${pattern}`)
-  );
+  const routePatterns = new Set([
+    ...input.entries.filter(isTanStackFileRoute).map(({ relativeFile, pattern }) => `${relativeFile}\0${pattern}`),
+    ...generatedOnlyEntries.map(packagePattern),
+  ]);
+  /** The generator leaves out a route without a file. The file route or the generated route of a virtual route stands for it. */
+  const isNavigable = ({ isPathless, file: stated }: VirtualRoute, { pattern, relativePath }: SemanticRoute, file: GraphNode | null): boolean => {
+    if (isPathless || !stated) return false;
+    return ![String(file?.properties.path), input.ownerForPath(relativePath).id].some((scope) => routePatterns.has(`${scope}\0${pattern}`));
+  };
   const addVirtualParent = ({ node, relativePath }: SemanticRoute, parent: VirtualParent, span: Span): void => {
     const { route: { type, routeId }, semantic: { node: parentNode, pattern } } = parent;
     // The index of `route("/")` has the ID and the URL of that route.
@@ -1154,8 +1159,8 @@ export function collectTanStackRouterSemanticDelta(
       semantic.pattern,
       relativePath,
       span,
-      // Two places of a tree can share the expression of a route.
-      condition("server", { "tanstack.route_source": "virtual", "tanstack.route_id": route.routeId }),
+      // Two places of a tree can share the expression of a route, and even the ID: `layout("app")` and `route("/_app")`.
+      condition("server", { "tanstack.route_source": "virtual", "tanstack.route_id": route.routeId, "tanstack.route_url": route.url }),
       "server",
       "tanstack_virtual_route_entry",
     );
