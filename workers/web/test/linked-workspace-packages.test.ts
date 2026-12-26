@@ -269,7 +269,7 @@ test("npm does not take an install from before a change of the range", async (co
   assert.notEqual(selection.precision, "exact");
 });
 
-/** What `bun install --lockfile-only` of Bun 1.5.0 wrote for the manifests of `BUN_PACKAGES`, with shorter integrity hashes. */
+/** In the form that Bun writes for the manifests of `BUN_PACKAGES`, with shorter integrity hashes. */
 const BUN_LOCK = `{"lockfileVersion":3,"configVersion":1,"workspaces":{"":{"name":"root"},
  "packages/app":{"name":"@fx/app","version":"1.0.0","dependencies":{"is-number":"catalog:","is-odd":"^3.0.1","ms":"^2.1.0","num6":"npm:is-number@^6.0.0"}},
  "packages/lib":{"name":"@fx/lib","version":"1.0.0","dependencies":{"is-number":"catalog:old"}}},
