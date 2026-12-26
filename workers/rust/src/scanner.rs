@@ -2030,6 +2030,7 @@ impl State {
                     properties: properties(json!({
                         "language": "rust",
                         "package": package.name,
+                        "package_locator": package_locator(package),
                         "target_name": target.name,
                         "target_kind": target.kind,
                         "src_path": target.src_path,

@@ -148,6 +148,11 @@ pub(crate) fn resolve_cargo_workspaces(
                 .entry(package.rel_dir.clone())
                 .or_insert_with(|| package.clone());
             if !is_patched_in {
+                if resolved.user_workspaces.is_empty() {
+                    // It may have been read with the settings of a workspace
+                    // that only patches it in.
+                    *resolved = package.clone();
+                }
                 resolved.user_workspaces.push(index);
             }
             if !package.workspace_member || resolved.workspace_member {
@@ -180,11 +185,6 @@ pub(crate) fn resolve_cargo_workspaces(
     let mut package_lock_paths = Vec::new();
     for mut package in resolved_packages.into_values() {
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
-        if let Some(first_user) = package.user_workspaces.first()
-            && !package.user_workspaces.contains(&package.workspace_index)
-        {
-            package.workspace_index = *first_user;
-        }
         package.is_shared = if package.is_in_primary_workspace {
             shared_manifests.contains(package.manifest_path.as_str())
                 && package.manifest_path == workspaces[PRIMARY_WORKSPACE_INDEX].manifest_path

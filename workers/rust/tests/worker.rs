@@ -5085,6 +5085,50 @@ fn issue_795_a_patched_package_does_not_stop_the_hir_of_its_workspace() {
 }
 
 #[test]
+fn issue_795_a_workspace_that_patches_a_package_in_does_not_set_how_others_build_it() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(
+        &temp.path().join("a"),
+        "a",
+        "[patch.crates-io]\np = { path = \"../p\" }\n[profile.dev]\npanic = \"abort\"\n[workspace]\n",
+    );
+    write_independent_package(
+        &temp.path().join("b"),
+        "b",
+        "[dependencies]\np = { path = \"../p\" }\n",
+    );
+    write_independent_package(&temp.path().join("p"), "p", "");
+    // HIR does not support the profile of `a`.
+    assert_eq!(
+        files_with_resolved_calls(&scan(temp.path()).unwrap()),
+        BTreeSet::from(["b/src/lib.rs", "p/src/lib.rs"])
+    );
+}
+
+#[test]
+fn issue_795_a_target_outside_its_package_tells_the_package() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(temp.path(), "app", "[workspace]\n");
+    write_independent_package(
+        &temp.path().join("tools/app"),
+        "app",
+        "[[test]]\nname = \"smoke\"\npath = \"../../shared/smoke.rs\"\n[workspace]\n",
+    );
+    fs::create_dir(temp.path().join("shared")).unwrap();
+    fs::write(temp.path().join("shared/smoke.rs"), "#[test]\nfn t() {}\n").unwrap();
+    let result = scan(temp.path()).unwrap();
+    let target = result
+        .nodes
+        .iter()
+        .find(|node| node.properties.get("target_name") == Some(&"smoke".into()))
+        .unwrap();
+    assert_eq!(
+        target.properties["package_locator"],
+        "cargo:app@0.1.0#tools/app"
+    );
+}
+
+#[test]
 fn issue_795_a_directory_of_vendored_packages_is_still_analyzed() {
     let temp = tempfile::tempdir().unwrap();
     for name in ["a", "b"] {
