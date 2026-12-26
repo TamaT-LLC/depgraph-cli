@@ -135,6 +135,33 @@ test("an alias target is normalized after the star is replaced", async (context)
   assert.deepEqual(await resolve("src/main.ts", "up/a/b"), ["resolved", "a/x.ts"]);
 });
 
+test("an import that needs baseUrl is unresolved, not a published package", async (context) => {
+  const { resolver, workspace, resolve, root } = await resolverFor(context, {
+    "package.json": { ...PACKAGE, dependencies: { listed: "1.0.0" } },
+    "tsconfig.base.json": { compilerOptions: { baseUrl: "./src" } },
+    "tsconfig.json": { extends: "./tsconfig.base.json", compilerOptions: { paths: { "app/*": ["*"], "near/*": ["./src/lib/*"] } } },
+    "plain/tsconfig.json": {},
+    "src/lib/x.ts": "export {};",
+    "src/listed/x.ts": "export {};",
+    "src/main.ts": "export {};",
+    "plain/main.ts": "export {};",
+  });
+  const outcomeOf = async (source: string, specifier: string) => {
+    const file = path.join(root, source);
+    const { status, reason, unlocated } = await resolver.resolve(importOf(specifier), file, owningPackage(workspace, file));
+    return { status, reason, files: unlocated?.files };
+  };
+  assert.deepEqual(await outcomeOf("src/main.ts", "lib/x"), { status: "unresolved", reason: "tsconfig_base_url_not_applied", files: ["src/lib/x.ts"] });
+  assert.deepEqual(await outcomeOf("src/main.ts", "app/lib/x"), { status: "unresolved", reason: "path_alias_target_not_found,tsconfig_base_url_not_applied", files: [] });
+  // `paths` starts from the config, as in TypeScript 7.
+  assert.deepEqual(await resolve("src/main.ts", "near/x"), ["resolved", "src/lib/x.ts"]);
+  assert.deepEqual(await resolve("src/main.ts", "unlisted/x"), ["external"]);
+  assert.deepEqual(await resolve("src/main.ts", "listed/x"), ["external"]);
+  assert.deepEqual(await resolve("plain/main.ts", "lib/x"), ["external"]);
+  assert.deepEqual([...resolver.baseUrlConfigs()], ["tsconfig.base.json"]);
+  assert.deepEqual([...resolver.configIssues()], []);
+});
+
 test("a parent that no workspace package has is reported", async (context) => {
   const reasonFor = async (parent: string): Promise<string[]> => {
     const { resolver } = await resolverFor(context, {

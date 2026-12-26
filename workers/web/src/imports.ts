@@ -172,6 +172,8 @@ interface TypeScriptProject {
   knowsRules: boolean;
   /** The conditions of `exports` and `imports` that hold for types, besides those of TypeScript. More than one set when an unread parent may replace them. */
   customConditionSets: readonly ReadonlySet<string>[];
+  /** Repository-relative. TypeScript 7 removed the option, so it only explains why an import leads nowhere. */
+  baseUrl: string | null;
   containsFile: (relativePath: string) => boolean;
   /** Some option of the config was not applied. */
   hasIssue: boolean;
@@ -180,7 +182,7 @@ interface TypeScriptProject {
 const NO_ALIAS_RULES: readonly AliasRule[] = [];
 const NO_CUSTOM_CONDITIONS: ReadonlySet<string> = new Set();
 /** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
-const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], containsFile: () => true, hasIssue: false };
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], baseUrl: null, containsFile: () => true, hasIssue: false };
 
 interface LoadedProject {
   project: TypeScriptProject;
@@ -1342,6 +1344,17 @@ function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: Read
   const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
   const known = reasons.filter((reason): reason is string => typeof reason === "string" && reason !== "");
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
+}
+
+/** `files` are the ones that `baseUrl` leads to. */
+function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, files: readonly string[]): Resolution {
+  return {
+    status: "unresolved",
+    precision: "heuristic",
+    targets: [],
+    reason: unresolvedReasons(missedAlias, ["tsconfig_base_url_not_applied"]),
+    unlocated: files.length === 0 ? UNKNOWN_TARGETS : { ...NO_UNLOCATED_TARGETS, files },
+  };
 }
 
 /** Whether the alias says where an import leads. */
@@ -2543,6 +2556,11 @@ function conditionsKey(conditions: ReadonlySet<string>): string {
   return JSON.stringify([...conditions].sort(compareUtf8));
 }
 
+function baseUrlIn(chain: readonly LoadedConfig[], { declaration }: ReturnType<typeof optionDeclaration>): string | null {
+  const value = declaration === undefined ? undefined : compilerOptionsOf(declaration).baseUrl;
+  return typeof value === "string" ? declaredPath(chain, declaration!, value) : null;
+}
+
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
 const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
 
@@ -2592,6 +2610,8 @@ export class ModuleResolver {
   readonly #declarationIssues = new Map<string, ResolverIssue>();
   readonly #directoryPackageEntries = new Map<string, string[]>();
   readonly #configIssues = new Map<string, ResolverIssue>();
+  /** The configs whose `baseUrl` is not applied. */
+  readonly #baseUrlConfigs = new Set<string>();
   readonly #unresolvedConfigReaders = new Set<PackageRecord>();
 
   private constructor(workspace: Workspace, allFiles: string[]) {
@@ -2875,12 +2895,16 @@ export class ModuleResolver {
     const chain = await this.#loadConfigChain(report, configPath, new Set(), referencedBy);
     const isReadable = chain.length > 0;
     const rules = this.#aliasRulesOf(report, chain);
+    const baseUrlDeclaration = optionDeclaration(chain, "baseUrl");
+    const baseUrl = baseUrlIn(chain, baseUrlDeclaration);
+    if (baseUrl !== null) this.#baseUrlConfigs.add(baseUrlDeclaration.declaration!.reportPath);
     return {
       project: {
         configPath: repositoryPath(this.#root, configPath),
         rules,
         knowsRules: isReadable && optionDeclaration(chain, "paths").isKnown,
         customConditionSets: customConditionSetsIn(chain),
+        baseUrl,
         containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
       },
@@ -3005,6 +3029,10 @@ export class ModuleResolver {
       parents.push(...(parentChain.length === 0 ? [unread] : parentChain));
     }
     return [...parents, { directory, config, reportPath, isUnread: false }];
+  }
+
+  baseUrlConfigs(): Iterable<string> {
+    return this.#baseUrlConfigs;
   }
 
   configIssues(): Iterable<ResolverIssue> {
@@ -3248,6 +3276,19 @@ export class ModuleResolver {
     if (!canBeInstalled(packageName)) return false;
     const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
+  }
+
+  /**
+   * An import that needs the `baseUrl` of a project, which is not applied. It is
+   * no guess at a published package: `baseUrl` leads to a file, or a path alias
+   * that may start from `baseUrl` matches the specifier.
+   */
+  #outcomeOfBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean, missedAlias: ProjectAliasLookup | null): Resolution | null {
+    const bases = this.#projectsOf(path.resolve(sourceFile))
+      .flatMap(({ baseUrl }) => baseUrl === null ? [] : path.join(this.#root, baseUrl, specifier));
+    const files = bases.flatMap((base) => this.#resolveFileBase(base, new Set(), 0, !typeOnly, typeOnly));
+    if (bases.length === 0 || (files.length === 0 && missedAlias === null)) return null;
+    return unresolvedWithoutBaseUrl(missedAlias, [...new Set(files.map((file) => repositoryPath(this.#root, file)))].sort(compareUtf8));
   }
 
   async #resolveWorkspacePackages(
@@ -4034,6 +4075,8 @@ export class ModuleResolver {
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
+    const baseUrlOutcome = isUnlisted ? this.#outcomeOfBaseUrl(specifier, sourceFile, useTypesCondition, missedAlias) : null;
+    if (baseUrlOutcome !== null) return baseUrlOutcome;
     if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",

@@ -3382,6 +3382,15 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  for (const configPath of resolver.baseUrlConfigs()) {
+    graph.addDiagnostic({
+      severity: "info",
+      code: "web.static_config_runtime_ignored",
+      message: "compilerOptions.baseUrl is not applied, because TypeScript 7 removed it; use paths relative to the config",
+      path: configPath,
+      profile_id: PROFILE_ID,
+    });
+  }
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
