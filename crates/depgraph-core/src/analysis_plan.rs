@@ -2706,6 +2706,11 @@ fn add_static_source_imports(
         } else {
             Vec::new()
         };
+        let root_dirs = if adapter == AnalysisAdapter::Web {
+            web_inputs.root_dirs(path)
+        } else {
+            Vec::new()
+        };
         for specifier in imports {
             if adapter == AnalysisAdapter::Web
                 && let Some(directory) = specifier.strip_suffix("/*")
@@ -2756,7 +2761,9 @@ fn add_static_source_imports(
                 })
                 .flatten();
             let in_root_dirs = (adapter == AnalysisAdapter::Web && specifier.starts_with('.'))
-                .then(|| web_inputs.root_dirs_target(path, &specifier, files, units))
+                .then(|| {
+                    web_resolution::resolve_in_root_dirs(&root_dirs, path, &specifier, files, units)
+                })
                 .flatten();
             let (target, resolution) = if let Some(found) = alias.or(in_root_dirs) {
                 found

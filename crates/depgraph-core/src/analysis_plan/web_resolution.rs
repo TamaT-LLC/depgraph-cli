@@ -179,40 +179,18 @@ impl WebInputs {
             .collect()
     }
 
-    /// The unit that a relative import reaches only through `rootDirs`. `None`
-    /// when they do not matter, so that the path itself decides.
-    pub(super) fn root_dirs_target(
-        &self,
-        source: &str,
-        specifier: &str,
-        files: &BTreeMap<String, FileKind>,
-        units: &[AnalysisUnit],
-    ) -> Option<AliasTarget> {
-        let path = join_relative(parent_directory(source), specifier)?;
-        let (_, group) = self.nearest(source)?;
-        let other_paths = group
-            .projects_of(source)
+    /// The `rootDirs` of each project of `source`, and nothing when none has any.
+    pub(super) fn root_dirs(&self, source: &str) -> Vec<&[String]> {
+        let root_dirs = self
+            .nearest(source)
             .into_iter()
-            .flat_map(|project| paths_in_other_root_dirs(&path, &project.root_dirs))
+            .flat_map(|(_, group)| group.projects_of(source))
+            .map(|project| project.root_dirs.as_slice())
             .collect::<Vec<_>>();
-        if other_paths.is_empty() || source_owner(&path, files, units).is_some() {
-            return None;
+        if root_dirs.iter().all(|directories| directories.is_empty()) {
+            return Vec::new();
         }
-        let unit_of = |path: &str| {
-            most_specific_executable(path, AnalysisAdapter::Web, units).map(|unit| unit.id.clone())
-        };
-        let own = unit_of(&path);
-        if other_paths.iter().all(|other| unit_of(other) == own) {
-            return None;
-        }
-        // The file may also have a name that only `moduleSuffixes` gives it.
-        let owner = other_paths
-            .iter()
-            .find_map(|other| source_owner(other, files, units));
-        Some(match owner {
-            Some(owner) => (Some(owner), AnalysisDependencyResolution::Resolved),
-            None => (None, AnalysisDependencyResolution::Unknown),
-        })
+        root_dirs
     }
 
     pub(super) fn source_config(&self, source: &str) -> Option<&str> {
@@ -270,10 +248,15 @@ pub(super) fn resolve_alias(
         .into_iter()
         .map(|target| target?.map_or_else(&named, |(owner, _)| owner))
         .collect::<BTreeSet<_>>();
+    Some(shared_owner(owners))
+}
+
+/// The owner that every project names.
+fn shared_owner(owners: BTreeSet<Option<String>>) -> AliasTarget {
     let mut owners = owners.into_iter();
     match (owners.next(), owners.next()) {
-        (Some(Some(owner)), None) => Some((Some(owner), AnalysisDependencyResolution::Resolved)),
-        _ => Some((None, AnalysisDependencyResolution::Unknown)),
+        (Some(Some(owner)), None) => (Some(owner), AnalysisDependencyResolution::Resolved),
+        _ => (None, AnalysisDependencyResolution::Unknown),
     }
 }
 
@@ -329,6 +312,46 @@ impl PathOptions {
         }
         None
     }
+}
+
+/// The unit that a relative import reaches only through `rootDirs`. `None` when
+/// they do not matter, so that the path itself decides. As for an alias, no
+/// single unit is the target when the projects do not all name one.
+pub(super) fn resolve_in_root_dirs(
+    root_dirs: &[&[String]],
+    source: &str,
+    specifier: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<AliasTarget> {
+    if root_dirs.is_empty() {
+        return None;
+    }
+    let path = join_relative(parent_directory(source), specifier)?;
+    if source_owner(&path, files, units).is_some() {
+        return None;
+    }
+    let paths = root_dirs
+        .iter()
+        .map(|directories| paths_in_other_root_dirs(&path, directories))
+        .collect::<Vec<_>>();
+    let unit_of = |path: &str| {
+        most_specific_executable(path, AnalysisAdapter::Web, units).map(|unit| unit.id.as_str())
+    };
+    let own = unit_of(&path);
+    if paths.iter().flatten().all(|other| unit_of(other) == own) {
+        return None;
+    }
+    let owners = paths
+        .iter()
+        .map(|paths| {
+            paths
+                .iter()
+                .find_map(|path| source_owner(path, files, units))
+        })
+        .collect::<BTreeSet<_>>();
+    // The file may also have a name that only `moduleSuffixes` gives it.
+    Some(shared_owner(owners))
 }
 
 /// `path` in every directory of `root_dirs` but the one that contains it.
@@ -655,7 +678,7 @@ fn declared_root_dirs(directory: &str, config: &Value) -> Option<RootDirs> {
         values: values
             .iter()
             .filter_map(Value::as_str)
-            .map(str::to_owned)
+            .map(|value| value.replace('\\', "/"))
             .collect(),
     })
 }

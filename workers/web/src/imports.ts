@@ -2563,27 +2563,24 @@ function reasonOf({ configPath, reportPath }: Pick<LoadedConfig, "configPath" | 
   return reportPath === configPath ? reason : `${configPath}: ${reason}`;
 }
 
-function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
-  const { declaration, isKnown } = optionDeclaration(chain, "customConditions");
-  if (declaration === undefined) return [NO_CUSTOM_CONDITIONS];
-  const { customConditions } = compilerOptionsOf(declaration);
-  const names = Array.isArray(customConditions) ? customConditions.filter((name) => typeof name === "string") : [];
-  return [new Set(names), ...(isKnown ? [] : [NO_CUSTOM_CONDITIONS])];
+function stringsOfOption(chain: readonly LoadedConfig[], option: string): ReturnType<typeof optionDeclaration> & { values: string[] } {
+  const declared = optionDeclaration(chain, option);
+  const value = declared.declaration === undefined ? undefined : compilerOptionsOf(declared.declaration)[option];
+  return { ...declared, values: Array.isArray(value) ? value.filter((item) => typeof item === "string") : [] };
 }
 
-function stringsOfOption(chain: readonly LoadedConfig[], option: string): { declaration: LoadedConfig | undefined; values: string[] } {
-  const { declaration } = optionDeclaration(chain, option);
-  const value = declaration === undefined ? undefined : compilerOptionsOf(declaration)[option];
-  return { declaration, values: Array.isArray(value) ? value.filter((item) => typeof item === "string") : [] };
+function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
+  const { declaration, isKnown, values } = stringsOfOption(chain, "customConditions");
+  if (declaration === undefined) return [NO_CUSTOM_CONDITIONS];
+  return [new Set(values), ...(isKnown ? [] : [NO_CUSTOM_CONDITIONS])];
 }
 
 function fileLookupIn(chain: readonly LoadedConfig[]): FileLookupOptions {
   const { declaration, values } = stringsOfOption(chain, "rootDirs");
-  return {
-    rootDirs: values.map((value) => declaredPath(chain, declaration!, value)).filter((directory) => directory !== null),
-    // A bundler also reads the file without a suffix, which TypeScript does only for an empty one.
-    moduleSuffixes: [...new Set([...stringsOfOption(chain, "moduleSuffixes").values, ""])],
-  };
+  const rootDirs = values.map((value) => declaredPath(chain, declaration!, value)).filter((directory) => directory !== null);
+  // A bundler also reads the file without a suffix, which TypeScript does only for an empty one.
+  const moduleSuffixes = [...new Set([...stringsOfOption(chain, "moduleSuffixes").values, ""])];
+  return rootDirs.length === 0 && moduleSuffixes.length === 1 ? DEFAULT_FILE_LOOKUP : { rootDirs, moduleSuffixes };
 }
 
 /** `button.ios.ts` for `button.ts` and `.ios`. */
@@ -3113,6 +3110,12 @@ export class ModuleResolver {
     return [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf"].includes(path.extname(file).toLowerCase());
   }
 
+  #firstFile(candidates: readonly string[], moduleSuffix: string): string | undefined {
+    return candidates
+      .map((file) => withModuleSuffix(file, moduleSuffix))
+      .find((file) => isWithinRoot(this.#root, file) && this.#fileSet.has(file));
+  }
+
   #resolveFileBase(
     base: string,
     seen: ReadonlySet<string> = new Set(),
@@ -3125,9 +3128,8 @@ export class ModuleResolver {
     if (depth > 16 || seen.has(absolute) || !isWithinRoot(this.#root, absolute)) return [];
     const nextSeen = new Set(seen);
     nextSeen.add(absolute);
-    const direct = fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly)
-      .map((item) => withModuleSuffix(item, moduleSuffix))
-      .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
+    const candidates = fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly);
+    const direct = this.#firstFile(candidates, moduleSuffix);
     if (direct !== undefined) return [direct];
     if (MODULE_FILE_EXTENSIONS.has(path.extname(absolute).toLowerCase())) return [];
     for (const entry of this.#directoryPackageEntries.get(absolute) ?? []) {
@@ -3141,10 +3143,7 @@ export class ModuleResolver {
       );
       if (resolved.length > 0) return resolved;
     }
-    const index = fileBaseCandidates(absolute, true, stripSpecifierSuffix, typeScriptLoadableOnly)
-      .slice(fileBaseCandidates(absolute, false, stripSpecifierSuffix, typeScriptLoadableOnly).length)
-      .map((item) => withModuleSuffix(item, moduleSuffix))
-      .find((item) => isWithinRoot(this.#root, item) && this.#fileSet.has(item));
+    const index = this.#firstFile(fileBaseCandidates(absolute, true, stripSpecifierSuffix, typeScriptLoadableOnly).slice(candidates.length), moduleSuffix);
     return index === undefined ? [] : [index];
   }
 
@@ -3167,13 +3166,14 @@ export class ModuleResolver {
 
   #resolveRelative(specifier: string, sourceFile: string, useTypesCondition: boolean): Resolution {
     const base = path.resolve(path.dirname(sourceFile), specifier);
-    const lookups = this.#projectsOf(path.resolve(sourceFile)).map(({ fileLookup }) => {
+    const options = new Set(this.#projectsOf(path.resolve(sourceFile)).map(({ fileLookup }) => fileLookup));
+    const lookups = [...options].map((fileLookup) => {
       const bases = this.#basesInRootDirs(base, fileLookup);
       return { bases, files: this.#filesOfFirstBase(bases, fileLookup, !useTypesCondition) };
     });
     const files = [...new Set(lookups.flatMap((lookup) => lookup.files))].sort(compareUtf8);
     if (files.length === 0) return this.#missingFile(lookups.flatMap(({ bases }) => bases));
-    return resolutionOfFiles(files, files.length === 1 && lookups.every((lookup) => lookup.files.length > 0));
+    return resolutionOfFiles(files, files.length === 1 && lookups.every((lookup) => lookup.files.length > 0) ? null : SEVERAL_FILES_REASON);
   }
 
   #missingFile(bases: readonly string[]): Resolution {
@@ -4072,7 +4072,7 @@ export class ModuleResolver {
     if (specifier.startsWith("/")) {
       const base = useTypesCondition ? path.resolve(specifier) : this.#projectRootImportBase(specifier, sourceFile);
       const files = this.#resolveFileBase(base, new Set(), 0, !useTypesCondition, useTypesCondition);
-      return files.length === 0 ? this.#missingFile([base]) : resolutionOfFiles(files, true);
+      return files.length === 0 ? this.#missingFile([base]) : resolutionOfFiles(files, null);
     }
     const builtin = nodeBuiltinLocator(specifier);
     if (builtin !== null) return builtinResolution(builtin);
@@ -4268,19 +4268,18 @@ function leadsToFileOrBuiltin({ targets }: Resolution): boolean {
   return targets.some((target) => target.kind === "file" || (target.kind === "external_package" && target.version === "builtin"));
 }
 
-function resolutionOfFiles(files: readonly string[], isCertain: boolean): Resolution {
+/** `uncertainty` says why the files are not certain to be the target. */
+function resolutionOfFiles(files: readonly string[], uncertainty: string | null): Resolution {
   return {
-    ...(isCertain ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
+    ...(uncertainty === null ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
     targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
-    reason: isCertain ? null : SEVERAL_FILES_REASON,
+    reason: uncertainty,
   };
 }
 
 function resolutionOfAlias({ files, uncertainty }: ProjectAliasLookup): Resolution {
   return {
-    ...(uncertainty === null ? { status: "resolved", precision: "exact" } : { status: "candidates", precision: "overapprox" }),
-    targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
-    reason: uncertainty,
+    ...resolutionOfFiles(files, uncertainty),
     ...(uncertainty === UNKNOWN_CONFIG_REASON ? { mayHaveOtherTargets: true, unlocated: UNKNOWN_TARGETS } : {}),
   };
 }
