@@ -627,6 +627,19 @@ test("only a config of a Router package can declare virtual routes", async (cont
   }
 });
 
+test("a virtual route tree outside a config adds no route to a package with file routes", async (context) => {
+  const tree = '{ virtualRouteConfig: { type: "root", file: "x.tsx", children: [{ type: "route", path: "/ghost", file: "ghost.tsx" }] } }';
+  const files = {
+    "package.json": manifest("virtual"),
+    "src/routes/__root.tsx": rootRoute,
+    "src/routes/a.tsx": 'import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("/a")({});',
+  };
+  const expected = detectedRoutes(await scanWhole(await project(context, files)), ["tanstack-router"], "without the tree");
+  assert.ok(expected.length > 0);
+  const root = await project(context, { ...files, "src/docs.ts": `declare function describe(options: object): void; describe(${tree});` });
+  assert.deepEqual(detectedRoutes(await scanWhole(root), ["tanstack-router"], "with the tree"), expected);
+});
+
 test("virtual routes of a config are detected in the unit that emits the config", async (context) => {
   const root = await project(context, {
     "package.json": manifest("virtual"),
