@@ -4132,8 +4132,9 @@ test("a call through an import that names no package leads to no external packag
   context.after(async () => await rm(root, { recursive: true, force: true }));
   const sources = {
     "package.json": '{"name":"calls-fixture","version":"1.0.0","type":"module"}',
+    "package-lock.json": '{"lockfileVersion":3,"packages":{"":{"name":"calls-fixture"},"node_modules/a/node_modules/two-versions":{"version":"2.0.0"},"node_modules/b/node_modules/two-versions":{"version":"2.1.0"}}}',
     "tsconfig.json": '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","target":"esnext"}}',
-    "index.ts": 'import { load } from "@/load";\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nexport const absent = missing();\nlet timer: NodeJS.Timeout;\nconsole.log(1);\nexport const loaded = load();\nexport const fetched = fetch();\n',
+    "index.ts": 'import { load } from "@/load";\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nimport { twice } from "two-versions";\ntwice();\nexport const absent = missing();\nlet timer: NodeJS.Timeout;\nconsole.log(1);\nexport const loaded = load();\nexport const fetched = fetch();\n',
   };
   const files = [];
   for (const [relativePath, text] of Object.entries(sources)) {
@@ -4149,6 +4150,7 @@ test("a call through an import that names no package leads to no external packag
   assert.deepEqual(callOf("load"), [["unresolved", "package_name_invalid"]], JSON.stringify(model.diagnostics));
   // The library declares these, whatever the types of the file lead to.
   assert.deepEqual(callOf("console.log").map(([status]) => status), ["external"]);
+  assert.deepEqual(callOf("twice").map(([status]) => status), ["external"]);
   assert.deepEqual(callOf("missing").map(([status]) => status), ["unresolved"]);
   assert.deepEqual(callOf("fetch"), [["external", "external_package_instance_unavailable"]]);
   assert.deepEqual(model.nodes.filter(({ locator }) => locator?.includes("@/load") || locator?.includes("#missing")), []);

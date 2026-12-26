@@ -1087,6 +1087,11 @@ export function parseStaticJsonc(source: string): Record<string, unknown> | null
 /** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
 const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
 
+/** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
+function leadsToListedPackage({ targets, reason }: Resolution): boolean {
+  return targets.length > 0 && !(reason ?? "").split(",").includes(UNLISTED_PACKAGE_REASON);
+}
+
 /** Every distinct reason, with one for a path alias that leads to no file. */
 function unresolvedReasons(missedAlias: AliasLookup | null, reasons: ReadonlyArray<string | null | undefined>): string {
   const aliasReason = missedAlias === null ? [] : ["path_alias_target_not_found"];
@@ -2539,9 +2544,9 @@ export class ModuleResolver {
     return index === undefined ? [] : [index];
   }
 
-  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. A declared package comes first. */
+  /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
   #hasUntypedAliasFile(specifier: string, owner: PackageRecord, useTypesCondition: boolean): boolean {
-    if (!useTypesCondition || owner.dependencies.has(packageNameOf(specifier))) return false;
+    if (!useTypesCondition) return false;
     const atRuntime = this.#resolveAlias(specifier, owner, true);
     return atRuntime !== null && atRuntime.files.length > 0;
   }
@@ -3372,7 +3377,7 @@ export class ModuleResolver {
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        ...(this.#hasUntypedAliasFile(specifier, owner, useTypesCondition) ? UNTYPED_ASSET : fallback),
+        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(specifier, owner, useTypesCondition) ? UNTYPED_ASSET : fallback),
         unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
       };
     }

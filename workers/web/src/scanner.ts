@@ -1473,22 +1473,25 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/** The import leads to several packages, or versions of one, so it is unresolved although each is known. */
+const SEVERAL_PACKAGES_REASON = "mixed_or_multiple_external_targets";
+
 /** Whether the call has a package as its target only because of the import of its binding. */
 function isCallToImportedPackage({ status, moduleSpecifier, targets }: TypeScriptRawCallSite): boolean {
   return status === "external" && moduleSpecifier !== null
     && targets.every((target) => target.kind === "external" && !canonicalExternalLocator(target.locator));
 }
 
-/** A call through a binding leads to an external package only if some import of the module does. */
+/** A call through a binding leads to an external package only if some import of the module may. */
 function withoutCallsToUnresolvedImports(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import resolves, with the reason of the first one.
+  // Only the modules that no import leads to a package, with the reason of the first one.
   const unresolved = new Map([...imports]
-    .filter(([, ofModule]) => ofModule.every(({ status }) => status === "unresolved"))
+    .filter(([, ofModule]) => ofModule.every(({ status, reason }) => status === "unresolved" && reason !== SEVERAL_PACKAGES_REASON))
     .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
   return calls.map((call) => {
     const key = isCallToImportedPackage(call) ? keyOf(call.evidence.relativePath, call.moduleSpecifier) : "";
@@ -1683,7 +1686,7 @@ async function refineTypeScriptDependencyDelta(
       if (externalTargets.length > 0) {
         if (fileTargets.length > 0 || externalTargets.length > 1) {
           conditionedTargets = [];
-          emptyTargetReason = "mixed_or_multiple_external_targets";
+          emptyTargetReason = SEVERAL_PACKAGES_REASON;
         } else {
           conditionedTargets = externalTargets.map(({ target, conditions }) => ({
             target,
@@ -1759,7 +1762,7 @@ async function refineTypeScriptDependencyDelta(
     const hasRepository = targets.some((target) => target.kind === "definition" || target.kind === "file");
     const hasExternal = targets.some((target) => target.kind === "external");
     if (targets.length === 0 || (hasRepository && hasExternal) || (hasExternal && targets.length !== 1)) {
-      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === "asset_type_declaration_unavailable" ? resolution.reason : emptyTargetReason) : "mixed_or_multiple_external_targets"));
+      refined.push(unresolvedSite(targets.length === 0 ? (resolution.reason === "asset_type_declaration_unavailable" ? resolution.reason : emptyTargetReason) : SEVERAL_PACKAGES_REASON));
       continue;
     }
     const condition = aggregateConditions(targetConditions);

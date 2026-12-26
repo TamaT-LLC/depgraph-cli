@@ -1160,12 +1160,14 @@ test("only a specifier that can name an npm package, or that the repository list
 test("an alias to a file that TypeScript does not load has the outcome of an asset", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-alias-asset-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
-  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts", "src/data.json"].map((relative) => path.join(root, relative));
+  const files = ["package.json", "tsconfig.json", "src/logo.svg", "src/main.ts", "src/data.json", "src/locked.json", "package-lock.json"].map((relative) => path.join(root, relative));
   await mkdir(path.join(root, "src"));
   await writeFile(files[0]!, JSON.stringify({ name: "assets", dependencies: { data: "^1.0.0" } }));
   await writeFile(files[1]!, JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"], "*": ["./src/*"] } } }));
   await writeFile(files[2]!, "<svg/>");
   await writeFile(files[4]!, "{}");
+  await writeFile(files[5]!, "{}");
+  await writeFile(files[6]!, JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "assets" }, "node_modules/locked": { version: "1.0.0" } } }));
   await writeFile(files[3]!, "export {};\n");
   const workspace = await discoverWorkspace(root, files);
   const resolver = await ModuleResolver.create(workspace, files);
@@ -1175,8 +1177,9 @@ test("an alias to a file that TypeScript does not load has the outcome of an ass
     )));
     assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["resolved", null], ["unresolved", "asset_type_declaration_unavailable"]], specifier);
   }
-  const declared = await resolver.resolve(rawDependency("data", { useTypesCondition: true }), files[3]!, workspace.packages[0]!);
-  assert.equal(declared.status, "external");
+  for (const name of ["data", "locked"]) {
+    assert.equal((await resolver.resolve(rawDependency(name, { useTypesCondition: true }), files[3]!, workspace.packages[0]!)).status, "external", name);
+  }
 });
 
 test("a workspace directory whose name cannot be published gets no published candidate", async (context) => {
