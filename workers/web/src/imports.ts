@@ -67,6 +67,17 @@ export interface ResolvedSite {
   resolution: Resolution;
 }
 
+/** What resolution reads of a dependency. */
+type ResolutionRequest = Omit<RawDependency, "edgeKind" | "evidence"> & Partial<RawDependency>;
+
+/** TypeScript enables `types` for every import that it resolves, type-only or not. */
+function usesTypes({ typeOnly, useTypesCondition }: ResolutionRequest): boolean {
+  return typeOnly || useTypesCondition === true;
+}
+
+/** A dependency under one of the condition sets that may apply to its types. */
+type ConditionedDependency = ResolutionRequest & { customConditions: ReadonlySet<string> };
+
 export type ResolvedTarget =
   | { kind: "file"; absolutePath: string }
   | { kind: "workspace_package"; package: PackageRecord }
@@ -160,14 +171,17 @@ interface TypeScriptProject {
   rules: readonly AliasRule[];
   /** `false` when a parent that was not read may set `paths`. */
   knowsRules: boolean;
+  /** The conditions of `exports` and `imports` that hold for types, besides those of TypeScript. More than one set when an unread parent may replace them. */
+  customConditionSets: readonly ReadonlySet<string>[];
   containsFile: (relativePath: string) => boolean;
   /** Some option of the config was not applied. */
   hasIssue: boolean;
 }
 
 const NO_ALIAS_RULES: readonly AliasRule[] = [];
+const NO_CUSTOM_CONDITIONS: ReadonlySet<string> = new Set();
 /** Stands for the config of a file that has none, so that no path mapping is taken for one that all files share. */
-const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, containsFile: () => true, hasIssue: false };
+const WITHOUT_PROJECT: TypeScriptProject = { configPath: "", rules: NO_ALIAS_RULES, knowsRules: true, customConditionSets: [NO_CUSTOM_CONDITIONS], containsFile: () => true, hasIssue: false };
 
 interface LoadedProject {
   project: TypeScriptProject;
@@ -1418,6 +1432,7 @@ interface ConditionalSearchOptions {
   environment: string;
   typeOnly: boolean;
   moduleKind: ModuleResolutionKind;
+  customConditions: ReadonlySet<string>;
   targetKind: "exports" | "imports";
   patternCapture?: string;
   probe: (value: string) => boolean | Promise<boolean>;
@@ -1695,7 +1710,7 @@ function selectorState(
   options: ConditionalSearchOptions,
 ): { state: boolean | "unknown" | "unsupported"; guard?: Condition } {
   if (key === "default") return { state: true };
-  if (key === "import" || key === "require") return { state: key === options.moduleKind };
+  if (key === "import" || key === "require") return { state: key === options.moduleKind || options.customConditions.has(key) };
   if (key === "types") return { state: options.typeOnly };
   if (key.startsWith("types@")) {
     if (!options.typeOnly) return { state: false };
@@ -1704,10 +1719,9 @@ function selectorState(
     // continues evaluating later conditions (usually `types` or `default`).
     return { state: matches ?? false };
   }
-  // Neutral Bundler resolution has no customConditions. Once `types` is
-  // active, browser/node/mode and arbitrary package conditions must not
-  // shadow a later `types` declaration.
-  if (options.typeOnly) return { state: false };
+  // Once `types` is active, browser/node/mode and arbitrary package conditions
+  // must not shadow a later `types` declaration, unless the tsconfig names them.
+  if (options.typeOnly) return { state: options.customConditions.has(key) };
   if (key === "browser") {
     return { state: options.environment === "browser", guard: { op: "eq", key: "environment", value: "browser" } };
   }
@@ -1931,6 +1945,7 @@ async function searchPackageTargets(
   targetKind: "exports" | "imports",
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
+  customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[],
 ): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
@@ -1946,6 +1961,7 @@ async function searchPackageTargets(
       environment,
       typeOnly,
       moduleKind,
+      customConditions,
       targetKind,
       ...(entry.capture === undefined ? {} : { patternCapture: entry.capture }),
       probe,
@@ -1970,6 +1986,7 @@ async function packageEntrySelection(
   subpath: string,
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
+  customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[] = WEB_ENVIRONMENTS,
 ): Promise<PackageEntrySelection> {
@@ -1980,7 +1997,7 @@ async function packageEntrySelection(
     if (entry.invalid === true) {
       return { targets: [], searchComplete: true, exportsDefined: true, matched: true, reason: "package_exports_configuration_invalid" };
     }
-    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, probe, environments);
+    const search = await searchPackageTargets(entry, "exports", typeOnly, moduleKind, customConditions, probe, environments);
     return { ...search, exportsDefined: true, matched: true };
   }
 
@@ -2017,6 +2034,7 @@ async function packageImportSelection(
   specifier: string,
   typeOnly: boolean,
   moduleKind: ModuleResolutionKind,
+  customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[],
 ): Promise<PackageEntrySelection> {
@@ -2034,7 +2052,7 @@ async function packageImportSelection(
   if (entry.invalid === true) {
     return { targets: [], searchComplete: true, exportsDefined: false, matched: true, reason: "package_import_specifier_invalid" };
   }
-  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, probe, environments);
+  const search = await searchPackageTargets(entry, "imports", typeOnly, moduleKind, customConditions, probe, environments);
   return { ...search, exportsDefined: false, matched: true };
 }
 
@@ -2302,6 +2320,54 @@ function externalPackageReason(
   return resolvedCount < targetCount ? "package_export_target_partially_unavailable" : null;
 }
 
+/** A condition such as `@w/source` holds only when the runtime or the tsconfig names it. */
+function dependsOnUnknownCondition(declarations: readonly ConditionalStringTarget[]): boolean {
+  return declarations.some(({ guards }) => guards.some(({ op }) => op === "defined" || op === "not"));
+}
+
+/**
+ * The targets to look for. Where a condition is unknown, a branch without a
+ * target or a file, such as `dist` before a build, leaves the others possible.
+ */
+function declarationsOf({ targets, droppedTargets = [], reason }: PackageEntrySelection): readonly ConditionalStringTarget[] {
+  const lacksOnlyFiles = reason === SEARCH_FAILURE_REASONS.exports.get("target");
+  return lacksOnlyFiles && dependsOnUnknownCondition(droppedTargets) ? droppedTargets : targets;
+}
+
+interface LocatedSelection {
+  targets: Array<ResolvedTarget & { kind: "file" }>;
+  condition?: Condition;
+  targetConditions: Condition[];
+  conditionNames: string[];
+  reason: string | null;
+}
+
+interface LocatedPackage extends LocatedSelection {
+  candidates: readonly string[];
+  searchComplete: boolean;
+}
+
+/** The files that a selection names. Every target needs one, unless an unknown condition decides between them. */
+function locateSelection(selection: PackageEntrySelection, filesOf: (target: string) => string[]): LocatedSelection {
+  const declarations = declarationsOf(selection);
+  const byFile = Map.groupBy(
+    declarations.flatMap((declaration) => filesOf(declaration.value).map((file) => ({ file, declaration }))),
+    ({ file }) => file,
+  );
+  const files = [...byFile.keys()].sort(compareUtf8);
+  const located = files.map((file) => byFile.get(file)!.map(({ declaration }) => declaration));
+  const reason = externalPackageReason(selection.reason, selection.exportsDefined, files.length, located.flat().length, declarations.length);
+  if (reason !== null && !dependsOnUnknownCondition(declarations)) return { targets: [], targetConditions: [], conditionNames: [], reason };
+  const condition = conditionForTargets(located.flat());
+  return {
+    targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
+    targetConditions: located.map((ofFile) => conditionForTargets(ofFile) ?? WEB_CONDITION),
+    ...(condition ? { condition } : {}),
+    conditionNames: [...new Set(located.flat().flatMap((target) => target.conditions))].sort(compareUtf8),
+    reason,
+  };
+}
+
 function isEmptyFailedSelection(selection: Awaited<ReturnType<typeof packageEntrySelection>>): boolean {
   return selection.reason !== null && selection.targets.length === 0;
 }
@@ -2353,18 +2419,18 @@ function finalizeExternalPackageTargets(
   };
 }
 
-function environmentsOf({ environment }: RawDependency): readonly string[] {
+function environmentsOf({ environment }: ResolutionRequest): readonly string[] {
   return environment === undefined ? WEB_ENVIRONMENTS : [environment];
 }
 
 function buildResolveCacheKey(
-  dependency: RawDependency,
+  dependency: ResolutionRequest,
   sourceDir: string,
   owner: PackageRecord,
   projectKey: string,
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
-  const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
+  const useTypesCondition = usesTypes(dependency);
   return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${environmentsOf(dependency).join(",")}\0${sourceDir}\0${projectKey}`;
 }
 
@@ -2464,17 +2530,28 @@ function pathMappingsOf(rules: readonly AliasRule[]): Map<string, string[]> {
   return mappings;
 }
 
-function declaresPaths({ config }: ProjectConfig): boolean {
+function compilerOptionsOf({ config }: ProjectConfig): Record<string, unknown> {
   const options = config.compilerOptions;
-  return options !== null
-    && typeof options === "object"
-    && !Array.isArray(options)
-    && Object.hasOwn(options as Record<string, unknown>, "paths");
+  return options !== null && typeof options === "object" && !Array.isArray(options) ? options as Record<string, unknown> : {};
 }
 
-/** Whether no unread parent can replace the `paths` that apply. A config that declares `paths` replaces those of every config before it. */
-function knowsPaths(chain: readonly LoadedConfig[]): boolean {
-  return chain.slice(chain.findLastIndex(declaresPaths) + 1).every(({ isUnread }) => !isUnread);
+/** The config whose value of an option applies. A child replaces the value of its parents, and an unread config may do so too. */
+function optionDeclaration(chain: readonly LoadedConfig[], option: string): { declaration: LoadedConfig | undefined; isKnown: boolean } {
+  const index = chain.findLastIndex((config) => Object.hasOwn(compilerOptionsOf(config), option));
+  return { declaration: chain[index], isKnown: chain.slice(index + 1).every(({ isUnread }) => !isUnread) };
+}
+
+function customConditionSetsIn(chain: readonly LoadedConfig[]): ReadonlySet<string>[] {
+  const { declaration, isKnown } = optionDeclaration(chain, "customConditions");
+  if (declaration === undefined) return [NO_CUSTOM_CONDITIONS];
+  const { customConditions } = compilerOptionsOf(declaration);
+  const names = Array.isArray(customConditions) ? customConditions.filter((name) => typeof name === "string") : [];
+  return [new Set(names), ...(isKnown ? [] : [NO_CUSTOM_CONDITIONS])];
+}
+
+/** Identifies a set of conditions, whatever their order. */
+function conditionsKey(conditions: ReadonlySet<string>): string {
+  return JSON.stringify([...conditions].sort(compareUtf8));
 }
 
 const UNKNOWN_CONFIG_REASON = "path_alias_config_unresolved";
@@ -2620,8 +2697,8 @@ export class ModuleResolver {
         target.includes("*") || this.#resolveFileBase(path.resolve(record.absolutePath, target)).length > 0
       );
       const [importSelection, requireSelection] = await Promise.all([
-        packageEntrySelection(record.manifest, subpath, true, "import", probe),
-        packageEntrySelection(record.manifest, subpath, true, "require", probe),
+        packageEntrySelection(record.manifest, subpath, true, "import", NO_CUSTOM_CONDITIONS, probe),
+        packageEntrySelection(record.manifest, subpath, true, "require", NO_CUSTOM_CONDITIONS, probe),
       ]);
       const importTargets = importSelection.targets.map((target) => target.value);
       const requireTargets = requireSelection.targets.map((target) => target.value);
@@ -2723,6 +2800,34 @@ export class ModuleResolver {
     };
   }
 
+  /**
+   * The static config with an entry for each requested workspace module that
+   * custom conditions lead elsewhere. The importers share one table, so where
+   * they disagree the entry without custom conditions stays. `requests` also
+   * has strings that only look like a specifier, and `imports` has none.
+   */
+  async compilerConfigFor(requests: readonly TypeScriptPathRequest[], imports: readonly TypeScriptPathRequest[]): Promise<TypeScriptStaticConfig> {
+    const config = this.typeScriptStaticConfig(requests);
+    if (![...this.#sourceProjects].some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0))) return config;
+    const entries = await Promise.all([...Map.groupBy(imports, ({ specifier }) => specifier)].map(async ([specifier, importers]) => {
+      const file = await this.#customConditionTarget(specifier, [...new Set(importers.map(({ sourceFile }) => sourceFile))]);
+      return file === null ? [] : [[specifier, [repositoryPath(this.#root, file)]] as const];
+    }));
+    return { ...config, paths: { ...config.paths, ...Object.fromEntries(entries.flat()) } };
+  }
+
+  /** The file that every importer gets through `import` and `require`, when one of them has custom conditions. */
+  async #customConditionTarget(specifier: string, importers: readonly string[]): Promise<string | null> {
+    if (specifier.includes("*") || !this.#workspace.packageByName.has(packageNameOf(specifier))) return null;
+    if (!importers.some((importer) => this.#customConditionSetsOf(importer).some((set) => set.size > 0))) return null;
+    const resolutions = await Promise.all(importers.flatMap((importer) => (["import", "require"] as const).map((resolutionMode) => this.resolve(
+      { kind: "type_import", specifier, literal: true, typeOnly: true, resolutionMode },
+      importer,
+      owningPackage(this.#workspace, importer),
+    ))));
+    return sharedExactFile(resolutions);
+  }
+
   #configReaders(sources: readonly string[], configs: ReadonlyMap<string, string>): Map<string, Set<PackageRecord>> {
     const nearestConfig = nearestDirectoryIn(this.#root, configs);
     const directories = [...configs.keys()].sort(compareUtf8);
@@ -2785,7 +2890,8 @@ export class ModuleResolver {
       project: {
         configPath: repositoryPath(this.#root, configPath),
         rules,
-        knowsRules: isReadable && knowsPaths(chain),
+        knowsRules: isReadable && optionDeclaration(chain, "paths").isKnown,
+        customConditionSets: customConditionSetsIn(chain),
         containsFile: isReadable ? projectFileMatcher(chain) : () => false,
         hasIssue,
       },
@@ -2808,6 +2914,12 @@ export class ModuleResolver {
     return projects;
   }
 
+  /** Every distinct set of conditions that may apply to the types of a file. */
+  #customConditionSetsOf(sourceFile: string): ReadonlySet<string>[] {
+    const sets = this.#projectsOf(path.resolve(sourceFile)).flatMap(({ customConditionSets }) => customConditionSets);
+    return [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
+  }
+
   /** Files of one directory with the same key get the same aliases. */
   projectKeyOf(sourceFile: string): string {
     return this.#projectsOf(path.resolve(sourceFile)).map(({ configPath }) => configPath).join("\0");
@@ -2817,7 +2929,7 @@ export class ModuleResolver {
   #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
     // `compilerOptions.paths` is one option: a child declaration replaces
     // the complete parent object.
-    const declaration = chain.findLast(declaresPaths);
+    const { declaration } = optionDeclaration(chain, "paths");
     if (declaration === undefined) return NO_ALIAS_RULES;
     const parsed = this.#aliasRules.get(declaration.config) ?? aliasRulesIn(this.#root, declaration);
     this.#aliasRules.set(declaration.config, parsed);
@@ -2999,15 +3111,8 @@ export class ModuleResolver {
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
     environments: readonly string[],
-  ): Promise<{
-    targets: ResolvedTarget[];
-    condition?: Condition;
-    targetConditions?: Condition[];
-    conditionNames: string[];
-    reason: string | null;
-    candidates: readonly string[];
-    searchComplete: boolean;
-  }> {
+    customConditions: ReadonlySet<string>,
+  ): Promise<LocatedPackage> {
     const subpath = subpathOf(specifier);
     const lookups = new Map<string, FileLookup>();
     const findFiles = (target: string): string[] => (
@@ -3018,45 +3123,16 @@ export class ModuleResolver {
       subpath,
       typeOnly,
       moduleKind,
+      customConditions,
       (target) => findFiles(target).length > 0,
       environments,
     );
     // A dropped target gets no edge; this only adds what is known about it.
     for (const target of selection.droppedTargets ?? []) findFiles(target.value);
-    const conditionsByFile = new Map<string, ConditionalStringTarget[]>();
-    for (const target of selection.targets) {
-      for (const file of findFiles(target.value)) {
-        if (!isWithinRoot(record.absolutePath, file)) continue;
-        const conditions = conditionsByFile.get(file) ?? [];
-        conditions.push(target);
-        conditionsByFile.set(file, conditions);
-      }
-    }
-    const candidates = [...lookups.values()].flatMap((lookup) => lookup.candidates);
-    const files = [...conditionsByFile.keys()].sort(compareUtf8);
-    const resolvedDeclarations = [...conditionsByFile.values()].flat();
-    if (resolvedDeclarations.length < selection.targets.length) {
-      return {
-        targets: [],
-        conditionNames: [],
-        reason: resolvedDeclarations.length > 0
-          ? "package_export_target_partially_unavailable"
-          : selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found",
-        candidates,
-        searchComplete: selection.searchComplete,
-      };
-    }
-    const conditionNames = [...new Set(resolvedDeclarations.flatMap((target) => target.conditions))].sort(compareUtf8);
-    const condition = conditionForTargets(resolvedDeclarations);
+    const filesOf = (target: string): string[] => findFiles(target).filter((file) => isWithinRoot(record.absolutePath, file));
     return {
-      targets: files.map((absolutePath) => ({ kind: "file", absolutePath })),
-      targetConditions: files.map((file) => conditionForTargets(conditionsByFile.get(file) ?? []) ?? WEB_CONDITION),
-      ...(condition ? { condition } : {}),
-      conditionNames,
-      reason: selection.reason ?? (files.length === 0
-        ? selection.exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found"
-        : resolvedDeclarations.length < selection.targets.length ? "package_export_target_partially_unavailable" : null),
-      candidates,
+      ...locateSelection(selection, filesOf),
+      candidates: [...lookups.values()].flatMap((lookup) => lookup.candidates),
       searchComplete: selection.searchComplete,
     };
   }
@@ -3135,6 +3211,14 @@ export class ModuleResolver {
     };
   }
 
+  /** Where a reference to a package leads besides the files that it gets an edge to. */
+  #unlocatedTargetsOfPackage(record: PackageRecord, { targets, reason, candidates, searchComplete }: LocatedPackage): UnlocatedTargets[] {
+    if (targets.length > 0 && reason === null) return [];
+    const lookup = this.#unlocatedTargetsOfLookup(record, candidates, searchComplete);
+    const located = new Set(targets.map((target) => repositoryPath(this.#root, target.absolutePath)));
+    return [{ ...lookup, files: lookup.files.filter((file) => !located.has(file)) }];
+  }
+
   /**
    * Where a reference leads through a path alias without a file. A path in the
    * package of the importer is like a missing relative import, which names no
@@ -3162,19 +3246,17 @@ export class ModuleResolver {
     typeOnly: boolean,
     moduleKind: ModuleResolutionKind,
     environments: readonly string[],
+    customConditions: ReadonlySet<string>,
     declaredLocal = false,
   ): Promise<Resolution> {
     const resolved = await Promise.all(workspaceMatches.map((record) => (
-      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, environments)
+      this.#workspacePackageTargets(specifier, record, typeOnly, moduleKind, environments, customConditions)
     )));
     const targets = resolved.flatMap((entry) => entry.targets);
-    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => {
-      const record = workspaceMatches[index]!;
-      // A package without a name otherwise matches by its directory name, which no specifier means.
-      const importable = declaredLocal || hasPackageName(record);
-      if (entry.targets.length > 0 || !importable) return [];
-      return [this.#unlocatedTargetsOfLookup(record, entry.candidates, entry.searchComplete)];
-    }));
+    // A package without a name otherwise matches by its directory name, which no specifier means.
+    const unlocated = mergeUnlocatedTargets(resolved.flatMap((entry, index) => (
+      declaredLocal || hasPackageName(workspaceMatches[index]!) ? this.#unlocatedTargetsOfPackage(workspaceMatches[index]!, entry) : []
+    )));
     if (targets.length === 0) {
       const reasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
       return {
@@ -3189,12 +3271,15 @@ export class ModuleResolver {
     const conditions = resolved.map((entry) => entry.condition).filter((condition): condition is Condition => condition !== undefined);
     const conditionNames = [...new Set(resolved.flatMap((entry) => entry.conditionNames))].sort(compareUtf8);
     const targetReasons = [...new Set(resolved.map((entry) => entry.reason).filter((reason): reason is string => reason !== null))].sort(compareUtf8);
+    const mayHaveOtherTargets = targetReasons.length > 0;
+    const isSingle = targets.length === 1 && workspaceMatches.length === 1;
     return {
-      status: targets.length === 1 && workspaceMatches.length === 1 ? "resolved" : "candidates",
-      precision: targetReasons.length > 0 ? "heuristic" : targets.length === 1 && workspaceMatches.length === 1 ? "exact" : "overapprox",
+      status: isSingle && !mayHaveOtherTargets ? "resolved" : "candidates",
+      ...(mayHaveOtherTargets ? { mayHaveOtherTargets } : {}),
+      precision: mayHaveOtherTargets ? "heuristic" : isSingle ? "exact" : "overapprox",
       targets,
       targetConditions,
-      reason: targetReasons.length > 0
+      reason: mayHaveOtherTargets
         ? targetReasons.join(",")
         : conditionNames.length > 0
           ? `package_exports_conditions=${conditionNames.join(",")}`
@@ -3358,6 +3443,7 @@ export class ModuleResolver {
       subpath,
       typeOnly,
       moduleKind,
+      NO_CUSTOM_CONDITIONS,
       async (target) => await resolveRootTarget(target) !== null,
       environments,
     );
@@ -3576,7 +3662,7 @@ export class ModuleResolver {
   }
 
   async #resolvePackageImport(
-    dependency: RawDependency,
+    dependency: ConditionedDependency,
     sourceFile: string,
     owner: PackageRecord,
     moduleKind: ModuleResolutionKind,
@@ -3585,7 +3671,7 @@ export class ModuleResolver {
     /** The path alias that matches the specifier and leads to no file in some project. */
     missedAlias: ProjectAliasLookup | null,
   ): Promise<Resolution> {
-    const effectiveTypes = dependency.typeOnly || dependency.useTypesCondition === true;
+    const effectiveTypes = usesTypes(dependency);
     const prefixReasons = (...reasons: Array<string | null | undefined>): string => (
       unresolvedReasons(missedAlias, reasons) || "package_import_target_not_found"
     );
@@ -3626,6 +3712,7 @@ export class ModuleResolver {
       dependency.specifier,
       effectiveTypes,
       moduleKind,
+      dependency.customConditions,
       probe,
       environmentsOf(dependency),
     );
@@ -3709,7 +3796,7 @@ export class ModuleResolver {
     return { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: target }], reason: null };
   }
 
-  async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  async resolve(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     const resolution = await this.#resolveCached(dependency, sourceFile, owner);
     return inEnvironment(resolution, dependency.environment);
   }
@@ -3765,7 +3852,7 @@ export class ModuleResolver {
     return matched;
   }
 
-  #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
+  #resolveCached(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     if (!dependency.literal) {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
@@ -3774,13 +3861,28 @@ export class ModuleResolver {
     const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
-    const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, null, sourceDir);
+    const pending = this.#resolveInEveryProject(dependency, sourceFile, owner, sourceDir);
     this.#resolveCache.set(cacheKey, pending);
     return pending;
   }
 
+  /** The files that a compiler reads for a reference, which can differ between the runtime and the types. */
+  async compilerTargetsOf(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord): Promise<ResolvedTarget[]> {
+    const resolutions = await Promise.all([dependency, { ...dependency, useTypesCondition: true }].map((request) => this.resolve(request, sourceFile, owner)));
+    return unionOfTargets(resolutions).targets;
+  }
+
+  /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
+  async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
+    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
+    if (conditionSets.length === 1) return this.#resolve({ ...dependency, customConditions: conditionSets[0]! }, sourceFile, owner, new Set(), 0, null, sourceDir);
+    return mergeConditionSets(await Promise.all(conditionSets.map((customConditions) => (
+      this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
+    ))));
+  }
+
   async #resolve(
-    dependency: RawDependency,
+    dependency: ConditionedDependency,
     sourceFile: string,
     owner: PackageRecord,
     seen: ReadonlySet<string>,
@@ -3794,7 +3896,7 @@ export class ModuleResolver {
     }
     const specifier = dependency.specifier;
     const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
-    const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
+    const useTypesCondition = usesTypes(dependency);
     const normalizedLookupDirectory = normalizeRelative(path.relative(this.#root, path.resolve(bareLookupDirectory)));
     const cycleKey = `${owner.id}\0${specifier}\0${useTypesCondition ? "types" : "runtime"}\0${moduleKind}\0${normalizedLookupDirectory}`;
     if (depth > 24 || seen.has(cycleKey)) {
@@ -3901,7 +4003,7 @@ export class ModuleResolver {
     const selfReferenceEnabled = owner.name === packageName
       && packageExportsAreEnabled(owner.manifest, useTypesCondition);
     if (selfReferenceEnabled) {
-      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind, environmentsOf(dependency));
+      const self = await this.#resolveWorkspacePackages(packageSpecifier, [owner], useTypesCondition, moduleKind, environmentsOf(dependency), dependency.customConditions);
       return self.targets.length > 0 ? self : { ...self, reason: unresolvedReason(self.reason) };
     }
     const scopedPackages = this.#workspace.packageByScopeName.get(owner.workspaceRoot);
@@ -3949,6 +4051,7 @@ export class ModuleResolver {
         useTypesCondition,
         moduleKind,
         environmentsOf(dependency),
+        dependency.customConditions,
         selection.declaredLocal,
       ));
     }
@@ -4011,6 +4114,7 @@ export class ModuleResolver {
     return {
       status: "candidates",
       precision: "overapprox",
+      mayHaveOtherTargets: resolutions.some(({ mayHaveOtherTargets }) => mayHaveOtherTargets),
       targets,
       targetConditions,
       reason: reasons.join(",") || "workspace_and_external_package_candidates",
@@ -4063,17 +4167,52 @@ function isOpen({ targets, precision, mayHaveOtherTargets }: Resolution): boolea
   return precision === "heuristic" || mayHaveOtherTargets === true || targets.some(({ kind }) => kind !== "file");
 }
 
-function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
-  const byTarget = Map.groupBy([ofAlias, resolution].flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target));
-  if (byTarget.size === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
-  const entries = [...byTarget].sort(([left], [right]) => compareUtf8(left, right)).map(([, group]) => group);
+/** Each target once in a canonical order, under any condition of the resolutions that lead to it. */
+function unionOfTargets(resolutions: readonly Resolution[]): Required<Pick<Resolution, "targets" | "targetConditions" | "condition">> {
+  const entries = [...Map.groupBy(resolutions.flatMap(conditionedTargetsOf), ({ target }) => resolvedTargetKey(target))]
+    .sort(([left], [right]) => compareUtf8(left, right))
+    .map(([, group]) => group);
   const targetConditions = entries.map((group) => aggregateConditions(group.map(({ condition }) => condition)));
+  return { targets: entries.map(([entry]) => entry!.target), targetConditions, condition: aggregateConditions(targetConditions) };
+}
+
+function mergedTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution): Resolution {
+  const union = unionOfTargets([ofAlias, resolution]);
+  if (union.targets.length === 1 && isExactInEveryProject(aliases, resolution)) return resolution;
   return {
     ...ofAlias,
-    targets: entries.map(([entry]) => entry!.target),
-    mayHaveOtherTargets: entries.length === 1 || [ofAlias, resolution].some(isOpen),
-    targetConditions,
-    condition: aggregateConditions(targetConditions),
+    ...union,
+    mayHaveOtherTargets: union.targets.length === 1 || [ofAlias, resolution].some(isOpen),
+  };
+}
+
+/** The one file that all resolutions prove. */
+function sharedExactFile(resolutions: readonly Resolution[]): string | null {
+  const files = new Set(resolutions.map(({ status, targets: [target] }) => (
+    status === "resolved" && target?.kind === "file" ? target.absolutePath : null
+  )));
+  return files.size === 1 ? [...files][0]! : null;
+}
+
+function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTargets[]): Resolution {
+  return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
+}
+
+/** Combines what a reference means under each set of custom conditions that may apply. */
+function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
+  const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
+  const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
+  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
+  const found = outcomes.filter(({ targets }) => targets.length > 0);
+  const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
+  const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));
+  return {
+    ...unionOfTargets(found),
+    status: "candidates",
+    precision: guessesFile ? "heuristic" : "overapprox",
+    reason: [...new Set(["custom_conditions_uncertain", ...reasons])].sort(compareUtf8).join(","),
+    mayHaveOtherTargets: found.length < outcomes.length || found.some(isOpen),
+    unlocated: mergeUnlocatedTargets(unlocated),
   };
 }
 
