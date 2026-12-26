@@ -632,7 +632,7 @@ test("a virtual route tree outside a config adds no route to a package with file
   const files = {
     "package.json": manifest("virtual"),
     "src/routes/__root.tsx": rootRoute,
-    "src/routes/a.tsx": 'import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("/a")({});',
+    "src/routes/a.tsx": fileRoute("/a"),
   };
   const expected = detectedRoutes(await scanWhole(await project(context, files)), ["tanstack-router"], "without the tree");
   assert.ok(expected.length > 0);
