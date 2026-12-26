@@ -5,7 +5,7 @@
  * depgraph-core keeps the same list in `analysis_plan/web_imports.rs`; a test
  * there compares the two.
  */
-export const RUNTIME_PROVIDED_MODULES = [
+const RUNTIME_PROVIDED_MODULES = [
   "cloudflare:durable-objects",
   "cloudflare:email",
   "cloudflare:node",
@@ -16,12 +16,10 @@ export const RUNTIME_PROVIDED_MODULES = [
   "cloudflare:workflows",
 ] as const;
 
-const runtimeProvidedModules: ReadonlySet<string> = new Set(RUNTIME_PROVIDED_MODULES);
-
 /**
  * Recognised by exact specifier only. A misspelling or another scheme keeps
  * the ordinary bare-specifier behaviour.
  */
 export function isRuntimeProvidedModule(specifier: string): boolean {
-  return runtimeProvidedModules.has(specifier);
+  return (RUNTIME_PROVIDED_MODULES as readonly string[]).includes(specifier);
 }
