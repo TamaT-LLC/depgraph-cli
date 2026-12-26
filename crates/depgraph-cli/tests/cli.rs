@@ -3745,6 +3745,49 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
 }
 
 #[test]
+fn build_below_the_scanned_root_is_linked_to_the_built_package() {
+    let temporary = tempfile::tempdir().unwrap();
+    let monorepo = temporary.path().join("monorepo");
+    let store_path = temporary.path().join("monorepo.sqlite");
+    // 中身がまったく同じパッケージでも、互いの結果を使い回さない。
+    let directories = ["apps/app", "macro"];
+    for directory in directories {
+        let directory = monorepo.join(directory);
+        write_buildable_crate(&directory);
+        fs::write(directory.join("build.rs"), "fn main() {}\n").unwrap();
+    }
+    seed_safe_rust_scan(
+        &store_path,
+        &monorepo.canonicalize().unwrap(),
+        "apps/app/Cargo.toml",
+    );
+    for (directory, expected) in directories.into_iter().zip([
+        ["package:app"].as_slice(),
+        ["package:app", "package:macro"].as_slice(),
+    ]) {
+        Command::cargo_bin("depgraph")
+            .unwrap()
+            .arg("--store")
+            .arg(&store_path)
+            .args(["resolve", "--build"])
+            .arg(monorepo.join(directory))
+            .args(["--allow-project-code", "--json"])
+            .assert()
+            .code(0);
+        let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
+        let current = store.current_snapshot_id().unwrap().unwrap();
+        let snapshot = store.load_completed_snapshot(&current).unwrap();
+        let sources = snapshot
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "executes_build_script")
+            .map(|edge| edge.source.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(sources.iter().eq(expected), "{directory}: {sources:?}");
+    }
+}
+
+#[test]
 fn consented_build_mode_runs_project_code_only_in_the_supervised_staging_area() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

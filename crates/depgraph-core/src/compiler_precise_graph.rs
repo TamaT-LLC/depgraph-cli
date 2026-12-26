@@ -20,8 +20,9 @@ use crate::{
     COMPILER_PRECISE_INVOCATION_ADAPTER, COMPILER_PRECISE_INVOCATION_ADAPTER_VERSION,
     CompilerPackAttestation, RustCargoUnitGraph, RustCompilerCallResolution,
     RustCompilerInvocationLedger, RustCompilerMirLedger, RustCompilerMirSpan, RustCompilerMirUnit,
-    compiler_invocation_attempt_digest, validate_compiler_invocation_ledger_identity,
-    validate_compiler_invocation_unit_graph, validate_compiler_mir_ledger_identity,
+    build::path_in_scan, compiler_invocation_attempt_digest,
+    validate_compiler_invocation_ledger_identity, validate_compiler_invocation_unit_graph,
+    validate_compiler_mir_ledger_identity,
 };
 
 pub const COMPILER_PRECISE_GRAPH_CONTRACT_VERSION: &str = "rust-compiler-precise-graph-v1";
@@ -152,6 +153,7 @@ fn build_properties(
 }
 
 struct EvidenceContext<'a> {
+    root_in_scan: &'a str,
     audit: &'a BuildAudit,
     pack: &'a CompilerPackAttestation,
     graph: &'a RustCargoUnitGraph,
@@ -160,6 +162,15 @@ struct EvidenceContext<'a> {
 }
 
 impl EvidenceContext<'_> {
+    /// The compiler records repository paths from the build root. The scanned
+    /// graph has them from the scan root.
+    fn source_path_in_scan(&self, span: &RustCompilerMirSpan) -> String {
+        span.source_path.strip_prefix("repo://").map_or_else(
+            || span.source_path.clone(),
+            |path| format!("repo://{}", path_in_scan(self.root_in_scan, path)),
+        )
+    }
+
     fn evidence(
         &self,
         logical_path: &str,
@@ -173,7 +184,7 @@ impl EvidenceContext<'_> {
             extractor_version: self.audit.adapter_version.clone(),
             path: Some(span.map_or_else(
                 || logical_path.to_owned(),
-                |value| value.source_path.clone(),
+                |value| self.source_path_in_scan(value),
             )),
             start_line: span.map(|value| value.start_line),
             start_column: span.map(|value| value.start_column),
@@ -188,7 +199,7 @@ impl EvidenceContext<'_> {
                 kind: EvidenceKind::Source,
                 extractor: "compiler-source-correlation".to_owned(),
                 extractor_version: COMPILER_PRECISE_GRAPH_CONTRACT_VERSION.to_owned(),
-                path: Some(span.source_path.clone()),
+                path: Some(self.source_path_in_scan(span)),
                 start_line: Some(span.start_line),
                 start_column: Some(span.start_column),
                 end_line: Some(span.end_line),
@@ -526,6 +537,7 @@ fn validate_complete_attempt(
 
 pub fn compiler_precise_graph_events(
     snapshot: &GraphSnapshot,
+    root_in_scan: &str,
     audit: &BuildAudit,
     pack: &CompilerPackAttestation,
     graph: &RustCargoUnitGraph,
@@ -535,6 +547,7 @@ pub fn compiler_precise_graph_events(
     validate_complete_attempt(audit, pack, graph, invocations, mir)?;
     let parent = compiler_parent_profile(snapshot, audit)?;
     let context = EvidenceContext {
+        root_in_scan,
         audit,
         pack,
         graph,
@@ -693,7 +706,9 @@ pub fn compiler_precise_graph_events(
                     evidence: context.evidence(&path, &body.body_id, Some(unit), Some(&body.span)),
                 },
             )?;
-            if let Some(source) = source_node_for_path(snapshot, &body.span.source_path) {
+            if let Some(source) =
+                source_node_for_path(snapshot, &context.source_path_in_scan(&body.span))
+            {
                 let source = base_node(source)?;
                 insert_node(&mut nodes, source.clone())?;
                 add_relation(
@@ -1086,13 +1101,22 @@ pub fn compiler_precise_graph_events(
 
 pub fn compiler_precise_graph_ndjson(
     snapshot: &GraphSnapshot,
+    root_in_scan: &str,
     audit: &BuildAudit,
     pack: &CompilerPackAttestation,
     graph: &RustCargoUnitGraph,
     invocations: &RustCompilerInvocationLedger,
     mir: &RustCompilerMirLedger,
 ) -> Result<Vec<u8>> {
-    let events = compiler_precise_graph_events(snapshot, audit, pack, graph, invocations, mir)?;
+    let events = compiler_precise_graph_events(
+        snapshot,
+        root_in_scan,
+        audit,
+        pack,
+        graph,
+        invocations,
+        mir,
+    )?;
     let mut output = Vec::new();
     for event in events {
         serde_json::to_writer(&mut output, &event)?;
@@ -1661,6 +1685,7 @@ mod tests {
         let base = store.load_snapshot("safe-base")?;
         let ndjson = compiler_precise_graph_ndjson(
             &base,
+            "",
             &fixture.audit,
             &fixture.pack,
             &fixture.graph,
@@ -1732,6 +1757,55 @@ mod tests {
     }
 
     #[test]
+    fn a_package_below_the_scan_root_is_linked_to_its_own_source() -> Result<()> {
+        let fixture = fixture("compiler-build-1")?;
+        let mut base = store_with_base(Path::new("/fixture"))?.load_snapshot("safe-base")?;
+        let parent = base
+            .nodes
+            .iter()
+            .find(|node| node.kind == "file" && node.display_name == "src/lib.rs")
+            .context("source node")?
+            .clone();
+        base.nodes.push(NodeRecord {
+            id: "file:child".to_owned(),
+            display_name: "apps/app/src/lib.rs".to_owned(),
+            ..parent.clone()
+        });
+        for (root_in_scan, source, path) in [
+            ("", parent.id.as_str(), "repo://src/lib.rs"),
+            ("apps/app", "file:child", "repo://apps/app/src/lib.rs"),
+        ] {
+            let observed = compiler_precise_graph_events(
+                &base,
+                root_in_scan,
+                &fixture.audit,
+                &fixture.pack,
+                &fixture.graph,
+                &fixture.invocations,
+                &fixture.mir,
+            )?
+            .into_iter()
+            .filter_map(|event| match event {
+                ProtocolEvent::EdgeUpsert(event) if event.edge.kind == "observes_typed_mir" => {
+                    Some(event.edge)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+            assert!(!observed.is_empty());
+            for edge in observed {
+                assert_eq!(edge.source, source);
+                assert!(
+                    edge.evidence
+                        .iter()
+                        .all(|evidence| evidence.path.as_deref() == Some(path))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_promotion_is_byte_stable_and_failure_rolls_back() -> Result<()> {
         let first = fixture("compiler-build-1")?;
         let mut store = store_with_base(Path::new("/fixture"))?;
@@ -1764,6 +1838,7 @@ mod tests {
         assert!(
             compiler_precise_graph_ndjson(
                 &current,
+                "",
                 &failed.audit,
                 &failed.pack,
                 &failed.graph,

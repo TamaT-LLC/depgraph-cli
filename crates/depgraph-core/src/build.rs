@@ -436,6 +436,7 @@ where
 pub async fn prepare_build_cache_input(
     request: &BuildExecutionRequest,
     base_snapshot_id: &str,
+    root_in_scan: &str,
 ) -> Result<Option<BuildCacheInput>> {
     let plan = &request.plan;
     plan.validate()?;
@@ -504,6 +505,7 @@ pub async fn prepare_build_cache_input(
     ))?;
     Ok(Some(BuildCacheInput {
         base_snapshot_id: base_snapshot_id.to_owned(),
+        root_in_scan: root_in_scan.to_owned(),
         adapter: plan.adapter.clone(),
         adapter_version: plan.adapter_version.clone(),
         adapter_artifact_digest,
@@ -523,6 +525,7 @@ pub async fn prepare_build_cache_input(
 pub fn prepare_compiler_precise_cache_input(
     request: &BuildExecutionRequest,
     base_snapshot_id: &str,
+    root_in_scan: &str,
     profile_selection_plan_id: &str,
 ) -> Result<CompilerPreciseCacheInput> {
     let plan = &request.plan;
@@ -605,6 +608,7 @@ pub fn prepare_compiler_precise_cache_input(
     }))?;
     Ok(CompilerPreciseCacheInput {
         base_snapshot_id: base_snapshot_id.to_owned(),
+        root_in_scan: root_in_scan.to_owned(),
         profile_selection_plan_id: profile_selection_plan_id.to_owned(),
         repository_content_digest,
         source_root_digest,
@@ -630,6 +634,7 @@ pub fn validate_compiler_precise_cache_input(
     let observed = prepare_compiler_precise_cache_input(
         request,
         &expected.base_snapshot_id,
+        &expected.root_in_scan,
         profile_selection_plan_id,
     )?;
     if &observed != expected {
@@ -3295,6 +3300,16 @@ fn validate_logical_path(path: &Path, allow_empty: bool) -> Result<()> {
     Ok(())
 }
 
+/// Turns a path below the build root into one below the scanned root.
+/// `root_in_scan` is empty when both roots are the same.
+pub(crate) fn path_in_scan(root_in_scan: &str, path: &str) -> String {
+    if root_in_scan.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{root_in_scan}/{path}")
+    }
+}
+
 fn display_logical(path: &Path) -> String {
     if path.as_os_str().is_empty() || path == Path::new(".") {
         ".".to_owned()
@@ -3617,11 +3632,13 @@ mod tests {
         let first = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
+            "",
             "profile-plan:fixture",
         )?;
         let repeated = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
+            "",
             "profile-plan:fixture",
         )?;
         assert_eq!(first, repeated);
@@ -3630,6 +3647,7 @@ mod tests {
         let changed = prepare_compiler_precise_cache_input(
             &request,
             "snapshot:safe",
+            "",
             "profile-plan:fixture",
         )?;
         assert_ne!(
