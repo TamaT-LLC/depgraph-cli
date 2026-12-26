@@ -93,9 +93,10 @@ function commentModuleRequests(text: string): string[] {
   return [...inline, ...tags];
 }
 
-function bareProbeKey(specifier: string, sourceFile: string, parent?: Entry): string {
-  // The lookup directory determines the repository owner; preserve an external parent's identity too.
-  return JSON.stringify(["bare", parent?.locator ?? null, path.dirname(sourceFile), specifier]);
+function bareProbeKey(specifier: string, sourceFile: string, projectKey: string, parent?: Entry): string {
+  // The lookup directory determines the repository owner, and the projects of the file determine its
+  // aliases; preserve an external parent's identity too.
+  return JSON.stringify(["bare", parent?.locator ?? null, path.dirname(sourceFile), projectKey, specifier]);
 }
 
 type Limits = { files: number; bytes: number; fileBytes: number; requests: number };
@@ -157,7 +158,7 @@ class DeclarationLoader {
   }
 
   async bareRequest(specifier: string, sourceFile: string, parent?: Entry): Promise<void> {
-    const key = bareProbeKey(specifier, sourceFile, parent);
+    const key = bareProbeKey(specifier, sourceFile, this.resolver.projectKeyOf(sourceFile), parent);
     const entry = await this.probe(key, sourceFile, () => this.resolver.externalDeclaration(specifier, sourceFile));
     if (entry === undefined) return;
     if (entry === null) {

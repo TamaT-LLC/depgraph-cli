@@ -642,6 +642,16 @@ function closedFlow(tags: readonly ResolvedTag[]): Omit<ResolvedTag, "properties
   };
 }
 
+/**
+ * The tag as the target of a boundary, which has no candidates. The one target of
+ * an uncertain import counts, so that a `runtime_boundary` policy does not miss it.
+ */
+function boundaryTag(tag: ResolvedTag): ResolvedTag | null {
+  if (["resolved", "external"].includes(tag.status)) return tag;
+  if (tag.status !== "candidates" || tag.targets.length !== 1) return null;
+  return { ...tag, status: "resolved", precision: "exact", reason: null, algorithm: null };
+}
+
 function normalizedStatus(status: ResolutionStatus, count: number): ResolutionStatus {
   if (status === "resolved" && count > 1) return "candidates";
   return status;
@@ -1051,18 +1061,19 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
           properties: { framework_semantic_issue: true },
         });
       }
-      if (rendered.status === "candidates" && (isClient || directive?.name === "server:defer")) {
+      const boundary = boundaryTag(rendered);
+      if (rendered.status === "candidates" && isClient && boundary === null) {
         addDiagnostic({
           severity: "warning", code: "web.astro_hydration_candidates_unresolved",
-          message: `Astro ${directive!.name} for component ${occurrence.name} retained render candidates but was not promoted to exact hydration or boundary edges`,
+          message: `Astro hydration for dynamic component ${occurrence.name} retained render candidates but was not promoted to exact hydration edges`,
           path: relativePath, profile_id: PROFILE_ID,
           evidence: [evidence(relativePath, span, occurrenceKind, { tag_name: occurrence.name })[1]!],
           properties: { framework_semantic_issue: true },
         });
       }
-      if (isClient && (rendered.status === "resolved" || rendered.status === "external")) {
-        const browser = await resolveTag(relativePath, parsed, occurrence.name, preferredWebEnvironment("browser"));
-        if (browser.status === rendered.status && browser.targets.length === 1) {
+      if (isClient && boundary !== null) {
+        const browser = boundaryTag(await resolveTag(relativePath, parsed, occurrence.name, preferredWebEnvironment("browser")));
+        if (browser?.status === boundary.status && browser.targets.length === 1) {
           const condition = astroCondition(preferredWebEnvironment("browser"), directive);
           for (const kind of ["hydrates", "client_boundary"] as const) {
             addRelation(
@@ -1080,17 +1091,17 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
             );
           }
         }
-      } else if (directive?.name === "server:defer" && (rendered.status === "resolved" || rendered.status === "external")) {
+      } else if (directive?.name === "server:defer" && boundary !== null) {
         addRelation(
-          sourceComponent, rendered.targets, "server_boundary", occurrence.name, relativePath, span,
+          sourceComponent, boundary.targets, "server_boundary", occurrence.name, relativePath, span,
           astroCondition(preferredWebEnvironment("server"), directive), preferredWebEnvironment("server"),
-          "astro_server_defer_boundary", rendered.status, rendered.reason, null,
+          "astro_server_defer_boundary", boundary.status, boundary.reason, null,
           {
             tag_name: occurrence.name,
             directive: directive.name,
-            ...rendered.properties,
+            ...boundary.properties,
           },
-          rendered.precision,
+          boundary.precision,
         );
       }
     }

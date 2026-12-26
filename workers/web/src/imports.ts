@@ -2111,11 +2111,11 @@ function buildResolveCacheKey(
   dependency: RawDependency,
   sourceDir: string,
   owner: PackageRecord,
-  projects: readonly TypeScriptProject[],
+  projectKey: string,
 ): string {
   const moduleKind = dependency.resolutionMode ?? moduleResolutionKind(dependency.kind);
   const useTypesCondition = dependency.typeOnly || dependency.useTypesCondition === true;
-  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}\0${projects.map(({ configPath }) => configPath).join("\0")}`;
+  return `${owner.id}\0${dependency.specifier}\0${useTypesCondition ? "1" : "0"}\0${moduleKind}\0${sourceDir}\0${projectKey}`;
 }
 
 /** The `tsconfig.json` of each directory, or the `jsconfig.json` where there is none. */
@@ -2526,6 +2526,11 @@ export class ModuleResolver {
     const projects = directory === undefined ? [WITHOUT_PROJECT] : projectsContaining(this.#projectGroups.get(directory)!, repositoryPath(this.#root, sourceFile));
     this.#projectsByFile.set(sourceFile, projects);
     return projects;
+  }
+
+  /** Files of one directory with the same key get the same aliases. */
+  projectKeyOf(sourceFile: string): string {
+    return this.#projectsOf(path.resolve(sourceFile)).map(({ configPath }) => configPath).join("\0");
   }
 
   /** The rules are shared by every project that takes `paths` from the same config. */
@@ -3407,7 +3412,7 @@ export class ModuleResolver {
       return Promise.resolve({ status: "unresolved", precision: "heuristic", targets: [], reason: "computed_specifier" });
     }
     const sourceDir = path.dirname(path.resolve(sourceFile));
-    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.#projectsOf(path.resolve(sourceFile)));
+    const cacheKey = buildResolveCacheKey(dependency, sourceDir, owner, this.projectKeyOf(sourceFile));
     const cached = this.#resolveCache.get(cacheKey);
     if (cached !== undefined) return cached;
     const pending = this.#resolve(dependency, sourceFile, owner, new Set(), 0, false, sourceDir);

@@ -1151,8 +1151,8 @@ test("an Astro component chosen in frontmatter keeps the targets of uncertain im
     .filter(({ site }) => site?.kind === "renders" && site.specifier === "Chosen")
     .map(({ site }) => [site.resolution_status, site.reason, site.target_ids.length]);
   assert.deepEqual(renders, [["candidates", "path_alias_config_unresolved", 2]]);
-  const messages = events.filter(({ diagnostic }) => diagnostic?.code === "web.astro_hydration_candidates_unresolved").map(({ diagnostic }) => diagnostic.message);
-  assert.deepEqual(messages.map((message) => message.includes("server:defer for component A")), [true]);
+  const boundaries = events.filter(({ site }) => site?.kind === "server_boundary").map(({ site }) => [site.specifier, site.target_ids.length]);
+  assert.deepEqual(boundaries, [["A", 1]]);
 });
 
 test("stable IDs and events are independent of checkout directory", async (context) => {
