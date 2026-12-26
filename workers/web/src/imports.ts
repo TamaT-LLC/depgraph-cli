@@ -2575,7 +2575,7 @@ export class ModuleResolver {
   /** The projects that apply to at least one source, in the order of the sources. */
   readonly #sourceProjects = new Set<TypeScriptProject>();
   readonly #nearestProjectGroup: DirectoryLookup;
-  /** Keyed by the parsed rules. */
+  /** One array for equal rules, so that many projects count as one source of aliases. Keyed by their content. */
   readonly #aliasRules = new Map<string, readonly AliasRule[]>();
   readonly #staticConfigFiles = new Set<string>();
   readonly #projectPathMappings = new Map<string, string[]>();
@@ -2914,7 +2914,6 @@ export class ModuleResolver {
     return this.#projectsOf(path.resolve(sourceFile)).map(({ configPath }) => configPath).join("\0");
   }
 
-  /** Projects with equal rules share one array. */
   #aliasRulesOf(report: ConfigIssueReporter, chain: readonly LoadedConfig[]): readonly AliasRule[] {
     // `compilerOptions.paths` is one option: a child declaration replaces
     // the complete parent object.
@@ -2928,7 +2927,7 @@ export class ModuleResolver {
     return shared;
   }
 
-  /** The file that an `extends` entry of a config in the directory names, or why it is not read. */
+  /** The file that an `extends` entry of a config names, or why it is not read. */
   #parentConfigPath(configPath: string, parent: string): ExtendedConfig {
     const portableParent = portableRelativePath(parent);
     if (portableParent === null) return { reason: "absolute config extends was not loaded in safe mode" };
@@ -2943,10 +2942,10 @@ export class ModuleResolver {
   #packageConfigPath(owner: PackageRecord, parent: string): ExtendedConfig {
     const name = packageNameOf(parent);
     const records = this.#workspace.packageByScopeName.get(owner.workspaceRoot)?.get(name) ?? [];
-    const [record] = records.filter(hasPackageName);
-    if (record === undefined || records.length > 1) return { reason: "package-based config extends was not loaded in safe mode" };
-    const names = packageConfigNames(record.manifest, parent.slice(name.length + 1));
-    return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record.relativePath, file)));
+    const [record] = records;
+    if (records.length !== 1 || !hasPackageName(record!)) return { reason: "package-based config extends was not loaded in safe mode" };
+    const names = packageConfigNames(record!.manifest, parent.slice(name.length + 1));
+    return this.#extendedFile(names.map((file) => resolvePortableRepositoryPath(record!.relativePath, file)));
   }
 
   #extendedFile(candidates: readonly (string | null)[]): ExtendedConfig {

@@ -194,7 +194,7 @@ export function referencedConfigs({ directory, config }: ProjectConfig): ConfigR
 
 /**
  * The files of a workspace package that an `extends` entry may name, relative to
- * the package. A name that no file has can still be a key of its `exports`.
+ * the package. A name that no file has can still be a key of its `exports`, whose conditions and patterns are not read.
  */
 export function packageConfigNames(manifest: Record<string, unknown>, subpath: string): string[] {
   const exported = (manifest.exports as Record<string, unknown> | null | undefined)?.[subpath === "" ? "." : `./${subpath}`];
