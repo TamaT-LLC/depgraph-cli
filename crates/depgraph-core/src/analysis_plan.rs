@@ -3009,18 +3009,24 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
-    // The Web worker reads no code in the other files.
-    let has_references = ![".vue", ".svelte", ".mdx", ".html"]
+    let (imports, references) = if path.ends_with(".astro") {
+        (
+            web_imports::extract_astro(&text)?,
+            web_imports::extract_astro_module_references(&text)?,
+        )
+    } else if [".vue", ".svelte", ".mdx", ".html"]
         .iter()
-        .any(|suffix| path.ends_with(suffix));
-    let is_astro = path.ends_with(".astro");
-    let web_imports::ModuleReferences { modules, urls } = if is_astro {
-        web_imports::extract_astro_module_references(&text)?
-    } else if has_references {
-        web_imports::extract_module_references(&text)?
+        .any(|suffix| path.ends_with(suffix))
+    {
+        // The Web worker reads no code in these files.
+        (web_imports::extract(&text)?, Default::default())
     } else {
-        Default::default()
+        (
+            web_imports::extract(&text)?,
+            web_imports::extract_module_references(&text)?,
+        )
     };
+    let web_imports::ModuleReferences { modules, urls } = references;
     // `MAX_IMPORTS_PER_FILE` does not apply: a generated list of assets can be long.
     let modules = modules.into_iter().flat_map(|module| {
         if !module.starts_with('.') {
@@ -3036,11 +3042,6 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<(Vec<String>, Vec<Stri
     });
     let files = urls.iter().flat_map(|url| module_files(root, path, url));
     let references_only = modules.chain(files).collect();
-    let imports = if is_astro {
-        web_imports::extract_astro(&text)?
-    } else {
-        web_imports::extract(&text)?
-    };
     Ok((imports, references_only))
 }
 

@@ -1037,8 +1037,12 @@ export function inAstroTemplate(kind: AstroTemplateCode["kind"], dependency: Raw
   };
 }
 
+interface TokenizedTemplateCode extends Pick<AstroTemplateCode, "kind"> {
+  readonly tokens: readonly Token[];
+}
+
 interface TokenizedAstroTemplate {
-  readonly code: ReadonlyArray<Pick<AstroTemplateCode, "kind"> & { readonly tokens: readonly Token[] }>;
+  readonly code: readonly TokenizedTemplateCode[];
   readonly scriptSources: readonly AstroScriptSource[];
 }
 
@@ -1049,7 +1053,7 @@ export function tokenizeAstroTemplate(source: string, root: RootNode | undefined
   return { code: code.map((item) => ({ kind: item.kind, tokens: templateCodeTokens(source, item) })), scriptSources };
 }
 
-function templateCodeDependencies(source: string, relativePath: string, { kind, tokens }: TokenizedAstroTemplate["code"][number]): ExtractedDependencies {
+function templateCodeDependencies(source: string, relativePath: string, { kind, tokens }: TokenizedTemplateCode): ExtractedDependencies {
   // The compiler removes the types from scripts and expressions, so both are TypeScript.
   const { dependencies, parseErrors } = extractDependencies("template.ts", relativePath, source, [], tokens);
   return {
