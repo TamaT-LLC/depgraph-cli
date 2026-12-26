@@ -321,6 +321,14 @@ export function selectPackageInstallCandidates(
   };
 }
 
+/** The versions of a declared dependency that the workspace or the lockfile has. Empty without a lock entry. */
+export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
+  const { workspacePackages, externalInstances, reason } = selectPackageInstallCandidates(workspace, owner, name);
+  // The declared range stands in for a missing lock entry.
+  const locked = reason === "version_from_manifest_range" ? [] : externalInstances;
+  return [...new Set([...workspacePackages, ...locked].map(({ version }) => version))].sort(compareUtf8);
+}
+
 function pnpmImporterKey(importer: string, name: string): string {
   return JSON.stringify([importer, name]);
 }

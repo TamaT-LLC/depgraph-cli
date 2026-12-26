@@ -90,6 +90,7 @@ import {
   owningPackage,
   onlyConfiguresDirectory,
   packageProperties,
+  installedVersions,
   selectPackageInstallCandidates,
   type DependencySection,
   type PackageRecord,
@@ -3758,6 +3759,7 @@ export async function scan(
             const file = startModuleFiles.get(`${relativePath}\0${specifier}`);
             return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
           },
+          packageVersions: (owner, name) => installedVersions(workspace, owner, name),
           sourceFiles: nativeTypeScript.semanticSourceFiles,
         });
         mergeFrameworkResult("tanstack-start", result);
