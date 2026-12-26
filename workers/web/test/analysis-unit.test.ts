@@ -651,6 +651,8 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
     "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
     "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
     "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
+    // This page uses the component of the other batch, but does not render it.
+    "pages/label.tsx": 'import Welcome from "@/server/welcome";\nexport default function Label() { return Welcome.name; }\n',
     "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
     "server/welcome.tsx": "export default function Welcome() { return null; }\n",
   };
@@ -660,8 +662,8 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
   }
   const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
-    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts"],
-    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json", "tsconfig.json"],
+    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json", "tsconfig.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "d".repeat(64),
   }));
@@ -682,6 +684,8 @@ test("a Next API route that re-exports a handler of another batch keeps the resu
       "renders next:app:route:/api/mixed -> POST",
       "renders next:pages:api-route:/api/mail -> mail",
       "renders next:pages:api-route:/api/own -> own",
+      "renders next:pages:page:/label -> Label",
+      "route_entry Label -> next:pages:page:/label",
       "route_entry POST -> next:app:route:/api/mixed",
       "route_entry mail -> next:pages:api-route:/api/mail",
       "route_entry own -> next:pages:api-route:/api/own",

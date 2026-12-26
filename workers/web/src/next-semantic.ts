@@ -776,32 +776,30 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   const routeContextByPath = new Map(contexts.map((context) => [context.entry.relativeFile, context]));
-  // A relative import without a target gets its diagnostic where the entry renders it.
-  const isPackageImportOfEntry = ({ evidence: { relativePath }, moduleSpecifier }: TypeScriptRawDependencyDelta["sites"][number]): boolean => (
-    routeContextByPath.has(relativePath) && moduleSpecifier !== null && !moduleSpecifier.startsWith(".")
-  );
-  const reportComponentInOtherUnit = (key: string): void => {
-    for (const site of input.dependencies.sites.filter(isPackageImportOfEntry)) {
-      if (!site.targets.some((target) => target.kind === "definition" && target.key === key)) continue;
-      const { relativePath, startOffset, endOffset } = site.evidence;
-      addDiagnostic({
-        severity: "warning",
-        code: "web.next_component_import_unresolved",
-        message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a file of another analysis unit`,
-        path: relativePath,
-        profile_id: PROFILE_ID,
-        evidence: [evidence(relativePath, spanFor(input.sources.get(relativePath)!, startOffset, endOffset), "next_component_import_unresolved")[1]!],
-        properties: { framework_semantic_issue: true },
-      });
-    }
-  };
+  const leadsToOtherUnit = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
+    target.kind === "definition" && definitions.has(target.key) && !isDefinedInUnit(target.key)
+  ));
+  // The loop below reports a relative import without a target, but no import by alias or package name.
+  for (const site of input.dependencies.sites) {
+    const context = routeContextByPath.get(site.evidence.relativePath);
+    if (context?.components.length !== 1 || !context.metadata) continue;
+    if (site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToOtherUnit(site)) continue;
+    const { relativePath, startOffset, endOffset } = site.evidence;
+    const source = input.sources.get(relativePath) ?? "";
+    if (!jsxTagRoots(context.metadata.sourceFile).has(source.slice(startOffset, endOffset))) continue;
+    addDiagnostic({
+      severity: "warning",
+      code: "web.next_component_import_unresolved",
+      message: `JSX component import ${site.moduleSpecifier} in ${relativePath} leads to a file of another analysis unit`,
+      path: relativePath,
+      profile_id: PROFILE_ID,
+      evidence: [evidence(relativePath, spanFor(source, startOffset, endOffset), "next_component_import_unresolved")[1]!],
+      properties: { framework_semantic_issue: true },
+    });
+  }
   const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
-    if (!definition) return null;
-    if (!isDefinedInUnit(key)) {
-      reportComponentInOtherUnit(key);
-      return null;
-    }
+    if (!definition || !isDefinedInUnit(key)) return null;
     const routeContext = routeContextByPath.get(definition.relativePath);
     const entryKind = routeContext
       ? componentEntryKind(routeContext.entry, routeContext.routerKind)
@@ -1066,6 +1064,15 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       `${right.path ?? ""}\0${right.code}\0${right.message}`,
     )),
   };
+}
+
+/** The names that JSX tags of the file start with: `UI` for `<UI.Card>`. */
+function jsxTagRoots(sourceFile: SourceFile): ReadonlySet<string | null> {
+  const roots = new Set<string | null>();
+  visit(sourceFile, (node) => {
+    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) roots.add(jsxTagRoot(node.tagName));
+  });
+  return roots;
 }
 
 function positionOffset(source: string, line: number, column: number): number {
