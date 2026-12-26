@@ -2,7 +2,7 @@ import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
-import { collectAstroTemplateSources, startOffsetIn, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
+import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
 import { compareById } from "./ids";
@@ -224,7 +224,7 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     if (!frontmatter || frontmatter.type !== "frontmatter") {
       return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION };
     }
-    const start = source.indexOf(frontmatter.value, startOffsetIn(source, frontmatter));
+    const start = frontmatterStart(source, frontmatter);
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
     return {
       input: maskOutside(source, start, start + frontmatter.value.length),
@@ -336,6 +336,10 @@ const GENERIC_TSX_CALL_PREDECESSORS = new Set([
 ]);
 
 const GENERIC_TSX_PROPERTY_ACCESS = new Set([SyntaxKind.DotToken, SyntaxKind.QuestionDotToken]);
+const LOOP_BINDING_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
+  SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword, SyntaxKind.OpenParenToken,
+]);
+const BINDING_PATTERN_ENDS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken]);
 const JSX_CONTEXTUAL_EXPRESSION_PREFIXES = new Set([SyntaxKind.AwaitKeyword, SyntaxKind.OfKeyword]);
 
 function followsPropertyAccess(previous: Token | undefined): boolean {
@@ -359,10 +363,20 @@ function isNameToken({ kind }: Token, before: Token | undefined): boolean {
   return isContextualGenericCallee(kind) || (isKeyword && followsPropertyAccess(before));
 }
 
+/** `of` is also a name, except between the binding and the values of a `for` loop. */
+function endsWithLoopOperator(tokens: readonly Token[]): boolean {
+  const [declaration, binding] = tokens.slice(-3).map(({ kind }) => kind);
+  return LOOP_BINDING_PREFIXES.has(declaration) || BINDING_PATTERN_ENDS.has(binding);
+}
+
+function endsWithName(tokens: readonly Token[], last: Token): boolean {
+  return last.kind === SyntaxKind.OfKeyword ? !endsWithLoopOperator(tokens) : isNameToken(last, tokens.at(-2));
+}
+
 function endsValue(tokens: readonly Token[]): boolean {
   const last = tokens.at(-1);
   if (last === undefined) return false;
-  return (EXPRESSION_END_TOKENS.has(last.kind) || isNameToken(last, tokens.at(-2))) && !endsStatementHead(tokens);
+  return (EXPRESSION_END_TOKENS.has(last.kind) || endsWithName(tokens, last)) && !endsStatementHead(tokens);
 }
 
 function isLineBreakBetween(source: string, left: Token, right: Token): boolean {

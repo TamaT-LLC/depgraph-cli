@@ -1,4 +1,4 @@
-import type { AttributeNode, ElementNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
+import type { AttributeNode, ElementNode, FrontmatterNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
 
 interface SourceRange {
   start: number;
@@ -30,6 +30,8 @@ interface Collector extends AstroTemplateSources {
 const UNPROCESSED_SCRIPT_ANCESTORS: ReadonlySet<string> = new Set(["svg", "noscript", "template"]);
 /** Astro bundles neither remote scripts nor files of `public/`. `/src/` is a path from the project root. */
 const UNBUNDLED_SCRIPT_SOURCE = /^(?:\/(?!src\/)|https?:|data:|$)/iu;
+/** Captures the slash of a closing tag, and the name. A quoted value or an expression can contain `>`. */
+const COMMENT_OR_TAG = /<!--.*?-->|<(\/?)([a-z][\w.:-]*)(?:"[^"]*"|'[^']*'|\{[^}]*\}|[^"'{}>])*>/gisu;
 const MODULE_LOAD_KEYWORD = /\b(?:import|export|require)\b/u;
 /** The property of an attribute that holds its code. */
 const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> = {
@@ -57,9 +59,9 @@ function startByteOffset(node: AstroNode | AttributeNode): number {
   return node.position?.start.offset ?? 0;
 }
 
-/** The offset in `source`, not in its bytes, where the node starts. */
-export function startOffsetIn(source: string, node: AstroNode): number {
-  return createByteOffsetReader(source)(startByteOffset(node));
+/** Where the text of the frontmatter starts in `source`, or a negative number when it is not there. */
+export function frontmatterStart(source: string, frontmatter: FrontmatterNode): number {
+  return source.indexOf(frontmatter.value, createByteOffsetReader(source)(startByteOffset(frontmatter)));
 }
 
 function attributesOf(node: AstroNode): readonly AttributeNode[] {
@@ -137,12 +139,11 @@ function unprocessedAncestors(node: AstroNode, ancestors: readonly ElementNode[]
  * the compiler puts what follows the element below that child.
  */
 function endsBefore({ source, sourceOffset }: Collector, element: ElementNode, script: ElementNode): boolean {
-  const between = source
-    .slice(sourceOffset(startByteOffset(element)) + 1, sourceOffset(startByteOffset(script)))
-    .replace(/<!--.*?-->/gsu, "");
-  const closing = between.match(new RegExp(`</${element.name}(?=[\\s/>])`, "giu")) ?? [];
-  const opening = between.match(new RegExp(`<${element.name}(?=[\\s/>])(?![^>]*/>)`, "giu")) ?? [];
-  return closing.length > opening.length;
+  const between = source.slice(sourceOffset(startByteOffset(element)) + 1, sourceOffset(startByteOffset(script)));
+  const tags = [...between.matchAll(COMMENT_OR_TAG)]
+    .filter(([tag, , name]) => name?.toLowerCase() === element.name && !tag.endsWith("/>"));
+  const closing = tags.filter(([, slash]) => slash === "/");
+  return closing.length > tags.length - closing.length;
 }
 
 /** The compiler cuts the end of `raw` by what decoding HTML entities removes, so the source gives the end. */

@@ -255,7 +255,7 @@ fn opening_tag<'a>(
     }
 }
 
-/// Takes an attribute value, without its quotes, and collects what its code loads.
+/// Takes an attribute value as it is written, and collects what its code loads.
 fn attribute_value<'a>(
     text: &'a str,
     at: &mut usize,
@@ -279,13 +279,13 @@ fn attribute_value<'a>(
             let mut tokens = Vec::new();
             template_literal(text, at, context, &mut tokens, imports)?;
             collect(&tokens, false, imports);
-            Ok(text[start..*at].trim_matches('`'))
+            Ok(&text[start..*at])
         }
         Some(quote @ (b'"' | b'\'')) => {
             *at += 1;
-            let value = take_until(text, at, |character| character == char::from(*quote));
+            take_until(text, at, |character| character == char::from(*quote));
             *at = (*at + 1).min(text.len());
-            Ok(value)
+            Ok(&text[start..*at])
         }
         _ => Ok(take_until(text, at, |character| {
             character.is_ascii_whitespace() || character == '>'
@@ -302,10 +302,11 @@ fn leaves_scripts_unprocessed(element: &OpeningTag<'_>) -> bool {
 /// What Astro bundles for a script. Any attribute except one `src` makes Astro
 /// leave the script alone, unless `hoist` asks to process it.
 fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<String>> {
-    let is_hoisted = script
-        .attributes
-        .iter()
-        .any(|attribute| matches!(attribute, ("hoist", "" | "true" | "{true}")));
+    let is_hoisted = script.attributes.iter().any(|(name, value)| {
+        *name == "hoist"
+            && (*value == "{true}"
+                || !value.starts_with('`') && matches!(without_quotes(value), "" | "true"))
+    });
     let is_processed = match script.attributes.as_slice() {
         [] | [("src", _)] => true,
         _ => is_hoisted && !script.has("is:inline"),
@@ -313,12 +314,17 @@ fn bundled_script_loads(script: &OpeningTag<'_>, body: &str) -> Result<Vec<Strin
     if !is_processed {
         return Ok(Vec::new());
     }
-    match script.attributes.iter().find(|(name, _)| *name == "src") {
+    let source = script.attributes.iter().find(|(name, _)| *name == "src");
+    match source.map(|(_, value)| without_quotes(value)) {
         None => extract(body),
         // Other entities stand for characters that paths do not contain.
-        Some((_, source)) if is_bundled_source(source) => Ok(vec![source.replace("&amp;", "&")]),
+        Some(source) if is_bundled_source(source) => Ok(vec![source.replace("&amp;", "&")]),
         Some(_) => Ok(Vec::new()),
     }
+}
+
+fn without_quotes(value: &str) -> &str {
+    value.trim_matches(['"', '\'', '`'])
 }
 
 /// Astro bundles neither remote scripts, files of `public/` nor computed sources.
@@ -674,9 +680,18 @@ fn regex_can_start(tokens: &[Token<'_>], before: &str, after: &str, elements: El
     match tokens.last() {
         None => true,
         Some(Token::Word(_)) if matches!(tokens, [.., Token::Punct(b'.'), _]) => false,
-        // An operator, unless it is the last property of a tag such as `<Fade in />`
-        // or the name of a value that is divided.
-        Some(Token::Word("in" | "instanceof" | "of")) => !after.starts_with(['>', ' ']),
+        // An operator, unless it is the last property of a tag such as `<Fade in />`.
+        Some(Token::Word("in" | "instanceof")) => !after.starts_with(['>', ' ']),
+        // Also a name, except between the binding and the values of a `for` loop.
+        Some(Token::Word("of")) => matches!(
+            tokens,
+            [
+                ..,
+                Token::Word("const" | "let" | "var") | Token::Punct(b'('),
+                Token::Word(_),
+                _
+            ] | [.., Token::Punct(b']' | b'}'), _]
+        ),
         Some(Token::Punct(b')')) => ends_statement_head(tokens),
         // A statement after a block, but not the end of a tag such as `<a b={c} />`.
         Some(Token::Punct(b'}')) => {
@@ -986,7 +1001,7 @@ start()
 !/'/.test(a) && import("./after-line");
 if (ready) !/'/.test(a) && import("./after-negation");
 const html = "</SCRIPTING>"; import "./after-closing-text";
-for (const c of /'/.exec(d)) f(c); const has = "a" in /'/; import("./after-operator");
+for (const c of /'/.exec(d)) f(c); const half = of/2; const has = "a" in /'/; import("./after-operator");
 const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./after-member");
 </script>
 <style>a { content: "{" }</STYLE>
@@ -1009,6 +1024,8 @@ const ok = a > /'/.exec(b), share = stats.of / 2, part = box.in / 2; import("./a
 <script hoist={true} src="./hoisted-expression.ts"></script>
 <script hoist is:inline src="./hoisted-inline.js"></script>
 <script hoist={false} src="./hoisted-false.js"></script>
+<script hoist="{true}" src="./hoisted-braces.js"></script>
+<script hoist=`true` src="./hoisted-template.js"></script>
 <script src="./repeated.js" src="./repeated-again.js"></script>
 <script is:inline src="./inline.js"></script>
 <script src="./deferred.js" defer></script>

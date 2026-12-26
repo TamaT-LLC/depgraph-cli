@@ -1878,6 +1878,8 @@ test("Astro extraction matches the scripts that the Astro compiler processes", a
     [`<script hoist type="module">${body}</script>`, true],
     ['<script hoist={true} src="./a"></script>', true],
     ['<script hoist={false} src="./a"></script>', false],
+    ['<script hoist="{true}" src="./a"></script>', false],
+    ['<script hoist=`true` src="./a"></script>', false],
     ['<script hoist="false" src="./a"></script>', false],
     ['<script src="./a" src="./b"></script>', false],
     [`<script hoist is:inline>${body}</script>`, false],
@@ -1887,6 +1889,8 @@ test("Astro extraction matches the scripts that the Astro compiler processes", a
     [`<svg><svg><path></svg><script>${body}</script></svg>`, false],
     [`<svg><path></svg><svg><script>${body}</script></svg>`, false],
     [`<svg><path><svg-icon/><svg/></svg><script>${body}</script>`, true],
+    [`<svg><svg data-x="/>"></svg><script>${body}</script></svg>`, false],
+    [`<svg><g data-x="</svg>"><script>${body}</script></g></svg>`, false],
     [`<svg><!-- </svg> --><script>${body}</script></svg>`, false],
     [`<svg>{show && <script>${body}</script>}</svg>`, true],
     [`<script is:inline>${body}</script>`, false],
@@ -1923,6 +1927,8 @@ test("Astro extraction reads valid scripts without parse errors", () => {
     "a()\n!/'/.test(b) && c(); import './a';",
     "if (a) !/'/.test(b) && c(); import './a';",
     "if (!/'/.test(b)) for (const c of /'/.exec(d)) f(c); import './a';",
+    "for (const [c] of /'/.exec(d)) f(c); for (e of /'/.exec(d)) f(e); import './a';",
+    "const half = of/2; import './a'; const third = of/3;",
     "const names = { import: 'Import', export: 'Export' }.import; import './a';",
   ];
   for (const script of scripts) {
