@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { compareConfigs, isConfigOf, isMetadataConfig } from "../src/config-files";
+import { isConfigOf, isMetadataConfig, loadedConfigs } from "../src/config-files";
 import { walkFiles } from "../src/fs";
 import { scan } from "../src/scanner";
 import type { ScanModel } from "../src/types";
@@ -46,9 +46,10 @@ const configDiagnostics = (model: ScanModel): string[] => model.diagnostics
 
 const inDirectory = (directory: string): string[] => [`${directory}/__root.tsx`, `${directory}/page.tsx`];
 
-test("the config that the tool loads comes last", () => {
-  const names = ["vite.config.mts", "vite.config.js", "vite.config.ts", "astro.config.mjs"];
-  assert.deepEqual(names.sort(compareConfigs), ["astro.config.mjs", "vite.config.mts", "vite.config.ts", "vite.config.js"]);
+test("only the config that Vite loads counts", () => {
+  const files = ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.mts", "a/vite.config.ts"];
+  assert.deepEqual(loadedConfigs(files), ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.ts"]);
+  assert.deepEqual(loadedConfigs(["a/vite.config.ts", "a/vite.config.js"]), ["a/vite.config.js"]);
 });
 
 test("knows the config modules of each tool with every extension", () => {

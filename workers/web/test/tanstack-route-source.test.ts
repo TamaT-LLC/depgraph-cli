@@ -87,7 +87,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...shared }')}`, null], [`const shared = {}; ${plugin('{ dir: "a", ...shared }')}`, "a"], [plugin('test ? { dir: "a" } : { dir: "b" }'), null],
     [`import { base } from "./base"; const local = { dir: "a" }; ${plugin("{ ...base, ...local }")}`, "a"], [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("merge(local)")}`, "a"],
     [`import { router } from "./options"; ${plugin("{ router }")}; docs({ dir: "b" })`, undefined], [`docs({ dir: "b" }); ${plugin('{ dir: "a", router: { ...shared } }')}`, "a"],
-    [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, "b"], [`const base = { dir: "a" }; const options = { ...base, dir: "b" }; ${plugin("options")}`, null],
+    [`${plugin("{ ...(isTest ? { other: 1 } : {}) }")}; docs({ dir: "b" })`, undefined], [`const admin = { dir: "a" }; const web = { dir: "b" }; ${plugin("web")}`, "b"], [`const base = { dir: "a" }; const options = { ...base, dir: "b" }; ${plugin("options")}`, null],
     [`const base = { dir: "a" }; const options: Options = { ...base }; ${plugin("{ router: options }")}; docs({ dir: "b" })`, "a"], [`const options = { target: "react" }; ${plugin("options")}; docs({ dir: "b" })`, undefined],
     [`import { merge } from "./merge"; const local = { dir: "a" }; ${plugin("{ ...merge(local) }")}`, "a"], [`const options = () => ({ dir: "a" }); ${plugin("options()")}`, "a"], [`tanstackRouter(options); tanstackRouter({ dir: "b" });`, undefined],
     ['[tanstackRouterCodeSplitter(), tanstackRouterGenerator({ dir: "a" })]', "a"],

@@ -1,5 +1,4 @@
 import path from "node:path";
-import { compareUtf8 } from "./types";
 
 const CONFIG_FILE_NAME = /^([^.]+)\.config\.(?:[cm]?[jt]s|[jt]sx)$/u;
 
@@ -8,13 +7,13 @@ export function isConfigOf(file: string, tools: readonly string[]): boolean {
   return tools.includes(CONFIG_FILE_NAME.exec(path.basename(file))?.[1] ?? "");
 }
 
-/** Vite loads the first of these that a package has. */
-const EXTENSION_ORDER = [".js", ".mjs", ".ts", ".cjs", ".mts", ".cts", ".jsx", ".tsx"];
+const VITE_CONFIGS = ["js", "mjs", "ts", "cjs", "mts", "cts"].map((extension) => `vite.config.${extension}`);
 
-/** Orders configs by tool, with the one that the tool loads behind the others of that tool, because the last one counts. */
-export function compareConfigs(left: string, right: string): number {
-  const [leftFile, rightFile] = [path.parse(left), path.parse(right)];
-  return compareUtf8(leftFile.name, rightFile.name) || EXTENSION_ORDER.indexOf(rightFile.ext) - EXTENSION_ORDER.indexOf(leftFile.ext);
+/** Leaves out the configs of a directory that Vite does not load, because it loads only the first one that exists. */
+export function loadedConfigs(files: readonly string[]): string[] {
+  const names = new Set(files.map((file) => path.basename(file)));
+  const loaded = VITE_CONFIGS.find((name) => names.has(name));
+  return files.filter((file) => path.basename(file) === loaded || !VITE_CONFIGS.includes(path.basename(file)));
 }
 
 /** The tools whose config is metadata of a package, and no source. */

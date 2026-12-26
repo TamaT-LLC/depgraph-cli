@@ -124,7 +124,8 @@ function optionSources(options: Tokens): string[] {
   if (options.length === 0) return [];
   const nested = NESTED_OPTIONS.filter((name) => hasShorthand(options, name));
   const indexes = [0, ...settingSpreads(options).map((index) => index + 1), ...NESTED_OPTIONS.flatMap((name) => valueIndexes(options, name))];
-  return [...nested, ...indexes.map((index) => sourceName(options, index))].filter((name) => name !== "{");
+  // An object in the options, also in `...(isTest ? { ... } : {})`, is a part of them.
+  return [...nested, ...indexes.map((index) => sourceName(options, index))].filter((name) => name !== "{" && name !== "(");
 }
 
 /** The tokens of the object in `const name = { ... }`. */

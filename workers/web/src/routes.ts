@@ -1,5 +1,5 @@
 import path from "node:path";
-import { compareConfigs, isConfigOf, TSR_CONFIG_FILE } from "./config-files";
+import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
@@ -488,7 +488,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   const tsrFile = tsrConfigFile(record, fileIndex);
   const tsr = tsrFile === null ? null : await readTsrConfig(tsrFile, workspaceRoot, diagnostics);
   const placeConfigs: PlaceConfig[] = [];
-  for (const file of configs.sort(compareConfigs)) {
+  for (const file of loadedConfigs(configs).sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
     if (rawSource === null) {
