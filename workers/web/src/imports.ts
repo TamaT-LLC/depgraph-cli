@@ -266,10 +266,7 @@ function span(
   };
 }
 
-/**
- * Values that a following `<` always compares, even on the next line. A string
- * is not one of them: an import declaration without a semicolon ends in one.
- */
+/** Values that a following `<` always compares, even on the next line. */
 const COMPARED_VALUE_TOKENS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.NumericLiteral,
   SyntaxKind.BigIntLiteral,
@@ -331,6 +328,14 @@ function isGenericCallee(kind: SyntaxKind): boolean {
   return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
 }
 
+/**
+ * Whether `<` compares the string before it. On the next line it can also open
+ * an element, after an import declaration that ends without a semicolon.
+ */
+function comparesString(source: string, offset: number, previous: Token | undefined): boolean {
+  return previous?.kind === SyntaxKind.StringLiteral && !/[\r\n]/u.test(source.slice(previous.end, offset));
+}
+
 /** Whether `<` after this token opens type arguments or compares, so that no JSX element starts there. */
 function isOperandBeforeLessThan(previous: Token | undefined, propertyName: boolean): boolean {
   if (previous === undefined) return false;
@@ -357,7 +362,7 @@ function cannotStartJsxElement(source: string, offset: number, previous: Token |
   // A compared value, callee, or declaration name remains the predecessor
   // across whitespace and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
-  if (isOperandBeforeLessThan(previous, propertyName)) return true;
+  if (isOperandBeforeLessThan(previous, propertyName) || comparesString(source, offset, previous)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
   scanner.scan(); // `<`
   let first = scanner.scan();
