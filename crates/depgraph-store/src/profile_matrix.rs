@@ -656,7 +656,7 @@ fn tally_evidence(snapshot: &GraphSnapshot, tallies: &mut ProfileTallies) -> Vec
             _ => None,
         };
         if let Some(profile_id) = profile_id {
-            tallies.phase_mut(&profile_id, phase).evidence += 1;
+            tallies.phase_mut(profile_id, phase).evidence += 1;
         }
     }
     first_evidence

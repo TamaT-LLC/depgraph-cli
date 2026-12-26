@@ -3702,18 +3702,12 @@ fn ingest_graph_events_in_transaction(
     scan_id: &str,
     next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
-    // Events that are not written the way serde_json writes them are rare, so
-    // each is parsed and inserted on its own.
-    enum Prepared<'a> {
-        Row(GraphRow<'a>),
-        Event(Value),
-    }
     map_ahead(
         events,
         JsonTape::default,
-        |tape, event| -> Result<Prepared<'_>> {
+        |tape, event| -> Result<Option<GraphRow<'_>>> {
             let Some(json) = tape.parse(event) else {
-                return Ok(Prepared::Event(serde_json::from_str(event)?));
+                return Ok(None);
             };
             let json = JsonView::Written(json);
             ensure!(
@@ -3721,15 +3715,16 @@ fn ingest_graph_events_in_transaction(
                 "event batch contains multiple scan IDs"
             );
             let row = GraphRow::of_event(json)?.context("event is not a graph event")?;
-            Ok(Prepared::Row(row))
+            Ok(Some(row))
         },
-        |prepared| {
-            for prepared in prepared {
-                match prepared? {
-                    Prepared::Row(row) => {
-                        insert_graph_row(tx, scan_id, &row, next_diagnostic_ordinal)?;
-                    }
-                    Prepared::Event(event) => {
+        |rows| {
+            for (row, event) in rows.zip(events) {
+                match row? {
+                    Some(row) => insert_graph_row(tx, scan_id, &row, next_diagnostic_ordinal)?,
+                    // Not written the way serde_json writes it: rare, so it is
+                    // parsed here.
+                    None => {
+                        let event = serde_json::from_str::<Value>(event)?;
                         ingest_checked_event(tx, &event, scan_id, next_diagnostic_ordinal)?;
                     }
                 }
