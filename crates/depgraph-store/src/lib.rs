@@ -6,10 +6,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use depgraph_protocol::JsonTape;
+use graph_rows::{DiagnosticRow, EdgeRow, EvidenceRow, GraphRow, JsonView, NodeRow, SiteRow};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -19,16 +20,20 @@ mod build;
 mod cache;
 mod diff;
 mod foreign_keys;
+mod graph_rows;
 mod health_range;
 mod impact_cache;
 mod incremental;
+mod parallel;
 mod profile_matrix;
 mod profiling;
+mod query_graph;
 mod read;
 mod read_cache;
 mod records;
 mod retention;
 mod root_notation;
+mod row_scan;
 mod runtime;
 mod schema;
 mod snapshot;
@@ -48,6 +53,7 @@ pub use diff::{
     ChangedRecord, GraphSnapshotDiff, NodeRename, NodeRenameEvidence, RecordDiff, RenameConfidence,
     SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots,
 };
+pub use graph_rows::GraphRecordIdentity;
 pub use health_range::{
     CountingHealthWorkBudget, HEALTH_RANGE_ESTIMATE_PER_EDGE, HEALTH_RANGE_ESTIMATE_PER_GO_PROFILE,
     HEALTH_RANGE_ESTIMATE_PER_SITE, HEALTH_RANGE_ESTIMATE_PER_SUBJECT,
@@ -63,6 +69,7 @@ pub use impact_cache::{
     IMPACT_QUERY_CACHE_MAX_PAYLOAD_BYTES,
 };
 pub use incremental::{IncrementalDeltaRecord, IncrementalReplacementScope};
+pub use parallel::{map_ahead, map_all, update_all};
 use profile_matrix::refresh_profile_matrix;
 pub use profile_matrix::{
     PROFILE_MATRIX_SCHEMA_VERSION, PhaseCoverageRecord, ProfileAxisConflictRecord,
@@ -70,6 +77,10 @@ pub use profile_matrix::{
     canonical_effective_input_id, correlation_for_edge, correlation_for_site,
     declared_effective_input_id, declared_parent_profile_id, phase_coverage_for_effective_profile,
     refresh_profile_matrix_view,
+};
+pub use query_graph::{
+    DetailOwners, EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates,
+    NodeColumns, QueryGraphSource,
 };
 use read::{
     load_adapter_logs, load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes,
@@ -122,6 +133,8 @@ const LEGACY_SCAN_OPERATION_CANDIDATE_PREFIX: &str =
 // from forcing one B-tree page per row. Existing stores retain their page size.
 const STORE_PAGE_SIZE_BYTES: i64 = 16 * 1024;
 const STORE_CACHE_SIZE_KIB: i64 = 64 * 1024;
+/// Ingesting this many events of one worker may build the indexes afterwards.
+const LARGE_INGESTION_EVENTS: usize = if cfg!(test) { 5_000 } else { 50_000 };
 const STORE_READ_ONLY_CACHE_SIZE_KIB: i64 = 32 * 1024;
 const STORE_STATEMENT_CACHE_CAPACITY: usize = 64;
 const DOCTOR_SUMMARY_MAX_DIAGNOSTIC_GROUPS: usize = 64;
@@ -1516,10 +1529,8 @@ impl Store {
     }
 
     /// Ingest events like [`Self::ingest_events`], pulling them one at a time.
-    /// A caller can then keep a large worker stream in a compact form and
-    /// materialize each event only while it is written (#598). An `Err` item
-    /// aborts the batch and rolls back its transaction.
-    pub fn ingest_event_stream<'a>(
+    /// An `Err` item aborts the batch and rolls back its transaction.
+    fn ingest_event_stream<'a>(
         &mut self,
         events: impl IntoIterator<Item = Result<Cow<'a, Value>>>,
     ) -> Result<()> {
@@ -1529,15 +1540,69 @@ impl Store {
             Some(Ok(first)) => required_str(first, "scan_id")?.to_owned(),
             Some(Err(_)) => return events.next().expect("peeked event").map(|_| ()),
         };
+        self.change_staging_scan(&scan_id, |tx| {
+            ingest_events_in_transaction(tx, events, &scan_id)
+        })
+    }
+
+    /// Runs `change` on a staging scan in one transaction.
+    fn change_staging_scan(
+        &mut self,
+        scan_id: &str,
+        change: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
         let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, &scan_id)?;
-        ingest_events_in_transaction(&tx, events, &scan_id)?;
-        tx.execute(
-            "UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1",
-            [&scan_id],
-        )?;
+        ensure_scan_staging(&tx, scan_id)?;
+        change(&tx)?;
+        tx.prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
+            .execute([scan_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Ingests the graph events of one worker, still as the JSON text of each
+    /// event, between the events in `before` and `after`. Terminalizes the
+    /// analysis ledger row of `unit` in the same transaction.
+    ///
+    /// The events are written in the given order, which decides the ordinals of
+    /// the diagnostics and which of several events with one ID wins. Nodes,
+    /// sites and edges in ID order are written fastest, because the store keeps
+    /// them in that order.
+    pub fn ingest_graph_events(
+        &mut self,
+        scan_id: &str,
+        before: &[Value],
+        graph_events: Vec<Box<str>>,
+        after: &[Value],
+        unit: Option<&AnalysisUnitResult<'_>>,
+    ) -> Result<()> {
+        if let Some(unit) = unit {
+            unit.validate()?;
+        } else if before.is_empty() && graph_events.is_empty() && after.is_empty() {
+            return Ok(());
+        }
+        self.change_staging_scan(scan_id, |tx| {
+            let mut next_diagnostic_ordinal = None;
+            for event in before {
+                ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
+            }
+            let deferred_indexes = defer_graph_indexes(tx, graph_events.len())?;
+            ingest_graph_events_in_transaction(
+                tx,
+                &graph_events,
+                scan_id,
+                &mut next_diagnostic_ordinal,
+            )?;
+            // Building an index takes memory as well.
+            drop(graph_events);
+            for create_index in deferred_indexes {
+                tx.execute_batch(&create_index)?;
+            }
+            for event in after {
+                ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
+            }
+            unit.map_or(Ok(()), |unit| finish_analysis_unit(tx, scan_id, unit))
+        })
     }
 
     /// Ingest one worker stream and terminalize its analysis ledger row in the
@@ -1557,9 +1622,7 @@ impl Store {
         reused: bool,
         error: Option<&str>,
     ) -> Result<()> {
-        self.ingest_event_stream_with_analysis_unit(
-            scan_id,
-            events.iter().map(|event| Ok(Cow::Borrowed(*event))),
+        let unit = AnalysisUnitResult {
             unit_id,
             unit_root,
             stage,
@@ -1567,48 +1630,13 @@ impl Store {
             status,
             reused,
             error,
-        )
-    }
-
-    /// [`Self::ingest_events_with_analysis_unit`] for a stream pulled one
-    /// event at a time, as [`Self::ingest_event_stream`] does.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ingest_event_stream_with_analysis_unit<'a>(
-        &mut self,
-        scan_id: &str,
-        events: impl IntoIterator<Item = Result<Cow<'a, Value>>>,
-        unit_id: &str,
-        unit_root: &str,
-        stage: &str,
-        chunk_id: &str,
-        status: &str,
-        reused: bool,
-        error: Option<&str>,
-    ) -> Result<()> {
-        validate_analysis_unit_status(status)?;
-        if unit_id.is_empty() || unit_root.is_empty() || stage.is_empty() {
-            bail!("analysis unit ledger key must not be empty");
-        }
-        let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, scan_id)?;
-        ingest_events_in_transaction(&tx, events, scan_id)?;
-        let mut update_ledger = tx.prepare_cached(
-            "UPDATE analysis_unit_ledger
-                SET status=?1, reused=?2, error=?3
-              WHERE scan_id=?4 AND unit_id=?5 AND unit_root=?6
-                AND stage=?7 AND chunk_id=?8",
-        )?;
-        let updated = update_ledger.execute(params![
-            status, reused, error, scan_id, unit_id, unit_root, stage, chunk_id
-        ])?;
-        drop(update_ledger);
-        if updated != 1 {
-            bail!("analysis unit ledger update addressed an unknown unit stage/chunk");
-        }
-        tx.prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
-            .execute([scan_id])?;
-        tx.commit()?;
-        Ok(())
+        };
+        unit.validate()?;
+        self.change_staging_scan(scan_id, |tx| {
+            let events = events.iter().map(|event| Ok(Cow::Borrowed(*event)));
+            ingest_events_in_transaction(tx, events, scan_id)?;
+            finish_analysis_unit(tx, scan_id, &unit)
+        })
     }
 
     pub fn save_adapter_log(
@@ -1618,19 +1646,14 @@ impl Store {
         stderr: &str,
         truncated: bool,
     ) -> Result<()> {
-        let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, scan_id)?;
-        tx.execute(
-            "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
-            params![scan_id, adapter, stderr, truncated],
-        )?;
-        tx.execute(
-            "UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1",
-            [scan_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.change_staging_scan(scan_id, |tx| {
+            tx.execute(
+                "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
+                params![scan_id, adapter, stderr, truncated],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn validate_scan(&self, scan_id: &str) -> Result<()> {
@@ -2865,17 +2888,8 @@ impl Store {
     /// overlays and semantic no-op inheritance preserve their exact semantics.
     pub fn load_completed_topology(&self, snapshot_id: &str) -> Result<GraphTopology> {
         self.require_snapshot_in_scope(snapshot_id)?;
-        let record = load_completed_snapshot_record(&self.connection, snapshot_id)?
-            .with_context(|| format!("completed snapshot {snapshot_id} was not found"))?;
-        let semantic_noop = record.build_attempt_id.is_none()
-            && record.runtime_session_ids.is_empty()
-            && incremental::scan_is_semantic_noop_overlay(&self.connection, &record.scan_id)?;
-        let layered = record.source_kind != "scan"
-            || record.build_attempt_id.is_some()
-            || !record.runtime_session_ids.is_empty()
-            || semantic_noop;
-        if !layered {
-            return load_scan_topology(&self.connection, &record.scan_id);
+        if let Some(scan_id) = plain_scan_of_snapshot(&self.connection, snapshot_id)? {
+            return load_scan_topology(&self.connection, &scan_id);
         }
         Ok(topology_from_snapshot(
             load_completed_snapshot_from_connection(&self.connection, snapshot_id)?,
@@ -3133,35 +3147,22 @@ impl Store {
         scan_id: &str,
         records: &[AnalysisUnitLedgerRecord],
     ) -> Result<AnalysisCoverageSummary> {
-        let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, scan_id)?;
-        for record in records {
-            validate_analysis_unit_ledger_record(record, scan_id)?;
-            let updated = tx.execute(
-                "UPDATE analysis_unit_ledger
-                    SET status=?1, reused=?2, error=?3
-                  WHERE scan_id=?4 AND unit_id=?5 AND unit_root=?6
-                    AND stage=?7 AND chunk_id=?8",
-                params![
-                    record.status,
-                    record.reused,
-                    record.error,
-                    scan_id,
-                    record.unit_id,
-                    record.unit_root,
-                    record.stage,
-                    record.chunk_id,
-                ],
-            )?;
-            if updated != 1 {
-                bail!("analysis unit ledger update addressed an unknown unit stage/chunk");
+        self.change_staging_scan(scan_id, |tx| {
+            for record in records {
+                validate_analysis_unit_ledger_record(record, scan_id)?;
+                let unit = AnalysisUnitResult {
+                    unit_id: &record.unit_id,
+                    unit_root: &record.unit_root,
+                    stage: &record.stage,
+                    chunk_id: &record.chunk_id,
+                    status: &record.status,
+                    reused: record.reused,
+                    error: record.error.as_deref(),
+                };
+                finish_analysis_unit(tx, scan_id, &unit)?;
             }
-        }
-        tx.execute(
-            "UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1",
-            [scan_id],
-        )?;
-        tx.commit()?;
+            Ok(())
+        })?;
         self.analysis_coverage(scan_id)?
             .context("analysis unit ledger has no metadata")
     }
@@ -3615,6 +3616,9 @@ fn ingest_event_in_transaction(
     next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
     let scan_id = required_str(event, "scan_id")?;
+    if let Some(row) = GraphRow::of_event(JsonView::Parsed(event))? {
+        return insert_graph_row(tx, scan_id, &row, next_diagnostic_ordinal);
+    }
     let event_type = required_str(event, "event")?;
     let adapter = event
         .get("adapter")
@@ -3630,16 +3634,6 @@ fn ingest_event_in_transaction(
             }
         }
         "profile_declared" => insert_profile(tx, scan_id, required_object(event, "profile")?)?,
-        "node_upsert" => insert_node(tx, scan_id, required_object(event, "node")?)?,
-        "dependency_site" => insert_site(tx, scan_id, required_object(event, "site")?)?,
-        "edge_upsert" => insert_edge(tx, scan_id, required_object(event, "edge")?)?,
-        "diagnostic" => insert_diagnostic(
-            tx,
-            scan_id,
-            adapter,
-            required_object(event, "diagnostic")?,
-            next_diagnostic_ordinal,
-        )?,
         "file_completed" => insert_file_coverage(tx, scan_id, adapter, event)?,
         "profile_completed" => insert_profile_coverage(tx, scan_id, event)?,
         "scan_completed" => {
@@ -3685,6 +3679,74 @@ fn ingest_event_in_transaction(
     Ok(())
 }
 
+fn insert_graph_row(
+    tx: &Transaction<'_>,
+    scan_id: &str,
+    row: &GraphRow<'_>,
+    next_diagnostic_ordinal: &mut Option<i64>,
+) -> Result<()> {
+    match row {
+        GraphRow::Node(node) => insert_node(tx, scan_id, node),
+        GraphRow::Site(site) => insert_site(tx, scan_id, site),
+        GraphRow::Edge(edge) => insert_edge(tx, scan_id, edge),
+        GraphRow::Diagnostic(diagnostic) => {
+            insert_diagnostic(tx, scan_id, diagnostic, next_diagnostic_ordinal)
+        }
+    }
+}
+
+/// Ingests graph events that are still JSON text. The rows are prepared on
+/// other threads and inserted in the order of `events`.
+fn ingest_graph_events_in_transaction(
+    tx: &Transaction<'_>,
+    events: &[Box<str>],
+    scan_id: &str,
+    next_diagnostic_ordinal: &mut Option<i64>,
+) -> Result<()> {
+    map_ahead(
+        events,
+        JsonTape::default,
+        |tape, event| -> Result<Option<GraphRow<'_>>> {
+            let Some(json) = tape.parse(event) else {
+                return Ok(None);
+            };
+            let json = JsonView::Written(json);
+            ensure!(
+                json.required_str("scan_id")? == scan_id,
+                "event batch contains multiple scan IDs"
+            );
+            let row = GraphRow::of_event(json)?.context("event is not a graph event")?;
+            Ok(Some(row))
+        },
+        |rows| {
+            for (row, event) in rows.zip(events) {
+                match row? {
+                    Some(row) => insert_graph_row(tx, scan_id, &row, next_diagnostic_ordinal)?,
+                    // Not written the way serde_json writes it: rare, so it is
+                    // parsed here.
+                    None => {
+                        let event = serde_json::from_str::<Value>(event)?;
+                        ingest_checked_event(tx, &event, scan_id, next_diagnostic_ordinal)?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn ingest_checked_event(
+    tx: &Transaction<'_>,
+    event: &Value,
+    scan_id: &str,
+    next_diagnostic_ordinal: &mut Option<i64>,
+) -> Result<()> {
+    if required_str(event, "scan_id")? != scan_id {
+        bail!("event batch contains multiple scan IDs");
+    }
+    ingest_event_in_transaction(tx, event, next_diagnostic_ordinal)
+}
+
 fn ingest_events_in_transaction<'a>(
     tx: &Transaction<'_>,
     events: impl IntoIterator<Item = Result<Cow<'a, Value>>>,
@@ -3692,13 +3754,99 @@ fn ingest_events_in_transaction<'a>(
 ) -> Result<()> {
     let mut next_diagnostic_ordinal = None;
     for event in events {
-        let event = event?;
-        if required_str(&event, "scan_id")? != scan_id {
-            bail!("event batch contains multiple scan IDs");
-        }
-        ingest_event_in_transaction(tx, &event, &mut next_diagnostic_ordinal)?;
+        ingest_checked_event(tx, &*event?, scan_id, &mut next_diagnostic_ordinal)?;
     }
     Ok(())
+}
+
+/// The outcome of one stage or chunk of an analysis unit.
+#[derive(Clone, Debug)]
+pub struct AnalysisUnitResult<'a> {
+    pub unit_id: &'a str,
+    pub unit_root: &'a str,
+    pub stage: &'a str,
+    pub chunk_id: &'a str,
+    pub status: &'a str,
+    pub reused: bool,
+    pub error: Option<&'a str>,
+}
+
+impl AnalysisUnitResult<'_> {
+    fn validate(&self) -> Result<()> {
+        validate_analysis_unit_status(self.status)?;
+        if self.unit_id.is_empty() || self.unit_root.is_empty() || self.stage.is_empty() {
+            bail!("analysis unit ledger key must not be empty");
+        }
+        Ok(())
+    }
+}
+
+fn finish_analysis_unit(
+    tx: &Transaction<'_>,
+    scan_id: &str,
+    unit: &AnalysisUnitResult<'_>,
+) -> Result<()> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE analysis_unit_ledger
+                SET status=?1, reused=?2, error=?3
+              WHERE scan_id=?4 AND unit_id=?5 AND unit_root=?6
+                AND stage=?7 AND chunk_id=?8",
+        )?
+        .execute(params![
+            unit.status,
+            unit.reused,
+            unit.error,
+            scan_id,
+            unit.unit_id,
+            unit.unit_root,
+            unit.stage,
+            unit.chunk_id
+        ])?;
+    if updated != 1 {
+        bail!("analysis unit ledger update addressed an unknown unit stage/chunk");
+    }
+    Ok(())
+}
+
+/// Drops the secondary indexes of the graph tables when building them again
+/// after `new_rows` insertions costs less than updating them for every row,
+/// and returns the statements that create them.
+///
+/// Building an index reads the whole table, but it sorts the keys instead of
+/// changing pages at random positions. It wins while the tables hold no more
+/// rows than are added. Other connections never see the tables without their
+/// indexes, because both steps belong to `tx`.
+fn defer_graph_indexes(tx: &Transaction<'_>, new_rows: usize) -> Result<Vec<String>> {
+    if new_rows < LARGE_INGESTION_EVENTS {
+        return Ok(Vec::new());
+    }
+    let stored_rows: i64 = tx.query_row(
+        "SELECT (SELECT COALESCE(MAX(rowid), 0) FROM nodes)
+              + (SELECT COALESCE(MAX(rowid), 0) FROM sites)
+              + (SELECT COALESCE(MAX(rowid), 0) FROM edges)",
+        [],
+        |row| row.get(0),
+    )?;
+    if usize::try_from(stored_rows)? > new_rows {
+        return Ok(Vec::new());
+    }
+    let indexes = tx
+        .prepare(
+            "SELECT name, sql FROM sqlite_schema
+              WHERE type='index' AND sql IS NOT NULL
+                AND tbl_name IN ('nodes', 'sites', 'edges', 'evidence')
+              ORDER BY rowid",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    indexes
+        .into_iter()
+        .map(|(name, create)| {
+            tx.execute_batch(&format!("DROP INDEX \"{name}\""))?;
+            Ok(create)
+        })
+        .collect()
 }
 
 fn validate_analysis_unit_status(status: &str) -> Result<()> {
@@ -4080,15 +4228,7 @@ fn insert_profile_coverage(tx: &Transaction<'_>, scan_id: &str, event: &Value) -
     Ok(())
 }
 
-fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &Value) -> Result<()> {
-    let display_name = node
-        .get("display_name")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| required_str(node, "locator").unwrap_or("<unknown>"));
-    let properties_json = match node.get("properties") {
-        Some(value) => Cow::Owned(serde_json::to_string(value)?),
-        None => Cow::Borrowed("{}"),
-    };
+fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &NodeRow<'_>) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO nodes(scan_id, id, kind, locator, display_name, properties_json, raw_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -4098,262 +4238,111 @@ fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &Value) -> Result<()> 
     )?
     .execute(params![
         scan_id,
-        required_str(node, "id")?,
-        required_str(node, "kind")?,
-        required_str(node, "locator")?,
-        display_name,
-        properties_json.as_ref(),
-        serde_json::to_string(node)?
+        node.id,
+        node.kind,
+        node.locator,
+        node.display_name,
+        node.properties_json,
+        node.raw_json,
     ])?;
     Ok(())
 }
 
-fn insert_site(tx: &Transaction<'_>, scan_id: &str, site: &Value) -> Result<()> {
-    let id = required_str(site, "id")?;
-    let is_new = upsert_site_row(tx, scan_id, id, site)?;
-    insert_evidence(tx, scan_id, "site", id, site, !is_new)?;
-    Ok(())
-}
-
-/// Insert a new site row via `INSERT OR IGNORE`; only on primary-key conflict
-/// run `UPDATE` (and fall back to strict `INSERT` if `UPDATE` matches 0 rows
-/// so foreign-key or CHECK errors are never masked). Returns `true` when the
-/// row is newly inserted, letting the caller skip deleting prior evidence.
-fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, id: &str, site: &Value) -> Result<bool> {
-    let source = required_str(site, "source")?;
-    let kind = required_str(site, "kind")?;
-    let specifier = site.get("specifier").and_then(Value::as_str);
-    let profile_id = required_str(site, "profile_id")?;
-    let resolution_status = required_str(site, "resolution_status")?;
-    let precision = site
-        .get("precision")
-        .and_then(Value::as_str)
-        .unwrap_or("heuristic");
-    let targets_json = match site.get("target_ids") {
-        Some(value) => Cow::Owned(serde_json::to_string(value)?),
-        None => Cow::Borrowed("[]"),
-    };
-    let condition_json = match site.get("condition") {
-        Some(value) => Cow::Owned(serde_json::to_string(value)?),
-        None => Cow::Borrowed(default_condition_json()),
-    };
-    let reason = site.get("reason").and_then(Value::as_str);
-    let raw_json = serialize_graph_object_without_evidence(site)?;
-
-    let inserted = tx
-        .prepare_cached(
-            "INSERT OR IGNORE INTO sites(scan_id, id, source, kind, specifier, profile_id,
-                               resolution_status, precision, condition_json, target_ids_json,
-                               reason, raw_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?
-        .execute(params![
-            scan_id,
-            id,
-            source,
-            kind,
-            specifier,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            targets_json.as_ref(),
-            reason,
-            &raw_json,
-        ])?;
+/// Insert a new row via `INSERT OR IGNORE`; only on primary-key conflict run
+/// `UPDATE` (and fall back to strict `INSERT` if `UPDATE` matches 0 rows so
+/// foreign-key or CHECK errors are never masked). Returns `true` when the row
+/// is newly inserted, letting the caller skip deleting prior evidence.
+///
+/// `insert` starts with `INSERT OR IGNORE`. `values` are its parameters, and as
+/// many of them as `update` has are those of `update`.
+fn upsert_row(
+    tx: &Transaction<'_>,
+    insert: &str,
+    update: &str,
+    values: &[&dyn ToSql],
+) -> Result<bool> {
+    let inserted = tx.prepare_cached(insert)?.execute(values)?;
     if inserted == 1 {
         return Ok(true);
     }
-    let updated = tx
-        .prepare_cached(
-            "UPDATE sites
-                SET source=?3, kind=?4, specifier=?5, profile_id=?6,
-                    resolution_status=?7, precision=?8, condition_json=?9,
-                    target_ids_json=?10, reason=?11, raw_json=?12
-              WHERE scan_id=?1 AND id=?2",
-        )?
-        .execute(params![
-            scan_id,
-            id,
-            source,
-            kind,
-            specifier,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            targets_json.as_ref(),
-            reason,
-            &raw_json,
-        ])?;
-    if updated == 0 {
-        tx.prepare_cached(
-            "INSERT INTO sites(scan_id, id, source, kind, specifier, profile_id,
-                               resolution_status, precision, condition_json, target_ids_json,
-                               reason, raw_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?
-        .execute(params![
-            scan_id,
-            id,
-            source,
-            kind,
-            specifier,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            targets_json.as_ref(),
-            reason,
-            &raw_json,
-        ])?;
+    let mut update = tx.prepare_cached(update)?;
+    let of_update = &values[..update.parameter_count()];
+    if update.execute(of_update)? == 0 {
+        // Neither statement says why the row is refused.
+        tx.prepare_cached(&insert.replacen(" OR IGNORE", "", 1))?
+            .execute(values)?;
     }
     Ok(false)
 }
 
-fn insert_edge(tx: &Transaction<'_>, scan_id: &str, edge: &Value) -> Result<()> {
-    let id = required_str(edge, "id")?;
-    let is_new = upsert_edge_row(tx, scan_id, id, edge)?;
-    insert_evidence(tx, scan_id, "edge", id, edge, !is_new)?;
-    Ok(())
+fn insert_site(tx: &Transaction<'_>, scan_id: &str, site: &SiteRow<'_>) -> Result<()> {
+    let is_new = upsert_site_row(tx, scan_id, site)?;
+    insert_evidence(tx, scan_id, "site", &site.id, &site.evidence, !is_new)
 }
 
-/// Insert a new edge row via `INSERT OR IGNORE`; only on primary-key conflict
-/// run `UPDATE` (and fall back to strict `INSERT` if `UPDATE` matches 0 rows
-/// so foreign-key or CHECK errors are never masked). Returns `true` when the
-/// row is newly inserted.
-fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, id: &str, edge: &Value) -> Result<bool> {
-    let site_id = edge.get("site_id").and_then(Value::as_str);
-    let source = required_str(edge, "source")?;
-    let target = required_str(edge, "target")?;
-    let kind = required_str(edge, "kind")?;
-    let phase = edge
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("source");
-    let environment = edge
-        .get("environment")
-        .and_then(Value::as_str)
-        .unwrap_or("any");
-    let profile_id = required_str(edge, "profile_id")?;
-    let resolution_status = required_str(edge, "resolution_status")?;
-    let precision = required_str(edge, "precision")?;
-    let condition_json = match edge.get("condition") {
-        Some(value) => Cow::Owned(serde_json::to_string(value)?),
-        None => Cow::Borrowed(default_condition_json()),
-    };
-    let generated = edge
-        .get("generated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let raw_json = serialize_graph_object_without_evidence(edge)?;
-
-    let inserted = tx
-        .prepare_cached(
-            "INSERT OR IGNORE INTO edges(scan_id, id, site_id, source, target, kind, phase, environment,
-                               profile_id, resolution_status, precision, condition_json, generated, raw_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )?
-        .execute(params![
+fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, site: &SiteRow<'_>) -> Result<bool> {
+    upsert_row(
+        tx,
+        "INSERT OR IGNORE INTO sites(
+             scan_id, id, source, kind, specifier, profile_id, resolution_status,
+             precision, condition_json, target_ids_json, reason, raw_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "UPDATE sites
+            SET source=?3, kind=?4, specifier=?5, profile_id=?6,
+                resolution_status=?7, precision=?8, condition_json=?9,
+                target_ids_json=?10, reason=?11, raw_json=?12
+          WHERE scan_id=?1 AND id=?2",
+        params![
             scan_id,
-            id,
-            site_id,
-            source,
-            target,
-            kind,
-            phase,
-            environment,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            generated,
-            &raw_json,
-        ])?;
-    if inserted == 1 {
-        return Ok(true);
-    }
-    let updated = tx
-        .prepare_cached(
-            "UPDATE edges
-                SET site_id=?3, source=?4, target=?5, kind=?6, phase=?7, environment=?8,
-                    profile_id=?9, resolution_status=?10, precision=?11,
-                    condition_json=?12, generated=?13, raw_json=?14
-              WHERE scan_id=?1 AND id=?2",
-        )?
-        .execute(params![
-            scan_id,
-            id,
-            site_id,
-            source,
-            target,
-            kind,
-            phase,
-            environment,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            generated,
-            &raw_json,
-        ])?;
-    if updated == 0 {
-        tx.prepare_cached(
-            "INSERT INTO edges(scan_id, id, site_id, source, target, kind, phase, environment,
-                               profile_id, resolution_status, precision, condition_json, generated, raw_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )?
-        .execute(params![
-            scan_id,
-            id,
-            site_id,
-            source,
-            target,
-            kind,
-            phase,
-            environment,
-            profile_id,
-            resolution_status,
-            precision,
-            condition_json.as_ref(),
-            generated,
-            &raw_json,
-        ])?;
-    }
-    Ok(false)
+            site.id,
+            site.source,
+            site.kind,
+            site.specifier,
+            site.profile_id,
+            site.resolution_status,
+            site.precision,
+            site.condition_json,
+            site.target_ids_json,
+            site.reason,
+            site.raw_json,
+        ],
+    )
 }
 
-// Evidence is authoritative in the normalized evidence table. Keeping an
-// empty wire field preserves typed raw-record decoding without storing every
-// multi-kilobyte payload a second time inside sites and edges.
-struct GraphObjectWithoutEvidence<'a>(&'a serde_json::Map<String, Value>);
-
-impl Serialize for GraphObjectWithoutEvidence<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let has_evidence = self.0.contains_key("evidence");
-        let mut map = serializer.serialize_map(Some(self.0.len() + usize::from(!has_evidence)))?;
-        for (key, value) in self.0 {
-            if key == "evidence" {
-                map.serialize_entry(key, &[] as &[Value])?;
-            } else {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        if !has_evidence {
-            map.serialize_entry("evidence", &[] as &[Value])?;
-        }
-        map.end()
-    }
+fn insert_edge(tx: &Transaction<'_>, scan_id: &str, edge: &EdgeRow<'_>) -> Result<()> {
+    let is_new = upsert_edge_row(tx, scan_id, edge)?;
+    insert_evidence(tx, scan_id, "edge", &edge.id, &edge.evidence, !is_new)
 }
 
-fn serialize_graph_object_without_evidence(object: &Value) -> Result<String> {
-    let object = object
-        .as_object()
-        .context("graph record must be a JSON object")?;
-    Ok(serde_json::to_string(&GraphObjectWithoutEvidence(object))?)
+fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, edge: &EdgeRow<'_>) -> Result<bool> {
+    upsert_row(
+        tx,
+        "INSERT OR IGNORE INTO edges(
+             scan_id, id, site_id, source, target, kind, phase, environment, profile_id,
+             resolution_status, precision, condition_json, generated, raw_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "UPDATE edges
+            SET site_id=?3, source=?4, target=?5, kind=?6, phase=?7, environment=?8,
+                profile_id=?9, resolution_status=?10, precision=?11,
+                condition_json=?12, generated=?13, raw_json=?14
+          WHERE scan_id=?1 AND id=?2",
+        params![
+            scan_id,
+            edge.id,
+            edge.site_id,
+            edge.source,
+            edge.target,
+            edge.kind,
+            edge.phase,
+            edge.environment,
+            edge.profile_id,
+            edge.resolution_status,
+            edge.precision,
+            edge.condition_json,
+            edge.generated,
+            edge.raw_json,
+        ],
+    )
 }
 
 fn insert_evidence(
@@ -4361,7 +4350,7 @@ fn insert_evidence(
     scan_id: &str,
     owner_type: &str,
     owner_id: &str,
-    object: &Value,
+    evidence: &[EvidenceRow<'_>],
     replace_existing: bool,
 ) -> Result<()> {
     if replace_existing {
@@ -4370,11 +4359,6 @@ fn insert_evidence(
         )?
         .execute(params![scan_id, owner_type, owner_id])?;
     }
-    let evidence = object
-        .get("evidence")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     if evidence.is_empty() {
         return Ok(());
     }
@@ -4390,21 +4374,15 @@ fn insert_evidence(
             owner_type,
             owner_id,
             ordinal as i64,
-            item.get("kind").and_then(Value::as_str).unwrap_or("source"),
-            item.get("extractor")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            item.get("extractor_version")
-                .and_then(Value::as_str)
-                .unwrap_or("0.0.0"),
-            item.get("path").and_then(Value::as_str).unwrap_or(""),
-            item.get("start_line").and_then(Value::as_u64).unwrap_or(1),
-            item.get("start_column")
-                .and_then(Value::as_u64)
-                .unwrap_or(1),
-            item.get("end_line").and_then(Value::as_u64).unwrap_or(1),
-            item.get("end_column").and_then(Value::as_u64).unwrap_or(1),
-            serde_json::to_string(item)?
+            item.kind,
+            item.extractor,
+            item.extractor_version,
+            item.path,
+            item.start_line,
+            item.start_column,
+            item.end_line,
+            item.end_column,
+            item.raw_json,
         ])?;
     }
     Ok(())
@@ -4413,8 +4391,7 @@ fn insert_evidence(
 fn insert_diagnostic(
     tx: &Transaction<'_>,
     scan_id: &str,
-    adapter: &str,
-    diagnostic: &Value,
+    diagnostic: &DiagnosticRow<'_>,
     next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
     let ordinal = match *next_diagnostic_ordinal {
@@ -4429,84 +4406,42 @@ fn insert_diagnostic(
             next
         }
     };
-    let id = match diagnostic.get("id").and_then(Value::as_str) {
-        Some(existing) => Cow::Borrowed(existing),
-        None => Cow::Owned(format!("diagnostic:{scan_id}:{ordinal}")),
-    };
-    let severity = diagnostic
-        .get("severity")
-        .and_then(Value::as_str)
-        .unwrap_or("warning");
-    let code = diagnostic
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let message = diagnostic
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown diagnostic");
-    let path = diagnostic.get("path").and_then(Value::as_str);
-    let raw_json = serde_json::to_string(diagnostic)?;
-
-    let inserted = tx
-        .prepare_cached(
-            "INSERT OR IGNORE INTO diagnostics(
-                 scan_id, ordinal, id, severity, code, message, path, adapter, raw_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?
-        .execute(params![
+    let id = diagnostic.id.as_deref().map_or_else(
+        || Cow::Owned(format!("diagnostic:{scan_id}:{ordinal}")),
+        Cow::Borrowed,
+    );
+    let is_new = upsert_row(
+        tx,
+        "INSERT OR IGNORE INTO diagnostics(
+             scan_id, id, severity, code, message, path, adapter, raw_json, ordinal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        // An updated diagnostic keeps its ordinal.
+        "UPDATE diagnostics
+            SET severity=?3, code=?4, message=?5, path=?6, adapter=?7, raw_json=?8
+          WHERE scan_id=?1 AND id=?2",
+        params![
             scan_id,
+            id,
+            diagnostic.severity,
+            diagnostic.code,
+            diagnostic.message,
+            diagnostic.path,
+            diagnostic.adapter,
+            diagnostic.raw_json,
             ordinal,
-            id.as_ref(),
-            severity,
-            code,
-            message,
-            path,
-            adapter,
-            &raw_json,
-        ])?;
-    let is_new = if inserted == 1 {
+        ],
+    )?;
+    if is_new {
         *next_diagnostic_ordinal = Some(ordinal.saturating_add(1));
-        true
-    } else {
-        let updated = tx
-            .prepare_cached(
-                "UPDATE diagnostics
-                    SET severity=?3, code=?4, message=?5, path=?6, adapter=?7, raw_json=?8
-                  WHERE scan_id=?1 AND id=?2",
-            )?
-            .execute(params![
-                scan_id,
-                id.as_ref(),
-                severity,
-                code,
-                message,
-                path,
-                adapter,
-                &raw_json,
-            ])?;
-        if updated == 0 {
-            tx.prepare_cached(
-                "INSERT INTO diagnostics(
-                     scan_id, ordinal, id, severity, code, message, path, adapter, raw_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?
-            .execute(params![
-                scan_id,
-                ordinal,
-                id.as_ref(),
-                severity,
-                code,
-                message,
-                path,
-                adapter,
-                &raw_json,
-            ])?;
-        }
-        false
-    };
-    insert_evidence(tx, scan_id, "diagnostic", id.as_ref(), diagnostic, !is_new)?;
-    Ok(())
+    }
+    insert_evidence(
+        tx,
+        scan_id,
+        "diagnostic",
+        &id,
+        &diagnostic.evidence,
+        !is_new,
+    )
 }
 
 fn insert_file_coverage(
@@ -4604,6 +4539,19 @@ fn classify_completed_snapshot_layers(
     } else {
         Ok(CompletedSnapshotLayerShape::Layered)
     }
+}
+
+/// The scan of a completed snapshot that adds nothing to the records of that
+/// scan. `None` for a snapshot with build or runtime observations, and for one
+/// that inherits the graph of its parent. Loading the whole snapshot tells why
+/// one is missing or invalid.
+fn plain_scan_of_snapshot(connection: &Connection, snapshot_id: &str) -> Result<Option<String>> {
+    Ok(
+        match classify_completed_snapshot_layers(connection, snapshot_id)? {
+            CompletedSnapshotLayerShape::PlainScan(scan_id) => Some(scan_id),
+            _ => None,
+        },
+    )
 }
 
 /// Fast path for paged node lookups on a plain unlayered scan snapshot:

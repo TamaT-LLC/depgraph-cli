@@ -19,8 +19,8 @@ use serde_json::json;
 
 use crate::{
     query::{
-        GraphQueryFilter, PathStep, PathStepMaterializer, render_condition,
-        resolve_selector_bounded_cancellable,
+        GraphQueryFilter, PathStep, PathStepMaterializer, filter_allows, filter_names,
+        render_condition, resolve_selector_bounded_cancellable,
     },
     service_limits::{
         MAX_DEPENDENCY_PATH_STEPS, MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
@@ -238,9 +238,22 @@ impl ImpactFilters {
     }
 
     // 公開フィールドや JSON 経由で順不同のリストを受け取る場合もある。
-    fn sort_edge_kinds(&mut self) {
+    pub(crate) fn sort_edge_kinds(&mut self) {
         self.edge_kinds.sort_unstable();
         self.exclude_edge_kinds.sort_unstable();
+    }
+
+    /// Whether the filters read the runtime evidence of an edge.
+    pub(crate) fn needs_runtime_context(&self) -> bool {
+        !self.sessions.is_empty() || !self.environments.is_empty()
+    }
+
+    /// Whether an edge of this kind, phase and profile can match the filters.
+    pub(crate) fn allows_edge_axes(&self, kind: &str, phase: &str, profile_id: &str) -> bool {
+        filter_allows(&self.edge_kinds, kind)
+            && !filter_names(&self.exclude_edge_kinds, kind)
+            && filter_allows(&self.profiles, profile_id)
+            && filter_allows(&self.phases, phase)
     }
 
     fn matches(
@@ -248,20 +261,16 @@ impl ImpactFilters {
         edge: &EdgeRecord,
         runtime_contexts: Option<&BTreeMap<String, RuntimeEdgeContext>>,
     ) -> bool {
-        let structural = (self.edge_kinds.is_empty()
-            || self.edge_kinds.binary_search(&edge.kind).is_ok())
-            && self.exclude_edge_kinds.binary_search(&edge.kind).is_err()
-            && (self.profiles.is_empty() || self.profiles.binary_search(&edge.profile_id).is_ok())
+        let structural = self.allows_edge_axes(&edge.kind, &edge.phase, &edge.profile_id)
             && (self.conditions.is_empty()
                 || self
                     .conditions
                     .binary_search(&render_condition(&edge.condition))
-                    .is_ok())
-            && (self.phases.is_empty() || self.phases.binary_search(&edge.phase).is_ok());
+                    .is_ok());
         if !structural {
             return false;
         }
-        if self.sessions.is_empty() && self.environments.is_empty() {
+        if !self.needs_runtime_context() {
             return true;
         }
         if edge.phase != "runtime" {
@@ -2380,7 +2389,7 @@ fn runtime_context_index_with_limit(
     maximum_work: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Option<BTreeMap<String, RuntimeEdgeContext>>> {
-    if (filters.sessions.is_empty() && filters.environments.is_empty())
+    if !filters.needs_runtime_context()
         || (!filters.phases.is_empty()
             && filters
                 .phases

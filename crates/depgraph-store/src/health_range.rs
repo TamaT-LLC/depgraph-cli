@@ -26,7 +26,8 @@ use crate::{
     CoverageRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord,
     ProfileRecord, ScanRecord, SiteRecord, Store, incremental,
     profile_matrix::refresh_profile_matrix,
-    read::{EVIDENCE_COLUMNS, evidence_from_row, load_profiles},
+    read::{EVIDENCE, evidence_record, load_profiles},
+    row_scan::RowBatch,
     snapshot::load_completed_snapshot_record,
 };
 
@@ -1948,24 +1949,25 @@ impl Store {
         if !identity.is_plain() || site_ids.len() > SQL_BATCH_SIZE {
             bail!("invalid health dependency evidence batch");
         }
-        let mut evidence = Vec::new();
         if site_ids.is_empty() {
-            return Ok(evidence);
+            return Ok(Vec::new());
         }
+        let mut evidence = RowBatch::new(&EVIDENCE);
         let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&identity.base_scan_id];
         parameters.extend(site_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {EVIDENCE_COLUMNS} FROM evidence
+            "SELECT {} FROM evidence
               WHERE scan_id=? AND owner_type='site' AND owner_id IN ({})
               ORDER BY owner_id, ordinal",
+            EVIDENCE.column_list(),
             placeholders(site_ids.len())
         ))?;
         let mut rows = statement.query(parameters.as_slice())?;
         while let Some(row) = rows.next()? {
             charge(budget)?;
-            evidence.push(evidence_from_row(row)?);
+            evidence.push(row)?;
         }
-        Ok(evidence)
+        evidence.decode(evidence_record)
     }
 
     /// Read a bounded batch of usage edges by target (or by import site), or
