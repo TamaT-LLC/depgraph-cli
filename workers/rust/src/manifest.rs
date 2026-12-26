@@ -75,6 +75,12 @@ pub(crate) struct Dependency {
     pub locked: bool,
 }
 
+/// Cargo checks a `cdylib` or `staticlib` root like any library crate, but
+/// only a `lib` target can be linked by other crates.
+pub(crate) fn is_library_kind(kind: &str) -> bool {
+    matches!(kind, "lib" | "cdylib" | "staticlib")
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Target {
     pub name: String,
