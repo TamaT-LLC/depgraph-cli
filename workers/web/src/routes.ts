@@ -5,6 +5,7 @@ import { sourcePosition, sourceSpan } from "./source-positions";
 import {
   readExportedTanStackRoute,
   readVirtualRouteConfigs,
+  scanCertainComments,
   type ExportedTanStackRoute,
   type VirtualRouteConfigReference,
 } from "./tanstack-route-source";
@@ -764,6 +765,7 @@ export function tanStackRouteUrl(routeId: string): string {
 
 interface LiteralRoute {
   pattern: string;
+  startOffset: number;
   evidence: Evidence;
 }
 
@@ -774,6 +776,7 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
     const span = sourceSpan(source, startOffset, endOffset);
     result.push({
       pattern: pattern === "" ? "/" : pattern,
+      startOffset,
       evidence: {
         kind: "build",
         extractor: "tanstack-generated-route-tree",
@@ -801,14 +804,14 @@ function literalGeneratedRoutes(source: string, relativeFile: string): LiteralRo
 
 /**
  * The routes that a file under a route directory states by a literal. One that
- * exports a route is that route alone, although a comment or a helper in it can
- * state other IDs.
+ * exports a route is that route alone, although a helper in it can state other
+ * IDs. In any other file, each literal outside the comments counts.
  */
 function literalSourceRoutes(source: string, relativeFile: string, route: ExportedTanStackRoute | null | undefined): LiteralRoute[] {
   const stated = literalGeneratedRoutes(source, relativeFile).filter((item) => item.evidence.detail === "source_route_literal");
-  if (!route) return stated;
-  const { line, column } = sourcePosition(source, route.literal?.startOffset ?? 0);
-  return stated.filter(({ evidence: { start_line, start_column } }) => start_line === line && start_column === column);
+  if (route) return stated.filter(({ startOffset }) => startOffset === route.literal?.startOffset);
+  const comments = stated.length === 0 ? [] : scanCertainComments(source, path.extname(relativeFile) !== ".ts");
+  return stated.filter(({ startOffset }) => !comments.some(({ start, end }) => start < startOffset && startOffset < end));
 }
 
 /**

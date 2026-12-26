@@ -1,5 +1,5 @@
 import { SyntaxKind } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { scanTypeScriptSyntaxTokens, scanTypeScriptSyntaxTokensWithTrivia, type TypeScriptSyntaxToken } from "./imports";
 
 type Tokens = readonly TypeScriptSyntaxToken[];
 type Kinds = ReadonlySet<SyntaxKind | undefined>;
@@ -33,6 +33,7 @@ const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceT
 const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
+const COMMENT_KINDS: Kinds = new Set([SyntaxKind.SingleLineCommentTrivia, SyntaxKind.MultiLineCommentTrivia]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -178,4 +179,14 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
     .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
     .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
     .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
+}
+
+/**
+ * The comments of a file, except those that can be the scanner's misreading of
+ * a regular expression such as `/\/*$/`. Such a comment has no end, or ends
+ * with the next real one and so holds the start of that.
+ */
+export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
+  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
+    .filter(({ kind, text, unterminated }) => COMMENT_KINDS.has(kind) && !unterminated && !text.includes("/*", 2));
 }

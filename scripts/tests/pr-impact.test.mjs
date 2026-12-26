@@ -1425,9 +1425,9 @@ const ACTION_YML = new URL("../../.github/actions/pr-impact/action.yml", import.
 const WORKFLOW_YML = new URL("../../.github/workflows/depgraph-pr-impact.yml", import.meta.url);
 const STEP_RUN_INDENT = "        ";
 
-test("Action defaults to depgraph 0.7.8 and changed-set impact", () => {
+test("Action defaults to depgraph 0.8.0 and changed-set impact", () => {
   const action = readFileSync(ACTION_YML, "utf8");
-  assert.match(action, /^  version:\n(?:    .*\n)*?    default: "0\.7\.8"$/m);
+  assert.match(action, /^  version:\n(?:    .*\n)*?    default: "0\.8\.0"$/m);
   assert.match(action, /^  impact-mode:\n(?:    .*\n)*?    default: changed-set$/m);
 });
 
