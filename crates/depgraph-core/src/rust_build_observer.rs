@@ -987,8 +987,8 @@ pub fn rust_build_protocol_events(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect::<BTreeMap<_, _>>();
-    // A rebuild of the same source keeps the nodes of the earlier build. After a source
-    // change the new node goes through, and the Store rejects it until the next scan.
+    // A rebuild of the same source keeps the nodes of the earlier build. When a changed
+    // source makes the same artifact, the Store rejects the node until the next scan.
     let reuse_unchanged_artifact = |node: GraphNode| match nodes_by_id.get(node.id.as_str()) {
         Some(existing)
             if existing.properties["build_provenance"]["source_root_digest"]
@@ -1397,7 +1397,7 @@ pub fn rust_build_protocol_events(
         let Some(source) = nodes_by_id.get(site.source.as_str()).copied() else {
             continue;
         };
-        // Only packages in the build root were built.
+        // The build did not reach the packages outside its root.
         let Some(source_package) = package_of_node(&packages, source).filter(|package| {
             package.properties["manifest_path"]
                 .as_str()

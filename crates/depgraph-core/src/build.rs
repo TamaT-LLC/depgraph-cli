@@ -195,7 +195,8 @@ pub struct BuildExecutionPlan {
     pub compiler_unit_graph: Option<RustCargoUnitGraph>,
     pub expected_source_root_digest: Option<String>,
     /// The source root below the root of the base scan, empty when they are the
-    /// same. `resolve --build` sets it when it selects the base scan.
+    /// same. `resolve --build` sets it when it selects the base scan. The invocation
+    /// plan of a compiler-precise build does not have it.
     pub root_in_scan: String,
 }
 
