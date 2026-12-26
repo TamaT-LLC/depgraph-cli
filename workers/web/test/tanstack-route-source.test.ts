@@ -77,6 +77,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [plugin('{ dir: "a" + base }'), null], [plugin("{ dir: `${base}/a` }"), null], [plugin('{ dirs: "a", option: "dir" }'), undefined],
     [`// dir: "a"\n${plugin("{}")}`, undefined], [`const log = (dir: string) => dir; const { dir } = base; watch({ dir }); ${plugin("")}`, undefined],
     [`const other = { dir: "b" }; ${plugin('{ dir: "a" }')}`, "a"], [`const options = { dir: "a" }; ${plugin("options")}`, "a"], [`const options = { dir: "a" }; ${plugin("{ ...options }")}`, "a"],
+    [`const router = { dir: "a" }; ${plugin("{ router }")}`, "a"], [`const options = { dir: "a" }; ${plugin("{ router: options }")}`, "a"],
+    [`const options = { dir }; ${plugin("options")}`, null],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
   ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
 });

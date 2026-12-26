@@ -83,6 +83,11 @@ test("the paths of Start are relative to its source directory", async (context) 
   }
 });
 
+test("knows the plugin of Start by an import alias", async (context) => {
+  const config = 'import { tanstackStart as start } from "@tanstack/react-start/plugin/vite"; export default { plugins: [start({ srcDirectory: "web" })] };';
+  assert.deepEqual(routeFiles(await scanFiles(context, { ...start, ...routes("web/routes"), "vite.config.ts": config })), inDirectory("web/routes"));
+});
+
 test("compares the routes with the tree that the config of Start names", async (context) => {
   const tree = 'export interface FileRoutesByPath { "/gone": { id: "/gone"; path: "/gone"; fullPath: "/gone" } }\nconst a = { fullPath: "/gone" };';
   const model = await scanFiles(context, {

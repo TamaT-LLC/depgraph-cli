@@ -29,15 +29,24 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
   return inner.slice(0, end < 0 ? inner.length : end);
 }
 
-function pluginCalls(tokens: Tokens): Array<{ name: string; options: Tokens }> {
-  return tokens.flatMap(({ text }, index) => (
-    PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? [{ name: text, options: argumentTokens(tokens, index + 1) }] : []
-  ));
+/** The names behind `import { tanstackStart as start }`. */
+function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
+  return new Map(tokens.flatMap(({ text }, index) => (
+    PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? [[tokens[index + 2]!.text, text] as const] : []
+  )));
 }
 
-/** Whether a call states all its options in place. `tanstackRouter(options)` and `{ ...options }` name an object of the file. */
-function isInPlace({ options }: { options: Tokens }): boolean {
-  return options.length === 0 || (kindAt(options, 0) === SyntaxKind.OpenBraceToken && !options.some(({ kind }) => kind === SyntaxKind.DotDotDotToken));
+interface PluginCall {
+  name: string;
+  options: Tokens;
+}
+
+function pluginCalls(tokens: Tokens): PluginCall[] {
+  const aliases = importAliases(tokens);
+  return tokens
+    .map(({ text }, index) => ({ name: aliases.get(text) ?? text, index }))
+    .filter(({ name, index }) => PLUGIN_NAME.test(name) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken)
+    .map(({ name, index }) => ({ name, options: argumentTokens(tokens, index + 1) }));
 }
 
 const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
@@ -59,9 +68,22 @@ function hasShorthand(tokens: Tokens, name: string): boolean {
   ));
 }
 
+/** Whether `{ router }` or `{ router: options }` names an object of the file. */
+function hasNamedObject(tokens: Tokens, name: string): boolean {
+  return hasShorthand(tokens, name) || valueIndexes(tokens, name).some((index) => kindAt(tokens, index) !== SyntaxKind.OpenBraceToken);
+}
+
+/** Whether a call states all its options in place, unlike `tanstackRouter(options)` and `tanstackRouter({ ...options })`. */
+function isInPlace({ options }: PluginCall): boolean {
+  if (options.length === 0) return true;
+  return kindAt(options, 0) === SyntaxKind.OpenBraceToken
+    && !options.some(({ kind }) => kind === SyntaxKind.DotDotDotToken)
+    && !["router", "tsr"].some((name) => hasNamedObject(options, name));
+}
+
 /**
- * Reads the settings of the plugin from the tokens of a config module. Without a call that states its options in place,
- * a property anywhere in the file counts, but a mere name does not, because it can be a parameter or a variable.
+ * Reads the settings of the plugin from the tokens of a config module. Unless each call states its options in place, a
+ * property anywhere in the file counts.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
@@ -73,7 +95,7 @@ export function readPluginSettings(source: string): PluginSettings {
     has: (name) => valueIndexes(options, name).length > 0,
     stringOf: (name) => {
       const values = valueIndexes(options, name).map((index) => stringAt(options, index));
-      const [value = isScoped && hasShorthand(options, name) ? null : undefined] = values;
+      const [value = calls.length > 0 && hasShorthand(options, name) ? null : undefined] = values;
       // A type or another object can have the name too.
       return values.find((string) => string !== null) ?? value;
     },
