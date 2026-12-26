@@ -4758,6 +4758,24 @@ fn issue_795_a_development_dependency_keeps_all_its_targets() {
 }
 
 #[test]
+fn issue_795_a_broken_lockfile_of_a_shared_package_is_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    write_independent_package(&temp.path().join("aaa"), "aaa", "");
+    write_independent_package(
+        &temp.path().join("app"),
+        "app",
+        "[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    let shared = temp.path().join("shared");
+    write_independent_package(&shared, "shared", "");
+    fs::write(shared.join("Cargo.lock"), "not a lockfile").unwrap();
+    assert_eq!(
+        diagnostic_paths(&scan(temp.path()).unwrap(), "RUST_LOCKFILE_PARSE"),
+        ["shared/Cargo.lock"]
+    );
+}
+
+#[test]
 fn issue_795_a_shared_package_turns_on_features_for_each_workspace_that_uses_it() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(&temp.path().join("aaa"), "aaa", "");

@@ -31,7 +31,8 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
-    /// Every workspace that uses the package. Set once all are known.
+    /// Every workspace that uses the package, its own included. Set once all
+    /// are known.
     pub user_workspaces: Vec<usize>,
     /// The workspace that has the package as a member, or else the first one
     /// that uses it. Set once all workspaces are known.
@@ -39,6 +40,10 @@ pub(crate) struct Package {
     /// No workspace has the package for itself; the packages that depend on it
     /// build it. Set with `workspace_index`.
     pub is_shared: bool,
+    /// All targets are analyzed with the features of the package itself.
+    /// Otherwise only the library is, as an active dependent builds it. Set with
+    /// `workspace_index`.
+    pub is_analysis_root: bool,
     /// The primary workspace builds the package. Only such packages identify the
     /// repository and the profile, and no other workspace changes how they are
     /// read, so that the IDs of the graph stay the same. Set with
@@ -591,6 +596,7 @@ fn parse_package(
         user_workspaces: Vec::new(),
         workspace_index: 0,
         is_shared: false,
+        is_analysis_root: true,
         is_in_primary_workspace: false,
         from_metadata: false,
     })

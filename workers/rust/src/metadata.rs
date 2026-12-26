@@ -517,6 +517,7 @@ impl CargoMetadata {
                 user_workspaces: Vec::new(),
                 workspace_index: 0,
                 is_shared: false,
+                is_analysis_root: true,
                 is_in_primary_workspace: false,
                 from_metadata: true,
             });

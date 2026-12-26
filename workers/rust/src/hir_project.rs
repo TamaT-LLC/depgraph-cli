@@ -722,7 +722,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         "dev"
     };
     if let Some(package) = packages.iter().find(|package| {
-        package.workspace_member && package.cfg_profile_overrides.contains(cargo_profile)
+        package.is_analysis_root && package.cfg_profile_overrides.contains(cargo_profile)
     }) {
         return Err(ProjectModelError::unsupported(
             Some(&package.manifest_path),
@@ -798,7 +798,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         }
         let features = &package_features[package_index];
         for target in sorted_targets(package) {
-            if !package.workspace_member && target.kind != "lib" {
+            if !package.is_analysis_root && target.kind != "lib" {
                 continue;
             }
             if target.kind == "custom-build" {
@@ -856,7 +856,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 && target.test
                 && matches!(target.kind.as_str(), "example" | "test" | "bench");
             let dev_dependencies = profile.mode == HirProjectMode::Test
-                && package.workspace_member
+                && package.is_analysis_root
                 && matches!(target.kind.as_str(), "example" | "test" | "bench");
             let key = crate_key(package, target);
             let root_file_index = root_file_id.index() as usize;
@@ -886,7 +886,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 sysroot_dependencies,
             });
             if profile.mode == HirProjectMode::Test
-                && package.workspace_member
+                && package.is_analysis_root
                 && matches!(target.kind.as_str(), "lib" | "bin")
                 && target.test
             {
@@ -1078,7 +1078,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             }
             if dependency.kind == DependencyKind::Development
-                && (!package.workspace_member || !krate.dev_dependencies)
+                && (!package.is_analysis_root || !krate.dev_dependencies)
             {
                 continue;
             }
@@ -1643,7 +1643,7 @@ fn target_selected_for_profile(
     target: &Target,
     profile: &HirProjectProfile,
 ) -> bool {
-    if !package.workspace_member && target.kind != "lib" {
+    if !package.is_analysis_root && target.kind != "lib" {
         return false;
     }
     match profile.mode {
@@ -1666,7 +1666,7 @@ fn workspace_package_has_selected_target(
     features: &BTreeSet<String>,
     profile: &HirProjectProfile,
 ) -> bool {
-    package.workspace_member
+    package.is_analysis_root
         && package.targets.iter().any(|target| {
             target.kind != "custom-build"
                 && !target.proc_macro
@@ -1681,7 +1681,7 @@ fn workspace_package_uses_dev_dependencies(
     profile: &HirProjectProfile,
 ) -> bool {
     profile.mode == HirProjectMode::Test
-        && package.workspace_member
+        && package.is_analysis_root
         && package.targets.iter().any(|target| {
             target.kind != "custom-build"
                 && !target.proc_macro
@@ -1718,7 +1718,7 @@ fn resolve_package_features(
         .iter()
         .enumerate()
         .map(|(index, package)| {
-            let selected = package.workspace_member && !proc_macro_packages.contains(&index);
+            let selected = package.is_analysis_root && !proc_macro_packages.contains(&index);
             let requested = if selected {
                 requested_for_package(package, requested)
             } else {
@@ -1795,7 +1795,7 @@ fn resolve_package_features(
                 let Some(dependency_index) = packages_by_dir.get(path).copied() else {
                     continue;
                 };
-                if dependency.kind == DependencyKind::Development && !package.workspace_member {
+                if dependency.kind == DependencyKind::Development && !package.is_analysis_root {
                     continue;
                 }
                 if proc_macro_packages.contains(&dependency_index) {
@@ -1842,9 +1842,8 @@ fn resolve_package_features(
                 // exception, so that the calls it makes with the features it
                 // turns on are resolved.
                 let dependency_package = &packages[dependency_index];
-                if dependency_package.workspace_member
+                if dependency_package.is_analysis_root
                     && !dependency_package.is_shared
-                    && dependency_package.workspace_index != package.workspace_index
                     && !package
                         .user_workspaces
                         .contains(&dependency_package.workspace_index)
@@ -1854,7 +1853,7 @@ fn resolve_package_features(
                 }
                 let feature_edge = match dependency.kind {
                     DependencyKind::Build => package.feature_resolver == 1,
-                    DependencyKind::Development if !package.workspace_member => false,
+                    DependencyKind::Development if !package.is_analysis_root => false,
                     DependencyKind::Development => {
                         package.feature_resolver == 1
                             || workspace_package_uses_dev_dependencies(
@@ -2423,9 +2422,10 @@ mod tests {
             proc_macro: false,
             cfg_profile_overrides: BTreeSet::new(),
             workspace_member: true,
-            user_workspaces: Vec::new(),
+            user_workspaces: vec![0],
             workspace_index: 0,
             is_shared: false,
+            is_analysis_root: true,
             is_in_primary_workspace: false,
             from_metadata: true,
         }
@@ -2925,7 +2925,7 @@ mod tests {
             "dep",
             vec![target("dep", "lib", "dep/src/lib.rs")],
         );
-        dep.workspace_member = false;
+        dep.is_analysis_root = false;
         let packages = vec![active, inactive, dep];
         let inventory = vec![
             source(Some(0), "active/src/lib.rs", "pub fn active() {}\n"),
@@ -3130,7 +3130,7 @@ mod tests {
     fn nonmember_path_dependency_defaults_follow_the_incoming_edge() {
         let (mut packages, inventory) = fixture();
         packages[1].from_metadata = false;
-        packages[1].workspace_member = false;
+        packages[1].is_analysis_root = false;
         packages[0]
             .dependencies
             .iter_mut()
@@ -3195,7 +3195,7 @@ mod tests {
             "inactive",
             vec![target("inactive_lib", "lib", "inactive/src/lib.rs")],
         );
-        inactive.workspace_member = false;
+        inactive.is_analysis_root = false;
         inactive.from_metadata = false;
         packages.push(inactive);
         inventory.push(source(

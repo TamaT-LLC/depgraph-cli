@@ -25,17 +25,15 @@ pub(crate) struct CargoWorkspace {
     pub manifest_path: String,
     /// `cargo metadata` succeeded; otherwise the manifests were parsed.
     pub metadata_succeeded: bool,
-    pub lock_path: Option<String>,
-    pub lock_failure: Option<LockFailure>,
-    /// The indices of its members and of their path dependencies, which can
-    /// belong to other workspaces.
-    pub packages: BTreeSet<usize>,
 }
 
 pub(crate) struct CargoWorkspaces {
     /// The primary workspace comes first.
     pub workspaces: Vec<CargoWorkspace>,
     pub packages: Vec<Package>,
+    /// The lockfiles that were read, by path, with the reason when one is not
+    /// usable.
+    pub lockfiles: BTreeMap<String, Option<LockFailure>>,
     /// For each package, the lockfile that its dependency versions come from.
     pub package_lock_paths: Vec<Option<String>>,
     /// The manifests that the workspaces use.
@@ -77,6 +75,7 @@ pub(crate) fn resolve_cargo_workspaces(
         .collect();
     let mut workspaces = Vec::new();
     let mut locks = Vec::new();
+    let mut lockfiles = BTreeMap::new();
     let mut repository_identity = None;
     let mut primary_package_dirs = BTreeSet::new();
     let document_index = DocumentIndex::build(root, documents);
@@ -128,40 +127,39 @@ pub(crate) fn resolve_cargo_workspaces(
             package.workspace_member &= own_root.rel_path == workspace_root.rel_path
                 || !root_paths.contains(own_root.rel_path.as_str());
             package.workspace_index = index;
-            package.is_shared = shared_manifests.contains(package.manifest_path.as_str());
             let resolved = resolved_packages
                 .entry(package.rel_dir.clone())
                 .or_insert_with(|| package.clone());
-            package.user_workspaces = std::mem::take(&mut resolved.user_workspaces);
-            package.user_workspaces.push(index);
+            let mut user_workspaces = std::mem::take(&mut resolved.user_workspaces);
+            user_workspaces.push(index);
             if package.workspace_member && !resolved.workspace_member {
                 *resolved = package;
-            } else {
-                resolved.user_workspaces = package.user_workspaces;
             }
+            resolved.user_workspaces = user_workspaces;
         }
         workspaces.push(CargoWorkspace {
             manifest_path: workspace_root.rel_path.clone(),
             metadata_succeeded: workspace.metadata_succeeded,
-            lock_path: workspace.lock.path.clone(),
-            lock_failure: workspace.lock.failure.clone(),
-            packages: BTreeSet::new(),
         });
+        record_lockfile(&mut lockfiles, &workspace.lock);
         locks.push(workspace.lock);
     }
 
     let mut packages = Vec::new();
     let mut package_lock_paths = Vec::new();
-    for (index, mut package) in resolved_packages.into_values().enumerate() {
-        for user in &package.user_workspaces {
-            workspaces[*user].packages.insert(index);
-        }
+    for mut package in resolved_packages.into_values() {
         package.is_in_primary_workspace = primary_package_dirs.contains(&package.rel_dir);
-        package.is_shared |= !package.workspace_member;
+        package.is_shared =
+            !package.workspace_member || shared_manifests.contains(package.manifest_path.as_str());
+        // A shared package is analyzed like a workspace of its own. Those of the
+        // primary workspace stay dependencies, as they have always been read.
+        package.is_analysis_root =
+            package.workspace_member || (package.is_shared && !package.is_in_primary_workspace);
         let own_lock;
         let lock = match lock_of_users(&package, &locks) {
-            None if package.is_shared && !package.is_in_primary_workspace => {
+            None if !package.is_in_primary_workspace => {
                 own_lock = LockIndex::read(root, &package.dir);
+                record_lockfile(&mut lockfiles, &own_lock);
                 Some(&own_lock)
             }
             lock => lock,
@@ -180,11 +178,20 @@ pub(crate) fn resolve_cargo_workspaces(
     CargoWorkspaces {
         workspaces,
         packages,
+        lockfiles,
         package_lock_paths,
         unlisted_documents,
         vendored_documents,
         documents: used_documents.into_values().collect(),
         repository_identity: repository_identity.unwrap_or_else(|| workspace_identity(&[], &[])),
+    }
+}
+
+fn record_lockfile(lockfiles: &mut BTreeMap<String, Option<LockFailure>>, lock: &LockIndex) {
+    let failure = lock.failure.as_ref();
+    let path = failure.map(|failure| &failure.path).or(lock.path.as_ref());
+    if let Some(path) = path {
+        lockfiles.insert(path.clone(), failure.cloned());
     }
 }
 

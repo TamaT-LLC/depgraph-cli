@@ -506,11 +506,9 @@ fn scan_with_shared_site_evidence(
     for document in &cargo.documents {
         state.ensure_file_coverage(&document.rel_path);
     }
-    for workspace in &cargo.workspaces {
-        if let Some(lock_path) = &workspace.lock_path {
-            state.ensure_file_coverage(lock_path);
-        }
-        if let Some(failure) = &workspace.lock_failure {
+    for (lock_path, failure) in &cargo.lockfiles {
+        state.ensure_file_coverage(lock_path);
+        if let Some(failure) = failure {
             state.mark_file_skipped(&failure.path, &failure.reason);
             state.unsupported_syntax += 1;
             state.add_diagnostic(
@@ -1282,6 +1280,11 @@ impl State {
             .enumerate()
             .filter_map(|(index, package)| Some((index, unsupported_edition(package)?)))
             .collect();
+        let workspaces_with_unsupported_editions: BTreeSet<_> = unsupported_editions
+            .keys()
+            .flat_map(|index| &cargo.packages[*index].user_workspaces)
+            .copied()
+            .collect();
         let passing: BTreeSet<_> = cargo
             .workspaces
             .iter()
@@ -1289,10 +1292,7 @@ impl State {
             .filter(|(index, workspace)| {
                 workspace.metadata_succeeded
                     && !unsupported_toolchains.contains(index)
-                    && !workspace
-                        .packages
-                        .iter()
-                        .any(|index| unsupported_editions.contains_key(index))
+                    && !workspaces_with_unsupported_editions.contains(index)
             })
             .map(|(index, _)| index)
             .collect();
@@ -1492,7 +1492,7 @@ impl State {
         let is_declared = |packages: &[Package], feature: &str| {
             packages
                 .iter()
-                .filter(|package| package.workspace_member || package.is_shared)
+                .filter(|package| package.is_analysis_root)
                 .any(|package| declares_requested_feature(package, feature))
         };
         // A feature of a workspace that is not in the model is no error of the
@@ -4817,22 +4817,16 @@ fn model_packages(
     for (index, package) in cargo.packages.iter().enumerate() {
         if workspaces.contains(&package.workspace_index) {
             model_indices.insert(index, packages.len());
-            packages.push(Package {
-                // A shared package is analyzed like a workspace of its own. Those
-                // of the primary workspace stay dependencies, as they have always
-                // been read.
-                workspace_member: package.workspace_member
-                    || (package.is_shared && !package.is_in_primary_workspace),
-                ..package.clone()
-            });
-        } else if let Some(user) = workspaces
+            packages.push(package.clone());
+        } else if let Some(user) = package
+            .user_workspaces
             .iter()
-            .find(|workspace| cargo.workspaces[**workspace].packages.contains(&index))
+            .find(|user| workspaces.contains(user))
         {
             // Without its own workspace it is only a path dependency.
             model_indices.insert(index, packages.len());
             packages.push(Package {
-                workspace_member: false,
+                is_analysis_root: false,
                 workspace_index: *user,
                 ..package.clone()
             });
@@ -5861,34 +5855,26 @@ fn has_digits(text: &str, count: std::ops::RangeInclusive<usize>) -> bool {
 
 /// The toolchain declaration closest to a manifest, below the scan root.
 fn nested_rust_toolchain(root: &Path, manifest_path: &str) -> RustToolchainDeclaration {
-    let manifest_path = root.join(manifest_path);
-    let nearest = manifest_path
+    root.join(manifest_path)
         .ancestors()
         .skip(1)
         .take_while(|directory| *directory != root && directory.starts_with(root))
-        .map(|directory| (directory, declared_rust_toolchain(root, directory)))
-        .find(|(_, declaration)| *declaration != RustToolchainDeclaration::Absent);
-    let Some((directory, mut declaration)) = nearest else {
-        return RustToolchainDeclaration::Absent;
-    };
-    if let RustToolchainDeclaration::Valid { path, .. }
-    | RustToolchainDeclaration::Invalid { path, .. } = &mut declaration
-    {
-        *path = relative_path(root, &directory.join(&*path));
-    }
-    declaration
+        .map(|directory| declared_rust_toolchain(root, directory))
+        .find(|declaration| *declaration != RustToolchainDeclaration::Absent)
+        .unwrap_or(RustToolchainDeclaration::Absent)
 }
 
 fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclaration {
     // Rustup prefers the name without an extension when both exist.
     for name in ["rust-toolchain", "rust-toolchain.toml"] {
         let candidate = directory.join(name);
+        let path = relative_path(root, &candidate);
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "metadata could not be read".into(),
                 };
             }
@@ -5897,14 +5883,14 @@ fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclar
             Ok(canonical) => canonical,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "path could not be resolved".into(),
                 };
             }
         };
         if !canonical.starts_with(root) || !canonical.is_file() {
             return RustToolchainDeclaration::Invalid {
-                path: name.to_owned(),
+                path,
                 reason: "path resolves outside the scan root or is not a regular file".into(),
             };
         }
@@ -5912,7 +5898,7 @@ fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclar
             Ok(source) => source,
             Err(_) => {
                 return RustToolchainDeclaration::Invalid {
-                    path: name.to_owned(),
+                    path,
                     reason: "file is unreadable or is not UTF-8".into(),
                 };
             }
@@ -5923,7 +5909,7 @@ fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclar
                 Ok(parsed) => parsed,
                 Err(_) => {
                     return RustToolchainDeclaration::Invalid {
-                        path: name.to_owned(),
+                        path,
                         reason: "TOML is malformed".into(),
                     };
                 }
@@ -5938,7 +5924,7 @@ fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclar
                 Some(channel) => channel.to_owned(),
                 None => {
                     return RustToolchainDeclaration::Invalid {
-                        path: name.to_owned(),
+                        path,
                         reason: "toolchain.channel is missing or empty".into(),
                     };
                 }
@@ -5948,12 +5934,12 @@ fn declared_rust_toolchain(root: &Path, directory: &Path) -> RustToolchainDeclar
         };
         if declared.is_empty() {
             return RustToolchainDeclaration::Invalid {
-                path: name.to_owned(),
+                path,
                 reason: "toolchain channel is empty".into(),
             };
         }
         return RustToolchainDeclaration::Valid {
-            path: name.to_owned(),
+            path,
             channel: declared,
         };
     }
