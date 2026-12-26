@@ -2227,7 +2227,8 @@ function fileBaseCandidates(
   else if (extension === ".mjs") candidates = [`${stem}.mts`, `${stem}.d.mts`, clean];
   else if (extension === ".cjs") candidates = [`${stem}.cts`, `${stem}.d.cts`, clean];
   else if ([".ts", ".tsx", ".mts", ".cts", ".json", ".astro"].includes(extension)) {
-    candidates = !typeScriptLoadableOnly || extension !== ".astro"
+    // TypeScript loads `./data.json`, and neither `./data.JSON` nor `./Card.astro`.
+    candidates = !typeScriptLoadableOnly || /^\.[cm]?tsx?$/u.test(extension) || clean.endsWith(".json")
       ? [clean]
       : [];
   }

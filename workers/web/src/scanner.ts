@@ -117,6 +117,8 @@ const SOURCE_READ_CONCURRENCY = 64;
 /** The compiler makes a type for every value of a JSON file. */
 const MAX_JSON_MODULE_BYTES = 1024 * 1024;
 const MAX_JSON_MODULES_BYTES = 8 * MAX_JSON_MODULE_BYTES;
+/** The time of the compiler grows with the square of the depth. */
+const MAX_JSON_MODULE_DEPTH = 100;
 const MAX_SEMANTIC_OWNERSHIP_DEPTH = 512;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_DEPTH = 64;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_NODES = 2_048;
@@ -4139,17 +4141,13 @@ function isJsonFile(target: ResolvedTarget): target is Extract<ResolvedTarget, {
   return target.kind === "file" && target.absolutePath.endsWith(".json");
 }
 
-/** TypeScript needs the extension in a relative import of JSON. An alias or a map such as `exports` can name the file without it. */
-function mayNameJson({ specifier }: ResolutionRequest): boolean {
-  return specifier.endsWith(".json") || !/^[./]/u.test(specifier);
-}
-
-function jsonRequests(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
+/** The modules that a source names, in JSDoc too. */
+function moduleRequestsOf(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
   const inComments = commentModuleRequests(text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
-  return [...dependencies, ...inComments].filter(mayNameJson);
+  return [...dependencies, ...inComments];
 }
 
-/** The JSON files that the sources import, in JSDoc too. */
+/** The JSON files that the sources import. An alias or a map such as `exports` can name one without its extension. */
 async function importedJsonFiles(
   root: string,
   resolver: ModuleResolver,
@@ -4160,7 +4158,7 @@ async function importedJsonFiles(
   const files = new Set<string>();
   for (const [relative, text] of sources) {
     const source = path.join(root, ...relative.split("/"));
-    for (const request of jsonRequests(text, extractions.get(relative))) {
+    for (const request of moduleRequestsOf(text, extractions.get(relative))) {
       const { targets } = await resolver.resolve({ ...request, useTypesCondition: true }, source, owningPackage(workspace, source));
       for (const { absolutePath } of targets.filter(isJsonFile)) files.add(absolutePath);
     }
@@ -4168,11 +4166,12 @@ async function importedJsonFiles(
   return [...files].sort(compareUtf8);
 }
 
-/** The contents of the files for the compiler. A file that is too large or not valid gets no type. */
+/** The contents of the files for the compiler. A file that is too large, nested too deeply, or not valid gets no type. */
 async function readJsonModules(root: string, files: readonly string[]): Promise<Map<string, string>> {
   const modules = new Map<string, string>();
   let remainingBytes = MAX_JSON_MODULES_BYTES;
-  for (const file of files) {
+  // The configuration of the worker takes the place of the root `tsconfig.json`.
+  for (const file of files.filter((candidate) => candidate !== path.join(root, "tsconfig.json"))) {
     const text = await readUtf8(root, file);
     if (text === null || !isJsonWithin(text, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes))) continue;
     remainingBytes -= Buffer.byteLength(text, "utf8");
@@ -4181,11 +4180,15 @@ async function readJsonModules(root: string, files: readonly string[]): Promise<
   return modules;
 }
 
+function isNestedWithin(value: unknown, depth: number): boolean {
+  if (typeof value !== "object" || value === null) return true;
+  return depth > 0 && Object.values(value).every((item) => isNestedWithin(item, depth - 1));
+}
+
 function isJsonWithin(text: string, maxBytes: number): boolean {
   if (Buffer.byteLength(text, "utf8") > maxBytes) return false;
   try {
-    JSON.parse(text.replace(/^\uFEFF/u, ""));
-    return true;
+    return isNestedWithin(JSON.parse(text.replace(/^\uFEFF/u, "")), MAX_JSON_MODULE_DEPTH);
   } catch {
     return false;
   }

@@ -1714,13 +1714,12 @@ function recordAmbientSpecifier(counter: QueryCounter, moduleSpecifier: string, 
   if (symbol?.declarations.some(({ kind }) => kind === SyntaxKind.ModuleDeclaration)) counter.ambientSpecifiers?.add(moduleSpecifier);
 }
 
-/** Whether the specifier ends in an extension, such as `./a.svg`, and does not lead to a source such as `./user.service`. */
+/** Whether a declaration such as `declare module "*.svg"` may be what the specifier leads to, and not a source such as `./user.service.ts`. */
 function mayNameAsset(moduleSpecifier: string, targets: readonly TypeScriptRawDependencyTarget[], { definitions }: DefinitionIndex): boolean {
-  if (path.posix.extname(moduleSpecifier) === "" || !isWithoutDefinitions(moduleSpecifier)) return false;
   const sourceName = `${path.posix.basename(moduleSpecifier)}.`;
-  return !targets.some((target) => (
-    target.kind === "definition" && path.posix.basename(definitions.get(target.key)!.relativePath).startsWith(sourceName)
-  ));
+  const sources = targets.flatMap((target) => target.kind === "definition" ? [path.posix.basename(definitions.get(target.key)!.relativePath)] : []);
+  if (sources.some((source) => source.startsWith(sourceName))) return false;
+  return sources.length > 0 || (path.posix.extname(moduleSpecifier) !== "" && isWithoutDefinitions(moduleSpecifier));
 }
 
 async function moduleTargets(
