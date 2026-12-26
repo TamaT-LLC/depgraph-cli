@@ -941,6 +941,9 @@ test("a tree of virtual routes is the same however the config states it", async 
     "constant with the exported name of a renamed import": { "vite.config.ts": routerConfig(
       "virtualRouteConfig: tree", builderImport, 'import { tree as base } from "./base";', `const tree = ${virtualAppTree};`,
     ) },
+    "option in a type": {
+      "vite.config.ts": `${routerConfig('virtualRouteConfig: "./routes.ts"')}\ninterface Options { virtualRouteConfig: string }`, "routes.ts": routesFile,
+    },
     "default import": {
       "vite.config.ts": routerConfig("virtualRouteConfig: tree", 'import "dotenv/config";', 'import tree from "./routes";'), "routes.ts": `${builderImport}\nexport default ${virtualAppTree};`,
     },

@@ -463,7 +463,8 @@ function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[],
 export function readVirtualRoutes(sourceFile: SourceFile, { exportNames }: VirtualRouteSource): VirtualRouteTree {
   const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: namedImports(sourceFile, BUILDER_MODULES), remaining: MAX_LIST_ELEMENTS, problems: [] };
   const expressions = treeExpressions(sourceFile, exportNames, reader);
-  if (expressions.length === 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
+  // A config can name the option in a type only.
+  if (expressions.length === 0 && exportNames.length > 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
   const routes = expressions.flatMap((expression) => readRoute(expression, null, [], reader));
   return { routes, problems: reader.problems };
 }
