@@ -2,8 +2,8 @@ use crate::{
     cargo_mirror::CargoInputMirror,
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        normalize_feature_map, normalize_path, package_feature_resolver, parse_packages,
-        slash_path, workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
+        normalize_feature_map, normalize_path, package_feature_resolver, slash_path,
+        workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
     },
     toolchain::RustToolchainCommands,
 };
@@ -353,6 +353,7 @@ impl CargoMetadata {
         root: &Path,
         lock: &LockIndex,
         documents: &[ManifestDocument],
+        static_packages: &BTreeMap<PathBuf, Package>,
     ) -> Result<(Vec<Package>, Vec<ManifestDocument>)> {
         let workspace_resolver = workspace_feature_resolver_at(documents, &self.workspace_root);
         let cfg_profile_overrides =
@@ -360,13 +361,13 @@ impl CargoMetadata {
         let members: BTreeSet<_> = self.workspace_members.into_iter().collect();
         let documents_by_path: BTreeMap<_, _> = documents
             .iter()
-            .map(|document| (normalize_path(&document.abs_path), document.clone()))
+            .map(|document| (normalize_path(&document.abs_path), document))
             .collect();
         let mut active_documents = Vec::new();
         if let Some(workspace_document) =
             documents_by_path.get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
         {
-            active_documents.push(workspace_document.clone());
+            active_documents.push((*workspace_document).clone());
         }
         let mut packages = Vec::new();
         for package in self
@@ -391,7 +392,7 @@ impl CargoMetadata {
                 .iter()
                 .any(|active| active.rel_path == document.rel_path)
             {
-                active_documents.push(document.clone());
+                active_documents.push((*document).clone());
             }
             let mut targets = Vec::new();
             let package_edition = package.edition.clone();
@@ -508,7 +509,6 @@ impl CargoMetadata {
         // `cargo metadata --no-deps` omits path packages that are not workspace
         // members. Complete only the transitive, root-confined path closure
         // from manifests that passed the same admitted inventory preflight.
-        let mut static_by_dir = None;
         loop {
             let included_dirs: BTreeSet<_> = packages
                 .iter()
@@ -524,15 +524,9 @@ impl CargoMetadata {
             if required_paths.is_empty() {
                 break;
             }
-            let static_by_dir = static_by_dir.get_or_insert_with(|| {
-                parse_packages(documents)
-                    .into_iter()
-                    .map(|package| (normalize_path(&package.dir), package))
-                    .collect::<BTreeMap<_, _>>()
-            });
             let mut added = false;
             for path in required_paths {
-                let mut package = static_by_dir.get(&path).cloned().ok_or_else(|| {
+                let mut package = static_packages.get(&path).cloned().ok_or_else(|| {
                     anyhow::anyhow!(
                         "admitted path dependency has no readable confined package manifest"
                     )
@@ -851,7 +845,7 @@ mod tests {
     }
     #[cfg(unix)]
     use super::{resolve_safe_tool_on_path, sanitized_path_from};
-    use crate::manifest::{ManifestDocument, parse_packages};
+    use crate::manifest::{ManifestDocument, parse_packages, parse_packages_by_dir};
     use depgraph_protocol::Condition;
     use serde_json::{Value, json};
     use std::{
@@ -1203,7 +1197,12 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, active_documents) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(
+                &root,
+                &LockIndex::default(),
+                &documents,
+                &parse_packages_by_dir(&documents),
+            )
             .expect("confined path closure");
 
         assert_eq!(
@@ -1284,7 +1283,12 @@ source = "git+file:///outside/repository#deadbeef"
             let fallback_resolver = parse_packages(&documents)[0].feature_resolver;
 
             let (packages, _) = metadata
-                .into_packages(&root, &LockIndex::default(), &documents)
+                .into_packages(
+                    &root,
+                    &LockIndex::default(),
+                    &documents,
+                    &parse_packages_by_dir(&documents),
+                )
                 .expect("metadata conversion succeeds");
 
             assert_eq!(fallback_resolver, expected);
@@ -1365,7 +1369,12 @@ source = "git+file:///outside/repository#deadbeef"
         .expect("valid metadata DTO");
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(
+                &root,
+                &LockIndex::default(),
+                &documents,
+                &parse_packages_by_dir(&documents),
+            )
             .expect("metadata conversion succeeds");
 
         assert_eq!(
@@ -1429,7 +1438,12 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(
+                &root,
+                &LockIndex::default(),
+                &documents,
+                &parse_packages_by_dir(&documents),
+            )
             .expect("metadata conversion succeeds");
 
         assert_eq!(packages[0].feature_resolver, 3);
@@ -1558,7 +1572,12 @@ source = "git+file:///outside/repository#deadbeef"
         }];
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(
+                &root,
+                &LockIndex::default(),
+                &documents,
+                &parse_packages_by_dir(&documents),
+            )
             .expect("metadata conversion succeeds");
         assert_eq!(packages[0].features["json"], ["dep:serde"]);
         assert!(packages[0].dependencies[0].optional);

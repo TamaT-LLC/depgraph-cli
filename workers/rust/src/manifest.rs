@@ -92,24 +92,31 @@ struct WorkspaceDependency {
     dir: PathBuf,
 }
 
+/// Parses every package manifest with the settings of the workspace that Cargo
+/// looks for the package in, or else of the package itself.
 pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
     let workspace_dependencies = workspace_dependencies(documents);
-    let workspace_resolver = workspace_feature_resolver(documents);
-    let cfg_profile_overrides = workspace_cfg_profile_overrides(documents);
     documents
         .iter()
         .filter_map(|document| {
             let workspace_document = workspace_document_for_package(document, documents);
-            let workspace_package = workspace_package_values(workspace_document);
+            let settings_document = workspace_document.unwrap_or(document);
             parse_package(
                 document,
                 &workspace_dependencies,
                 workspace_document.map(|workspace| workspace.dir.as_path()),
-                &workspace_package,
-                workspace_resolver,
-                &cfg_profile_overrides,
+                &workspace_package_values(workspace_document),
+                workspace_document_resolver(settings_document),
+                &workspace_cfg_profile_overrides(Some(settings_document)),
             )
         })
+        .collect()
+}
+
+pub(crate) fn parse_packages_by_dir(documents: &[ManifestDocument]) -> BTreeMap<PathBuf, Package> {
+    parse_packages(documents)
+        .into_iter()
+        .map(|package| (normalize_path(&package.dir), package))
         .collect()
 }
 
@@ -177,7 +184,7 @@ pub(crate) fn select_static_documents(
 /// Whether `[workspace] exclude` keeps a package out of the workspace. As in
 /// Cargo, an entry also excludes everything below its directory, unless
 /// `members` names the package itself.
-pub(crate) fn is_excluded_from_workspace(
+fn is_excluded_from_workspace(
     workspace_document: &ManifestDocument,
     document: &ManifestDocument,
 ) -> bool {
@@ -462,25 +469,6 @@ fn parse_package(
     })
 }
 
-pub(crate) fn workspace_feature_resolver(documents: &[ManifestDocument]) -> Option<u8> {
-    let entry = match documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-    {
-        Some(root)
-            if root.value.get("workspace").is_some() || root.value.get("package").is_some() =>
-        {
-            Some(root)
-        }
-        Some(_) => None,
-        None => documents
-            .iter()
-            .find(|document| document.value.get("workspace").is_some()),
-    }?;
-    let workspace = workspace_document_for_package(entry, documents).unwrap_or(entry);
-    workspace_document_resolver(workspace)
-}
-
 pub(crate) fn workspace_feature_resolver_at(
     documents: &[ManifestDocument],
     workspace_root: &Path,
@@ -561,26 +549,6 @@ pub(crate) fn edition_feature_resolver(edition: &str) -> u8 {
     }
 }
 
-pub(crate) fn workspace_cfg_profile_overrides(documents: &[ManifestDocument]) -> BTreeSet<String> {
-    let entry = match documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-    {
-        Some(root)
-            if root.value.get("workspace").is_some() || root.value.get("package").is_some() =>
-        {
-            Some(root)
-        }
-        Some(_) => None,
-        None => documents
-            .iter()
-            .find(|document| document.value.get("workspace").is_some()),
-    };
-    let workspace =
-        entry.and_then(|entry| workspace_document_for_package(entry, documents).or(Some(entry)));
-    workspace_cfg_profile_overrides_for_document(workspace)
-}
-
 pub(crate) fn workspace_cfg_profile_overrides_at(
     documents: &[ManifestDocument],
     workspace_root: &Path,
@@ -588,12 +556,10 @@ pub(crate) fn workspace_cfg_profile_overrides_at(
     let workspace = documents
         .iter()
         .find(|document| normalize_path(&document.dir) == normalize_path(workspace_root));
-    workspace_cfg_profile_overrides_for_document(workspace)
+    workspace_cfg_profile_overrides(workspace)
 }
 
-fn workspace_cfg_profile_overrides_for_document(
-    workspace: Option<&ManifestDocument>,
-) -> BTreeSet<String> {
+fn workspace_cfg_profile_overrides(workspace: Option<&ManifestDocument>) -> BTreeSet<String> {
     let Some(profile) = workspace
         .and_then(|document| document.value.get("profile"))
         .and_then(Value::as_table)
@@ -1318,7 +1284,7 @@ pub(crate) fn workspace_identity(packages: &[Package], documents: &[ManifestDocu
 mod tests {
     use super::{
         ManifestDocument, expanded_features, expanded_named_features, parse_packages,
-        relative_to_root, wildcard_match, workspace_feature_resolver,
+        relative_to_root, wildcard_match,
     };
     use depgraph_protocol::Condition;
     use serde_json::Value as JsonValue;
@@ -1435,7 +1401,6 @@ mod tests {
             document_at("vendor", "[workspace]\nmembers = []\nresolver = '3'\n"),
         ];
 
-        assert_eq!(workspace_feature_resolver(&documents), Some(1));
         assert_eq!(parse_packages(&documents)[0].feature_resolver, 1);
     }
 
@@ -1501,7 +1466,7 @@ mod tests {
             .unwrap();
         assert_eq!(member.version, "2.0.0");
         assert_eq!(member.edition, "2024");
-        assert_eq!(member.feature_resolver, 2);
+        assert_eq!(member.feature_resolver, 3);
         assert_eq!(member.dependencies[0].version.as_deref(), Some("2.0.0"));
         assert_eq!(
             member.dependencies[0].path,
@@ -1569,7 +1534,6 @@ mod tests {
             );
             let documents = [root, member];
 
-            assert_eq!(workspace_feature_resolver(&documents), Some(resolver));
             assert!(
                 parse_packages(&documents)
                     .iter()
@@ -1586,11 +1550,10 @@ mod tests {
             ))];
 
             assert_eq!(
-                workspace_feature_resolver(&documents),
-                Some(resolver),
+                parse_packages(&documents)[0].feature_resolver,
+                resolver,
                 "edition {edition}"
             );
-            assert_eq!(parse_packages(&documents)[0].feature_resolver, resolver);
         }
     }
 
@@ -1603,7 +1566,6 @@ mod tests {
             )
         };
         let default_documents = [document("[workspace]\nmembers = ['member']\n"), member()];
-        assert_eq!(workspace_feature_resolver(&default_documents), Some(1));
         assert_eq!(parse_packages(&default_documents)[0].feature_resolver, 1);
 
         for resolver in 1..=3 {
@@ -1614,7 +1576,6 @@ mod tests {
                 member(),
             ];
 
-            assert_eq!(workspace_feature_resolver(&documents), Some(resolver));
             assert_eq!(parse_packages(&documents)[0].feature_resolver, resolver);
         }
     }

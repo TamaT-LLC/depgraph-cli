@@ -1193,14 +1193,7 @@ impl State {
             .properties
             .insert("rust_hir_mode".into(), Value::String("syntax-only".into()));
         if !preserve_gate_state {
-            for (property, value) in [
-                ("rust_hir_project_model", "not-invoked"),
-                ("rust_hir_enable_gate", "memory-budget-syntax-only"),
-            ] {
-                self.profile
-                    .properties
-                    .insert(property.into(), Value::String(value.into()));
-            }
+            self.set_hir_gate("not-invoked", "memory-budget-syntax-only");
         }
         self.reasons.insert("rust-hir-memory-budget".into());
         self.add_diagnostic(
@@ -1227,20 +1220,22 @@ impl State {
             self.set_hir_gate("not-invoked", "toolchain-unsupported");
             return BTreeSet::new();
         }
-        let mut unsupported_editions = BTreeMap::new();
-        for (package, workspace_index) in cargo.packages.iter().zip(&cargo.package_workspaces) {
-            if let Some((path, edition)) = unsupported_edition(package) {
-                unsupported_editions
-                    .entry(*workspace_index)
-                    .or_insert((path, edition));
-            }
-        }
+        let unsupported_editions: BTreeMap<_, _> = cargo
+            .packages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, package)| Some((index, unsupported_edition(package)?)))
+            .collect();
         let passing: BTreeSet<_> = cargo
             .workspaces
             .iter()
             .enumerate()
-            .filter(|(index, workspace)| {
-                workspace.metadata_succeeded && !unsupported_editions.contains_key(index)
+            .filter(|(_, workspace)| {
+                workspace.metadata_succeeded
+                    && !workspace
+                        .packages
+                        .iter()
+                        .any(|index| unsupported_editions.contains_key(index))
             })
             .map(|(index, _)| index)
             .collect();
@@ -1305,23 +1300,11 @@ impl State {
                     return Some(model);
                 }
                 Err(error) => {
-                    let unsupported = workspace_of_path(cargo, sources, error.path.as_deref())
-                        .filter(|index| workspaces.contains(index));
-                    match unsupported {
-                        Some(index) => {
-                            workspaces.remove(&index);
-                        }
-                        None => {
-                            // The error does not tell the workspace, so only the
-                            // first one is tried again.
-                            let first = workspaces.pop_first();
-                            let was_last_attempt = workspaces.is_empty();
-                            workspaces.clear();
-                            if !was_last_attempt {
-                                workspaces.extend(first);
-                            }
-                        }
-                    }
+                    workspaces = workspaces_to_retry(
+                        cargo,
+                        &workspaces,
+                        package_of_path(cargo, sources, error.path.as_deref()),
+                    );
                     self.record_hir_project_error(&error, workspaces.is_empty());
                 }
             }
@@ -1339,15 +1322,18 @@ impl State {
         let is_last_attempt = workspaces.len() == 1;
         let mut packages = Vec::new();
         let mut model_package_indices = BTreeMap::new();
-        for (index, (package, workspace_index)) in cargo
-            .packages
-            .iter()
-            .zip(&cargo.package_workspaces)
-            .enumerate()
-        {
-            if workspaces.contains(workspace_index) {
+        for (index, package) in cargo.packages.iter().enumerate() {
+            if workspaces
+                .iter()
+                .any(|workspace| cargo.workspaces[*workspace].packages.contains(&index))
+            {
                 model_package_indices.insert(index, packages.len());
-                packages.push(package.clone());
+                packages.push(Package {
+                    // Without its own workspace it is only a path dependency.
+                    workspace_member: cargo.package_owners[index]
+                        .is_some_and(|owner| workspaces.contains(&owner)),
+                    ..package.clone()
+                });
             }
         }
         let inventory: Vec<_> = sources
@@ -1442,14 +1428,7 @@ impl State {
         let crate_count = snapshot.crates.len() as u64;
         let sysroot_crate_count = snapshot.sysroot_crates.len() as u64;
         let external_count = snapshot.externals.len() as u64;
-        self.profile.properties.insert(
-            "rust_hir_project_model".into(),
-            Value::String("ready".into()),
-        );
-        self.profile.properties.insert(
-            "rust_hir_enable_gate".into(),
-            Value::String("semantic-emission-pending".into()),
-        );
+        self.set_hir_gate("ready", "semantic-emission-pending");
         self.profile.properties.insert(
             "rust_hir_project_file_count".into(),
             Value::from(file_count),
@@ -2019,7 +1998,7 @@ impl State {
             let Some(source) = self.package_nodes.get(&package_index).cloned() else {
                 continue;
             };
-            let workspace = &cargo.workspaces[cargo.package_workspaces[package_index]];
+            let lock_path = cargo.package_lock_paths[package_index].as_ref();
             for dependency in &package.dependencies {
                 let resolution =
                     self.resolve_manifest_dependency(package, &package_by_dir, dependency)?;
@@ -2035,7 +2014,7 @@ impl State {
                     evidence
                         .properties
                         .insert("lock_resolved".into(), Value::Bool(true));
-                    if let Some(lock_path) = &workspace.lock.path {
+                    if let Some(lock_path) = lock_path {
                         evidence
                             .properties
                             .insert("lock_path".into(), Value::String(lock_path.clone()));
@@ -4683,14 +4662,14 @@ fn unsupported_edition(package: &Package) -> Option<(&str, &str)> {
         .find(|(_, edition)| !supported_rust_edition(edition))
 }
 
-/// The workspace that owns the package of a manifest or source file.
-fn workspace_of_path(
+/// The package of a manifest or source file.
+fn package_of_path(
     cargo: &CargoWorkspaces,
     sources: &[SourceUnit],
     path: Option<&str>,
 ) -> Option<usize> {
     let path = path?;
-    let package_index = cargo
+    cargo
         .packages
         .iter()
         .position(|package| {
@@ -4702,8 +4681,33 @@ fn workspace_of_path(
                 .iter()
                 .find(|source| source.rel_path == path)
                 .and_then(|source| source.package_index)
-        })?;
-    Some(cargo.package_workspaces[package_index])
+        })
+}
+
+/// The workspaces to build the next model of when a package made the model of
+/// `tried` fail: without the workspace that owns the package, or else without
+/// all that depend on it.
+fn workspaces_to_retry(
+    cargo: &CargoWorkspaces,
+    tried: &BTreeSet<usize>,
+    failed_package: Option<usize>,
+) -> BTreeSet<usize> {
+    let mut remaining = tried.clone();
+    if let Some(package) = failed_package {
+        let removed_owner =
+            cargo.package_owners[package].is_some_and(|owner| remaining.remove(&owner));
+        if !removed_owner {
+            remaining.retain(|workspace| !cargo.workspaces[*workspace].packages.contains(&package));
+        }
+    }
+    if remaining.len() == tried.len() {
+        // The error does not tell the workspace, so only the first is retried.
+        remaining = tried.iter().copied().take(1).collect();
+        if remaining.len() == tried.len() {
+            remaining.clear();
+        }
+    }
+    remaining
 }
 
 fn supported_rust_edition(edition: &str) -> bool {

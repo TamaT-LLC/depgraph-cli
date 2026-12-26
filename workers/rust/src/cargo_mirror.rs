@@ -1,4 +1,6 @@
-use crate::manifest::{ManifestDocument, is_excluded_from_workspace, normalize_path, slash_path};
+use crate::manifest::{
+    ManifestDocument, normalize_path, slash_path, workspace_document_for_package,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1037,18 +1039,7 @@ fn workspace_document_for_entry<'a>(
         let target = resolve_relative(root, &entry.dir, raw, &entry.rel_path, false)?;
         return manifest_at_directory(root, &target, documents, index, entry);
     }
-    if entry.value.get("workspace").is_some() {
-        return Ok(entry);
-    }
-    documents
-        .iter()
-        .filter(|document| {
-            document.value.get("workspace").is_some()
-                && entry.dir.starts_with(&document.dir)
-                && !is_excluded_from_workspace(document, entry)
-        })
-        .max_by_key(|document| document.dir.components().count())
-        .map_or(Ok(entry), Ok)
+    Ok(workspace_document_for_package(entry, documents).unwrap_or(entry))
 }
 
 fn collect_implicit_targets(

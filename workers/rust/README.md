@@ -55,6 +55,10 @@ once per workspace, so a workspace that falls back to its static manifests
 leaves the others on confined metadata. The packages of all workspaces with
 usable metadata go into one HIR project model.
 
+A package that is both a workspace of its own and a path dependency of another
+one is read through its own manifest. When it has no `Cargo.lock`, its
+dependency versions come from the lockfile of a workspace that depends on it.
+
 Cargo refuses to build a package below a workspace that neither lists nor
 excludes it. The worker does not analyze such a package unless another
 workspace uses it as a path dependency. It reports the manifest as

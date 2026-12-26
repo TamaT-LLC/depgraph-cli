@@ -4577,6 +4577,48 @@ fn issue_795_an_unlisted_package_that_another_workspace_uses_is_analyzed() {
 }
 
 #[test]
+fn issue_795_a_path_dependency_is_analyzed_the_same_whatever_its_name() {
+    for name in ["aaa", "zzz"] {
+        let temp = tempfile::tempdir().unwrap();
+        write_independent_package(
+            &temp.path().join("app"),
+            "app",
+            &format!("[dependencies]\n{name} = {{ path = \"../{name}\" }}\nregistry-dep = \"1\"\n"),
+        );
+        fs::write(
+            temp.path().join("app/Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"registry-dep\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        )
+        .unwrap();
+        let dependency = temp.path().join(name);
+        write_independent_package(&dependency, name, "[dependencies]\nregistry-dep = \"1\"\n");
+        fs::write(
+            dependency.join("src/main.rs"),
+            "fn helper() {}\nfn main() { helper(); }\n",
+        )
+        .unwrap();
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            files_with_resolved_calls(&result),
+            BTreeSet::from([
+                "app/src/lib.rs",
+                &format!("{name}/src/lib.rs"),
+                &format!("{name}/src/main.rs"),
+            ]),
+            "{name}"
+        );
+        // `name` has no lockfile, so the versions are those that `app` uses.
+        let lock_paths: Vec<_> = result
+            .sites
+            .iter()
+            .filter(|site| site.kind == "cargo_dependency" && site.specifier == "registry-dep")
+            .map(|site| site.evidence[0].properties["lock_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(lock_paths, ["app/Cargo.lock", "app/Cargo.lock"], "{name}");
+    }
+}
+
+#[test]
 fn issue_795_a_path_dependency_that_is_a_workspace_root_keeps_all_its_members() {
     let temp = tempfile::tempdir().unwrap();
     write_independent_package(
