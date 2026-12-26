@@ -1183,3 +1183,74 @@ fn only_a_parent_after_the_one_with_the_aliases_can_replace_them() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )?;
+    for package in ["app", "a", "b"] {
+        write(
+            temp.path(),
+            &format!("packages/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","version":"1.0.0"}}"#),
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{package}/index.ts"),
+            "export {};\n",
+        )?;
+    }
+    write(
+        temp.path(),
+        "packages/app/main.ts",
+        r#"
+        import.meta.glob("../*/index.ts");
+        import.meta.glob("../a/pages/*.ts");
+        import.meta.glob("/pages/*.ts");
+        "#,
+    )?;
+    // This manifest makes a unit of its own, but the project root stays above it.
+    write(
+        temp.path(),
+        "packages/app/esm/package.json",
+        r#"{"type":"module"}"#,
+    )?;
+    write(
+        temp.path(),
+        "packages/app/esm/main.ts",
+        r#"import.meta.glob("/pages/*.ts");"#,
+    )?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "packages/app");
+    let targets = |unit, specifier: &str| -> Vec<&str> {
+        let mut roots: Vec<_> = references(unit, specifier)
+            .into_iter()
+            .map(|reference| {
+                let target = reference.target_unit_id.as_deref().unwrap();
+                plan.unit(target).unwrap().unit_root.as_str()
+            })
+            .collect();
+        roots.sort_unstable();
+        roots
+    };
+    let every = targets(app, "../*");
+    assert!(
+        ["packages/a", "packages/app", "packages/b"]
+            .iter()
+            .all(|root| every.contains(root)),
+        "{every:?}"
+    );
+    assert_eq!(targets(app, "../a/pages/*"), ["packages/a"]);
+    assert_eq!(targets(app, "/pages/*"), ["packages/app"]);
+    let esm = executable(&plan, "packages/app/esm");
+    assert_eq!(
+        targets(esm, "/pages/*"),
+        ["packages/app", "packages/app/esm"]
+    );
+    assert!(!app.unknown_dependencies);
+    Ok(())
+}

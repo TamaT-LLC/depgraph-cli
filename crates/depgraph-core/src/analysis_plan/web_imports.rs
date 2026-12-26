@@ -73,11 +73,17 @@ fn template_of(text: &str) -> &str {
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
 fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in ["import", "import.defer", "import.source", "require"] {
+    for loader in [
+        "import.meta.glob",
+        "import",
+        "import.defer",
+        "import.source",
+        "require",
+    ] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with('(') {
+            if arguments.starts_with(['(', '<']) {
                 collect_code(&markup[start..end], imports)?;
                 end = start;
             }
@@ -168,6 +174,9 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         {
             rest = &rest[2..];
         }
+        if import {
+            imports.extend(glob_directories(rest));
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -201,6 +210,56 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         }
         imports.extend(module_after_from(rest));
     }
+}
+
+/// The directories, up to the first special character, that hold the files of
+/// `import.meta.glob`. Each ends with `/*`, which no module name does, and starts
+/// with `/` when it is relative to the project root.
+fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
+    let [dot, meta, second_dot, glob, rest @ ..] = after_import else {
+        return Vec::new();
+    };
+    if !(dot.punct(b'.') && meta.word("meta") && second_dot.punct(b'.') && glob.word("glob")) {
+        return Vec::new();
+    }
+    let mut depth = 0_i32;
+    let mut before_arrow = false;
+    // Type arguments, as in `glob<typeof import("./page")>("./*.ts")`, have calls too.
+    let close = rest.iter().position(|token| {
+        // The `>` of an arrow, as in `glob<() => void>("./*.ts")`, does not close them.
+        let closes = token.punct(b'>') && !before_arrow;
+        before_arrow = token.punct(b'=');
+        depth += i32::from(token.punct(b'<')) - i32::from(closes);
+        depth == 0
+    });
+    let arguments = match close {
+        Some(0) | None => rest,
+        Some(close) => &rest[close + 1..],
+    };
+    if !arguments.first().is_some_and(|token| token.punct(b'(')) {
+        return Vec::new();
+    }
+    arguments[1..]
+        .iter()
+        .skip_while(|token| token.punct(b'['))
+        .take_while(|token| matches!(token, Token::Literal(_)) || token.punct(b','))
+        .filter_map(|token| match token {
+            Token::Literal(pattern) => glob_directory(pattern),
+            _ => None,
+        })
+        .collect()
+}
+
+fn glob_directory(pattern: &str) -> Option<String> {
+    if pattern.starts_with("**") {
+        return Some("/*".to_owned());
+    }
+    if !pattern.starts_with(['.', '/']) {
+        return None;
+    }
+    let fixed = pattern.split(['*', '?', '[', '{', '(', '\\']).next()?;
+    let (directory, _) = fixed.rsplit_once('/')?;
+    Some(format!("{directory}/*"))
 }
 
 /// The module that the clause after `import` or `export` names.
@@ -589,7 +648,10 @@ mod tests {
             const lazy = import('./lazy', { with: { type: 'json' } });
             const deferred = import.defer('./deferred');
             const source = import.source('./source.wasm', {});
+            const notCalled = import.meta.glob; notCalled('./not-a-glob/*.ts');
             const meta = import.meta('./meta-is-not-a-loader');
+            const pages = import.meta.glob<typeof import('./glob-types')>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
+            const loaders = import.meta.glob<(<T>(value: T) => () => void)>("./loaders/*.ts");
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -607,15 +669,19 @@ mod tests {
         assert_eq!(
             imports,
             [
+                "../shared/pages/*",
                 "./commonjs",
                 "./deferred",
+                "./glob-types",
                 "./jsdoc-tag",
                 "./lazy",
+                "./loaders/*",
                 "./re-export",
                 "./side-effect",
                 "./source.wasm",
                 "./static-template",
                 "./template-expression",
+                "/src/*",
                 "actual-package",
                 "type-package"
             ]
@@ -661,7 +727,7 @@ import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
 <p>it's</p>
-{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}
+{ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<{ default: import("./glob-types").Page }>("./globbed/*.astro")}
 <script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
@@ -683,6 +749,8 @@ import Card from "./Card.astro";
                 "./compared",
                 "./double.ts",
                 "./effect",
+                "./glob-types",
+                "./globbed/*",
                 "./hoisted.ts",
                 "./import-map",
                 "./lazy",

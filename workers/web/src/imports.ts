@@ -6,6 +6,7 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
+import { globbedFiles, globCallOpenIndex, locateGlob, readGlobImport } from "./glob-imports";
 import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
@@ -55,8 +56,15 @@ export interface RawDependency {
   precisionHint?: "heuristic";
   /** Names a file, as `/// <reference path>` does, so module resolution does not apply. */
   isFilePath?: true;
+  /** What an `import.meta.glob()` call names. `ModuleResolver.resolveSites` gives a site for each matching file. */
+  globPatterns?: readonly string[];
   /** The only environment that loads the module. Absent when nothing limits it to one. */
   environment?: ExecutionEnvironment;
+}
+
+export interface ResolvedSite {
+  dependency: RawDependency;
+  resolution: Resolution;
 }
 
 export type ResolvedTarget =
@@ -1115,8 +1123,8 @@ export function extractDependencies(
     kind: string,
     edgeKind: RawDependency["edgeKind"],
     typeOnly = false,
-  ): void {
-    dependencies.push({
+  ): RawDependency {
+    const dependency: RawDependency = {
       kind,
       edgeKind,
       specifier: literal ?? source.slice(expressionStart, expressionEnd).trim(),
@@ -1124,10 +1132,15 @@ export function extractDependencies(
       typeOnly,
       evidence: span(source, startIndex, endIndex, relativePath, prepared.extractor, prepared.extractorVersion, typeOnly ? "type_only=true" : undefined),
       ...(prepared.precisionHint ? { precisionHint: prepared.precisionHint } : {}),
-    });
+    };
+    dependencies.push(dependency);
+    return dependency;
   }
   let clauseEnd = 0;
+  /** The `)` of each glob, by its `(`. Type arguments before the `(` can name modules. */
+  const globCloseIndexes = new Map<number, number>();
   for (let index = 0; index < tokens.length; index += 1) {
+    index = globCloseIndexes.get(index) ?? index;
     const token = tokens[index]!;
     // An `import` or `export` in a clause is a listed name. Searching from it would read the clause again.
     const isInsideClause = index < clauseEnd;
@@ -1167,6 +1180,17 @@ export function extractDependencies(
         typeOnly,
       );
       if (close !== null) index = close;
+      continue;
+    }
+    const globOpenIndex = token.kind === SyntaxKind.ImportKeyword ? globCallOpenIndex(tokens, index) : null;
+    const globCloseIndex = globOpenIndex === null ? null : matchingParen(tokens, globOpenIndex);
+    if (globOpenIndex !== null && globCloseIndex !== null) {
+      const glob = readGlobImport(tokens.slice(globOpenIndex + 1, globCloseIndex));
+      const kinds = glob?.isEager ? { kind: "import", edgeKind: "imports" } as const : { kind: "dynamic_import", edgeKind: "lazy_imports" } as const;
+      const { end } = tokens[globCloseIndex]!;
+      const dependency = add(token.start, end, tokens[globOpenIndex]!.end, tokens[globCloseIndex]!.start, null, kinds.kind, kinds.edgeKind);
+      if (glob !== null) dependency.globPatterns = glob.patterns;
+      globCloseIndexes.set(globOpenIndex, globCloseIndex);
       continue;
     }
     // `import.meta` is a meta-property, not a declaration or dynamic import.
@@ -1267,8 +1291,8 @@ export function extractDependencies(
     );
   }
   for (const { startOffset, endOffset, specifier, syntax } of commentDependencies) {
-    add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
-    if (syntax === "reference_path") dependencies.at(-1)!.isFilePath = true;
+    const dependency = add(startOffset, endOffset, startOffset, endOffset, specifier, "type_import", "imports", true);
+    if (syntax === "reference_path") dependency.isFilePath = true;
   }
   const template = extractAstroTemplate(source, relativePath, prepared.astroRoot);
   dependencies.push(...template.dependencies);
@@ -2467,12 +2491,18 @@ function projectsContaining({ root, references }: ProjectGroup, relativePath: st
   return containing.length === 0 ? [root] : containing;
 }
 
+function inEnvironment(resolution: Resolution, environment: ExecutionEnvironment | undefined): Resolution {
+  return environment === undefined ? resolution : limitToEnvironment(resolution, environment);
+}
+
 export class ModuleResolver {
   readonly #root: string;
   readonly #workspace: Workspace;
   readonly #fileSet: Set<string>;
   /** Finds the nearest directory with an Astro config. */
   readonly #nearestAstroProject: DirectoryLookup;
+  /** The files of each glob, or the reason why they are unknown. */
+  readonly #globbedFiles = new Map<string, string[] | string>();
   /** Keyed by the directory of the root config. */
   readonly #projectGroups = new Map<string, ProjectGroup>();
   readonly #projectsByFile = new Map<string, readonly TypeScriptProject[]>();
@@ -3681,7 +3711,15 @@ export class ModuleResolver {
 
   async resolve(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {
     const resolution = await this.#resolveCached(dependency, sourceFile, owner);
-    return dependency.environment === undefined ? resolution : limitToEnvironment(resolution, dependency.environment);
+    return inEnvironment(resolution, dependency.environment);
+  }
+
+  /** The closest one is first. */
+  #projectRootsOf(sourceFile: string): string[] {
+    return [
+      this.#nearestAstroProject(path.dirname(sourceFile)),
+      packageCountingFile(this.#workspace, sourceFile).absolutePath,
+    ].filter((root) => root !== undefined).sort((left, right) => right.length - left.length);
   }
 
   /**
@@ -3689,14 +3727,42 @@ export class ModuleResolver {
    * at the package of the source, whichever is closer, or at the repository root.
    */
   #projectRootImportBase(specifier: string, sourceFile: string): string {
-    const roots = [
-      this.#nearestAstroProject(path.dirname(sourceFile)),
-      packageCountingFile(this.#workspace, sourceFile).absolutePath,
-    ].filter((root) => root !== undefined).sort((left, right) => right.length - left.length);
-    return roots
+    return this.#projectRootsOf(sourceFile)
       .map((root) => path.resolve(root, `.${specifier}`))
       .find((base) => this.#resolveFileBase(base, new Set(), 0, true, false).length > 0)
       ?? path.resolve(this.#root, `.${specifier}`);
+  }
+
+  /**
+   * The sites that a dependency makes, each with its resolution. Only a glob makes
+   * more or less than one. `resolve` finds no target for a glob, which is enough to
+   * choose the sources of the compiler: the types of a glob do not depend on its files.
+   */
+  async resolveSites(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<ResolvedSite[]> {
+    if (dependency.globPatterns === undefined) return [{ dependency, resolution: await this.resolve(dependency, sourceFile, owner) }];
+    const files = this.#filesOfGlob(dependency.globPatterns, sourceFile);
+    if (typeof files === "string") {
+      return [{ dependency, resolution: { status: "unresolved", precision: "heuristic", targets: [], reason: files } }];
+    }
+    return files.filter((file) => file !== sourceFile).map((file) => {
+      const relative = normalizeRelative(path.relative(path.dirname(sourceFile), file));
+      const specifier = relative.startsWith("../") ? relative : `./${relative}`;
+      const resolution: Resolution = { status: "resolved", precision: "exact", targets: [{ kind: "file", absolutePath: file }], reason: null };
+      return { dependency: { ...dependency, specifier, literal: true }, resolution: inEnvironment(resolution, dependency.environment) };
+    });
+  }
+
+  /** The files, or the reason why they are unknown. */
+  #filesOfGlob(patterns: readonly string[], sourceFile: string): string[] | string {
+    const located = locateGlob(patterns, {
+      source: path.dirname(sourceFile),
+      project: this.#projectRootsOf(sourceFile)[0]!,
+    });
+    if (typeof located === "string") return located;
+    const key = JSON.stringify(located);
+    const matched = this.#globbedFiles.get(key) ?? globbedFiles(this.#fileSet, located)?.sort(compareUtf8) ?? "glob_match_limit_exceeded";
+    this.#globbedFiles.set(key, matched);
+    return matched;
   }
 
   #resolveCached(dependency: RawDependency, sourceFile: string, owner: PackageRecord): Promise<Resolution> {

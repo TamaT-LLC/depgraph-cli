@@ -2707,6 +2707,33 @@ fn add_static_source_imports(
             Vec::new()
         };
         for specifier in imports {
+            if adapter == AnalysisAdapter::Web
+                && let Some(directory) = specifier.strip_suffix("/*")
+            {
+                let mut targets: Vec<_> = globbed_directories(path, directory, files, units)
+                    .iter()
+                    .flat_map(|directory| web_units_of_directory(directory, units))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|id| (Some(id), AnalysisDependencyResolution::Resolved))
+                    .collect();
+                if targets.is_empty() {
+                    targets.push((None, AnalysisDependencyResolution::Unknown));
+                }
+                references
+                    .entry(owner_id.clone())
+                    .or_default()
+                    .extend(targets.into_iter().map(|(target_unit_id, resolution)| {
+                        AnalysisDependencyReference {
+                            target_unit_id,
+                            specifier: specifier.clone(),
+                            kind: AnalysisDependencyKind::SourceImport,
+                            resolution,
+                            evidence_path: Some(path.clone()),
+                        }
+                    }));
+                continue;
+            }
             let units_named = |package: &str| {
                 let scope = context
                     .web
@@ -2810,6 +2837,55 @@ fn add_static_source_imports(
         }
     }
     Ok(())
+}
+
+/// The places in the repository of a directory that `import.meta.glob` names. The
+/// worker skips a package without a name when its manifest only configures a
+/// directory. The plan does not read that, so it takes the package around it too.
+fn globbed_directories(
+    source: &str,
+    directory: &str,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Vec<String> {
+    if directory.starts_with('.') {
+        return join_relative(parent_directory(source), directory)
+            .into_iter()
+            .collect();
+    }
+    let is_unnamed_package = |root: &str| {
+        let manifest = format!("{root}/package.json");
+        !has_astro_config(root, files)
+            && units
+                .iter()
+                .any(|unit| unit.adapter == AnalysisAdapter::Web && unit.locator == manifest)
+    };
+    let mut roots = Vec::new();
+    for root in web_project_roots(source, files) {
+        roots.push(root);
+        if !is_unnamed_package(root) {
+            break;
+        }
+    }
+    roots
+        .into_iter()
+        .filter_map(|root| join_relative(root, directory.trim_start_matches('/')))
+        .collect()
+}
+
+/// The unit that holds the directory, and the units below it.
+fn web_units_of_directory(directory: &str, units: &[AnalysisUnit]) -> BTreeSet<String> {
+    let owner = most_specific_executable(directory, AnalysisAdapter::Web, units);
+    let below = units.iter().filter(|unit| {
+        unit.is_executable()
+            && unit.adapter == AnalysisAdapter::Web
+            && is_within(&unit.unit_root, directory)
+    });
+    owner
+        .into_iter()
+        .chain(below)
+        .map(|unit| unit.id.clone())
+        .collect()
 }
 
 struct ExecutableUnitIndex<'a> {
@@ -2994,14 +3070,7 @@ fn project_root_import_owner(
     units: &[AnalysisUnit],
 ) -> Option<(Option<String>, AnalysisDependencyResolution)> {
     let relative = specifier.strip_prefix('/')?.split(['?', '#']).next()?;
-    let mut owners = source_path
-        .rmatch_indices('/')
-        .map(|(slash, _)| &source_path[..slash])
-        .filter(|directory| {
-            files.contains_key(&format!("{directory}/package.json"))
-                || has_astro_config(directory, files)
-        })
-        .chain([REPOSITORY_ROOT])
+    let mut owners = web_project_roots(source_path, files)
         .filter_map(|directory| join_relative(directory, relative))
         .filter_map(|candidate| {
             let owner = web_resolution::source_owner(&candidate, files, units);
@@ -3015,6 +3084,22 @@ fn project_root_import_owner(
     } else {
         (None, AnalysisDependencyResolution::Unknown)
     })
+}
+
+/// The directories above the source with a package or an Astro config, the closest
+/// one first, and then the repository root.
+fn web_project_roots<'a>(
+    source_path: &'a str,
+    files: &'a BTreeMap<String, FileKind>,
+) -> impl Iterator<Item = &'a str> {
+    source_path
+        .rmatch_indices('/')
+        .map(|(slash, _)| &source_path[..slash])
+        .filter(|directory| {
+            files.contains_key(&format!("{directory}/package.json"))
+                || has_astro_config(directory, files)
+        })
+        .chain([REPOSITORY_ROOT])
 }
 
 fn has_astro_config(directory: &str, files: &BTreeMap<String, FileKind>) -> bool {
