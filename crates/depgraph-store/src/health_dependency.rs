@@ -662,6 +662,7 @@ impl Store {
             edge_record,
         )
     }
+
     /// One usage edge for each external Cargo crate, because a crate can have very
     /// many and only their presence counts. `targets` holds the IDs of the nodes that
     /// declarations resolve to. `crate_names` holds the crates, with `_` for `-`,
@@ -688,12 +689,21 @@ impl Store {
         };
         let has_source = has_node("source");
         let has_target = has_node("target");
-        let usage_of = |node: &str| {
+        let usage_of = |node: &str, condition: &str| {
             format!(
                 "SELECT id FROM edges INDEXED BY edges_scan_target
-                  WHERE scan_id=?1 AND target={node} AND {IS_USAGE_SQL} AND {has_source} LIMIT 1"
+                  WHERE scan_id=?1 AND target={node} AND {IS_USAGE_SQL} AND {has_source}
+                    AND {condition} LIMIT 1"
             )
         };
+        // Such a macro uses the crate that its path names instead of the target.
+        let names_no_crate = format!(
+            "NOT EXISTS (SELECT 1 FROM sites
+                          WHERE sites.scan_id=?1 AND sites.id=edges.site_id
+                            AND sites.kind IN ('{}')
+                            AND instr(ltrim(sites.specifier, ':'), '::') > 0)",
+            RUST_MACRO_SITE_KINDS.join("', '")
+        );
         let mut work = WorkCounter::new(budget);
         let mut edges = work.select(
             &self.connection,
@@ -706,8 +716,8 @@ impl Store {
                        CROSS JOIN nodes AS node ON node.rowid=json_extract(named.value, '$[0]')
                       GROUP BY json_extract(named.value, '$[1]')
                  )",
-                usage_of("declared.value"),
-                usage_of("node.id"),
+                usage_of("declared.value", &names_no_crate),
+                usage_of("node.id", "TRUE"),
             ),
             [[
                 scan_id,
