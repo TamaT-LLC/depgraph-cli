@@ -1,6 +1,7 @@
 import path from "node:path";
 import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
+import type { RootNode } from "@astrojs/compiler/types";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
@@ -176,6 +177,8 @@ interface PreparedSource {
   extractorVersion: string;
   precisionHint?: "heuristic";
   fallbackReason?: string;
+  /** Present when the Astro compiler could read the file. */
+  astroRoot?: RootNode;
 }
 
 function maskOutside(source: string, start: number, end: number): string {
@@ -220,17 +223,14 @@ function prepareSource(absoluteFile: string, source: string): PreparedSource {
     const parsed = parseAstroCached(source);
     const errors = parsed.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
     if (errors.length > 0) throw new Error(errors.map((diagnostic) => diagnostic.text).join("; "));
+    const compiled = { extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION, astroRoot: parsed.ast };
     const frontmatter = parsed.ast.children.find((node) => node.type === "frontmatter");
     if (!frontmatter || frontmatter.type !== "frontmatter") {
-      return { input: source.replace(/[^\r\n]/gu, " "), extractor: "astro-compiler-frontmatter", extractorVersion: ASTRO_COMPILER_VERSION };
+      return { ...compiled, input: source.replace(/[^\r\n]/gu, " ") };
     }
     const start = frontmatterStart(source, frontmatter);
     if (start < 0) throw new Error("compiler frontmatter span could not be mapped to source text");
-    return {
-      input: maskOutside(source, start, start + frontmatter.value.length),
-      extractor: "astro-compiler-frontmatter",
-      extractorVersion: ASTRO_COMPILER_VERSION,
-    };
+    return { ...compiled, input: maskOutside(source, start, start + frontmatter.value.length) };
   } catch (error) {
     return {
       input: astroTokenizerSource(source),
@@ -370,19 +370,19 @@ function endsValue(tokens: readonly Token[]): boolean {
   return (EXPRESSION_END_TOKENS.has(last.kind) || endsWithName(tokens, last)) && !endsStatementHead(tokens);
 }
 
-function isLineBreakBetween(source: string, left: Token, right: Token): boolean {
-  return /[\r\n]/u.test(source.slice(left.end, right.start));
+function hasLineBreak(source: string, start: number, end: number): boolean {
+  return /[\r\n]/u.test(source.slice(start, end));
 }
 
 /** Whether a `!` belongs to the value before it, as in `total! / count`, and does not negate what follows. */
 function assertsNotNull(source: string, tokens: readonly Token[], mark: Token): boolean {
   const value = tokens.at(-1);
-  return value !== undefined && value.kind !== SyntaxKind.CloseBraceToken && !isLineBreakBetween(source, value, mark) && endsValue(tokens);
+  return value !== undefined && value.kind !== SyntaxKind.CloseBraceToken && !hasLineBreak(source, value.end, mark.start) && endsValue(tokens);
 }
 
 /** Whether the slash starts a statement after a block, and does not end a tag such as `<a b={c} />`. */
 function startsStatementAfterBlock(source: string, last: Token | undefined, slash: number): boolean {
-  return last?.kind === SyntaxKind.CloseBraceToken && /[\r\n]/u.test(source.slice(last.end, slash)) && source[slash + 1] !== ">";
+  return last?.kind === SyntaxKind.CloseBraceToken && hasLineBreak(source, last.end, slash) && source[slash + 1] !== ">";
 }
 
 function slashStartsRegularExpression(source: string, tokens: readonly Token[], slash: number): boolean {
@@ -942,9 +942,9 @@ function templateCodeDependencies(source: string, relativePath: string, code: As
 }
 
 /** What the source loads outside the frontmatter. Empty unless the Astro compiler could read it. */
-function extractAstroTemplate(source: string, relativePath: string, prepared: PreparedSource): ExtractedDependencies {
-  if (prepared.extractor !== "astro-compiler-frontmatter") return { dependencies: [], parseErrors: [] };
-  const { code, scriptSources } = collectAstroTemplateSources(parseAstroCached(source).ast, source);
+function extractAstroTemplate(source: string, relativePath: string, root: RootNode | undefined): ExtractedDependencies {
+  if (root === undefined) return { dependencies: [], parseErrors: [] };
+  const { code, scriptSources } = collectAstroTemplateSources(root, source);
   const extracted = code.map((item) => templateCodeDependencies(source, relativePath, item));
   return {
     dependencies: [
@@ -1146,7 +1146,7 @@ export function extractDependencies(
       true,
     );
   }
-  const template = extractAstroTemplate(source, relativePath, prepared);
+  const template = extractAstroTemplate(source, relativePath, prepared.astroRoot);
   dependencies.push(...template.dependencies);
   dependencies.sort((left, right) => (
     left.evidence.start_line - right.evidence.start_line

@@ -118,7 +118,7 @@ function isHoist({ name, kind, value }: AttributeNode): boolean {
 /** Any attribute except one `src` implies `is:inline`, which leaves the script as it is, unless `hoist` is there. */
 function isProcessedScript({ attributes }: ElementNode): boolean {
   if (attributes.some(isHoist)) return !attributes.some(({ name }) => name === "is:inline");
-  return ["", "src"].includes(attributes.map(({ name }) => name).join());
+  return attributes.length <= 1 && attributes.every(({ name }) => name === "src");
 }
 
 function addScript(collector: Collector, script: ElementNode): void {

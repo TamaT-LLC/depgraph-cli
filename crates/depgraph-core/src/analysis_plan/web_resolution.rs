@@ -217,6 +217,7 @@ pub(super) fn source_owner(
 }
 
 /// The files an import of `path` may name, in TypeScript's lookup order.
+/// The worker also looks for `.astro` files.
 fn source_candidates(path: &str) -> Vec<String> {
     let mut candidates = vec![path.to_owned()];
     for (extension, source) in [
