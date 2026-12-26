@@ -101,11 +101,11 @@ include passing `go`, `rust`, and `web` results.
 Only a semver patch or semver minor update is eligible. The job decides that
 from the message of that signed commit, and never from the pull request title or
 body, which can be edited. The message must hold one "from A to B" sentence per
-dependency in its metadata block. Every sentence must keep the major version,
-and the new major versions must be the ones that the block lists. An update
-without three-part versions, such as `4` to `5`, a commit SHA, or a version
-requirement, is left for a person, and so is a Go pseudo-version. The job's
-token has no write scope.
+dependency in its metadata block. Every sentence must keep the major version
+and raise the version, and the new major versions must be the ones that the
+block lists. Only plain three-part versions count. Any other update, such as
+`4` to `5`, a prerelease, a Go pseudo-version, a commit SHA, or a version
+requirement, is left for a person. The job's token has no write scope.
 
 The v0.5.0 post-publish recovery workflow is an incident-specific read-only
 closure verifier, not a second publisher. It has no dispatch inputs and only

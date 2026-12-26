@@ -6274,7 +6274,7 @@ mod tests {
         let auto_merge =
             fs::read_to_string(root.join(".github/workflows/dependabot-auto-merge.yml"))?;
         for widening in [
-            auto_merge.replacen(".[0] == .[1]", "true", 1),
+            auto_merge.replacen(".from[0] == .to[0]", "true", 1),
             auto_merge.replacen(
                 " and .commit.verification.verified == true",
                 "",
