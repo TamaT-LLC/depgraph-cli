@@ -385,7 +385,7 @@ async fn resolve_build_inner(
             .rust_cargo_unit_graph
             .clone()
             .context("compiler-precise unit graph stage produced no validated graph")?;
-        let mut invocation_request = create_compiler_precise_invocation_request(
+        let invocation_request = create_compiler_precise_invocation_request(
             root,
             compiler_precise_requirement
                 .clone()
@@ -393,10 +393,6 @@ async fn resolve_build_inner(
             unit_graph,
             outcome.audit.source_root_digest.clone(),
         )?;
-        invocation_request
-            .plan
-            .root_in_scan
-            .clone_from(&request.plan.root_in_scan);
         outcome =
             execute_build_request_with_cancellation(&invocation_request, cancellation.cancelled())
                 .await?;

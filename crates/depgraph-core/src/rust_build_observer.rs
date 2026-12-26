@@ -982,15 +982,14 @@ pub fn rust_build_protocol_events(
     let mut edges = BTreeMap::<String, GraphEdge>::new();
     let mut out_dirs_by_package = BTreeMap::<String, GraphNode>::new();
     let mut macro_binaries_by_package = BTreeMap::<String, Vec<GraphNode>>::new();
-    let existing_nodes = snapshot
+    let nodes_by_id = snapshot
         .nodes
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect::<BTreeMap<_, _>>();
-    // Another build of the same source makes artifacts with the same IDs and keeps the
-    // earlier nodes. A changed source needs a new scan, so its node passes as it is
-    // and the Store rejects the conflict.
-    let reuse_unchanged_artifact = |node: GraphNode| match existing_nodes.get(node.id.as_str()) {
+    // A rebuild of the same source keeps the nodes of the earlier build. After a source
+    // change the new node goes through, and the Store rejects it until the next scan.
+    let reuse_unchanged_artifact = |node: GraphNode| match nodes_by_id.get(node.id.as_str()) {
         Some(existing)
             if existing.properties["build_provenance"]["source_root_digest"]
                 == audit.source_root_digest =>
@@ -1001,7 +1000,7 @@ pub fn rust_build_protocol_events(
     };
 
     let packages_by_manifest = packages_by_manifest(snapshot);
-    let mut manifests = observation
+    let built_manifests = observation
         .build_scripts
         .iter()
         .map(|script| script.manifest_path.as_str())
@@ -1011,21 +1010,19 @@ pub fn rust_build_protocol_events(
                 .iter()
                 .map(|observed| observed.manifest_path.as_str()),
         )
-        .peekable();
+        .collect::<BTreeSet<_>>();
+    let unscanned_manifests = built_manifests
+        .iter()
+        .copied()
+        .filter(|manifest| !packages_by_manifest.contains_key(manifest))
+        .collect::<Vec<_>>();
     let build_root_manifest = path_in_scan(&observation.root_in_scan, "Cargo.toml");
-    if manifests.peek().is_some()
+    if !built_manifests.is_empty()
+        && unscanned_manifests.len() == built_manifests.len()
         && !packages_by_manifest.contains_key(build_root_manifest.as_str())
-        && manifests
-            .clone()
-            .all(|manifest| !packages_by_manifest.contains_key(manifest))
     {
         bail!("the build of {build_root_manifest} has no safe package");
     }
-    let diagnostics = manifests
-        .filter(|manifest| !packages_by_manifest.contains_key(manifest))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|manifest| unscanned_package_diagnostic(audit, manifest));
 
     for script in &observation.build_scripts {
         let Some(package) = packages_by_manifest.get(script.manifest_path.as_str()) else {
@@ -1123,6 +1120,7 @@ pub fn rust_build_protocol_events(
                 json!({
                     "observer": RUST_BUILD_OBSERVER,
                     "package_key": script.package_key,
+                    // A workspace and its member build the same package.
                     "root_in_scan": observation.root_in_scan,
                     "logical_path": artifact.logical_path,
                     "artifact_digest": artifact.digest,
@@ -1363,7 +1361,7 @@ pub fn rust_build_protocol_events(
     let packages = packages_by_locator_and_name(snapshot);
     for site in &snapshot.sites {
         if site.specifier.as_deref() == Some("OUT_DIR") {
-            let Some(source) = snapshot.nodes.iter().find(|node| node.id == site.source) else {
+            let Some(source) = nodes_by_id.get(site.source.as_str()).copied() else {
                 continue;
             };
             let Some(package) = package_of_node(&packages, source) else {
@@ -1396,19 +1394,17 @@ pub fn rust_build_protocol_events(
         if site.kind != "proc_macro_expansion" {
             continue;
         }
-        let Some(source) = snapshot.nodes.iter().find(|node| node.id == site.source) else {
+        let Some(source) = nodes_by_id.get(site.source.as_str()).copied() else {
             continue;
         };
-        let Some(source_package) = package_of_node(&packages, source) else {
+        // Only packages in the build root were built.
+        let Some(source_package) = package_of_node(&packages, source).filter(|package| {
+            package.properties["manifest_path"]
+                .as_str()
+                .is_some_and(|path| path_is_within(path, &observation.root_in_scan))
+        }) else {
             continue;
         };
-        // A user of the macro above the build root was not built.
-        if !source_package.properties["manifest_path"]
-            .as_str()
-            .is_some_and(|path| path_is_within(path, &observation.root_in_scan))
-        {
-            continue;
-        }
         let mut candidates = snapshot
             .edges
             .iter()
@@ -1545,10 +1541,10 @@ pub fn rust_build_protocol_events(
             edge,
         }));
     }
-    for diagnostic in diagnostics {
+    for manifest in unscanned_manifests {
         events.push(ProtocolEvent::Diagnostic(DiagnosticEvent {
             common: next_common(),
-            diagnostic,
+            diagnostic: unscanned_package_diagnostic(audit, manifest),
         }));
     }
     events.push(ProtocolEvent::ProfileCompleted(ProfileCompleted {
@@ -2055,6 +2051,22 @@ mod tests {
         observation
     }
 
+    /// The source of the last edge of each kind.
+    fn edge_sources(
+        snapshot: &GraphSnapshot,
+        observation: &RustBuildObservation,
+    ) -> Result<BTreeMap<String, String>> {
+        Ok(
+            rust_build_protocol_events(snapshot, &completed_audit(), observation)?
+                .into_iter()
+                .filter_map(|event| match event {
+                    ProtocolEvent::EdgeUpsert(event) => Some((event.edge.kind, event.edge.source)),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
     #[test]
     fn a_build_below_the_scan_root_is_linked_to_its_own_package() -> Result<()> {
         let mut snapshot = safe_snapshot();
@@ -2091,17 +2103,7 @@ mod tests {
             ("", "file:build", "package:macro", true),
             ("apps/app", "file:child-build", "package:child-macro", false),
         ] {
-            let edges = rust_build_protocol_events(
-                &snapshot,
-                &completed_audit(),
-                &observation_below(root_in_scan),
-            )?
-            .into_iter()
-            .filter_map(|event| match event {
-                ProtocolEvent::EdgeUpsert(event) => Some((event.edge.kind, event.edge.source)),
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
+            let edges = edge_sources(&snapshot, &observation_below(root_in_scan))?;
             assert_eq!(edges["executes_build_script"], build_script);
             assert_eq!(edges["compiles_proc_macro"], macro_package);
             // Only the scan root has a file that reads OUT_DIR.
@@ -2115,15 +2117,8 @@ mod tests {
         let mut observation = complete_observation();
         observation.build_scripts[0].manifest_path = "macro/Cargo.toml".to_owned();
         observation.build_scripts[0].source_path = "common/build.rs".to_owned();
-        let runs_script =
-            rust_build_protocol_events(&safe_snapshot(), &completed_audit(), &observation)?
-                .into_iter()
-                .any(|event| {
-                    matches!(event, ProtocolEvent::EdgeUpsert(event)
-                if event.edge.kind == "executes_build_script"
-                    && event.edge.source == "package:macro")
-                });
-        assert!(runs_script);
+        let edges = edge_sources(&safe_snapshot(), &observation)?;
+        assert_eq!(edges["executes_build_script"], "package:macro");
         Ok(())
     }
 
@@ -2161,14 +2156,9 @@ mod tests {
             ..complete_observation()
         };
         observation.build_scripts.clear();
-        let expands =
-            rust_build_protocol_events(&safe_snapshot(), &completed_audit(), &observation)?
-                .into_iter()
-                .any(|event| {
-                    matches!(event, ProtocolEvent::EdgeUpsert(event)
-                        if event.edge.kind == "expands_with_proc_macro")
-                });
-        assert!(!expands);
+        let edges = edge_sources(&safe_snapshot(), &observation)?;
+        assert!(edges.contains_key("compiles_proc_macro"));
+        assert!(!edges.contains_key("expands_with_proc_macro"));
         Ok(())
     }
 
