@@ -744,6 +744,18 @@ test("a navigation to a code route with an index route has both as candidates", 
   ]);
 });
 
+test("a route mask is read although the route that it names has an index route", async (context) => {
+  const model = await scanWhole(await project(context, codeRoutesOf(
+    'import { createRouteMask } from "@tanstack/react-router";',
+    ...postsRoutes,
+    "const routeTree = rootRoute.addChildren([postsRoute.addChildren([postsIndexRoute, postRoute])]);",
+    'export const mask = createRouteMask({ routeTree, from: "/posts", to: "/posts/$postId" });',
+  )));
+  assert.deepEqual(model.sites.filter((site) => site.kind === "masks_to").map((site) => [site.specifier, site.resolution_status]), [
+    ["/posts/$postId", "resolved"],
+  ]);
+});
+
 test("a code route without a literal position is reported", async (context) => {
   const model = await scanWhole(await project(context, codeRoutesOf(
     "declare const segment: string; declare const common: any;",

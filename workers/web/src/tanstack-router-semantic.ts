@@ -1273,11 +1273,16 @@ export function collectTanStackRouterSemanticDelta(
       if (maskTo) addNavigation(navigation.relativePath, navigation.node, maskTo, "masks_to", "tanstack_navigation_mask");
     }
   }
+  /** The one route that a mask names. `/posts` is not its index route `/posts/`. */
+  const maskSource = (from: string, relativePath: string): SemanticRoute | null => {
+    const routes = routeTargets(from, relativePath);
+    const named = routes.length === 1 ? routes : routes.filter(({ pattern }) => pattern === joinRoutePath(packageBaseFor(relativePath), from));
+    return named.length === 1 ? named[0]! : null;
+  };
   for (const mask of maskCalls) {
     const from = literal(propertyExpression(mask.options, "from"));
     const to = propertyExpression(mask.options, "to");
-    const sources = from ? routeTargets(from, mask.relativePath) : [];
-    const source = sources.length === 1 ? sources[0] : null;
+    const source = from ? maskSource(from, mask.relativePath) : null;
     if (source && to) addNavigation(mask.relativePath, source.declaration?.node ?? mask.call, to, "masks_to", "tanstack_route_mask");
   }
   for (const [relativePath, sourceFile] of input.sourceFiles) {

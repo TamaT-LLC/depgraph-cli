@@ -23,7 +23,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `rootRoute.addChildren([postsRoute.addChildren([postRoute])])` のような入れ子の登録と、`addChildren({ postRoute })` のようなオブジェクトの登録を読みます。これまでは、入れ子の要素とオブジェクトを実行時に決まる集合とみなし、未解決にしていました。ループ、`.map`、スプレッドで作る子は、これまでどおり未解決に残します。
 - コードのルートの URL を、TanStack Router と同じ規則でつなぎます。`/posts` の下の `path: "/$postId"` は `/$postId` ではなく `/posts/$postId` に、`path: "/"` は `/` ではなく `/posts/` になります。`id` だけのレイアウトは URL に出ず、その下の `path: "dash"` は `/layout/dash` ではなく `/dash` になります。
-- `createRoute({...})` に `.lazy(...)` や `.addChildren(...)` を続けて宣言したルートを出します。`.lazy()` と `lazyRouteComponent` が `import()` で読み込むファイルへは、ルートから `loads` の辺を出します。
+- `createRoute({...})` に `.lazy(...)` や `.addChildren(...)` を続けて宣言したルートを出します。`.lazy()` と、`component` に直接書いた `lazyRouteComponent` が `import()` で読み込むファイルへは、ルートから `loads` の辺を出します。
 - `path` が文字列でないか、スプレッドで隠れているコードのルートは、`id` を URL の代わりに使わず、`web.tanstack_route_pattern_unresolved` として報告します。
 - URL が変わるコードのルートと、`id` を URL と区別する必要があるルートは、ノードの ID も変わります。それ以外のコードのルートの ID は変わりません。
 - コードのルートへの `navigates_to` は、`/posts` のように親とそのインデックスルートの URL が末尾の `/` だけで違うとき、ファイルルートと同じく両方を候補にします。`id` だけのレイアウトは候補に含めません。
