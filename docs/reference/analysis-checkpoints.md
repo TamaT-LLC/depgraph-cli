@@ -31,7 +31,7 @@ The directory holds one `<sha256 of the key>.json` file per checkpoint
 - `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
   key and key parts of the last committed or reused checkpoint of each plan
   unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
-- `completed-scan.json` (contract `depgraph-completed-scan-v1`) holds a digest
+- `completed-scan` (contract `depgraph-completed-scan-v1`) holds a digest
   of what each unit returned in the scan that the current snapshot came of (see
   [Scans that change nothing](#scans-that-change-nothing)).
 
@@ -247,7 +247,7 @@ The scan stores its graph as usual, as a new snapshot, when:
 - the current snapshot holds build or runtime data, or its stored graph is
   damaged;
 - `depgraph-mcp` runs the scan, or `--no-cache` is given;
-- `completed-scan.json` is absent, or larger than 4 MiB.
+- `completed-scan` is absent, or larger than 4 MiB.
 
 A strict scan that fails leaves the current snapshot, and the failed attempt
 keeps its own copy of the graph. A cancelled scan drops the results that

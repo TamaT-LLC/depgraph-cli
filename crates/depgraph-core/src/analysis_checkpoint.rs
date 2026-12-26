@@ -485,12 +485,9 @@ pub(crate) struct LockfileReadIndex {
 
 pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
 const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SIDE_FILE_PREFIXES: [&str; 4] = [
-    "lockfile-reads-",
-    "node-modules-probes-",
-    "unit-key-",
-    COMPLETED_SCAN_FILE,
-];
+const SIDE_FILE_PREFIXES: [&str; 3] = ["lockfile-reads-", "node-modules-probes-", "unit-key-"];
+/// There is one such file for all checkpoints. Without the extension of a
+/// checkpoint, it is neither listed as one nor pruned.
 const COMPLETED_SCAN_FILE: &str = "completed-scan";
 
 /// The `node_modules` paths the last stored runs of a witness-neutral key
@@ -583,7 +580,7 @@ impl UnitCheckpointStore {
     }
 
     fn completed_scan_path(&self) -> PathBuf {
-        self.directory.join(format!("{COMPLETED_SCAN_FILE}.json"))
+        self.directory.join(COMPLETED_SCAN_FILE)
     }
 
     pub(crate) fn read_completed_scan(&self) -> Option<CompletedScanRecord> {

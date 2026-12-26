@@ -159,7 +159,7 @@ The read sets are lookup hints only: a key that uses them still requires the che
 `DEPGRAPH_VERIFY_CHECKPOINTS=1` runs units whose checkpoints would be reused and compares the results, without changing the scan result.
 A per-unit key record (`unit-key-*.json`) keeps the parts of the last committed key so that a re-run can name the parts that changed; it never decides reuse.
 A scan whose units all return what they returned in the scan of the current snapshot completes with that snapshot instead of storing the graph again.
-`completed-scan.json` holds the digests to compare; the attempt still replays every checkpoint and keeps its own unit ledger, and Store checks the snapshot's seal, root, revision, plan and units.
+`completed-scan` holds the digests to compare; the attempt still replays every checkpoint and keeps its own unit ledger, and Store checks the snapshot's seal, root, revision, plan and units.
 A result that differs, a policy, a strict failure or an input that changes during the scan gives the attempt rows of its own. A cancelled attempt gets none, since the current snapshot has them.
 Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.
 A checksum entry alone does not certify the bytes in an external module cache, so unproved remote dependencies disable typed/semantic reuse while retaining syntax checkpoints.
