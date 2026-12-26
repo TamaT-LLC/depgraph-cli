@@ -314,6 +314,44 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 }
 
 #[test]
+fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
+    for protocol in ["file:", "link:", "portal:"] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )?;
+        write(temp.path(), "packages/app/package.json", &app.to_string())?;
+        write(temp.path(), "packages/app/index.ts", "import \"ext\";\n")?;
+        write(temp.path(), "ext/package.json", r#"{"name":"ext"}"#)?;
+        write(temp.path(), "ext/index.ts", "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/app");
+        let ext = executable(&plan, "ext");
+        let found: Vec<_> = references(app, "ext")
+            .into_iter()
+            .map(|reference| (reference.kind, reference.target_unit_id.as_ref()))
+            .collect();
+        // The name index covers one workspace, so the import stays unknown.
+        let expected = [
+            (AnalysisDependencyKind::LocalPath, Some(&ext.id)),
+            (AnalysisDependencyKind::SourceImport, None),
+        ];
+        assert_eq!(found.len(), expected.len(), "{protocol}: {found:?}");
+        assert!(
+            expected.iter().all(|item| found.contains(item)),
+            "{protocol}: {found:?}"
+        );
+        assert!(app.unknown_dependencies, "{protocol}");
+        // A change in the package has to reach the units that depend on it.
+        assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
     use AnalysisDependencyResolution::{External, Unknown};
 
