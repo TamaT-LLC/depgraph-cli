@@ -40,24 +40,37 @@ pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
 }
 
 /// Collects what the frontmatter loads, and returns where the template starts.
-/// Only comments can come before the frontmatter.
 fn frontmatter(text: &str, imports: &mut Vec<String>) -> Result<usize> {
-    let mut at = 0;
-    skip_white_space(text, &mut at);
-    while text[at..].starts_with("<!--") {
-        skip_past(text, &mut at, "-->");
-        skip_white_space(text, &mut at);
-    }
-    if !text[at..].starts_with("---") {
+    let Some(mut at) = frontmatter_start(text) else {
         return Ok(0);
-    }
-    at += 3;
+    };
     let context = CodeContext {
         end: CodeEnd::Fence,
         ..CodeContext::default()
     };
     code(text, &mut at, context, imports)?;
     Ok(at)
+}
+
+/// Where the code after the opening `---` starts. Text, comments and a doctype
+/// can come before it, but no element and no expression.
+fn frontmatter_start(text: &str) -> Option<usize> {
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with("---") {
+            return Some(at + 3);
+        }
+        if rest.starts_with('{') || (rest.starts_with('<') && starts_element(rest)) {
+            return None;
+        }
+        if rest.starts_with("<!--") {
+            skip_past(text, &mut at, "-->");
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
 }
 
 /// Reads markup from `at`, up to the end of one element when `is_element`.
@@ -82,8 +95,10 @@ fn markup(
                 continue;
             }
             b'<' if text[*at..].starts_with("</") => {
+                *at += 2;
+                let name = take_until(text, at, ends_name);
                 skip_past(text, at, ">");
-                open_elements = open_elements.saturating_sub(1);
+                open_elements = open_elements.saturating_sub(usize::from(!is_void(name)));
             }
             b'<' if starts_element(&text[*at..]) => {
                 let element = opening_tag(text, at, depth, imports)?;
@@ -94,7 +109,7 @@ fn markup(
                 if element.name == "script" {
                     imports.extend(bundled_script_loads(&element, &text[start..*at])?);
                 }
-                open_elements += usize::from(!element.is_empty());
+                open_elements += usize::from(!(element.is_self_closing || is_void(element.name)));
             }
             _ => {
                 *at += 1;
@@ -136,27 +151,31 @@ impl OpeningTag<'_> {
         let is_raw = self.attributes.iter().any(|(name, _)| *name == "is:raw");
         !self.is_self_closing && (is_raw || matches!(self.name, "script" | "style"))
     }
+}
 
-    /// Whether no closing tag follows.
-    fn is_empty(&self) -> bool {
-        self.is_self_closing
-            || matches!(
-                self.name,
-                "area"
-                    | "base"
-                    | "br"
-                    | "col"
-                    | "embed"
-                    | "hr"
-                    | "img"
-                    | "input"
-                    | "link"
-                    | "meta"
-                    | "source"
-                    | "track"
-                    | "wbr"
-            )
-    }
+/// Whether an element with this name has no content. A closing tag is ignored.
+fn is_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Whether `character` ends the name of a tag or of an attribute.
+fn ends_name(character: char) -> bool {
+    character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/')
 }
 
 /// Whether `text`, which starts with `<`, opens an element or a fragment.
@@ -170,8 +189,6 @@ fn opening_tag<'a>(
     depth: usize,
     imports: &mut Vec<String>,
 ) -> Result<OpeningTag<'a>> {
-    let ends_name =
-        |character: char| character.is_ascii_whitespace() || matches!(character, '=' | '>' | '/');
     *at += 1;
     let mut tag = OpeningTag {
         name: take_until(text, at, ends_name),
@@ -816,6 +833,7 @@ mod tests {
 <script>const tag = "<script>"; import("./after-tag");</script>
 {ok && <p>a</p><p>Don't</p> <script src="./sibling.ts"></script>}
 {(async () => await <p>it's</p>)()} {import("./after-await")}
+{ok && <div><input></input>Don't {import("./after-void")}</div>}
 { <!-- Don't show twice --> import("./after-comment") }
 <script-list src="./element.ts"></script-list>
 {(await import("./expression")).value}
@@ -835,6 +853,7 @@ mod tests {
                 "./after-comment",
                 "./after-regex",
                 "./after-tag",
+                "./after-void",
                 "./compared",
                 "./double.ts",
                 "./effect",
@@ -869,6 +888,8 @@ mod tests {
             format!("<!-- Header -->\n---\r\n{page}\r\n---\r\n"),
             format!("---\n{page}\n  ---\n"),
             format!("--- {page} ---"),
+            format!("\u{feff}---\n{page}\n---\n"),
+            format!("<!doctype html>\n---\n{page}\n---\n"),
         ] {
             let text = format!("{frontmatter}{script}");
             assert_eq!(extract_astro(&text)?, ["./a.ts", "./b"], "{text}");
