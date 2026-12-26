@@ -9,15 +9,17 @@ repository.
 The supported stable line is the newest stable version whose official GitHub
 Release and matching `release-post-publish-evidence-<tag>.json` asset exist and
 agree.
-The published [`v0.6.4` GitHub Release](https://github.com/TamaT-LLC/depgraph-cli/releases/tag/v0.6.4)
-and its post-publish evidence are the current stable baseline. `v0.6.4`
-retains the v0.6.0 Store schema `19` and code-health contract/API.
+The published [`v0.8.0` GitHub Release](https://github.com/TamaT-LLC/depgraph-cli/releases/tag/v0.8.0)
+and its post-publish evidence are the current stable baseline. `v0.8.0`
+uses Store schema `20` (retained from `v0.7.7` and `v0.7.8`) and retains the
+code-health contract/API.
 Release candidates and older stable versions are unsupported.
 Fixes land on `main` first.
 For a stable patch release, the maintenance ref matching that minor line
 advances by fast-forward to the exact reviewed `main` commit that passed Full
-CI; it is not advanced by cherry-pick. The v0.5 and v0.6 refs are
-`release/0.5` and `release/0.6`, respectively.
+CI; it is not advanced by cherry-pick. The current maintenance ref for v0.8
+is `release/0.8` (historical refs are `release/0.5`, `release/0.6`, and
+`release/0.7`).
 The pinned toolchains, four native archive targets, compatibility contract,
 known limitations, and verified release links are listed in the
 [installation guide](docs/guide/install.en.md) and the
