@@ -91,6 +91,29 @@ test("declaration bounds and missing references report incomplete context withou
   assert.ok([...missing.files.keys()].every((file) => file.endsWith(".d.ts")));
 });
 
+test("an alias of one project keeps the package out also when another file of the directory comes first", async (context) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-external-projects-")));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await fixture(root, true);
+  const contents = {
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { files: ["client.ts"], compilerOptions: { paths: { library: ["./shim.ts"] } } },
+    "tsconfig.server.json": { files: ["server.ts"] },
+  };
+  await Promise.all([
+    ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
+    ...["client.ts", "server.ts", "shim.ts"].map((name) => writeFile(path.join(root, name), "export {};\n")),
+  ]);
+  const files = await walkFiles(root);
+  const resolver = await ModuleResolver.create(await discoverWorkspace(root, files), files);
+  const pathsFor = async (...sources: string[]) => {
+    const loaded = await loadExternalDeclarations(root, resolver, sources.map((name) => ({ sourceFile: path.join(root, name), specifier: "library" })));
+    return Object.keys(loaded.paths);
+  };
+  assert.deepEqual(await pathsFor("server.ts"), ["library"]);
+  assert.deepEqual(await pathsFor("server.ts", "client.ts"), []);
+});
+
 test("pnpm in-root symlinks and declaration references stay confined", async (context) => {
   const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-external-pnpm-")));
   context.after(async () => rm(parent, { recursive: true, force: true }));
