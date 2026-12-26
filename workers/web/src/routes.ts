@@ -1104,9 +1104,9 @@ async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileInd
   return [];
 }
 
-/** A virtual tree can place the files of any directory. */
-function hasVirtualRoutes({ virtualRouteConfigs }: StaticRouteConfig): boolean {
-  return virtualRouteConfigs.some(({ references }) => references.length > 0);
+/** A virtual tree can place the files of any directory. That of a Start package is not read. */
+function hasVirtualRoutes(record: PackageRecord, { virtualRouteConfigs }: StaticRouteConfig): boolean {
+  return tanStackDependency(record) === "tanstack-router" && virtualRouteConfigs.some(({ references }) => references.length > 0);
 }
 
 /** Whether a file among the routes creates one. A helper there has an entry too. */
@@ -1116,7 +1116,7 @@ function isStatedFileRoute({ routeId, routeVariable }: RouteEntry): boolean {
 
 /** The search reads all files of a package, so only the units of that package do it. */
 async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
-  const searched = [...packages].filter(([record, config]) => (unitRoot === null || record.relativePath === unitRoot) && !hasVirtualRoutes(config));
+  const searched = [...packages].filter(([record, config]) => (unitRoot === null || record.relativePath === unitRoot) && !hasVirtualRoutes(record, config));
   const diagnostics = await Promise.all(searched.map(([record, config]) => misplacedFileRoute(record, fileIndex, workspace, config)));
   return diagnostics.flat();
 }

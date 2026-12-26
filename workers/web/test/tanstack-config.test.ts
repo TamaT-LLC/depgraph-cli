@@ -142,6 +142,9 @@ test("no warning names a file that is no route on purpose, or that a virtual tre
     { "src/routes/-drafts/page.tsx": page },
     { "src/pages/page.tsx": page, "routes.ts": tree, "tsr.config.json": '{"virtualRouteConfig":"./routes.ts"}' },
   ]) assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...files } as Files)), []);
+  // The virtual tree of a Start package is not read, so its files are missing.
+  const model = await scanFiles(context, { ...start, "src/pages/page.tsx": page, "routes.ts": tree, "vite.config.ts": startPlugin('{ router: { virtualRouteConfig: "./routes.ts" } }') });
+  assert.equal(configDiagnostics(model).filter((message) => message.startsWith("src/pages/page.tsx: ")).length, 1);
 });
 
 test("tsr.config.json matters only to a package with TanStack", async (context) => {
