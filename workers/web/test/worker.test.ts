@@ -1551,7 +1551,8 @@ test("workspace: names a package through an alias or a relative path", async (co
     libpath: "workspace:../lib",
     utilalias: "workspace:@x/util@^1.0.0",
     "@x/util": "workspace:packages/@x/util",
-    root: "workspace:.",
+    root: "workspace:./",
+    versioned: "workspace:lib@v2/versioned",
     tool: "workspace:./packages/tool",
     absent: "workspace:gone@*",
     outside: "workspace:../../../outside",
@@ -1560,16 +1561,18 @@ test("workspace: names a package through an alias or a relative path", async (co
   const lib = path.join(root, "packages", "lib");
   const util = path.join(root, "packages", "@x", "util");
   const tool = path.join(root, "packages", "tool");
-  await Promise.all([app, lib, util, tool].map((directory) => mkdir(directory, { recursive: true })));
+  const versioned = path.join(root, "lib@v2", "versioned");
+  await Promise.all([app, lib, util, tool, versioned].map((directory) => mkdir(directory, { recursive: true })));
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
-    writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n"),
+    writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n  - lib@v2/*\n"),
     writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
     writeFile(path.join(app, "index.ts"), Object.keys(dependencies).map((name) => `import "${name}";\n`).join("")),
     writeFile(path.join(lib, "package.json"), JSON.stringify({ name: "lib", version: "1.0.0", main: "index.ts" })),
     writeFile(path.join(lib, "index.ts"), "export {};\n"),
     writeFile(path.join(util, "package.json"), JSON.stringify({ name: "@x/util", version: "1.0.0", main: "index.ts" })),
     writeFile(path.join(util, "index.ts"), "export {};\n"),
+    writeFile(path.join(versioned, "package.json"), JSON.stringify({ name: "versioned", version: "1.0.0" })),
     writeFile(path.join(tool, "package.json"), JSON.stringify({ name: "tool", version: "1.0.0" })),
   ]);
   const result = await run("workspace-alias", root);
@@ -1587,8 +1590,9 @@ test("workspace: names a package through an alias or a relative path", async (co
     utilalias: utilPackage,
     "@x/util": utilPackage,
     root: ["package://pnpm:workspace:root@1.0.0#."],
-    // Yarn counts this path from the root of the workspace.
+    // Yarn counts these paths from the root of the workspace.
     tool: ["package://pnpm:workspace:tool@1.0.0#packages/tool"],
+    versioned: ["package://pnpm:workspace:versioned@1.0.0#lib@v2/versioned"],
     absent: missing,
     outside: missing,
   });

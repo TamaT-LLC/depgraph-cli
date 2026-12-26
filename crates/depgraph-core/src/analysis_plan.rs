@@ -2110,7 +2110,7 @@ fn is_relative_path(path: &str) -> bool {
 /// `declaredLocalPath` in the Web worker applies the same rule.
 fn web_local_path(specifier: &str) -> Option<&str> {
     if let Some(path) = specifier.strip_prefix("workspace:") {
-        return (path != "." && is_relative_path(path)).then_some(path);
+        return (path.trim_end_matches('/') != "." && is_relative_path(path)).then_some(path);
     }
     if is_relative_path(specifier) {
         return (!is_package_archive(specifier)).then_some(specifier);
@@ -2134,9 +2134,8 @@ fn workspace_alias_target(declared: &str) -> Option<&str> {
         0
     };
     let end = base + declared[base..].find('@')?;
-    let is_name = end > base
-        && !declared[base..].starts_with(['.', '_'])
-        && !declared[base..end].contains('/');
+    let is_name =
+        end > base && !declared[base..].starts_with(['.', '_']) && !declared[base..].contains('/');
     is_name.then_some(&declared[..end])
 }
 

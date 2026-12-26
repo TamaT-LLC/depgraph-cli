@@ -253,7 +253,7 @@ function decodedReference(reference: string): string {
  */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
   if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
-  const reference = declared.match(/^(?:file:|link:|portal:|workspace:(?=\.\.?\/|\.\.$))(.+)$/u)?.[1];
+  const reference = declared.match(/^(?:file:|link:|portal:|workspace:(?=\.\.(?:\/|$)|\.\/[^/]))(.+)$/u)?.[1];
   return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
 }
 
@@ -264,7 +264,7 @@ function namedWorkspacePackages(
   namedLocal: PackageRecord[],
   allPackages: PackageRecord[],
 ): PackageRecord[] {
-  const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@/u)?.[1];
+  const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@[^/]*$/u)?.[1];
   return alias === undefined
     ? namedLocal
     : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot);

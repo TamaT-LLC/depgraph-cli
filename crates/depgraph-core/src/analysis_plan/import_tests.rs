@@ -359,13 +359,23 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ("scoped", "workspace:@x/util@^1.0.0", Some("packages/util")),
         ("lib", "workspace:packages/lib", Some("packages/lib")),
         ("tool", "workspace:./packages/tool", Some("packages/tool")),
+        (
+            "versioned",
+            "workspace:lib@v2/versioned",
+            Some("lib@v2/versioned"),
+        ),
+        ("root", "workspace:./", Some(".")),
         ("missing", "workspace:absent@*", None),
         ("@x/util", "workspace:absent@*", None),
     ];
     let dependencies = BTreeMap::from(declared.map(|(name, specifier, _)| (name, specifier)));
     let app = json!({"name": "app", "dependencies": dependencies});
-    let root = r#"{"name":"root","workspaces":["packages/*"]}"#;
+    let root = r#"{"name":"root","workspaces":["packages/*","lib@v2/*"]}"#;
+    let versioned = r#"{"name":"versioned"}"#;
     write(temp.path(), "package.json", root)?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    write(temp.path(), "lib@v2/versioned/package.json", versioned)?;
+    write(temp.path(), "lib@v2/versioned/index.ts", "export {};\n")?;
     for (directory, manifest) in [
         ("app", app.to_string()),
         ("lib", r#"{"name":"lib"}"#.to_owned()),
@@ -386,7 +396,10 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
     let plan = plan(temp.path())?;
     let app = executable(&plan, "packages/app");
     for (name, specifier, expected) in declared {
-        let [reference] = references(app, name)[..] else {
+        // Every member also refers to the root of its workspace as its context.
+        let mut declarations = references(app, name);
+        declarations.retain(|reference| reference.kind != AnalysisDependencyKind::Context);
+        let [reference] = declarations[..] else {
             panic!("{specifier} has not exactly one reference");
         };
         let target = reference
