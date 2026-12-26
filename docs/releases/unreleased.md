@@ -87,6 +87,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## tsconfig の `rootDirs` と `moduleSuffixes` で import の行き先を探す
 
 - `rootDirs` のディレクトリを 1 つに重ねて、相対 import の行き先を探します（#742）。`src/views/view.ts` の `./template` は、`generated/views/template.ts` にもつながります。書いたとおりの場所にファイルがあれば、そちらを使います。
-- `moduleSuffixes` の接尾辞を付けたファイルも探します。相対 import と `paths` の両方が対象です。`./button` に `button.ios.ts` と `button.ts` があるときは、どちらが使われるかがバンドラーの設定で変わるので、両方を候補 (`candidates`) にし、理由 `tsconfig_file_lookup_not_unique` を付けます。これまでは `button.ts` だけを確定した依存先にし、`button.ios.ts` を使われていないファイルとして扱っていました。1 つしかなければ、それに確定します。
+- `moduleSuffixes` の接尾辞を付けたファイルも探します。相対 import と `paths` の両方が対象です。`./button` に `button.ios.ts` と `button.ts` があるときは、どちらが使われるかがバンドラーの設定で変わるので、両方を候補 (`candidates`) にし、理由 `tsconfig_file_lookup_not_unique` を付けます。これまでは `button.ts` だけを確定した依存先にし、`button.ios.ts` を使われていないファイルとして扱っていました。1 つしかなければ、それに確定します。候補が複数ある import から得た関数の呼び出しは、同じ理由で未解決にします。
 - `moduleSuffixes` に空文字がなくても、接尾辞のないファイルを探します。TypeScript は探しませんが、バンドラーは読むためです。
 - パッケージの `exports` や `main` が指すファイルには、`moduleSuffixes` を使いません。

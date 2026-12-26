@@ -1067,15 +1067,16 @@ fn path_aliases_start_from_the_config_and_not_from_its_base_url() -> Result<()> 
 #[test]
 fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own() -> Result<()> {
     let config = r#"{"compilerOptions":{"rootDirs":["${configDir}/src","${configDir}/../../packages/one"]}}"#;
-    let with_source = |specifier: &str| {
+    let with_config = |options: &str, specifier: &str| {
         let source = format!("import {{ value }} from '{specifier}';");
         plan_with_web_configs(&[
-            ("apps/web/tsconfig.json", r#"{"extends":"../../base.json"}"#),
+            ("apps/web/tsconfig.json", options),
             ("base.json", config),
             ("apps/web/src/own.ts", "export const value = 1;"),
             ("apps/web/src/main.ts", &source),
         ])
     };
+    let with_source = |specifier: &str| with_config(r#"{"extends":"../../base.json"}"#, specifier);
     let plan = with_source("./value")?;
     let one = executable(&plan, "packages/one").id.clone();
     assert_eq!(
@@ -1086,10 +1087,28 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
     let web = executable(&plan, "apps/web").id.clone();
     assert_eq!(
         only_web_import(&plan),
-        (Some(web), AnalysisDependencyResolution::Resolved)
+        (Some(web.clone()), AnalysisDependencyResolution::Resolved)
     );
+    // The plan does not see an image, and the path says where it would be.
+    let plan = with_source("./logo.svg")?;
     assert_eq!(
-        only_web_import(&with_source("./missing")?),
+        only_web_import(&plan),
+        (Some(web.clone()), AnalysisDependencyResolution::Resolved)
+    );
+    for options in [
+        r#"{"extends":"../../base.json","compilerOptions":{"rootDirs":null}}"#,
+        r#"{"extends":["../../base.json","@example/unread"]}"#,
+    ] {
+        assert_eq!(
+            only_web_import(&with_config(options, "./value")?),
+            (Some(web.clone()), AnalysisDependencyResolution::Resolved),
+            "{options}"
+        );
+    }
+    let suffixes =
+        r#"{"extends":"../../base.json","compilerOptions":{"moduleSuffixes":[".ios",""]}}"#;
+    assert_eq!(
+        only_web_import(&with_config(suffixes, "./value")?),
         (None, AnalysisDependencyResolution::Unknown)
     );
     Ok(())

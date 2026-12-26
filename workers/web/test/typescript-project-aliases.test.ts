@@ -152,6 +152,13 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
     "src/only.native.ts": "export {};",
     "src/icon/index.ios.tsx": "export {};",
     "src/types.native.d.ts": "export {};",
+    "src/logo.ios.svg": "<svg/>",
+    "src/panel.ts": "export {};",
+    "src/panel/index.ios.ts": "export {};",
+    "partial/tsconfig.json": { extends: ["../base.json", "@example/unread"] },
+    "partial/src/main.ts": "export {};",
+    "partial/src/button.ts": "export {};",
+    "partial/src/button.ios.ts": "export {};",
     "generated/both.ts": "export {};",
     "generated/views/template.ts": "export {};",
   });
@@ -170,6 +177,12 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
   const main = path.join(root, "src/main.ts");
   const { reason } = await resolver.resolve(importOf("./button"), main, owningPackage(workspace, main));
   assert.equal(reason, "tsconfig_file_lookup_not_unique");
+  const logo = await resolver.resolve({ ...importOf("./logo.svg"), useTypesCondition: true }, main, owningPackage(workspace, main));
+  assert.equal(logo.reason, "asset_type_declaration_unavailable");
+  // A file comes before a directory, whatever the suffix.
+  assert.deepEqual(await resolve("src/main.ts", "./panel"), ["resolved", "src/panel.ts"]);
+  // The package that was not read may replace the options.
+  assert.deepEqual(await resolve("partial/src/main.ts", "./button"), ["resolved", "partial/src/button.ts"]);
 });
 
 test("a relative import stays open when only one project of the file has rootDirs", async (context) => {

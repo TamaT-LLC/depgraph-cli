@@ -108,7 +108,6 @@ export interface TypeScriptStaticConfig {
   pathMappings?: number;
   /** Relative to the repository. */
   rootDirs?: readonly string[];
-  moduleSuffixes?: readonly string[];
 }
 
 export interface TypeScriptAnalysisOptions {
@@ -809,11 +808,6 @@ function externalDeclarationVirtualPath(relative: string): string {
   return `__depgraph_declarations__/${relative.split("/").map((part) => part === "node_modules" ? "__packages__" : part).join("/")}`;
 }
 
-/** The first directory of `rootDirs` that has a file wins, so their order stays. */
-function fileLookupOptions({ rootDirs = [], moduleSuffixes = [""] }: TypeScriptStaticConfig): Record<string, readonly string[]> {
-  return { rootDirs: rootDirs.map((directory) => `./${directory}`), moduleSuffixes };
-}
-
 function compilerPathReplacement(replacement: string, declarations: ReadonlyMap<string, ExternalDeclarationFile> | undefined): string {
   if (declarations?.has(replacement)) return `./${externalDeclarationVirtualPath(replacement)}`;
   return replacement.startsWith(".") ? replacement : `./${replacement}`;
@@ -909,7 +903,7 @@ async function analyzeTypeScriptProjectInner(
         pattern,
         replacements.map((replacement) => compilerPathReplacement(replacement, options.externalDeclarations)),
       ])),
-      ...fileLookupOptions(staticConfig),
+      rootDirs: (staticConfig.rootDirs ?? []).map((directory) => `./${directory}`),
       plugins: [],
       skipLibCheck: true,
       target: "esnext",

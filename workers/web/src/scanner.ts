@@ -11,6 +11,7 @@ import {
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
   packageNameOf,
+  SEVERAL_FILES_REASON,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -1501,15 +1502,20 @@ function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
 }
 
-/** Whether the call has an external target only because of the specifier of an import. */
-function isCallToAssumedPackage({ status, targets }: TypeScriptRawCallSite): boolean {
-  return status === "external" && !targets.some(isProvenExternal);
+function hasReason({ reason }: TypeScriptRawDependencySite, expected: string): boolean {
+  return (reason ?? "").split(",").includes(expected);
+}
+
+/** Whether the target follows from an import that leads to the module for `reason`, and not from the types of the library. */
+function dependsOnImport({ status, targets }: TypeScriptRawCallSite, reason: string | null): boolean {
+  // The compiler takes one of several files, and an external target is a guess from the specifier.
+  return (status === "external" || reason === SEVERAL_FILES_REASON) && !targets.some(isProvenExternal);
 }
 
 /** Whether an import that is not certain is known to lead to no package. */
-function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite): boolean {
-  if (moduleSpecifier === null) return false;
-  return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
+function namesNoPackage(site: TypeScriptRawDependencySite): boolean {
+  if (site.moduleSpecifier === null) return false;
+  return !canNamePackage(packageNameOf(site.moduleSpecifier)) || [BASE_URL_REASON, SEVERAL_FILES_REASON].some((reason) => hasReason(site, reason));
 }
 
 /** Whether the import leads to no target that is certain, and to no package. */
@@ -1517,20 +1523,20 @@ function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencyS
   return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
 }
 
-/** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
-function withoutCallsToImpossiblePackages(
+/** When no import of a specifier is certain and none can lead to a package, the target of a call through its binding is not known either. */
+function withoutCallsThroughUncertainImports(
   calls: readonly TypeScriptRawCallSite[],
   sites: readonly TypeScriptRawDependencySite[],
 ): TypeScriptRawCallSite[] {
   const keyOf = (relativePath: string, moduleSpecifier: string | null): string => JSON.stringify([relativePath, moduleSpecifier]);
   const imports = Map.groupBy(sites, (site) => keyOf(site.evidence.relativePath, site.moduleSpecifier));
-  // Only the modules that no import settles, with the reason of the first one.
+  // Only the modules that no import settles, with one reason for all of its calls.
   const uncertain = new Map([...imports]
     .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
-    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
+    .map(([key, ofModule]) => [key, (ofModule.find((site) => hasReason(site, SEVERAL_FILES_REASON)) ?? ofModule[0]!).reason]));
   return calls.map((call) => {
-    const reason = isCallToAssumedPackage(call) ? uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
-    if (reason === undefined) return call;
+    const reason = uncertain.get(keyOf(call.evidence.relativePath, call.moduleSpecifier));
+    if (reason === undefined || !dependsOnImport(call, reason)) return call;
     return {
       ...call,
       dispatch: "dynamic",
@@ -1821,7 +1827,7 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined, calls: withoutCallsToImpossiblePackages(delta.calls, refined) };
+  const result = { ...delta, sites: refined, calls: withoutCallsThroughUncertainImports(delta.calls, refined) };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,
