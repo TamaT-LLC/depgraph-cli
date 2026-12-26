@@ -2088,6 +2088,14 @@ fn add_web_workspace_members(
     }
 }
 
+/// The path in a declaration of a local directory or archive.
+/// `declaredLocalPath` in the Web worker applies the same rule.
+fn web_local_path(specifier: &str) -> Option<&str> {
+    ["file:", "link:", "portal:"]
+        .iter()
+        .find_map(|protocol| specifier.strip_prefix(protocol))
+}
+
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     let value: Value = serde_json::from_str(text)
         .with_context(|| format!("failed to parse Web manifest {path}"))?;
@@ -2128,10 +2136,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 let Some(specifier) = spec.as_str() else {
                     continue;
                 };
-                let local_path = specifier
-                    .strip_prefix("file:")
-                    .or_else(|| specifier.strip_prefix("link:"))
-                    .map(str::to_owned);
+                let local_path = web_local_path(specifier).map(str::to_owned);
                 dependencies.push(RawDependency {
                     specifier: name.clone(),
                     version: None,
@@ -2139,11 +2144,9 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .as_ref()
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
+                    external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
                     evidence_path: path.to_owned(),
-                    external_hint: !specifier.starts_with("workspace:")
-                        && !specifier.starts_with("file:")
-                        && !specifier.starts_with("link:"),
                 });
             }
         }

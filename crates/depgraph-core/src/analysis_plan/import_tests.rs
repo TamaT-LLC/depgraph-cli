@@ -557,3 +557,33 @@ fn cloudflare_workers_falls_back_to_the_runtime_only_when_an_alias_names_no_file
     );
     Ok(())
 }
+
+#[test]
+fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
+    for protocol in ["file:", "link:", "portal:"] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )?;
+        write(temp.path(), "packages/app/package.json", &app.to_string())?;
+        write(temp.path(), "packages/app/index.ts", "import \"ext\";\n")?;
+        write(temp.path(), "ext/package.json", r#"{"name":"ext"}"#)?;
+        write(temp.path(), "ext/index.ts", "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/app");
+        let ext = executable(&plan, "ext");
+        assert_eq!(references(app, "ext").len(), 2, "{protocol}");
+        let declared = references(app, "ext")
+            .into_iter()
+            .find(|reference| reference.kind == AnalysisDependencyKind::LocalPath)
+            .with_context(|| format!("{protocol} is not a local path"))?;
+        assert_eq!(declared.target_unit_id.as_ref(), Some(&ext.id));
+        assert_eq!(declared.resolution, AnalysisDependencyResolution::Resolved);
+        // A change in the package has to reach the units that depend on it.
+        assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
