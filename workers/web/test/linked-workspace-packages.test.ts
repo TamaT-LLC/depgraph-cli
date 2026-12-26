@@ -241,6 +241,21 @@ test("a root override or a catalog can change what the lockfile was written for"
   assert.deepEqual(await selectLib(context, { lock: npmLock({}), root: { overrides: { "@fx/library": "1.0.0" } } }), LINKED);
 });
 
+test("deep overrides do not stop the discovery", async (context) => {
+  const depth = 50_000;
+  const overrides = `${'{"a":'.repeat(depth)}{}${"}".repeat(depth)}`;
+  // Replaces the root manifest, because `JSON.stringify` cannot write this depth.
+  const workspace = await discoverFixture(context, { lock: ["package.json", `{"name":"root","workspaces":["packages/*"],"overrides":${overrides}}`] });
+  assert.deepEqual(workspace.packages.map(({ name }) => name).sort(), ["@fx/app", "@fx/lib", "root"]);
+});
+
+test("an entry of bun.lock without a name does not hide the links of the others", async (context) => {
+  for (const entry of ['[{"toString":null}]', '[["@fx/lib@workspace:packages/other"]]', "[]", "null"]) {
+    const selection = await selectLib(context, { lock: bunLock(`"@fx/lib": ["@fx/lib@workspace:packages/lib"], "bad": ${entry}`) });
+    assert.deepEqual(selection, LINKED, entry);
+  }
+});
+
 test("Yarn resolutions of the package keep both candidates", async (context) => {
   const lock = yarnLock(YARN_RANGES, YARN_EXTERNAL);
   for (const pattern of ["@fx/lib", "@fx/app/@fx/lib", "**/@fx/lib", "@fx/lib@npm:^1.0.0"]) {
