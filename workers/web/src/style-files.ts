@@ -6,7 +6,7 @@ const INDENTED_EXTENSION = ".sass";
 const STYLE_EXTENSIONS = new Set([".css", ".less", INDENTED_EXTENSION, ".scss"]);
 
 // A string without its closing quote ends with the line.
-const STRING = String.raw`"(?:\\[^]|[^"\\\r\n])*(?:"|(?=[\r\n])|$)|'(?:\\[^]|[^'\\\r\n])*(?:'|(?=[\r\n])|$)`;
+const STRING = String.raw`"(?:\\[^]|[^"\\\r\n])*(?:"|(?=[\r\n])|\\?$)|'(?:\\[^]|[^'\\\r\n])*(?:'|(?=[\r\n])|\\?$)`;
 const URL_CALL = String.raw`\burl\(\s*(?:"(?:\\[^]|[^"\\\r\n])*"|'(?:\\[^]|[^'\\\r\n])*'|[^)]*)`;
 const LITERAL = `${STRING}|${URL_CALL}`;
 const PLAIN_COMMENT = String.raw`/\*[^]*?(?:\*/|$)|//[^\r\n]*`;
@@ -20,7 +20,7 @@ const REFERENCE_RULE = String.raw`(?:^|[;{}\r\n])\s*(?:@(?:import|use|forward|re
 const STYLE_TOKEN = new RegExp(`${LITERAL}|${REFERENCE_RULE}`, "giu");
 const SPECIFIER = new RegExp(LITERAL, "giu");
 // An empty specifier names no file either.
-const OUTSIDE_REPOSITORY = /^(?:url\(\s*)?["']?\s*(?:["']?$|(?:https?|data|sass):|\/\/)/iu;
+const OUTSIDE_REPOSITORY = /^(?:url\(\s*)?(?:["']\s*)?(?:["']?$|(?:https?|data|sass):|\/\/)/iu;
 
 function styleExtension(file: string): string {
   return path.extname(file).toLowerCase();

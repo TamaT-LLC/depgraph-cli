@@ -68,6 +68,16 @@ test("a style names other files with a literal reference rule", () => {
   ]) assert.equal(namesOtherFiles(style, ".scss"), false, style);
 });
 
+test("a long run of blanks or of unclosed strings is read once", () => {
+  const started = performance.now();
+  for (const quote of ["", '"']) {
+    assert.equal(namesOtherFiles(`@import url(${" ".repeat(200_000)}${quote}./theme.css${quote});`, ".css"), true);
+    assert.equal(namesOtherFiles(`@import url(${quote}${" ".repeat(200_000)}./theme.css${quote});`, ".css"), true);
+  }
+  for (const quote of ['"', "'"]) assert.equal(namesOtherFiles(`${quote}\\`.repeat(100_000), ".css"), false);
+  assert.ok(performance.now() - started < 2_000);
+});
+
 test("a comment of the indented syntax goes on over the deeper lines below it", () => {
   for (const style of [
     '// disabled\n  @import "./theme"\nbody\n  color: red',
