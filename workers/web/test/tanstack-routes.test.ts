@@ -993,9 +993,9 @@ test("a tree of virtual routes is the same however the config states it", async 
       'import "dotenv/config";', builderImport, `const tree = ${virtualAppTree};`,
     ) },
     "path in parentheses": { "vite.config.ts": routerConfig("virtualRouteConfig: (('./routes.ts'))"), "routes.ts": routesFile },
-    "path after a misread regular expression": {
-      "vite.config.ts": routerConfig('keep(word) { if (word) /\\(/.test(word); },\nvirtualRouteConfig: "./routes.ts"'), "routes.ts": routesFile,
-    },
+    ...Object.fromEntries(["\\(", "'"].map((pattern) => [`path after the misread regular expression ${pattern}`, {
+      "vite.config.ts": routerConfig(`keep(word) { if (word) /${pattern}/.test(word); },\nvirtualRouteConfig: "./routes.ts"`), "routes.ts": routesFile,
+    }])),
     "default export beside a local pattern": {
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": `${builderImport}\nconst { env } = process;\nexport default ${virtualAppTree};`,
     },
@@ -1066,7 +1066,7 @@ test("what only running a virtual route config can tell is reported beside the r
     "physical outside": { "vite.config.ts": inConfig("physical(\"/admin\", \"../admin\")"), subjects: ["mounts a directory whose files are not read as file routes"] },
     ...Object.fromEntries([
       "withAdmin(virtualRouteConfig)", "withAdmin(virtualRouteConfig, flags)", "withAdmin(flags, virtualRouteConfig, flags)", "merge([virtualRouteConfig, flags])",
-      "admin ? virtualRouteConfig : virtualRouteConfig",
+      "admin ? virtualRouteConfig : virtualRouteConfig", "admin && virtualRouteConfig",
     ].map((value) => [value, {
       "vite.config.ts": routerConfig(`virtualRouteConfig: ${value}`, 'import { virtualRouteConfig } from "./tree";'),
       "tree.ts": `${builderImport}\nexport const virtualRouteConfig = ${virtualAppTree};`,

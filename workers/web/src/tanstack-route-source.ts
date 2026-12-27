@@ -185,9 +185,11 @@ function isInBraces(tokens: Tokens, index: number): boolean {
   return opening?.kind === SyntaxKind.OpenBraceToken;
 }
 
-/** Whether a name can be that of a property. It can also be an argument or an element, but no branch of a condition. */
-function isPropertyName(tokens: Tokens, index: number): boolean {
-  return PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1));
+/** Whether a name is surely that of a property, and not an argument, an element, or a branch of a condition. */
+function isCertainProperty(tokens: Tokens, index: number): boolean {
+  const before = kindAt(tokens, index - 1);
+  if (kindAt(tokens, index + 1) === SyntaxKind.ColonToken) return before !== SyntaxKind.QuestionToken;
+  return PROPERTY_SEPARATORS.has(before) && isInBraces(tokens, index);
 }
 
 /** The file that a value names. Undefined when the AST has to tell what the value is. */
@@ -205,8 +207,7 @@ function valueIndexOf(tokens: Tokens, property: number): number {
 
 function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], property: number): VirtualRouteConfigReference {
   const index = valueIndexOf(tokens, property);
-  const isProperty = index !== property || isInBraces(tokens, property);
-  const file = isProperty ? configuredFile(tokens, clauses, index) : undefined;
+  const file = isCertainProperty(tokens, property) ? configuredFile(tokens, clauses, index) : undefined;
   return file ?? { kind: "inline", valueStart: tokens[index]!.start };
 }
 
@@ -221,7 +222,7 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
-    .filter((property) => isPropertyName(tokens, property))
+    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
     // A file that is being edited can end before the value.
     .filter((property) => valueIndexOf(tokens, property) < tokens.length)
     .map((property) => configuredValue(tokens, clauses, property));
