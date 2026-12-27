@@ -25,7 +25,7 @@ use crate::analysis_read_witness::{
 };
 use crate::{
     analysis_checkpoint::{
-        ScanBuildCache, StagedUnitCheckpoint, StoredEvents, UNIT_KEY_RECORD_CONTRACT,
+        PruneGuard, ScanBuildCache, StagedUnitCheckpoint, StoredEvents, UNIT_KEY_RECORD_CONTRACT,
         UnitCheckpointKey, UnitCheckpointStore, UnitKeyRecord, rerun_reasons,
     },
     analysis_slots::UnitSlots,
@@ -853,10 +853,6 @@ where
     } else {
         None
     };
-    let checkpoint_pruning = CheckpointPruneGuard {
-        checkpoints: checkpoints.clone().filter(|_| options.known.is_none()),
-        dirty: false,
-    };
     let budget = AnalysisBudget::start(config.scan.total_budget_seconds, clock);
     let prerequisites = stage_prerequisites(&work)?;
     let reference_bindings = work.iter().map(reference_binding).collect::<Vec<_>>();
@@ -935,7 +931,7 @@ where
         read_witness: ReadWitnessState::default(),
         key_records: BTreeMap::new(),
         replayed_digests: BTreeMap::new(),
-        checkpoint_pruning,
+        checkpoint_pruning: None,
     };
     loop {
         if cancellation.is_cancelled() {
@@ -1011,22 +1007,6 @@ where
     }
     publish_progress(&progress);
     Ok(progress)
-}
-
-/// Drops the checkpoints that no longer count once all are written.
-struct CheckpointPruneGuard {
-    checkpoints: Option<Arc<UnitCheckpointStore>>,
-    dirty: bool,
-}
-impl Drop for CheckpointPruneGuard {
-    fn drop(&mut self) {
-        if self.dirty
-            && let Some(checkpoints) = &self.checkpoints
-            && let Err(error) = checkpoints.prune()
-        {
-            tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
-        }
-    }
 }
 
 /// What the Store takes of a unit.
@@ -1129,7 +1109,8 @@ struct UnitSchedule<'a, V> {
     /// With DEPGRAPH_VERIFY_CHECKPOINTS=1 a checkpoint hit still runs: the
     /// fresh output is used and compared with the replayed one.
     replayed_digests: BTreeMap<usize, (UnitCheckpointKey, String)>,
-    checkpoint_pruning: CheckpointPruneGuard,
+    /// Present once a checkpoint was written, unless the scan prunes them itself.
+    checkpoint_pruning: Option<PruneGuard>,
 }
 
 impl<V> UnitSchedule<'_, V>
@@ -1203,6 +1184,7 @@ where
     ) {
         let Self {
             context: AnalysisExecutionContext { cancellation, .. },
+            options,
             checkpoints,
             progress,
             read_witness,
@@ -1221,7 +1203,9 @@ where
                 tracing::warn!(unit_id, %error, "analysis unit checkpoint could not be committed");
                 Some("commit-failed")
             } else {
-                checkpoint_pruning.dirty = true;
+                if options.known.is_none() {
+                    checkpoint_pruning.get_or_insert_with(|| PruneGuard(Arc::clone(checkpoints)));
+                }
                 read_witness.publish_index(index, checkpoints);
                 None
             }

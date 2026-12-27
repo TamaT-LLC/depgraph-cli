@@ -60,10 +60,8 @@ pub(crate) struct CompletedScanRecord {
     /// The digest of the result of each unit, by unit ID.
     results: BTreeMap<String, String>,
     /// What the checkpoints hold that gave these results, by unit ID.
-    #[serde(default)]
     pub(crate) checkpoints: CheckpointNotes,
     /// Where the results are that no checkpoint holds, by unit ID.
-    #[serde(default)]
     pub(crate) stored_results: StoredResults,
 }
 
@@ -816,7 +814,9 @@ mod tests {
             stored.context("the result was not stored")
         };
         let note = |events: StoredEvents| -> Result<KnownCheckpoint> {
-            Ok(serde_json::from_value(json!({"events": events}))?)
+            Ok(serde_json::from_value(
+                json!({"events": events, "is_partial": false}),
+            )?)
         };
         let before = stored("before")?;
         let kept = StoredResults::from([("b".into(), before.clone())]);
