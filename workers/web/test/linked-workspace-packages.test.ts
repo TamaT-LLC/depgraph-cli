@@ -375,8 +375,8 @@ const BUN_PACKAGES: WorkspaceFixture = {
   lib: { dependencies: { "is-number": "catalog:old" } },
 };
 
-async function selectBun(context: TestContext, root: Manifest, importer: string, name: string) {
-  const workspace = await discoverFixture(context, { ...BUN_PACKAGES, root });
+async function selectBun(context: TestContext, root: Manifest, importer: string, name: string, fixture: WorkspaceFixture = {}) {
+  const workspace = await discoverFixture(context, { ...BUN_PACKAGES, ...fixture, root });
   const owner = workspace.packages.find((record) => record.name === importer)!;
   const { externalInstances, ...selection } = selectPackageInstallCandidates(workspace, owner, name);
   return { ...selection, externalInstances: externalInstances.map(({ locator }) => locator) };
@@ -411,6 +411,18 @@ test("Bun reads the default catalog from either field", async (context) => {
   const { workspaces: { packages, catalog }, overrides } = BUN_ROOT;
   const root = { overrides, workspaces: { packages, catalogs: { default: catalog } } };
   assert.deepEqual(await selectBun(context, root, "@fx/app", "is-number"), placed("bun:is-number@7.0.0"));
+  const both = { overrides, workspaces: { packages, catalog, catalogs: { default: { other: "1.0.0" } } } };
+  assert.deepEqual(await selectBun(context, both, "@fx/app", "is-number"), placed("bun:is-number@7.0.0"));
+});
+
+test("an override stands in for an entry that the Bun catalog lacks", async (context) => {
+  const app = { dependencies: { ms: "catalog:" } };
+  const lock = ["bun.lock", BUN_LOCK.replace('"ms":"^2.1.0"', '"ms":"catalog:"')] as const;
+  const select = (overrides: Manifest) => selectBun(context, { workspaces: BUN_ROOT.workspaces, overrides }, "@fx/app", "ms", { lock, app });
+  assert.deepEqual(await select({ ms: "2.0.0" }), placed("bun:ms@2.0.0", OVERRIDDEN));
+  for (const overrides of [{}, { "ms@^2": "2.0.0" }, { ms: "catalog:" }]) {
+    assert.notEqual((await select(overrides)).precision, "exact", JSON.stringify(overrides));
+  }
 });
 
 test("Bun does not take an install from before a change of the root manifest", async (context) => {
@@ -421,6 +433,9 @@ test("Bun does not take an install from before a change of the root manifest", a
     ["ms", { workspaces }],
     ["ms", { workspaces, overrides: { ms: "2.0.1" } }],
     ["ms", { workspaces: { ...workspaces, catalog: { ...workspaces.catalog, ms: "2.0.1" } }, overrides: { ms: "catalog:" } }],
+    // The catalog lacks the package.
+    ["ms", { workspaces, overrides: { ms: "catalog:" } }],
+    ["ms", { workspaces, overrides: { ms: "catalog:old" } }],
     ["is-number", { overrides, workspaces: { ...workspaces, catalog: undefined, catalogs: { default: { "is-number": "^6.0.0" } } } }],
     // Bun does not read `resolutions` beside `overrides`.
     ["ms", { workspaces, overrides: {}, resolutions: { ms: "2.0.0" } }],
@@ -626,6 +641,25 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
   assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch")?.locator, undefined);
 });
 
+test("an override for one importer follows its manifest, not the lockfile", async (context) => {
+  const { workspaces } = BUN_ROOT;
+  const select = (app: Manifest, overrides: Manifest) => (
+    selectBun(context, { workspaces, overrides }, "@fx/app", "ms", { app: { ...BUN_PACKAGES.app, ...app } })
+  );
+  const overridden = placed("bun:ms@2.0.0", OVERRIDDEN);
+  assert.deepEqual(await select({}, { "@fx/app@1>ms": "2.0.0" }), overridden);
+  assert.deepEqual(await select({ version: undefined }, { "@fx/app>ms": "2.0.0" }), overridden);
+  // `undefined` leaves the version out.
+  for (const version of ["2.0.0", undefined]) {
+    assert.notEqual((await select({ version }, { "@fx/app@1>ms": "2.0.0" })).precision, "exact", version);
+  }
+  const lock = npmLock({ "node_modules/@fx/lib": { version: "2.0.0" } });
+  const root = { overrides: { "@fx/app": { "@fx/lib": "2.0.0" } } };
+  const renamed = await discoverFixture(context, { lock, root, app: { ...APP, name: "@fx/renamed" } });
+  const owner = renamed.packages.find(({ name }) => name === "@fx/renamed")!;
+  assert.notEqual(selectPackageInstallCandidates(renamed, owner, "@fx/lib").precision, "exact");
+});
+
 test("a link from before a change of the declaration does not stand for the new one", async (context) => {
   const ranges = [
     "npm:@other/lib@^1.0.0", "github:other/lib", "https://example.test/lib.tgz", "latest",
@@ -687,6 +721,8 @@ test("a root override or a catalog can change what the lockfile was written for"
     { lock: npmLock({}), root: { overrides: { "@fx/app": { "@fx/lib@^1.0.0": "1.5.0" } } } },
     { lock: bunLock(""), root: { overrides: { "@fx/lib": "1.5.0" } } },
     { lock: bunLock(""), root: { resolutions: { "@fx/lib": "1.5.0" } } },
+    { lock: bunLock(""), root: { overrides: { "@fx/app>@fx/lib": "1.5.0" } } },
+    { lock: bunLock(""), root: { overrides: { "@fx/app@1>@fx/lib@^1": "1.5.0" } }, directory: "nested" },
     { lock: bunLock("", catalog), app: catalog, root: { catalog: { "@fx/lib": "^2.0.0" } } },
   ];
   for (const fixture of cases) {
