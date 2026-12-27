@@ -242,4 +242,7 @@ test("the compiler reads the modules of JSDoc in JavaScript of any extension cas
   const text = '/** @type {typeof import("library").run} */\nexport let run;\n';
   const requests = compilerModuleRequests("/repo", new Map(["a.js", "b.JS", "c.mjs", "d.ts"].map((name) => [name, text])));
   assert.deepEqual(requests.map(({ sourceFile }) => path.basename(sourceFile)), ["a.js", "b.JS", "c.mjs"]);
+
+  const unclosed = compilerModuleRequests("/repo", new Map([["a.js", `${text}export const text = "${"/** ".repeat(200_000)}";\n`]]));
+  assert.deepEqual(unclosed.map(({ specifier }) => specifier), ["library"], "an unclosed comment is not JSDoc");
 });

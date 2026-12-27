@@ -87,8 +87,16 @@ export function compilerModuleRequests(
   preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
 ): TypeScriptPathRequest[] {
   return requestsWithComments(root, sources, preextractedByPath, (relative, text) => (
-    /\.[cm]?jsx?$/iu.test(relative) ? (text.match(/\/\*\*[\s\S]*?\*\//gu) ?? []).join("\n") : ""
+    /\.[cm]?jsx?$/iu.test(relative) ? jsdocOf(text) : ""
   ));
+}
+
+/** Splits at the comment ends, so that comments without one do not make the search start over. */
+function jsdocOf(text: string): string {
+  return text.split("*/").slice(0, -1).flatMap((beforeEnd) => {
+    const start = beforeEnd.indexOf("/**");
+    return start < 0 ? [] : beforeEnd.slice(start);
+  }).join("\n");
 }
 
 function requestsWithComments(
