@@ -47,7 +47,7 @@ const ENTRYPOINT_PROPERTY: ReadonlyArray<ReadonlySet<SyntaxKind>> = [
   new Set([SyntaxKind.Identifier, SyntaxKind.StringLiteral]),
   new Set([SyntaxKind.ColonToken]),
   new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]),
-  new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]),
+  new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]),
 ];
 
 /** A value that continues after the string, such as `"./a" + name`, is not read. */
