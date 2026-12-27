@@ -2064,8 +2064,11 @@ test("import.meta.glob makes a site for each matching file", async (context) => 
   assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
   assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
   assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
-  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, "../\\!a/*.ts"]) {
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, `./{x,{${"a,".repeat(31)}b}}.ts`, "./{a.ts", "../\\!a/*.ts"]) {
     assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
+  }
+  for (const pattern of ["./{x,y,z,w,v,u,{a,b,c,d,e,f}}.ts", `./{{${"x,".repeat(30)}a},b}.ts`, `./{a,b}${",".repeat(40)}.ts`, "./*/../{a,b}.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), pattern.includes(",,") ? [] : ["resolved ./a.ts"], pattern);
   }
   assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
   assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
