@@ -3,7 +3,7 @@ import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
-import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
+import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 
 export interface PackageRecord {
@@ -1999,11 +1999,11 @@ function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests):
 
 /**
  * From Yarn 2, `devDependencies` win where another section lists the package
- * too, and a package without a name gets one that no resolution spells.
+ * too, and a package without a name gets one from its directory.
  */
 function yarnManifests(manifests: ScopeManifests): [string, Record<string, unknown>][] {
   return [...manifests].flatMap(([local, manifest]) => (manifest === null ? [] : [[local, {
-    name: "",
+    name: yarnWorkspaceName(local),
     ...manifest,
     optionalDependencies: Object.fromEntries([manifest.optionalDependencies, manifest.devDependencies].flatMap(objectEntries)),
   }]]));

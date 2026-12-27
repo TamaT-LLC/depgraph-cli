@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+
 interface YamlEntry {
   readonly indent: number;
   /** The keys from the top of the file down to this entry. */
@@ -78,7 +81,6 @@ export interface YarnResolutions {
 }
 
 interface YarnDependency {
-  /** Empty for a package without a name. */
   readonly owner: string;
   readonly name: string;
   readonly declared: string;
@@ -109,9 +111,14 @@ function resolutionApplies(pattern: string, dependency: YarnDependency, spelled:
 }
 
 function isFromOwner({ parent, parentRange }: Partial<Record<string, string>>, { owner, directory }: YarnDependency): boolean {
-  if (parentRange === undefined) return parent === undefined || parent === owner;
-  // Yarn makes up the name of a package without one, but not its directory.
-  return parentRange === `workspace:${directory}` && [parent, ""].includes(owner);
+  if (parent === undefined) return true;
+  return parent === owner && [undefined, `workspace:${directory}`].includes(parentRange);
+}
+
+/** What Yarn calls a workspace package without a name. */
+export function yarnWorkspaceName(directory: string): string {
+  const base = directory === "." ? "root-workspace" : path.posix.basename(directory);
+  return `${base}-${createHash("sha512").update(directory).digest("hex").slice(0, 6)}`;
 }
 
 function resolutionFor(name: string, pattern: string): Partial<Record<string, string>> | null {

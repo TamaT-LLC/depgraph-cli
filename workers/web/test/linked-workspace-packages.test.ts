@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
-import { yarnInstallDescriptors, yarnInstallsOf } from "../src/yarn-installs";
+import { yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -594,8 +594,9 @@ test("Yarn applies a resolution for the directory of the importer", async (conte
   };
   for (const pattern of ["@fx/app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd@^3.0.1"]) assert.equal(await select(pattern), OVERRIDDEN, pattern);
   // Yarn names a package without a name after its directory and a hash.
-  assert.equal(await select("app-1a2b3c@workspace:app/is-odd", ""), OVERRIDDEN);
-  for (const pattern of ["app-1a2b3c@workspace:app/is-odd", "@fx/app@workspace:other/is-odd", "@fx/app@1.0.0/is-odd", "@fx/app@workspace:^/is-odd"]) {
+  for (const pattern of ["app-f43f79@workspace:app/is-odd", "app-f43f79/is-odd"]) assert.equal(await select(pattern, ""), OVERRIDDEN, pattern);
+  for (const pattern of ["app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd", "app/is-odd"]) assert.notEqual(await select(pattern, ""), OVERRIDDEN, pattern);
+  for (const pattern of ["app-f43f79@workspace:app/is-odd", "@fx/app@workspace:other/is-odd", "@fx/app@1.0.0/is-odd", "@fx/app@workspace:^/is-odd"]) {
     assert.notEqual(await select(pattern), OVERRIDDEN, pattern);
   }
 });
@@ -668,6 +669,11 @@ test("Yarn takes no entry of a directory", async (context) => {
     assert.notEqual(precision, "exact", JSON.stringify(fixture));
     assert.doesNotMatch(externalInstances.join(), /3\.0\.1#|use\.local/u, JSON.stringify(fixture));
   }
+});
+
+test("a package without a name has the one that Yarn makes up", () => {
+  // From Yarn 4.19.0.
+  assert.deepEqual([".", "app", "packages/b \u00E9"].map(yarnWorkspaceName), ["root-workspace-0b6124", "app-f43f79", "b \u00E9-2bb8c6"]);
 });
 
 test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
