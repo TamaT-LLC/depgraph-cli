@@ -63,7 +63,9 @@ export function boundedModuleId(value: unknown): string | null {
 /** Rollup and Vite mark the ID of a module that has no file with `\0`. */
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
-const NAME_CHARACTER = "[\\p{L}\\p{N}_.~+@-]";
+/** An earlier part of the same path, as in `node_modules/repo`. Vite puts `/@fs` and `/@id/__x00__` before an absolute path. */
+const AFTER_SEGMENT = "(?<![\\\\/][^\\\\/\\0:?#&=]+(?<!/@fs|/@id/__x00__))";
+const BEFORE_NAME = "(?![\\p{L}\\p{N}_.~+@-])";
 
 /**
  * A virtual module ID without the place of the checkout, which changes with each
@@ -72,8 +74,8 @@ const NAME_CHARACTER = "[\\p{L}\\p{N}_.~+@-]";
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
-  const roots = [repoRoot, repoRoot.replaceAll("\\", "/")].map((root) => root.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
-  return id.replace(new RegExp(`(?<=/@fs|(?<!${NAME_CHARACTER}))(?:${roots.join("|")})(?!${NAME_CHARACTER})`, "gu"), "<repo>");
+  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]");
+  return id.replace(new RegExp(`${AFTER_SEGMENT}${root}${BEFORE_NAME}`, "gu"), "<repo>");
 }
 
 /**
@@ -127,7 +129,7 @@ export function statedPluginNames(plugins: readonly unknown[], observer: string,
  */
 export function observerIndexAfter(stated: readonly string[], names: readonly string[], observer: string): number | null {
   const index = names.indexOf(observer);
-  const isOnce = (name: string): boolean => names.includes(name) && names.indexOf(name) === names.lastIndexOf(name);
+  const isOnce = (name: string): boolean => names.filter((other) => other === name).length === 1;
   return [observer, ...stated].every(isOnce) && stated.every((name) => names.indexOf(name) < index) ? index : null;
 }
 
