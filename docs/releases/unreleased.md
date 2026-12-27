@@ -28,21 +28,21 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `package-lock.json` と `npm-shrinkwrap.json` の `packages` で、import 元のパッケージに最も近い `node_modules` にあるものだけを `exact` にします（#728）。これまでは、同じ版が 2 か所に入っていると、使わないほうの置き場所も候補に残していました。`npm:` の別名の依存も、同じ規則で `exact` になります。
 - ルートの `package.json` の `overrides` で、宣言した範囲の外の版に固定した依存も、lockfile にある版に結び付けます。理由は `package_instance_from_lockfile_override` です。これまでは `npm:ms@^2.1.0` のように、宣言の範囲を版にした、実在しないパッケージを出していました。範囲に合う版を選んだときの理由は `package_instance_from_lockfile_importer` です。
-- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。範囲の外の版で、それを許す `overrides` の値が `package.json` にないときも同じです。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。
+- `package.json` の範囲を変えたあとに lockfile を更新していないとき、範囲に合う同じ名前のパッケージが workspace にあるとき、lockfileVersion 1 のときの扱いは変わりません。`overrides` の値が1つも lockfile の版と合わないときは、その値が import 元の依存に届くか、lockfile の版が範囲の外なら、この規則を使いません。`"debug": {"ms": "0.7.1"}` のようにほかのパッケージの依存だけに向けた値は、範囲に合う版の選び方を変えません。`ms@^1.0.0` のように範囲を付けた値は、宣言の範囲と重ならないことが確かなら数えません。`$名前` は、ルートがその名前を宣言していなければ、合わない値として扱います。`<=2` や `1.0.0 - 2.0.0` のように読めない範囲は、合うものとして扱います。
 
 ## Bun の lockfile が記録したパッケージを 1 件に決める
 
 - `bun.lock` を構造で読み、`packages` の鍵（`packages/app` の名前が `app` なら `app/is-number`、なければ `is-number`）が指すものだけを `exact` にします（#729）。`catalog:`、`npm:` の別名、`overrides` か `resolutions` で範囲の外の版に固定した依存も 1 件に決まります。これまでは、同じ名前のすべての版を候補にしたり、`bun:ms@^2.1.0` のように実在しないパッケージを出したりしていました。
 - `npm:` の別名のロケーターは `bun:num6@npm:is-number@6.0.0` のように、別名、実際の名前、版を並べた形です。
 - `overrides` の鍵 `"is-odd@^3"` を、版が `^3` のパッケージとして数えなくなりました。
-- `package.json` の範囲か `catalog` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。範囲の外の版で、それを許す `overrides` か `resolutions` の値がないときも同じです。
+- `package.json` の範囲か `catalog` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。`overrides` と `resolutions` の値も、npm の `overrides` と同じように lockfile の版と比べます。`parent>name`、`parent/name`、`**/name` の形も読みます。ルートが宣言していない `$名前` は、Bun と同じく無視します。
 - JSON（コメントと末尾のカンマを許す）として読めない `bun.lock` は、`web.lockfile_invalid` として報告します。
 
 ## Yarn の lockfile の項目を、宣言した範囲から 1 件に決める
 
 - `yarn.lock` の見出しにある `is-number@npm:^7.0.0` のような記述子を引き、宣言した範囲に当たる項目だけを `exact` にします（#730）。これまでは名前と版だけで選んでいたので、範囲に合う版が複数あるとすべて候補になりました。Yarn 1 の `yarn.lock` も同じです。
 - `catalog:` と `catalog:名前` は `.yarnrc.yml` の `catalog` と `catalogs` から範囲を読みます。そこにない名前と、`{ … }` のように 1 行に並べた書き方は読まず、これまでどおり候補を残します。
-- ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。Yarn 2 以降の鍵は `名前`、`名前@範囲`、`親/名前`、`親/名前@範囲` を読み、Yarn が無視する `**/名前` は当てません。Yarn 2 と 3 では、`名前@範囲` の範囲が宣言と同じ文字のときだけ当てます。Yarn 1 の `yarn.lock` は、置き換えた範囲も見出しに書くので、範囲の外の版を許す `resolutions` があるかだけを確かめます。
+- ルートの `resolutions` を当てます。範囲の外の版に固定した依存も lockfile の版に結び付け、理由は `package_instance_from_lockfile_override` です。Yarn 2 以降の鍵は `名前`、`名前@範囲`、`親/名前`、`親/名前@範囲` を読み、Yarn が無視する `**/名前` は当てません。Yarn 2 と 3 では、`名前@範囲` の範囲が宣言と同じ文字のときだけ当てます。Yarn 1 の `yarn.lock` は、置き換えた範囲も見出しに書くので、npm の `overrides` と同じように、`名前` か `**/` で始まる鍵の値を lockfile の版と比べるだけです。
 - `yarn patch` で当てたパッチや、Yarn が `typescript` や `resolve` に自動で当てるパッチがあるときは、パッチ済みの項目だけを指します。
 - `.pnp.data.json` がルートにあるときは、その内容を一覧に使うので、これまでどおり候補から選びます。
 - `dependencies` と `devDependencies` の両方に違う範囲で書いた依存は、Yarn 2 以降と同じく `devDependencies` の範囲で引きます。
