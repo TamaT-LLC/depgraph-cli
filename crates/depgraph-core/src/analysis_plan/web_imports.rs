@@ -338,7 +338,7 @@ fn collect_module_references(text: &str, references: &mut ModuleReferences) -> R
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     for (index, token) in tokens.iter().enumerate() {
-        if index > 0 && tokens[index - 1].punct(b'.') {
+        if ends_with_member_dot(&tokens[..index]) {
             continue;
         }
         let mut rest = &tokens[index + 1..];
@@ -391,6 +391,18 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
     }
 }
 
+/// Whether the next token is a member, as in `api.import`. The dots of a spread,
+/// as in `...import.meta.glob("./*.ts")`, access none.
+fn ends_with_member_dot(tokens: &[Token<'_>]) -> bool {
+    let dots = tokens
+        .iter()
+        .rev()
+        .take(3)
+        .take_while(|token| token.punct(b'.'))
+        .count();
+    matches!(dots, 1 | 2)
+}
+
 /// The directories, up to the first special character, that hold the files of
 /// `import.meta.glob`. Each ends with `/*`, which no module name does, and starts
 /// with `/` when it is relative to the project root.
@@ -430,15 +442,37 @@ fn glob_directories(after_import: &[Token<'_>]) -> Vec<String> {
 }
 
 fn glob_directory(pattern: &str) -> Option<String> {
-    if pattern.starts_with("**") {
-        return Some("/*".to_owned());
-    }
-    if !pattern.starts_with(['.', '/']) {
+    let from_root = pattern.starts_with('/') || pattern.starts_with("**");
+    if !from_root && !pattern.starts_with("./") && !pattern.starts_with("../") {
         return None;
     }
+    let path = normalized(pattern);
+    let pattern = if from_root {
+        format!("/{path}")
+    } else if path.starts_with("../") {
+        path
+    } else {
+        format!("./{path}")
+    };
     let fixed = pattern.split(['*', '?', '[', '{', '(', '\\']).next()?;
     let (directory, _) = fixed.rsplit_once('/')?;
     Some(format!("{directory}/*"))
+}
+
+/// The path without `.` and `..`, except those at the start. The worker also reads
+/// `./*/../a` as `./a` before it looks for special characters.
+fn normalized(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// The module that the clause after `import` or `export` names.
@@ -929,6 +963,8 @@ mod tests {
             const notCalled = import.meta.glob; notCalled('./not-a-glob/*.ts');
             const meta = import.meta('./meta-is-not-a-loader');
             const pages = import.meta.glob<typeof import('./glob-types')>(['../shared/pages/**/*.ts', '!./excluded/*.ts', '/src/*.ts'], { eager: true });
+            const spread = { ...import.meta.glob('./spread/*.ts') };
+            const crossed = import.meta.glob(['./pages/*/../../../crossed/*.ts', '/a/*/../b/*.ts', './x/../.hidden/*.ts']);
             const loaders = import.meta.glob<(<T>(value: T) => () => void)>("./loaders/*.ts");
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
@@ -947,7 +983,9 @@ mod tests {
         assert_eq!(
             imports,
             [
+                "../crossed/*",
                 "../shared/pages/*",
+                "./.hidden/*",
                 "./commonjs",
                 "./deferred",
                 "./glob-types",
@@ -957,8 +995,10 @@ mod tests {
                 "./re-export",
                 "./side-effect",
                 "./source.wasm",
+                "./spread/*",
                 "./static-template",
                 "./template-expression",
+                "/a/b/*",
                 "/src/*",
                 "actual-package",
                 "type-package"
