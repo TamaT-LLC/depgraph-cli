@@ -8,13 +8,17 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
-    AdapterLogRecord, AnalysisUnitLedgerRecord, CompletedScanSnapshot, CoverageRecord,
+    AdapterLogRecord, AnalysisUnitLedgerRecord, CacheLayer, CompletedScanSnapshot, CoverageRecord,
     DiagnosticRecord, Store,
-    cache::{attach_scan_to_snapshot, complete_safe_scan, now, select_latest_successful},
+    cache::{
+        attach_scan_to_snapshot, complete_safe_scan, now, select_latest_successful,
+        validate_snapshot_for_layer_on,
+    },
     ensure_scan_staging,
     incremental::scan_is_semantic_noop_overlay,
     load_adapter_logs, load_completed_snapshot_record, load_diagnostics, read,
     snapshot::{promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal},
+    write_adapter_log,
 };
 
 /// A stored graph that a scan repeats, proven intact.
@@ -89,14 +93,19 @@ impl Store {
         if source_if_still_current(&tx, scan_id, snapshot_id)?.is_none() {
             return Ok(None);
         }
-        let is_still_verified = data_version(&tx)? == repeated.data_version;
+        let is_still_verified =
+            data_version(&tx)? == repeated.data_version && !may_trigger_other_writes(&tx)?;
         // The snapshot has the diagnostics of the scan.
         tx.execute("DELETE FROM diagnostics WHERE scan_id=?1", [scan_id])?;
         let completed_at = now();
         complete_safe_scan(&tx, scan_id, &completed_at)?;
         attach_scan_to_snapshot(&tx, scan_id, snapshot_id, &completed_at)?;
-        promote_completed_snapshot_with_seal_state(&tx, snapshot_id, is_still_verified)?;
         select_latest_successful(&tx, scan_id)?;
+        // The seal is checked below, once nothing more is written.
+        promote_completed_snapshot_with_seal_state(&tx, snapshot_id, true)?;
+        if !is_still_verified {
+            verify_completed_snapshot_seal(&tx, snapshot_id)?;
+        }
         tx.commit()?;
         Ok(Some(CompletedScanSnapshot {
             scan_id: scan_id.to_owned(),
@@ -111,16 +120,22 @@ impl Store {
         scan_id: &str,
         repeated: &RepeatedSnapshot,
     ) -> Result<()> {
-        let own_logs = load_adapter_logs(&self.connection, scan_id)?;
-        for table in ["diagnostics", "adapter_logs"] {
-            self.connection
-                .execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
-        }
-        self.clone_completed_scan_into_staging(&repeated.snapshot_id, scan_id)?;
-        for log in own_logs {
-            self.save_adapter_log(scan_id, &log.adapter, &log.stderr, log.truncated)?;
-        }
-        Ok(())
+        let snapshot_id = repeated.snapshot_id.as_str();
+        self.change_staging_scan(scan_id, |tx| {
+            let own_logs = load_adapter_logs(tx, scan_id)?;
+            for table in ["diagnostics", "adapter_logs"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+            }
+            // Checked again, right before it is copied: this path is rare.
+            validate_snapshot_for_layer_on(tx, CacheLayer::Semantic, snapshot_id)?;
+            let source = load_completed_snapshot_record(tx, snapshot_id)?
+                .context("the snapshot that the scan repeats has disappeared")?;
+            Self::clone_scan_rows(tx, source, scan_id)?;
+            for log in own_logs {
+                write_adapter_log(tx, scan_id, &log.adapter, &log.stderr, log.truncated)?;
+            }
+            Ok(())
+        })
     }
 
     /// The scan whose rows are the graph of `scan_id`: another one if the scan
@@ -189,6 +204,22 @@ fn source_if_still_current(
     Ok(repeatable_source(connection, scan_id)?
         .filter(|(current, _)| current == snapshot_id)
         .map(|(_, source_scan_id)| source_scan_id))
+}
+
+/// Whether a statement on the rows of the staging scan can write others. Those
+/// of this module and of the ledger and the logs do not, but a trigger that
+/// somebody has added to the database may. The Store has triggers of its own
+/// only on the names of snapshots, and these write nothing. The number of
+/// changes tells nothing here, because the ledger and the logs change it.
+fn may_trigger_other_writes(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name<>'snapshot_names'
+            UNION ALL
+            SELECT 1 FROM sqlite_temp_schema WHERE type='trigger')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn data_version(connection: &Connection) -> Result<i64> {
@@ -443,6 +474,95 @@ mod tests {
             "UPDATE nodes SET raw_json=replace(raw_json, '\"kind\"', '\"kinds\"')",
         )?;
         assert!(store.verify_repeated_snapshot("again", &snapshot).is_err());
+        Ok(())
+    }
+
+    /// Has the graph of the scan `first` changed after each `event` on the table.
+    fn add_trigger(store: &Store, kind: &str, event: &str, table: &str) -> Result<()> {
+        Ok(store.connection.execute_batch(&format!(
+            "CREATE {kind} TRIGGER change_graph AFTER {event} ON main.{table}
+             BEGIN
+               UPDATE nodes SET display_name='changed' WHERE scan_id='first';
+             END;",
+        ))?)
+    }
+
+    #[test]
+    fn a_graph_that_a_trigger_changes_meanwhile_is_not_repeated() -> Result<()> {
+        // The scan writes its log before it is completed, and the others then.
+        for (kind, event, table) in [
+            ("", "INSERT", "adapter_logs"),
+            ("TEMP", "INSERT", "adapter_logs"),
+            ("", "INSERT", "snapshot_sources"),
+            ("TEMP", "INSERT", "snapshot_sources"),
+            ("", "UPDATE", "current_successful"),
+            ("", "UPDATE", "current_completed_snapshot"),
+        ] {
+            let (mut store, snapshot) = scanned_store()?;
+            start(&mut store, "again", &FIRST)?;
+            let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+            add_trigger(&store, kind, event, table)?;
+            store.save_adapter_log("again", "web", "own log", false)?;
+            let outcome = store.finish_repeated_scan("again", &repeated);
+            assert!(outcome.is_err(), "{kind} {event} {table}");
+            assert_eq!(store.scan("again")?.context("no scan")?.status, "staging");
+            assert_eq!(store.snapshot_id_for_source("scan", "again")?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_trigger_that_changes_nothing_stops_no_repeated_scan() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        assert!(!may_trigger_other_writes(&store.connection)?);
+        start(&mut store, "again", &FIRST)?;
+        let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+        add_trigger(&store, "", "DELETE", "snapshot_sources")?;
+        assert!(may_trigger_other_writes(&store.connection)?);
+        let completed = store.finish_repeated_scan("again", &repeated)?;
+        assert_eq!(completed.context("not completed")?.snapshot_id, snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_that_a_trigger_changes_meanwhile_is_not_restored() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        start(&mut store, "again", &FIRST)?;
+        store.save_adapter_log("again", "web", "own log", false)?;
+        let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+        add_trigger(&store, "", "DELETE", "adapter_logs")?;
+        assert!(store.restore_repeated_graph("again", &repeated).is_err());
+        assert_eq!(count(&store, "nodes", "again")?, 0);
+        assert!(store.verify_snapshot_integrity(&snapshot)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_staging_scan_gets_the_graph_back() -> Result<()> {
+        let (mut store, snapshot) = scanned_store()?;
+        start(&mut store, "again", &FIRST)?;
+        let repeated = store.verify_repeated_snapshot("again", &snapshot)?;
+        store.save_adapter_log("again", "web", "own log", false)?;
+        let rows = |store: &Store| -> Result<Vec<i64>> {
+            ["diagnostics", "adapter_logs", "nodes"]
+                .iter()
+                .flat_map(|table| ["first", "again"].map(|scan_id| count(store, table, scan_id)))
+                .collect()
+        };
+        let before = rows(&store)?;
+        assert!(count(&store, "diagnostics", "first")? > 0);
+        assert!(count(&store, "adapter_logs", "again")? > 0);
+        assert!(store.restore_repeated_graph("first", &repeated).is_err());
+        assert_eq!(rows(&store)?, before);
+        assert!(store.verify_snapshot_integrity(&snapshot)?.valid);
+
+        // A copy that fails takes nothing away either.
+        store.connection.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON edges
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        assert!(store.restore_repeated_graph("again", &repeated).is_err());
+        assert_eq!(rows(&store)?, before);
         Ok(())
     }
 

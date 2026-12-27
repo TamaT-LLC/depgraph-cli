@@ -29,8 +29,10 @@ use crate::{
 };
 
 const CONTRACT: &str = "depgraph-completed-scan-v1";
-/// Results held back may take this much memory. Further ones go to files.
+/// Results held back may take this much memory.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+/// The events of further ones go to files, so the rest is left for their logs.
+const MAX_WHOLE_BYTES: usize = MAX_HELD_BYTES / 4 * 3;
 
 /// What a completed snapshot was built from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,19 +143,23 @@ impl RepeatedScan {
 
     /// Holds a result back, or returns it when there is no room for it.
     pub(crate) fn hold(&mut self, unit_id: &str, mut output: WorkerOutput) -> Option<WorkerOutput> {
-        let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
-        let spilled_events = if held_bytes <= MAX_HELD_BYTES {
-            self.held_bytes = held_bytes;
-            None
+        let whole_bytes = self.held_bytes.saturating_add(output.memory_bytes());
+        let (held_bytes, spilled_events) = if whole_bytes <= MAX_WHOLE_BYTES {
+            (whole_bytes, None)
         } else {
+            let held_bytes = self.held_bytes.saturating_add(output.log_bytes());
+            if held_bytes > MAX_HELD_BYTES {
+                return Some(output);
+            }
             match output.spill_events() {
-                Ok(events) => Some(events),
+                Ok(events) => (held_bytes, Some(events)),
                 Err(error) => {
                     tracing::warn!(unit_id, %error, "a repeated result cannot be held back");
                     return Some(output);
                 }
             }
         };
+        self.held_bytes = held_bytes;
         self.held.push(HeldResult {
             unit_id: unit_id.to_owned(),
             output,
@@ -309,7 +315,7 @@ mod tests {
         let small = events("scan", "node", "3");
         assert!(scan.hold("b", output(small.clone())).is_none());
         // The rest goes through a file.
-        scan.held_bytes = MAX_HELD_BYTES;
+        scan.held_bytes = MAX_WHOLE_BYTES;
         assert!(scan.hold("a", output(small.clone())).is_none());
         let is_spilled = |held: &HeldResult| held.spilled_events.is_some();
         assert_eq!(
@@ -328,5 +334,24 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_logs_of_results_in_files_are_held_in_memory_too() {
+        let mut scan = RepeatedScan::new(CompletedScanRecord {
+            contract: CONTRACT.into(),
+            inputs: "inputs".into(),
+            snapshot_id: "snapshot".into(),
+            results: BTreeMap::new(),
+        });
+        // Two more logs fit, whatever the events take.
+        scan.held_bytes = MAX_HELD_BYTES - 2 * "log".len();
+        let held = ["a", "b", "c"].map(|unit| {
+            scan.hold(unit, output(events("scan", "node", "3")))
+                .is_none()
+        });
+        assert_eq!(held, [true, true, false]);
+        assert_eq!(scan.held_bytes, MAX_HELD_BYTES);
+        assert!(scan.held.iter().all(|held| held.spilled_events.is_some()));
     }
 }
