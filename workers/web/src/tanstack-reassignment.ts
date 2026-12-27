@@ -76,8 +76,8 @@ export function propertyWrites(container: Node): PropertyWrite[] {
   return writes;
 }
 
-/** Whether a node is a use of this variable. */
-const isVariable = (node: Node | null, name: string, scope: Node): boolean => (
+/** Whether a node is a use of this variable. A name of the file itself has no scope. */
+export const isVariable = (node: Node | null, name: string, scope: Node | undefined): boolean => (
   node !== null && isIdentifier(node) && node.text === name && bindingScope(node, name) === scope
 );
 

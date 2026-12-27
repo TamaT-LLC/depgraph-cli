@@ -29,8 +29,8 @@ import {
   type SourceFile,
 } from "typescript/unstable/ast";
 import { addsNothing, branches, propertyName, typedLiteral, visit, withoutTypes } from "./tanstack-ast";
-import { boundNames, declaredValue, type FileName } from "./tanstack-module-names";
-import { isMember, propertyWrites, type PropertyWrite } from "./tanstack-reassignment";
+import { boundNames, declaredValue, fileNameKey, type FileName } from "./tanstack-module-names";
+import { isMember, isVariable, propertyWrites, type PropertyWrite } from "./tanstack-reassignment";
 import { bindingScope, isLocalName, localValue } from "./tanstack-scope";
 import { asObject } from "./tanstack-start-syntax";
 
@@ -239,10 +239,20 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const topLevelName = (relativePath: string, identifier: Identifier): FileName | null => (
     isLocalName(identifier, identifier.text) ? null : input.declarationOf({ relativePath, name: identifier.text })
   );
+  const topLevelValues = new Map<string, Located | null>();
+  const findTopLevelValue = ({ relativePath, name }: FileName): Located | null => {
+    const sourceFile = input.sourceFiles.get(relativePath);
+    const expression = sourceFile && declaredValue(sourceFile, name);
+    return expression ? { relativePath, expression } : null;
+  };
   const topLevelValue = (name: FileName | null): Located | null => {
-    const sourceFile = name && input.sourceFiles.get(name.relativePath);
-    const expression = sourceFile && declaredValue(sourceFile, name.name);
-    return expression ? { relativePath: name.relativePath, expression } : null;
+    if (!name) return null;
+    const key = fileNameKey(name);
+    const known = topLevelValues.get(key);
+    if (known !== undefined) return known;
+    const value = findTopLevelValue(name);
+    topLevelValues.set(key, value);
+    return value;
   };
   /** The value of the variable that an identifier stands for. */
   const variableValue = (relativePath: string, identifier: Identifier): Located | null => {
@@ -347,22 +357,19 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const declared = scope ? { relativePath, name: identifier.text } : topLevelName(relativePath, identifier);
     if (!declared) return [];
     return writesIn(declared.relativePath)
-      .filter(({ variable }) => variable.text === declared.name && bindingScope(variable, variable.text) === scope)
+      .filter(({ variable }) => isVariable(variable, declared.name, scope))
       .map(({ property }) => property);
   };
 
   /** Whether the names of the options that a variable has are those of its declaration and of the code that sets one. */
-  const isFixed = (relativePath: string, identifier: Identifier, { expression }: Located): boolean => (
-    isConstant(expression) && !writtenOptions(relativePath, identifier).includes(null)
-  );
+  const isFixed = ({ expression }: Located, written: ReadonlyArray<string | null>): boolean => isConstant(expression) && !written.includes(null);
 
   /** An option whose value the source does not show. Nothing says that such an object has a mask. */
   const hiddenOption = (relativePath: string, name: string): StatedOption => (name === "mask" ? null : { relativePath, expression: null });
-  /** Whether an item can state an option that the source does not show, as `...overrides` and `[key]: value` can. */
-  const isOpen = (relativePath: string, item: OptionItem): boolean => (
-    "spread" in item ? !isReadableObject({ relativePath, expression: item.spread }) : item.name === null
-  );
-  const isReadable = (relativePath: string, items: readonly OptionItem[]): boolean => !items.some((item) => isOpen(relativePath, item));
+  /** Whether no item can state an option that the source does not show, as `...overrides` and `[key]: value` can. */
+  const isReadable = (relativePath: string, items: readonly OptionItem[]): boolean => items.every((item) => (
+    "spread" in item ? isReadableObject({ relativePath, expression: item.spread }) : item.name !== null
+  ));
   const readObject = readsOnce(({ relativePath, expression }): boolean => {
     if (isObjectLiteralExpression(expression)) return isReadable(relativePath, objectItems(expression));
     if (isCallExpression(expression)) return isReadableCall(relativePath, expression);
@@ -378,7 +385,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   }
   function isReadableVariable(relativePath: string, identifier: Identifier): boolean {
     const value = variableValue(relativePath, identifier);
-    return value !== null && isFixed(relativePath, identifier, value) && isReadableObject(value);
+    return value !== null && isFixed(value, writtenOptions(relativePath, identifier)) && isReadableObject(value);
   }
   function isReadableChoice(relativePath: string, value: Expression): boolean {
     return choices(value)?.every((expression) => isReadableObject({ relativePath, expression })) ?? false;
@@ -389,9 +396,9 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     return statedOption(relativePath, items, name) ?? (isReadable(relativePath, items) ? null : hiddenOption(relativePath, name));
   };
   const declaredOption = (relativePath: string, identifier: Identifier, value: Located, name: string): StatedOption => {
-    const isSet = writtenOptions(relativePath, identifier).includes(name);
+    const written = writtenOptions(relativePath, identifier);
     const stated = objectOption(value, name);
-    return isSet || (stated && !isFixed(relativePath, identifier, value)) ? { relativePath, expression: null } : stated;
+    return written.includes(name) || (stated && !isFixed(value, written)) ? { relativePath, expression: null } : stated;
   };
   const variableOption = (relativePath: string, identifier: Identifier, name: string): StatedOption => {
     const value = variableValue(relativePath, identifier);
@@ -423,19 +430,22 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     if ("spread" in item) return objectOption({ relativePath, expression: item.spread }, name);
     return item.name === name && item.value ? { relativePath, expression: item.value } : null;
   };
-  /** The last item that states an option wins. The properties that a component adds to an element, as in `<Link to="/posts" {...props}>`, seldom state one. */
-  function statedOption(relativePath: string, items: readonly OptionItem[], name: string): StatedOption {
-    for (const item of items.toReversed()) {
-      const stated = itemOption(relativePath, item, name);
-      if (stated) return stated;
+  /** The last item that states an option wins. */
+  const lastStated = (relativePath: string, items: readonly OptionItem[], name: string): { stated: StatedOption; later: readonly OptionItem[] } => {
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const stated = itemOption(relativePath, items[index]!, name);
+      if (stated) return { stated, later: items.slice(index + 1) };
     }
-    return null;
+    return { stated: null, later: [] };
+  };
+  /** An option of a call or an element. The properties that a component adds to an element, as in `<Link to="/posts" {...props}>`, seldom state one. */
+  function statedOption(relativePath: string, items: readonly OptionItem[], name: string): StatedOption {
+    return lastStated(relativePath, items, name).stated;
   }
   /** The option of an object literal. An item behind it that is not known can replace it. */
   function literalOption(relativePath: string, items: readonly OptionItem[], name: string): StatedOption {
-    const stated = statedOption(relativePath, items, name);
-    const last = items.findLastIndex((item) => itemOption(relativePath, item, name) !== null);
-    return stated && !isReadable(relativePath, items.slice(last + 1)) ? { relativePath, expression: null } : stated;
+    const { stated, later } = lastStated(relativePath, items, name);
+    return isReadable(relativePath, later) ? stated : { relativePath, expression: null };
   }
   /** The `to` of `mask={{ to: "/posts" }}`. A mask that cannot be read stands for itself. */
   const maskOption = (mask: Located): StatedOption => (
