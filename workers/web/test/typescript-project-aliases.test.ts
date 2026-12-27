@@ -222,9 +222,12 @@ test("a package stays a candidate when only a module suffix leads its alias to a
   for (const specifier of ["published", "#published"]) assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["candidates", "apps/web/src/ui.ios.ts"], specifier);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "#ui"), ["candidates", "apps/web/src/ui.ios.ts", "packages/ui/index.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "both"), ["candidates", "apps/web/src/both.ios.ts", "apps/web/src/both.ts"]);
+  // The package has an entry that only another platform or a build would provide.
+  for (const [specifier, file] of [["ios", "packages/ios/index.ios.ts"], ["unbuilt", "apps/web/src/ui.ios.ts"], ["#unbuilt", "apps/web/src/ui.ios.ts"]] as const) {
+    assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["candidates", file], specifier);
+  }
   // Without the alias, these imports lead nowhere or to the same file.
   for (const specifier of ["unlisted", "#guessed", "#unlisted"]) assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["resolved", "apps/web/src/ui.ios.ts"], specifier);
-  assert.deepEqual(await resolve("apps/web/src/main.ts", "ios"), ["resolved", "packages/ios/index.ios.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "same"), ["resolved", "packages/same/index.ios.ts"]);
   const main = path.join(root, "apps/web/src/main.ts");
   const web = owningPackage(workspace, main);

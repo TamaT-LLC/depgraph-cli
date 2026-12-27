@@ -1161,6 +1161,8 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
         // An import for types passes over JSON, and one for values does not.
         ("apps/web/src/value/index.json", "./value", OPEN),
         ("apps/web/src/value", "./value", OTHER),
+        // The inventory of the plan leaves out this file, which the worker finds.
+        ("apps/web/src/value.JS", "./value.JS", OWN),
     ] {
         assert_eq!(
             target_of(own_file, specifier)?,
@@ -1168,6 +1170,33 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
             "{own_file} {specifier}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn data_in_one_root_dir_does_not_settle_an_import_that_may_be_for_types() -> Result<()> {
+    let target_with = |second: &str| {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one","../../packages/two"]}}"#,
+            ),
+            ("packages/one/data/index.json", "{}"),
+            (second, "export const value = 1;"),
+            ("apps/web/src/main.ts", "import { value } from './data';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        let (target, resolution) = only_web_import(&plan);
+        anyhow::Ok((target.map(|id| id == one), resolution))
+    };
+    assert_eq!(
+        target_with("packages/two/data.ts")?,
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    assert_eq!(
+        target_with("packages/two/other.ts")?,
+        (Some(true), AnalysisDependencyResolution::Resolved)
+    );
     Ok(())
 }
 

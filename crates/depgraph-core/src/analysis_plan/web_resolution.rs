@@ -375,21 +375,23 @@ pub(super) fn resolve_in_root_dirs(
     if !is_asset && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
+    let owner_in = |paths: &[String], lookup| paths.iter().find_map(|path| owner_of(path, lookup));
     let mut owners = paths
         .iter()
-        .map(|paths| {
-            paths
-                .iter()
-                .find_map(|path| owner_of(path, WorkerLookup::Runtime))
-        })
+        .map(|paths| owner_in(paths, WorkerLookup::Runtime))
         .collect::<BTreeSet<_>>();
     if owners.iter().all(Option::is_none) {
         return None;
     }
-    // Only an import for types passes over the file, and the plan does not tell them apart.
-    if let Some(owner) = owner_of(&path, WorkerLookup::Runtime) {
-        owners.insert(Some(owner));
-    }
+    // An import for types passes over `.json` and `.astro` files, and the plan does not tell it apart.
+    let of_types = paths
+        .iter()
+        .filter_map(|paths| owner_in(paths, WorkerLookup::Types));
+    owners.extend(
+        of_types
+            .chain(owner_of(&path, WorkerLookup::Runtime))
+            .map(Some),
+    );
     Some(shared_owner(owners))
 }
 
@@ -455,14 +457,15 @@ enum WorkerLookup {
 
 /// Exactly the files that the worker tries for a relative import of `path`, as
 /// `fileBaseCandidates` in `imports.ts` lists them. A file that only
-/// [`source_candidates`] has must not hide one in another root directory.
+/// [`source_candidates`] has must not hide one in another root directory. The
+/// inventory has no source with an upper-case extension, so none is replaced.
 fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
     let name_start = path.rfind('/').map_or(0, |index| index + 1);
     let (stem, extension) = match path[name_start..].rfind('.') {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
         _ => (path, ""),
     };
-    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
+    let substitutes: &[&str] = match extension {
         ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
         ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
         ".mjs" => &[".mts", ".d.mts", ".mjs"],

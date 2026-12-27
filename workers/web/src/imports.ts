@@ -4433,18 +4433,24 @@ function leadsToListedImport(specifier: string, resolution: Resolution): boolean
   return specifier.startsWith("#") && (resolution.targets.length === 0 || leadsToListedPackage(resolution));
 }
 
+/** Whether the resolution leads to an entry of a package that no file provides, for example before a build. */
+function leadsToMissingFile({ unlocated }: Resolution): boolean {
+  return unlocated !== undefined && unlocated.packages.length > 0;
+}
+
 /** Adds what the import means in a build that does not find the suffixed file of the alias, if it leads somewhere there. */
 function withTargetsOfOtherPlatforms(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
   const ofAlias = resolutionOfAlias(aliases);
   if (!isKnown) return ofAlias;
   const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
   const union = unionOfTargets([ofAlias, resolution]);
-  if (union.targets.length === ofAlias.targets.length) return withUnlocated(ofAlias, unlocated);
-  return withUnlocated({
-    ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }),
-    ...union,
-    mayHaveOtherTargets: [ofAlias, resolution].some(isOpen),
-  }, unlocated);
+  const hasOtherTarget = union.targets.length > ofAlias.targets.length || leadsToMissingFile(resolution);
+  if (!hasOtherTarget) return withUnlocated(ofAlias, unlocated);
+  return withUnlocated({ ...mergedCandidates(aliases, union), mayHaveOtherTargets: [ofAlias, resolution].some(isOpen) }, unlocated);
+}
+
+function mergedCandidates(aliases: ProjectAliasLookup, union: Pick<Resolution, "targets" | "targetConditions" | "condition">): Resolution {
+  return { ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }), ...union };
 }
 
 /** Whether the resolution may lead to more than the files that it lists. */
