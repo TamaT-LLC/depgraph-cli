@@ -78,7 +78,7 @@ export function isUnclearItem(item: ObjectLiteralElementLike): boolean {
 
 type NamedItem = Exclude<ObjectLiteralElementLike, SpreadAssignment>;
 
-export function setsName(item: ObjectLiteralElementLike, name: string): item is NamedItem {
+function setsName(item: ObjectLiteralElementLike, name: string): item is NamedItem {
   return !isSpreadAssignment(item) && propertyName(item.name) === name;
 }
 
@@ -97,15 +97,24 @@ function spreadObjects(expression: Expression): ObjectLiteralExpression[] | null
 }
 
 /** Whether an item can set a name, though the code does not state that it does. */
-export function canSetName(item: ObjectLiteralElementLike, name: string): boolean {
+function canSetName(item: ObjectLiteralElementLike, name: string): boolean {
   if (!isSpreadAssignment(item)) return isUnclearItem(item);
   const objects = spreadObjects(item.expression);
-  return objects === null || objects.some(({ properties }) => properties.some((inner) => setsName(inner, name) || canSetName(inner, name)));
+  return objects === null || objects.some(({ properties }) => properties.some((inner) => canAffectName(inner, name)));
+}
+
+const canAffectName = (item: ObjectLiteralElementLike, name: string): boolean => setsName(item, name) || canSetName(item, name);
+
+/** The items that can replace one of the names of an object, or add it where there is none. */
+export function replacementsOf({ properties }: ObjectLiteralExpression, ...names: string[]): Node[] {
+  return properties.filter((item, index) => names.some((name) => (
+    canSetName(item, name) && !properties.slice(index + 1).some((later) => setsName(later, name))
+  )));
 }
 
 /** The item that sets a name of an object: undefined without one, null where a later item can replace it. */
 export function effectiveItem({ properties }: ObjectLiteralExpression, name: string): NamedItem | null | undefined {
-  const last = properties.findLast((item) => canSetName(item, name) || setsName(item, name));
+  const last = properties.findLast((item) => canAffectName(item, name));
   return last && (setsName(last, name) ? last : null);
 }
 

@@ -30,7 +30,7 @@ import {
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
-import { effectiveExpression, effectiveItem, isUnclearItem, propertyName, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, isUnclearItem, propertyName, replacementsOf, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
@@ -140,7 +140,7 @@ function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>
   if (!isPropertyAssignment(item)) return { handler: item, middleware: null, unclear: [] };
   const value = withoutTypes(item.initializer);
   return isObjectLiteralExpression(value)
-    ? { handler: member(value, "handler"), middleware: effectiveExpression(value, "middleware"), unclear: value.properties.filter(isUnclearItem) }
+    ? { handler: member(value, "handler"), middleware: effectiveExpression(value, "middleware"), unclear: replacementsOf(value, "handler", "middleware") }
     : { handler: value, middleware: null, unclear: [] };
 }
 
@@ -202,5 +202,5 @@ export function routeHandlers(server: Expression | null): RouteHandlers {
   if (!object) return { handlers: [], unread: [server] };
   const value = member(object, "handlers");
   const { handlers, unread } = value ? handlersIn(value) : { handlers: [], unread: [] };
-  return { handlers, unread: [...object.properties.filter(isUnclearItem), ...unread] };
+  return { handlers, unread: [...replacementsOf(object, "handlers", "middleware"), ...unread] };
 }

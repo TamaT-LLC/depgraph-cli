@@ -2,15 +2,12 @@ import path from "node:path";
 import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isCallExpression,
-  isComputedPropertyName,
   isIdentifier,
   isObjectLiteralExpression,
   isPropertyAssignment,
-  isSpreadAssignment,
   type CallExpression,
   type Expression,
   type Node,
-  type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
 import {
@@ -25,7 +22,7 @@ import {
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
-import { effectiveExpression, effectiveItem, canSetName, literal, namedImports, propertyExpression, propertyName, setsName, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, literal, namedImports, propertyExpression, replacementsOf, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
@@ -97,13 +94,13 @@ interface MiddlewareDeclaration extends FileName {
   node: GraphNode;
 }
 
-/** A route and the file that states it. */
 interface ItemMeaning {
   chain: ChainDeclaration | undefined;
   declaration: MiddlewareDeclaration | undefined;
   added: MiddlewareItem[] | null;
 }
 
+/** A route and the file that states it. */
 interface RouteRecord {
   relativePath: string;
   node: GraphNode;
@@ -226,11 +223,6 @@ function stepNamed<Step extends ChainStep>(steps: readonly Step[], ...names: str
 function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null {
   const options = step?.call.arguments[0];
   return options && isObjectLiteralExpression(options) ? options : null;
-}
-
-/** The items that can replace a member of an object, or add it where there is none. */
-function replacementsOf({ properties }: ObjectLiteralExpression, name: string): Node[] {
-  return properties.slice(properties.findLastIndex((item) => setsName(item, name)) + 1).filter((item) => canSetName(item, name));
 }
 
 /** The method of an object: undefined without one, null where only running the code tells it. */
@@ -726,8 +718,10 @@ export function collectTanStackStartSemanticDelta(
       const { chain, declaration, added } = itemMeaning(item);
       if (declaration) uses.push({ ...item, declaration });
       else if (!chain || !added) warnUndeclared(item, usedName(item).name || "<dynamic>", place);
-      else if (!expanded.has(chain)) queue.push(...added);
-      if (chain) expanded.add(chain);
+      else if (!expanded.has(chain)) {
+        expanded.add(chain);
+        queue.push(...added);
+      }
     }
     return uses;
   };
