@@ -120,6 +120,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [plugin('(): Partial<Record<string, unknown>> => ({ dir: "a" })'), "a"], [`const load = (): Record<string, unknown> => ({ dir: "a" }); ${plugin("load")}`, "a"], [plugin('{ router: <Record<string, unknown>>{ dir: "a" } }'), "a"],
     [plugin('{ x: a < 1, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: () => { for (let i = 0; i < n.length; i++) {} }, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: a < b, dir, y: b > 2 }'), null],
     [`const extra = low < v && high > v ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null], [`const extra = major >= 5 ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null],
+    [`const plugins = [docs({ dir: "x" })]; ${plugin('{ dir: "a", ...(plugins.length && { target: 1 }) }')}`, "a"], [`const other = { dir: "x" }; ${plugin('{ dir: "a", ...(other ? { target: 1 } : {}) }')}`, "a"],
+    [plugin('{ ["router"]: { ["dir"]: "a" } }'), "a"],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
@@ -128,7 +130,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
 
 test("tells whether a part of the options is not read", () => {
   const hasUnread = (call: string): boolean => readPluginSettings(`import { base } from "./base"; const local = { ...base }; const own = {}; ${call}`).hasUnread;
-  for (const options of ["base", "{ ...base }", "{ router: base }", "local", "own.router", "load(own)", "() => { log(); return own; }", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
+  for (const options of ["base", "{ ...base }", "{ router: base }", "{ [key]: 1 }", "{ get router() { return own; } }", "local", "own.router", "load(own)", "() => { log(); return own; }", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
     assert.equal(hasUnread(`tanstackRouter(${options})`), true, options);
   }
   assert.equal(hasUnread("const options = { dev: { target: 1 } }.dev; tanstackRouter(options)"), true);
@@ -138,9 +140,9 @@ test("tells whether a part of the options is not read", () => {
 });
 
 test("knows options that are the result of a function", () => {
-  const isFunction = (options: string): boolean => readPluginSettings(`const own = {}; const load = () => own; function make() { return own; } let later; const other = () => own; const named = function () {}; tanstackRouter(${options})`).isFunction;
+  const isFunction = (options: string): boolean => readPluginSettings(`const own = {}; const load = () => own; function make() { return own; } let later; const other = () => own; const named = function () {}; run(function shadowed() { const shadowed = {}; }); tanstackRouter(${options})`).isFunction;
   for (const options of ["() => own", "(): Options => own", "(() => own)", "function () { return own; }", "async () => own", "_ => own", "load", "make", "named"]) assert.equal(isFunction(options), true, options);
-  for (const options of ["", "own", "{ target: () => own }", "(own)", "later", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
+  for (const options of ["", "own", "{ target: () => own }", "(own)", "later", "shadowed", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
 });
 
 test("knows a call of the plugin by the exported name or the import", () => {

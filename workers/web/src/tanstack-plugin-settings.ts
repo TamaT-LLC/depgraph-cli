@@ -37,6 +37,7 @@ const COMPARISON_ENDS: Kinds = new Set([
   SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken, SyntaxKind.ColonToken,
   SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.PlusToken, SyntaxKind.DotDotDotToken,
 ]);
+const CONDITION_ENDS: Kinds = new Set([SyntaxKind.AmpersandAmpersandToken, SyntaxKind.QuestionToken]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
 const PREFIX_WORDS: Kinds = new Set([
   SyntaxKind.NewKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.AwaitKeyword, SyntaxKind.VoidKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.YieldKeyword,
@@ -326,6 +327,17 @@ function objectAtStart(value: Tokens): Tokens | null {
   return OBJECT_CONTINUATIONS.has(kindAt(value, object.length)) ? null : object;
 }
 
+/** A member with `"name"` in place of `["name"]`. */
+function withPlainKey(member: Tokens): Tokens {
+  const isComputed = kindAt(member, 0) === SyntaxKind.OpenBracketToken && kindAt(member, 2) === SyntaxKind.CloseBracketToken;
+  return isComputed && literalOf(member[1]) ? [member[1]!, ...member.slice(3)] : member;
+}
+
+/** Whether only running the config tells what a member adds: `[key]: value` or `get name() {}`. */
+const isDynamicMember = (member: Tokens): boolean => (
+  kindAt(member, 0) === SyntaxKind.OpenBracketToken || (kindAt(member, 0) === SyntaxKind.GetKeyword && kindAt(member, 2) === SyntaxKind.OpenParenToken)
+);
+
 /** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
 function valueOfMember(member: Tokens): Tokens | null {
   if (kindAt(member, 1) === SyntaxKind.ColonToken) return member.slice(2);
@@ -372,13 +384,20 @@ function referencedNames(expression: Tokens): string[] {
   });
 }
 
+/** The part of `test && options` and `test ? options : others` behind the condition, which itself adds nothing. */
+function withoutCondition(expression: Tokens): Tokens {
+  const inner = isInParentheses(expression) ? expression.slice(1, -1) : expression;
+  const [end = -1] = outerIndexes(inner, CONDITION_ENDS);
+  return inner.slice(end + 1);
+}
+
 /** Whether an expression or a variable that it leads to shows one of some settings. */
 function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
   const names = new Set(referencedNames(expression));
   const shown = [expression];
   // The loop also visits the names that it adds.
   for (const text of names) {
-    const value = lookup(text) ?? [];
+    const value = withoutCondition(lookup(text) ?? []);
     shown.push(value);
     for (const reference of referencedNames(value)) names.add(reference);
   }
@@ -404,7 +423,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     if (known) return known;
     // An object that names itself adds nothing.
     readings.set(start, NO_READING);
-    const read = commaParts(argumentTokens(object, 0)).map((member) => readMember(member, depth)).reduce(bothReadings, NO_READING);
+    const read = commaParts(argumentTokens(object, 0)).map((member) => readMember(withPlainKey(member), depth)).reduce(bothReadings, NO_READING);
     readings.set(start, read);
     return read;
   };
@@ -412,7 +431,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     const value = depth < MAX_DEPTH ? resolvedValue(lookup, source) : [];
     if (!hasMatchingBrackets(value)) return looseReading(value, name);
     const object = objectAtStart(value);
-    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, source, [name, holder]) };
+    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, withoutCondition(source), [name, holder]) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === holder) return { ...readSetting(lookup, value, name, null, depth), isStated: true };
@@ -420,6 +439,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
   };
   const readMember = (member: Tokens, depth: number): SettingReading => {
     if (kindAt(member, 0) === SyntaxKind.DotDotDotToken) return readExpression(member.slice(1), depth);
+    if (isDynamicMember(member)) return { ...NO_READING, hasUnread: true };
     const value = valueOfMember(member);
     return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
   };
@@ -455,7 +475,7 @@ function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const lookup = valueLookup(tokens);
   const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
   const value = resolvedValue(lookup, argument);
-  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) || namesFunction(tokens, argument) };
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) || namesFunction(tokens, value) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
   const options = functionResult(value);
   // Start takes the settings of its router only from the nested objects.
