@@ -117,14 +117,20 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 }
 
 /**
- * The comments of a file, except those that can be the scanner's misreading of
- * a regular expression such as `/\/*$/`. Such a block comment has no end, or
- * ends with the next real one and so holds the start of that.
+ * Whether a block comment can be the scanner's misreading of a regular
+ * expression such as `/\/*$/`. The slash that starts the expression is before
+ * it on the same line. The comment has no end, or ends with the next real one
+ * and so holds the start of that.
  */
+function canBeRegularExpression({ text, start, unterminated }: TypeScriptSyntaxToken, source: string): boolean {
+  const lineStart = source.lastIndexOf("\n", start) + 1;
+  return unterminated || (text.includes("/*", 2) && source.slice(lineStart, start).includes("/"));
+}
+
+/** The comments of a file, except those that can be part of a regular expression. */
 export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
-  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
-    .filter(({ kind, text, unterminated }) => (
-      kind === SyntaxKind.SingleLineCommentTrivia
-      || (kind === SyntaxKind.MultiLineCommentTrivia && !unterminated && !text.includes("/*", 2))
-    ));
+  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx).filter((token) => (
+    token.kind === SyntaxKind.SingleLineCommentTrivia
+    || (token.kind === SyntaxKind.MultiLineCommentTrivia && !canBeRegularExpression(token, source))
+  ));
 }
