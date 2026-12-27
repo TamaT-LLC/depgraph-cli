@@ -1,4 +1,4 @@
-import { commentModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { commentModuleRequests, compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
@@ -3413,7 +3413,10 @@ export async function scan(
     });
   }
   const jsonModules = analysisUnit?.stage === "syntax" ? new Map<string, string>() : await readJsonModules(root, await importedJsonFiles(root, resolver, workspace, compilerSources, precompilerExtractions));
-  const staticCompilerConfig = await resolver.compilerConfigFor(typeScriptPathRequests, moduleRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(
+    typeScriptPathRequests,
+    analysisUnit?.stage === "syntax" ? [] : compilerModuleRequests(root, compilerSources, precompilerExtractions),
+  );
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
