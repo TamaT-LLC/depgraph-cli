@@ -1,5 +1,5 @@
 import { compareUtf8 } from "./types";
-import { selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
+import { declaredLocalPath, selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
 
 /** The versions of a declared dependency that the workspace or the lockfile has. */
 export type PackageVersions = (owner: PackageRecord, name: string) => string[];
@@ -36,9 +36,9 @@ const COMPARED_MAJORS: Readonly<Record<string, (major: number, rest: string, pre
 };
 const sameMajor = (major: number): Majors => [major, major];
 
-/** The majors whose first version has prereleases in the range. No version comes before the `-0` of `<2.0.0-0`. */
+/** The majors whose first version has prereleases in the range. `<2.0.0-rc.1` alone is meant to end in v1. */
 function majorsWithPrereleases(bounds: readonly RegExpExecArray[]): Set<number> {
-  const stated = bounds.filter(([, operator, , rest, prerelease]) => prerelease !== undefined && isAtMajor(rest!) && !(operator === "<" && prerelease === "0"));
+  const stated = bounds.filter(([, operator, , rest, prerelease]) => operator !== "<" && prerelease !== undefined && isAtMajor(rest!));
   return new Set(stated.map(([, , major]) => Number(major)));
 }
 
@@ -60,14 +60,21 @@ function rangeSupport(declared: string): StartVersion["support"] {
   return alternatives.some(([first, last]) => first <= 1 && last >= 1) ? "assumed" : "unsupported";
 }
 
-/** The versions of a dependency that the workspace or the lockfile has, where its range does not name one. */
-export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
-  // As in `startVersion`, a library can accept more versions than the one that it installs for itself.
-  const range = owner.dependencies.get(name)?.installRange ?? null;
+function installCandidates(workspace: Workspace, owner: PackageRecord, name: string, range: string): string[] {
   const { workspacePackages, externalInstances } = selectPackageInstallCandidates(workspace, owner, name, range);
   const versioned = workspacePackages.filter(({ manifest }) => typeof manifest.version === "string");
   // Without a lock entry, the selection has the range in place of a version.
-  const versions = [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== range);
+  return [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== range);
+}
+
+/** The versions of a dependency that the workspace or the lockfile has, where its range does not name one. */
+export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
+  // As in `startVersion`, a library can accept more versions than the one that it installs for itself.
+  const { range, installRange } = owner.dependencies.get(name)!;
+  const installed = installCandidates(workspace, owner, name, installRange);
+  // No package of the workspace is at `file:./start.tgz`. The other range can still find its lock entry.
+  const isArchive = installed.length === 0 && declaredLocalPath(owner, installRange) !== undefined;
+  const versions = isArchive ? installCandidates(workspace, owner, name, range) : installed;
   return [...new Set(versions)].sort(compareUtf8);
 }
 
