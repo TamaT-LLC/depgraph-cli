@@ -184,10 +184,7 @@ function routerBindings(node: Node): RouterBinding[] {
 function patternsOf(body: Node | undefined, parameter: string): RouterBinding[] {
   if (!body || !isBlock(body)) return [];
   const statements = body.statements.filter(isVariableStatement);
-  return statements.map(({ declarationList }) => declarationList)
-    // Another `var` can give the same name a new value.
-    .filter(({ flags }) => (flags & NodeFlags.BlockScoped) !== 0)
-    .flatMap(({ declarations }) => [...declarations])
+  return statements.flatMap(({ declarationList }) => [...declarationList.declarations])
     .filter(({ name, initializer }) => !isIdentifier(name) && initializer && isNamed(initializer, parameter) && keepsValue(initializer, body.parent))
     .map(({ name }) => ({ name, scope: body }));
 }
