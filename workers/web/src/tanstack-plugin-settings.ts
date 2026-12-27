@@ -26,7 +26,7 @@ const OBJECT_CONTINUATIONS: Kinds = new Set([
 /** The tokens that end a statement, also one without a semicolon. */
 const STATEMENT_ENDS: Kinds = new Set([
   SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword,
-  SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword, SyntaxKind.ImportKeyword,
+  SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword,
 ]);
 const VALUE_ENDS: Kinds = new Set([...STATEMENT_ENDS, SyntaxKind.CommaToken]);
 const VALUE_LASTS: Kinds = new Set([
@@ -37,11 +37,17 @@ const VALUE_LASTS: Kinds = new Set([
 const WORD_OPERATORS: Kinds = new Set([
   SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword, SyntaxKind.InKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.IsKeyword, SyntaxKind.ExtendsKeyword,
 ]);
+/** The tokens after the `>` of a type inside of a larger one. */
+const TYPE_CONTINUATIONS: Kinds = new Set([
+  SyntaxKind.GreaterThanToken, SyntaxKind.AmpersandToken, SyntaxKind.BarToken, SyntaxKind.CommaToken, SyntaxKind.OpenBracketToken,
+]);
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
 const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
 const ARROW: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken]);
 const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
+/** Parentheses and objects that nest, or objects that name each other, deeper than this are not read. */
+const MAX_DEPTH = 64;
 const COMMA: Kinds = new Set([SyntaxKind.CommaToken]);
 const CLOSER_OF: ReadonlyMap<SyntaxKind | undefined, SyntaxKind> = new Map([
   [SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken],
@@ -153,7 +159,7 @@ const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0
 /** The index behind `<Options>` in front of an expression. */
 function indexAfterAssertion(expression: Tokens): number {
   if (kindAt(expression, 0) !== SyntaxKind.LessThanToken) return 0;
-  return expression.findIndex(({ kind }, index) => kind === SyntaxKind.GreaterThanToken && kindAt(expression, index + 1) !== kind) + 1;
+  return expression.findIndex(({ kind }, index) => kind === SyntaxKind.GreaterThanToken && !TYPE_CONTINUATIONS.has(kindAt(expression, index + 1))) + 1;
 }
 
 /** An expression without the casts around it and the `!` behind it. */
@@ -162,10 +168,14 @@ function withoutCasts(expression: Tokens): Tokens {
   return kindAt(uncast, uncast.length - 1) === SyntaxKind.ExclamationToken ? uncast.slice(0, -1) : uncast;
 }
 
+/** Whether an expression is all inside of parentheses. */
+const isInParentheses = (expression: Tokens): boolean => kindAt(expression, 0) === SyntaxKind.OpenParenToken && isEnclosed(expression);
+
 /** An expression without its casts and the parentheses around it. */
 function plainExpression(expression: Tokens): Tokens {
-  const plain = withoutCasts(expression);
-  return kindAt(plain, 0) === SyntaxKind.OpenParenToken && isEnclosed(plain) ? plainExpression(plain.slice(1, -1)) : plain;
+  let plain = withoutCasts(expression);
+  for (let depth = 0; depth < MAX_DEPTH && isInParentheses(plain); depth += 1) plain = withoutCasts(plain.slice(1, -1));
+  return plain;
 }
 
 /** Whether an expression starts with `function`, `async` or the parameters of an arrow function. */
@@ -273,8 +283,6 @@ interface SettingReading {
 }
 
 const NO_READING: SettingReading = { isStated: false, value: undefined, hasUnread: false, isPossible: false };
-/** Objects that nest or name each other deeper than this are not read. */
-const MAX_OBJECT_DEPTH = 64;
 
 /** The value of the later part, or else that of the earlier one, which a later part that only shows the setting hides. */
 function lastValue(earlier: SettingReading, later: SettingReading): SettingReading["value"] {
@@ -337,7 +345,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     return read;
   };
   const readExpression = (source: Tokens, depth: number): SettingReading => {
-    const value = depth < MAX_OBJECT_DEPTH ? resolvedValue(lookup, source) : [];
+    const value = depth < MAX_DEPTH ? resolvedValue(lookup, source) : [];
     if (!hasMatchingBrackets(value)) return looseReading(value, name);
     const object = objectAtStart(value);
     return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, source, [name, holder]) };

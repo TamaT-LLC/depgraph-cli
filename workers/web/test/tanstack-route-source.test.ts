@@ -111,6 +111,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const isApp = mode === "app"\nreturn { plugins: [tanstackRouter({ dir: "a", ...(isApp && { target: 1 }) })] }`, "a"], [`const isApp = test(mode)\nplugins.push(tanstackRouter({ dir: "a", ...(isApp ? { target: 1 } : {}) }))`, "a"],
     [`const options = ({ dir: "a" })\nreturn tanstackRouter(options)`, "a"], [`const load = async () => ({ dir: "a" })\nreturn tanstackRouter(load)`, "a"], [`const options = { dir: "a" } as const\nreturn tanstackRouter(options)`, "a"],
     ['const plugins = [tanstackRouter({ dir: "a", ...(test ? { plugins: [] } : own.plugins) })];', "a"],
+    [`const options: import("./types").Options = { dir: "a" }; ${plugin("options")}`, "a"], [`const extra = isDev && import.meta.env.X ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null],
+    [plugin('<Partial<A> & B>{ dir: "a" }'), "a"], [plugin(`${"(".repeat(20_000)}{}${")".repeat(20_000)}`), undefined],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
