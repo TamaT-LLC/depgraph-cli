@@ -3,6 +3,7 @@ import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isArrayLiteralExpression,
   isArrowFunction,
+  isBlock,
   isCallExpression,
   isConditionalExpression,
   isFunctionExpression,
@@ -220,7 +221,7 @@ function returnedIdentifier(expression: Expression | null): { name: string; node
     const identifier = unwrap(value.body);
     return isIdentifier(identifier) ? { name: identifier.text, node: identifier } : null;
   }
-  if ("statements" in value.body) {
+  if (isBlock(value.body)) {
     for (const statement of value.body.statements) {
       if (isReturnStatement(statement) && statement.expression) {
         const returned = unwrap(statement.expression);

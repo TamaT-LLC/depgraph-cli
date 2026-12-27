@@ -29,7 +29,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { literal, namedImports, property, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { appendGroupedItem } from "./semantic-validation-utils";
@@ -783,14 +783,15 @@ export function collectTanStackStartSemanticDelta(
     const parent = parentName === null ? null : declarationOf({ relativePath, name: parentName });
     return parent ? routesByName.get(fileNameKey(parent)) : undefined;
   };
-  /** The route at the end of the `getParentRoute` functions. A file route has none, because its place comes from its file. */
+  /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. */
   const topRoute = (route: DeclaredRoute): GraphNode | null => {
     const lineage = new Set([route]);
     for (const child of lineage) {
       const parent = declaredParentOf(child);
       if (parent) lineage.add(parent);
     }
-    return [...lineage].at(-1)!.node;
+    const top = [...lineage].at(-1)!;
+    return property(top.options, "getParentRoute") ? null : top.node;
   };
   const declarationsByNode = Map.groupBy(declaredRoutes, ({ node }) => node);
   /** The roots whose middleware runs before a route. */

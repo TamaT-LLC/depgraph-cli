@@ -71,9 +71,10 @@ function importedNames(statement: Statement): Array<[string, ModuleName]> {
   return clauseNames(statement.importClause).map(([local, name]) => [local, { specifier, name }]);
 }
 
-function listedNames({ exportClause, moduleSpecifier }: ExportDeclaration): Array<[string, string | ModuleName]> {
+/** The names of `export { list }`, without those that `type` makes no values. */
+function listedNames({ exportClause, isTypeOnly, moduleSpecifier }: ExportDeclaration): Array<[string, string | ModuleName]> {
   const elements = exportClause && isNamedExports(exportClause) ? [...exportClause.elements] : [];
-  return elements.map(({ name, propertyName }) => {
+  return elements.filter((element) => !isTypeOnly && !element.isTypeOnly).map(({ name, propertyName }) => {
     const source = (propertyName ?? name).text;
     return [name.text, moduleSpecifier ? { specifier: specifierOf(moduleSpecifier), name: source } : source];
   });

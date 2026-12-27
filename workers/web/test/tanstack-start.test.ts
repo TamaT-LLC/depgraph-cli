@@ -81,6 +81,8 @@ test("a route takes the middleware of the root that its getParentRoute leads to"
     "src/root.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { app } from "./fn/app"; export const appRoot = createRootRoute({ server: { middleware: [app] } });',
     "src/routes/posts.tsx": `import { createRoute } from "@tanstack/react-router"; import { appRoot } from "../root"; import { getPosts } from "../fn/posts";
       export const Route = createRoute({ getParentRoute: () => appRoot, path: "posts", loader: getPosts });`,
+    "src/routes/unread.tsx": `import { createRoute } from "@tanstack/react-router"; import * as roots from "../root";
+      export const Route = createRoute({ getParentRoute: () => roots.appRoot, path: "unread" });`,
     // The name of this root is also the name that the other file gives to the root of the files.
     "src/admin.ts": `${start} export const rootRoute = createRootRoute({ server: { middleware: [auth] } });`,
     "src/router.ts": `${start} ${imports} import { rootRoute as admin } from "./admin";
@@ -90,7 +92,7 @@ test("a route takes the middleware of the root that its getParentRoute leads to"
       appRoot.addChildren([postsRoute]);`,
   });
   const inherited = relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).filter((relation) => !relation.startsWith("/ "));
-  assert.deepEqual(inherited.sort(), ["/posts -> app", "/teams -> log", "/teams/$id -> log", "/users -> log"]);
+  assert.deepEqual(inherited.sort(), ["/posts -> app", "/teams -> log", "/teams/$id -> log", "/unread -> app", "/unread -> auth", "/unread -> log", "/users -> log"]);
   assert.deepEqual(relations(model, "rpc_call"), ["/posts -> getPosts"]);
 });
 
@@ -235,7 +237,8 @@ test("a server function is found through the files that export it again", async 
     ...barrel("ambiguous-below", 'export * from "./ambiguous";'),
     ...barrel("same", 'export * from "./renamed"; export * from "./imported"; export * from "./star";'),
     // A module with only types adds no value of that name. The other line makes the file known to the scan.
-    ...barrel("types", 'export * from "./renamed"; export type * from "./local"; export { list as other } from "./local";'),
+    ...barrel("types", 'export * from "./renamed"; export type * from "./local"; export * from "./listed-types"; export { list as other } from "./local";'),
+    "src/barrel/listed-types.ts": 'export { type list, list as another } from "./local";',
     ...barrel("private", 'import { getPosts } from "../fn/posts"; const list = getPosts; export const other = list;'),
   });
   assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/same -> getPosts", "/star -> getPosts", "/types -> getPosts"]);
