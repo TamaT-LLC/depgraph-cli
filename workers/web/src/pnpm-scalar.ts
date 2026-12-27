@@ -68,6 +68,7 @@ export function parsePnpmScalar(text: string): string | null {
   return isPnpmPatternPrefixAllowed(value, trimmed) ? value : null;
 }
 
+/** The same for a key or a value of the lockfile, which has a size limit. */
 export function parsePnpmPattern(text: string): string | null {
   const value = parsePnpmScalar(text);
   return value !== null && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES ? value : null;
