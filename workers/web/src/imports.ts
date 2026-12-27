@@ -4305,12 +4305,24 @@ function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTarg
   return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
 }
 
+const PRECISIONS: readonly Precision[] = ["exact", "overapprox", "heuristic"];
+
+function lessPrecise(left: Resolution, right: Resolution): Resolution {
+  return PRECISIONS.indexOf(right.precision) > PRECISIONS.indexOf(left.precision) ? right : left;
+}
+
+/** The outcomes with a target. One that only guesses a package from the name adds nothing to the others. */
+function outcomesWithTargets(outcomes: readonly Resolution[]): readonly Resolution[] {
+  const listed = outcomes.filter(leadsToListedPackage);
+  return listed.length > 0 ? listed : outcomes.filter(({ targets }) => targets.length > 0);
+}
+
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
   const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
-  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
-  const found = outcomes.filter(({ targets }) => targets.length > 0);
+  if (new Set(keys).size === 1) return withUnlocated(outcomes.reduce(lessPrecise), unlocated);
+  const found = outcomesWithTargets(outcomes);
   const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
   const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));
   return {

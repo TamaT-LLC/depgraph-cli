@@ -965,9 +965,16 @@ test("the custom conditions of a tsconfig select the exports for types", async (
     assert.equal(await built.outcomeOf(name, "#published", true), `candidates overapprox external_package packages/${name}/main.ts`, name);
   }
 
-  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { paths: { "@w/lib": ["./mock.ts"] } }, files: ["main.ts"] });
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { paths: { "@w/lib": ["./mock.ts"], "@app/*": ["./*"] } }, files: ["main.ts"] });
   const aliased = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts"]);
   assert.equal(await aliased.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} packages/partly/mock.ts`, "the project with the condition has the alias");
+  assert.equal(await aliased.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "nothing lists the package that the other project means");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }, { path: "./tsconfig.unread.json" }], compilerOptions: { customConditions: ["other"], paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.unread.json"] = JSON.stringify({ extends: ["./tsconfig.base.json", "@company/tsconfig"], files: ["main.ts"] });
+  const uncertain = await load([...Object.keys(contents), "packages/partly/mock.ts"]);
+  assert.equal(await uncertain.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "an unread config may replace the alias");
 });
 
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {
