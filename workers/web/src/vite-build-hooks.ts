@@ -63,30 +63,38 @@ export function boundedModuleId(value: unknown): string | null {
 /** Rollup and Vite mark the ID of a module that has no file with `\0`. */
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
+const NAME_CHARACTER = "[\\p{L}\\p{N}_.~+@-]";
+
+/** The rest of a path. An ID can hold several paths, as in `/repo/a.js|/repo/b.js` and `/repo/a.css?from=/repo/a.js`. */
+const restOfPath = (root: string): string => `((?:(?!(?<!${NAME_CHARACTER}|[)\\]])${root})[^\\0:?#&=,;|!"'\`])*)`;
+
 /**
  * A virtual module ID without the place of the checkout, which changes with each
  * build. The CommonJS plugin of Rollup makes `\0/repo/node_modules/react/index.js?commonjs-module`.
+ * The place is at the start of a path, so the second `/repo` stays in `/repo/node_modules/repo/index.js`.
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
-  return id.replaceAll(repoRoot, "<repo>").replaceAll(repoRoot.replaceAll("\\", "/"), "<repo>");
+  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]");
+  return id.replace(new RegExp(`${root}(?!${NAME_CHARACTER})${restOfPath(root)}`, "gu"), "<repo>$1");
 }
 
 /**
  * The modules of a build, and what the bundler tells about each. The bundle adds
  * the virtual modules that Rolldown makes while it writes chunks, which
- * `getModuleIds()` leaves out.
+ * `getModuleIds()` leaves out. The result is `null` when there are more modules than the limit.
  */
 export function buildModules(
   ids: readonly unknown[],
   moduleInfo: (id: unknown) => unknown,
   bundle: UnknownRecord,
-): Array<[id: unknown, info: unknown]> {
+  limit: number,
+): Array<[id: unknown, info: unknown]> | null {
   const known = new Set(ids);
-  const added = Object.values(bundle)
-    .flatMap((output) => Object.keys(((output as UnknownRecord | null)?.modules ?? {}) as UnknownRecord))
-    .filter((id) => isVirtualModuleId(id) && !known.has(id));
-  return [...ids.map((id): [unknown, unknown] => [id, moduleInfo(id)]), ...added.map((id): [unknown, unknown] => [id, {}])];
+  const added = (Object.values(bundle) as Array<UnknownRecord | null>).flatMap((output) => Object.keys(output?.modules ?? {}).filter(isVirtualModuleId));
+  // Several chunks can have the same module.
+  const all = [...new Set([...ids, ...added])];
+  return all.length > limit ? null : all.map((id) => [id, known.has(id) ? moduleInfo(id) : {}]);
 }
 
 /**
@@ -116,14 +124,14 @@ export function statedPluginNames(plugins: readonly unknown[], observer: string,
 
 /**
  * The place of the observer among the plugins of a build, or `null` when it is not
- * there once, after every plugin that the project states. Vite sorts the plugins
- * by `enforce`, so the order among the stated ones can differ.
+ * there once, after every plugin that the project states, or when one of those is
+ * there twice. Vite sorts the plugins by `enforce`, so the order among the stated
+ * ones can differ.
  */
 export function observerIndexAfter(stated: readonly string[], names: readonly string[], observer: string): number | null {
   const index = names.indexOf(observer);
-  if (index === -1 || index !== names.lastIndexOf(observer)) return null;
-  const before = new Set(names.slice(0, index));
-  return stated.every((name) => before.has(name)) ? index : null;
+  const isOnce = (name: string): boolean => names.filter((other) => other === name).length === 1;
+  return [observer, ...stated].every(isOnce) && stated.every((name) => names.indexOf(name) < index) ? index : null;
 }
 
 type Hook = (this: unknown, ...values: unknown[]) => unknown;
