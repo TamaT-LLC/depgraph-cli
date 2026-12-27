@@ -8,6 +8,7 @@ import {
   isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
+  isImportDeclaration,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -15,6 +16,7 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
+  isStringLiteral,
   isVariableStatement,
   type CallExpression,
   type Expression,
@@ -70,7 +72,7 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
-const TREE_CALLS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
+const TREE_BUILDERS: ReadonlySet<string> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
@@ -353,19 +355,22 @@ function routeReference(expression: Expression): string | null {
   return isIdentifier(receiver) ? receiver.text : null;
 }
 
-const identifierName = (node: Node): string | null => (isIdentifier(node) ? node.text : null);
-
 function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
 }
 
-/** Whether a file makes a tree in code: `route.addChildren(...)`, `createRouter(...)` or `Router.createRouter(...)`. */
-function buildsTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>): boolean {
-  let isBuilt = false;
-  visit(sourceFile, (node) => {
-    if (isCallExpression(node)) isBuilt ||= TREE_CALLS.has(calledMethod(node) ?? bindings.get(identifierName(node.expression) ?? ""));
+/** The names and strings of a file outside its imports. */
+function usedNames(sourceFile: SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const statement of sourceFile.statements.filter((node) => !isImportDeclaration(node))) visit(statement, (node) => {
+    if (isIdentifier(node) || isStringLiteral(node)) names.add(node.text);
   });
-  return isBuilt;
+  return names;
+}
+
+/** Whether a file can make a tree in code, because it uses `addChildren` or `createRouter` in any way. An import alone is no use. */
+function canBuildTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>): boolean {
+  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(bindings.get(name) ?? name));
 }
 
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
@@ -731,7 +736,7 @@ export function collectTanStackRouterSemanticDelta(
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
     .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
-    .filter((file) => bindingsByPath.has(file) && !buildsTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!)));
+    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!)));
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
