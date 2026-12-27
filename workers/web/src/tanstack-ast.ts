@@ -1,5 +1,6 @@
 import {
   isAsExpression,
+  isAssignmentOperator,
   isBinaryExpression,
   isComputedPropertyName,
   isConditionalExpression,
@@ -30,6 +31,9 @@ export function visit(node: Node, action: (node: Node) => void): void {
   action(node);
   node.forEachChild((child) => visit(child, action));
 }
+
+/** `a = b`, and also `a ??= b` and `a += b`. */
+export const isAssignment = (node: Node): node is BinaryExpression => isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind);
 
 export function unwrap(expression: Expression): Expression {
   let current = expression;

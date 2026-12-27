@@ -627,6 +627,28 @@ test("only the createHandlers that the router gives makes handlers", async (cont
   assert.deepEqual(startWarnings(model).map(([, file]) => file).sort(), ["elsewhere", "imported", "member", "other"].map((name) => `src/routes/${name}.tsx`));
 });
 
+test("a createHandlers that the function replaces does not make handlers", async (context) => {
+  const imports = 'import { list } from "../fn/list"; import { custom } from "../fn/custom";';
+  const handlers = (name: string, parameter: string, body: string) => route(name, imports, `server: { handlers: (${parameter}) => { ${body} } }`);
+  const model = await scanApp(context, {
+    "src/fn/list.ts": "export async function list() { return new Response(); }",
+    "src/fn/custom.ts": "export const custom: any = {};",
+    ...handlers("alias", "tools", "let { createHandlers: make } = tools; make = custom.make; return make({ GET: list });"),
+    ...handlers("parameter", "{ createHandlers }", "if (custom.on) createHandlers = custom.make; return createHandlers({ GET: list });"),
+    ...handlers("pattern", "{ createHandlers: make }", "({ make } = custom); return make({ GET: list });"),
+    ...handlers("again", "{ createHandlers: make }", "var make = custom.make; return make({ GET: list });"),
+    ...handlers("hoisted", "{ createHandlers: make }", "return make({ GET: list }); function make() { return {}; }"),
+    ...handlers("object", "tools", "tools = custom; const { createHandlers } = tools; return createHandlers({ GET: list });"),
+    ...handlers("member", "tools", "tools.createHandlers = custom.make; return tools.createHandlers({ GET: list });"),
+    ...handlers("kept", "tools", "let count = 0; count = 1; let { createHandlers: make } = tools; return make({ GET: list });"),
+  });
+  assert.deepEqual(handledMethods(model), ["/kept GET -> list"]);
+  assert.deepEqual(
+    startWarnings(model).map(([, file]) => file).sort(),
+    ["again", "alias", "hoisted", "member", "object", "parameter", "pattern"].map((name) => `src/routes/${name}.tsx`),
+  );
+});
+
 test("a long line of builders is followed, also when it does not start with a server function", async (context) => {
   const line = (name: string, start: string): string => [
     `const ${name}0 = ${start};`, ...Array.from({ length: 3_000 }, (_, index) => `const ${name}${index + 1} = ${name}${index}.extend(1);`),

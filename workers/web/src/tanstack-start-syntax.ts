@@ -13,6 +13,7 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
+  isVariableDeclaration,
   isVariableStatement,
   NodeFlags,
   type BindingElement,
@@ -30,7 +31,7 @@ import {
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
-import { effectiveExpression, effectiveItem, isUnclearItem, propertyName, replacementsOf, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, isAssignment, isUnclearItem, propertyName, replacementsOf, visit, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
@@ -68,9 +69,11 @@ function blockValue(block: Block): Expression | null {
   return value ? withoutTypes(value) : null;
 }
 
+const functionBody = (node: Node): Block | Expression | undefined => (isFunctionLikeDeclaration(node) ? node.body : undefined);
+
 /** The value that a function returns in its body or in its only `return`. */
 function returnedValue(node: Node): Expression | null {
-  const body = isFunctionLikeDeclaration(node) ? node.body : undefined;
+  const body = functionBody(node);
   if (!body) return null;
   return isBlock(body) ? blockValue(body) : withoutTypes(body);
 }
@@ -161,17 +164,45 @@ const isMemberCreateHandlers = (callee: Expression, object: string): boolean => 
   isPropertyAccessExpression(callee) && isNamed(callee.name, "createHandlers") && isNamed(callee.expression, object)
 );
 
+function namesIn(node: Node): string[] {
+  const names: string[] = [];
+  visit(node, (child) => { if (isIdentifier(child)) names.push(child.text); });
+  return names;
+}
+
+const isNamedValue = (node: Node): node is VariableDeclaration | FunctionDeclaration => (
+  isFunctionDeclaration(node) || (isVariableDeclaration(node) && node.initializer !== undefined)
+);
+
+/** The names that `make = other`, `({ make } = other)`, `var make = other` or `function make() {}` gives a new value. */
+function replacedNamesAt(node: Node): string[] {
+  if (isAssignment(node)) return namesIn(node.left);
+  // The names of a pattern are not replaced: this is how a function reads its parameter.
+  return isNamedValue(node) ? [node.name].filter((name) => name !== undefined).filter(isIdentifier).map(({ text }) => text) : [];
+}
+
+/** The names that no longer stand for what the router gives, wherever the function replaces them. */
+function replacedNames(node: Node): Set<string> {
+  const names = new Set<string>();
+  visit(node, (child) => { for (const name of replacedNamesAt(child)) names.add(name); });
+  return names;
+}
+
 /** Whether a call uses the `createHandlers` that the router gives to a function in this parameter or pattern. */
 function isCreateHandlers(callee: Expression, parameter: BindingName): boolean {
   if (isIdentifier(parameter)) return isMemberCreateHandlers(callee, parameter.text);
   return isIdentifier(callee) && parameter.elements.filter(isBindingElement).some((element) => bindsCreateHandlers(element, callee.text));
 }
 
+const isReplaced = (name: Node, replaced: ReadonlySet<string>): boolean => isIdentifier(name) && replaced.has(name.text);
+
+const firstParameter = (node: Node): BindingName | undefined => (isFunctionLikeDeclaration(node) ? node.parameters[0]?.name : undefined);
+
 /** The parameter of a function, and the patterns that its body reads from it: `const { createHandlers } = tools`. */
-function parameterBindings(node: Node): BindingName[] {
-  if (!isFunctionLikeDeclaration(node) || !node.parameters[0]) return [];
-  const { name } = node.parameters[0];
-  return isIdentifier(name) ? [name, ...patternsOf(node.body, name.text)] : [name];
+function parameterBindings(node: Node, replaced: ReadonlySet<string>): BindingName[] {
+  const name = firstParameter(node);
+  if (!name || isReplaced(name, replaced)) return [];
+  return isIdentifier(name) ? [name, ...patternsOf(functionBody(node), name.text)] : [name];
 }
 
 function patternsOf(body: Node | undefined, parameter: string): BindingName[] {
@@ -183,7 +214,10 @@ function patternsOf(body: Node | undefined, parameter: string): BindingName[] {
 
 /** The object that a function gives to the `createHandlers` of its parameter. */
 function createdHandlers(node: Node, { expression, arguments: [object] }: CallExpression): ObjectLiteralExpression | null {
-  return parameterBindings(node).some((binding) => isCreateHandlers(expression, binding)) ? asObject(object) : null;
+  const replaced = replacedNames(node);
+  const isGiven = !isReplaced(expression, replaced)
+    && parameterBindings(node, replaced).some((binding) => isCreateHandlers(expression, binding));
+  return isGiven ? asObject(object) : null;
 }
 
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
