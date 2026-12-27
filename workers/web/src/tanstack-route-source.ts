@@ -201,10 +201,17 @@ function declarationOf(tokens: Tokens, opener: number): number | null {
   return type.length === 0 || isOneType(type) ? keyword : null;
 }
 
+/** Whether a type has to go on behind a token. The `readonly` of `flags.readonly` is only a name. */
+function awaitsType(type: Tokens, index: number): boolean {
+  const kind = kindAt(type, index);
+  return TYPE_JOINERS.has(kind) || (TYPE_OPERATORS.has(kind) && kindAt(type, index - 1) !== SyntaxKind.DotToken);
+}
+
 /** Whether a token without brackets around it continues a type such as `Partial<Options>["router"] & base.Config[]`. A statement without a semicolon before it can start with any other one, also with a bracket on a new line. */
-function continuesType(before: TypeScriptSyntaxToken, token: TypeScriptSyntaxToken): boolean {
-  if (TYPE_JOINERS.has(before.kind) || TYPE_OPERATORS.has(before.kind) || TYPE_PARTS.has(token.kind)) return true;
-  return token.kind === SyntaxKind.OpenBracketToken && token.start === before.end;
+function continuesType(type: Tokens, index: number): boolean {
+  const { kind, start } = type[index]!;
+  const isTypeSuffix = kind === SyntaxKind.OpenBracketToken && start === type[index - 1]!.end;
+  return isTypeSuffix || TYPE_PARTS.has(kind) || awaitsType(type, index - 1);
 }
 
 /** How many brackets are open behind each token of a type. */
@@ -219,7 +226,7 @@ function typeDepths(type: Tokens): number[] {
 /** Whether the tokens between the name of a variable and its `=` are one type. */
 function isOneType(type: Tokens): boolean {
   const depths = typeDepths(type);
-  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(type[index - 1]!, type[index]!)));
+  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(type, index)));
   return isType && depths.at(-1) === 0 && kindAt(type, 0) === SyntaxKind.ColonToken;
 }
 
