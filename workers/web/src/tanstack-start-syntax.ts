@@ -1,10 +1,8 @@
 import {
   isArrayLiteralExpression,
-  isArrowFunction,
   isBlock,
   isCallExpression,
   isFunctionDeclaration,
-  isFunctionExpression,
   isIdentifier,
   isMethodDeclaration,
   isObjectLiteralExpression,
@@ -15,13 +13,10 @@ import {
   isSpreadAssignment,
   isVariableStatement,
   NodeFlags,
-  type ArrowFunction,
   type Block,
   type CallExpression,
   type Expression,
   type FunctionDeclaration,
-  type FunctionExpression,
-  type MethodDeclaration,
   type Node,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
@@ -33,7 +28,8 @@ import {
 } from "typescript/unstable/ast";
 import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
-import { boundNames, declaredNames, type FileName } from "./tanstack-module-names";
+import type { FileName } from "./tanstack-module-names";
+import { isFunctionNode, isLocalName } from "./tanstack-scope";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -53,12 +49,6 @@ export interface RouteHandler {
   /** The spreads beside the handler. They can add middleware. */
   spreads: Node[];
 }
-
-type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
-
-const isFunctionNode = (node: Node): node is FunctionNode => (
-  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
-);
 
 /** The `return` statements of a function body, without those of the functions inside it. */
 function returnsIn(node: Node): ReturnStatement[] {
@@ -119,17 +109,6 @@ function functionChains(relativePath: string, statement: Statement): ChainDeclar
   if (!isFunctionDeclaration(statement) || !statement.name) return [];
   const chain = chainOf(statement);
   return chain ? [{ ...chain, relativePath, name: statement.name.text, declaration: statement, isConstant: true }] : [];
-}
-
-function localNames(scope: Node): string[] {
-  if (isFunctionNode(scope)) return scope.parameters.flatMap(({ name }) => boundNames(name));
-  return isBlock(scope) ? scope.statements.flatMap(declaredNames) : [];
-}
-
-/** Whether a function around a node binds the name. */
-export function isLocalName(node: Node, name: string): boolean {
-  for (let scope = node.parent; scope; scope = scope.parent) if (localNames(scope).includes(name)) return true;
-  return false;
 }
 
 /** The top-level names of a file that stand for a chain of calls. */

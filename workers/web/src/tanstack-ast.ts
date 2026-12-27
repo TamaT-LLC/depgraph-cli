@@ -1,4 +1,5 @@
 import {
+  isComputedPropertyName,
   isAsExpression,
   isIdentifier,
   isImportDeclaration,
@@ -41,8 +42,8 @@ export function literal(expression: Expression | null | undefined): string | nul
 }
 
 export function propertyName(node: Node): string | null {
-  if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) return node.text;
-  return null;
+  if (isComputedPropertyName(node)) return literal(node.expression);
+  return isIdentifier(node) ? node.text : literal(node as Expression);
 }
 
 type NamedProperty = PropertyAssignment | ShorthandPropertyAssignment;
