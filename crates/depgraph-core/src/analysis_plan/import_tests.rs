@@ -366,11 +366,23 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ),
         ("root", "workspace:./", Some(".")),
         ("missing", "workspace:absent@*", None),
+        ("unnamed", "workspace:nameless@*", None),
+        (
+            "unnamedpath",
+            "workspace:../nameless",
+            Some("packages/nameless"),
+        ),
+        (
+            "escaped",
+            "workspace:../lib%20v2",
+            Some("packages/lib%20v2"),
+        ),
+        ("slashes", "workspace:.//own", Some("packages/app/own")),
         ("@x/util", "workspace:absent@*", None),
     ];
     let dependencies = BTreeMap::from(declared.map(|(name, specifier, _)| (name, specifier)));
     let app = json!({"name": "app", "dependencies": dependencies});
-    let root = r#"{"name":"root","workspaces":["packages/*","lib@v2/*"]}"#;
+    let root = r#"{"name":"root","workspaces":["packages/**","lib@v2/*"]}"#;
     let versioned = r#"{"name":"versioned"}"#;
     write(temp.path(), "package.json", root)?;
     write(temp.path(), "index.ts", "export {};\n")?;
@@ -381,6 +393,10 @@ fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
         ("lib", r#"{"name":"lib"}"#.to_owned()),
         ("util", r#"{"name":"@x/util"}"#.to_owned()),
         ("tool", r#"{"name":"tool"}"#.to_owned()),
+        ("nameless", r#"{"private":true}"#.to_owned()),
+        ("lib%20v2", r#"{"name":"escaped-v2"}"#.to_owned()),
+        ("lib v2", r#"{"name":"spaced-v2"}"#.to_owned()),
+        ("app/own", r#"{"name":"own"}"#.to_owned()),
     ] {
         write(
             temp.path(),

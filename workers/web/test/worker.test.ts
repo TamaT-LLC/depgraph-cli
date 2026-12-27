@@ -1556,12 +1556,21 @@ test("workspace: names a package through an alias or a relative path", async (co
     tool: "workspace:./packages/tool",
     absent: "workspace:gone@*",
     outside: "workspace:../../../outside",
+    unnamed: "workspace:nameless@*",
+    unnamedpath: "workspace:../nameless",
+    escaped: "workspace:../lib%20v2",
+    slashes: "workspace:.//own",
   };
   const app = path.join(root, "packages", "app");
   const lib = path.join(root, "packages", "lib");
   const util = path.join(root, "packages", "@x", "util");
   const tool = path.join(root, "packages", "tool");
   const versioned = path.join(root, "lib@v2", "versioned");
+  const others = { nameless: {}, "lib%20v2": { name: "escaped-v2" }, "lib v2": { name: "spaced-v2" }, "app/own": { name: "own" } };
+  await Promise.all(Object.entries(others).map(async ([directory, manifest]) => {
+    await mkdir(path.join(root, "packages", directory), { recursive: true });
+    await writeFile(path.join(root, "packages", directory, "package.json"), JSON.stringify({ version: "1.0.0", private: true, ...manifest }));
+  }));
   await Promise.all([app, lib, util, tool, versioned].map((directory) => mkdir(directory, { recursive: true })));
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
@@ -1595,6 +1604,11 @@ test("workspace: names a package through an alias or a relative path", async (co
     versioned: ["package://pnpm:workspace:versioned@1.0.0#lib@v2/versioned"],
     absent: missing,
     outside: missing,
+    // The package has no name, so only its path leads to it.
+    unnamed: missing,
+    unnamedpath: ["package://pnpm:workspace:nameless@1.0.0#packages/nameless"],
+    escaped: ["package://pnpm:workspace:escaped-v2@1.0.0#packages/lib%20v2"],
+    slashes: ["package://pnpm:workspace:own@1.0.0#packages/app/own"],
   });
   const imports = targetsOf("side_effect_import");
   assert.deepEqual([imports.libalias, imports.libpath], [imports.lib, imports.lib]);

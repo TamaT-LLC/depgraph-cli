@@ -253,8 +253,18 @@ function decodedReference(reference: string): string {
  */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
   if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
-  const reference = declared.match(/^(?:file:|link:|portal:|workspace:(?=\.\.(?:\/|$)|\.\/[^/]))(.+)$/u)?.[1];
-  return reference === undefined ? undefined : path.resolve(owner.absolutePath, decodedReference(reference));
+  const reference = workspaceProtocolPath(declared) ?? urlPath(declared);
+  return reference === undefined ? undefined : path.resolve(owner.absolutePath, reference);
+}
+
+/** The relative path after `workspace:`. It is no URL, so `%20` stays as it is. */
+function workspaceProtocolPath(declared: string): string | undefined {
+  return declared.match(/^workspace:(?!\.\/*$)(\.\.?(?:\/.*)?)$/u)?.[1];
+}
+
+function urlPath(declared: string): string | undefined {
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  return reference === undefined ? undefined : decodedReference(reference);
 }
 
 /** The packages that a `workspace:` dependency names: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
@@ -267,7 +277,7 @@ function namedWorkspacePackages(
   const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@[^/]*$/u)?.[1];
   return alias === undefined
     ? namedLocal
-    : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot);
+    : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot && hasPackageName(record));
 }
 
 function explicitLocalPackages(
