@@ -3148,7 +3148,7 @@ export class ModuleResolver {
    */
   #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
     const sets = this.#projectsOf(path.resolve(sourceFile))
-      .filter(({ rules, knowsRules }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, false)?.files.length)
+      .filter(({ rules, knowsRules, fileLookup }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, fileLookup, false)?.files.length)
       .flatMap(({ customConditionSets }) => customConditionSets);
     return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
