@@ -7,7 +7,6 @@ import {
   isElementAccessExpression,
   isExportAssignment,
   isIdentifier,
-  isImportDeclaration,
   isNonNullExpression,
   isObjectLiteralExpression,
   isParameterDeclaration,
@@ -33,14 +32,17 @@ import {
   SyntaxKind,
 } from "typescript/unstable/ast";
 import { literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
-import { clauseNames, exportedNames, isStarExport } from "./tanstack-module-names";
+import { exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
 const ROUTE_GROUP = /(?:^|\/)\([^/]+\)(?=\/|$)/gu;
 /** A directory outside the routes directory, or one that starts with the prefix of ignored files. */
 const IGNORED_MOUNT = /^\.\.|(?:^|\/)-/u;
 const MAX_LIST_ELEMENTS = 20_000;
-const ARRAY_CHANGES = new Set(["push", "unshift", "splice", "pop", "shift"]);
+/** How many lists and routes can be around a route. The stack of the worker overflows at some thousands. */
+const MAX_DEPTH = 200;
+/** The methods that change which elements an array has. */
+const ARRAY_CHANGES = new Set(["push", "unshift", "splice", "pop", "shift", "fill", "copyWithin"]);
 const BUILDER_MODULES = new Set(["@tanstack/virtual-file-routes"]);
 
 type AccessExpression = PropertyAccessExpression | ElementAccessExpression | NonNullExpression;
@@ -48,8 +50,8 @@ type AccessExpression = PropertyAccessExpression | ElementAccessExpression | Non
 /** A file that holds a tree of virtual routes. */
 export interface VirtualRouteSource {
   relativePath: string;
-  /** The exports that can hold the tree, the preferred one first. None when a `virtualRouteConfig` property holds it. */
-  exportNames: readonly string[];
+  /** The exports that can hold the tree, the preferred one first, or the offset of the `virtualRouteConfig` value that holds it. */
+  tree: { exportNames: readonly string[] } | { valueStart: number };
   /** The directories that the `file` of a route can be relative to. */
   routesDirectories: readonly string[];
   basePath: string;
@@ -125,10 +127,16 @@ const isAssignment = (node: Node): node is BinaryExpression => (
   isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment && node.operatorToken.kind <= SyntaxKind.LastAssignment
 );
 
+/** The property that `routes.push` or `routes["push"]` names. */
+function accessedProperty(node: Node): string | null {
+  if (isPropertyAccessExpression(node)) return node.name.text;
+  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
+}
+
 /** The variable that `routes.push(a)` or `routes.children = [a]` changes. */
 function changedVariable(node: Node): string[] {
   if (isAssignment(node)) return rootVariable(node.left);
-  return isPropertyAccessExpression(node) && ARRAY_CHANGES.has(node.name.text) ? rootVariable(node.expression) : [];
+  return ARRAY_CHANGES.has(accessedProperty(node) ?? "") ? rootVariable(node) : [];
 }
 
 const isDeclaration = (node: Node): node is VariableDeclaration | ParameterDeclaration | BindingElement => (
@@ -174,19 +182,12 @@ function exportedExpressions({ statements }: SourceFile, { constants }: VirtualR
   return new Map([...unknown, ...named, ...defaults]);
 }
 
-function importedVariables({ statements }: SourceFile): Set<string> {
-  const clauses = statements.filter(isImportDeclaration).flatMap(({ importClause }) => importClause ?? []);
-  return new Set(clauses.flatMap(clauseNames).map(([local]) => local));
-}
-
-/** The trees in a config. A path or an import names another file, which is a source of its own. */
-function configuredExpressions(sourceFile: SourceFile): Expression[] {
-  const imported = importedVariables(sourceFile);
-  const namesFile = (value: Expression): boolean => literal(value) !== null || (isIdentifier(value) && imported.has(value.text));
+/** The value of `virtualRouteConfig` that starts at an offset. None when a type or a pattern has the name. */
+function configuredExpressions(sourceFile: SourceFile, valueStart: number): Expression[] {
   const configured: Expression[] = [];
   visit(sourceFile, (node) => {
     const value = isObjectLiteralExpression(node) ? propertyExpression(node, "virtualRouteConfig") : null;
-    if (value && !namesFile(value)) configured.push(value);
+    if (value?.getStart(sourceFile) === valueStart) configured.push(value);
   });
   return configured;
 }
@@ -360,6 +361,17 @@ function isExhausted(list: ArrayLiteralExpression, reader: VirtualRouteReader): 
   return reader.remaining < 0;
 }
 
+/** Reports a list once, although many places of the tree can use it. */
+function isTooDeep(list: ArrayLiteralExpression, ancestors: readonly Node[], { problems }: VirtualRouteReader): boolean {
+  if (ancestors.length < MAX_DEPTH) return false;
+  if (!problems.some(({ node }) => node === list)) problems.push({ node: list, message: "nests its routes deeper than is read" });
+  return true;
+}
+
+function isPastLimit(list: ArrayLiteralExpression, ancestors: readonly Node[], reader: VirtualRouteReader): boolean {
+  return isTooDeep(list, ancestors, reader) || isExhausted(list, reader);
+}
+
 function checkMount({ directory }: RouteParts, reader: VirtualRouteReader): void {
   const mounted = readText(directory, "a directory", reader);
   if (mounted !== null && IGNORED_MOUNT.test(path.posix.normalize(mounted))) {
@@ -405,7 +417,7 @@ function readRoutes(expression: Expression, parent: VirtualRoutePosition, ancest
     addUnreadable(expression, "a list of routes", reader);
     return [];
   }
-  if (isExhausted(value, reader)) return [];
+  if (isPastLimit(value, ancestors, reader)) return [];
   const within = [...ancestors, value];
   return value.elements.flatMap((element) => (
     isSpreadElement(element)
@@ -414,12 +426,14 @@ function readRoutes(expression: Expression, parent: VirtualRoutePosition, ancest
   ));
 }
 
-function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[], reader: VirtualRouteReader): Expression[] {
-  if (exportNames.length === 0) return configuredExpressions(sourceFile);
+/** The expression that the preferred one of some exports has. */
+function exportedTree(sourceFile: SourceFile, exportNames: readonly string[], reader: VirtualRouteReader): Expression[] {
   const exported = exportedExpressions(sourceFile, reader);
   const chosen = exportNames.find((name) => exported.has(name));
   const expression = chosen === undefined ? undefined : exported.get(chosen);
-  return expression ? [expression] : [];
+  if (expression) return [expression];
+  addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
+  return [];
 }
 
 /**
@@ -427,11 +441,9 @@ function treeExpressions(sourceFile: SourceFile, exportNames: readonly string[],
  * and the builders of `@tanstack/virtual-file-routes`. It runs no project
  * code: `problems` tells what is missing.
  */
-export function readVirtualRoutes(sourceFile: SourceFile, { exportNames }: VirtualRouteSource): VirtualRouteTree {
+export function readVirtualRoutes(sourceFile: SourceFile, { tree }: VirtualRouteSource): VirtualRouteTree {
   const reader: VirtualRouteReader = { constants: topLevelConstants(sourceFile), builders: namedImports(sourceFile, BUILDER_MODULES), remaining: MAX_LIST_ELEMENTS, problems: [] };
-  const expressions = treeExpressions(sourceFile, exportNames, reader);
-  // A config can name the option in a type only.
-  if (expressions.length === 0 && exportNames.length > 0) addUnreadable(sourceFile.statements[0] ?? sourceFile, "an export", reader);
+  const expressions = "valueStart" in tree ? configuredExpressions(sourceFile, tree.valueStart) : exportedTree(sourceFile, tree.exportNames, reader);
   const routes = expressions.flatMap((expression) => readRoute(expression, null, [], reader));
   return { routes, problems: reader.problems };
 }

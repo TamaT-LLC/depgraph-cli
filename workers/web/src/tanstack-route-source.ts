@@ -30,7 +30,11 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
-const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
+const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
+const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
+  [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
+  [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
+]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
@@ -120,9 +124,9 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
 }
 
-/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
+/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself, when its AST has a property there. */
 export type VirtualRouteConfigReference =
-  | { kind: "inline" }
+  | { kind: "inline"; valueStart: number }
   /** A value of a JSON config that is no path. */
   | { kind: "unreadable" }
   /** A path that the config states, relative to the package. */
@@ -160,29 +164,74 @@ function importReference(tokens: Tokens, clauses: readonly ImportClause[], varia
   })[0];
 }
 
-function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], valueIndex: number): VirtualRouteConfigReference | undefined {
-  if (!VALUE_ENDS.has(kindAt(tokens, valueIndex + 1))) return undefined;
-  const path = literalOf(tokens[valueIndex]);
-  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
+/** The index of the only token of a value, which can have parentheses around it. Null when the value has more tokens. */
+function onlyToken(tokens: Tokens, start: number): number | null {
+  let index = start;
+  while (kindAt(tokens, index) === SyntaxKind.OpenParenToken) index += 1;
+  const end = index + 1 + index - start;
+  const isClosed = tokens.slice(index + 1, end).every(({ kind }) => kind === SyntaxKind.CloseParenToken);
+  return isClosed && VALUE_ENDS.has(kindAt(tokens, end)) ? index : null;
 }
 
-/** The indexes of the values of a property in a config. That of `{ name }` is the name itself. */
-function propertyValues(tokens: Tokens, clauses: readonly ImportClause[], name: string): number[] {
-  const names: ReadonlySet<string> = new Set([name, `"${name}"`, `'${name}'`]);
-  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
-  return tokens
-    .flatMap(({ text }, index) => (names.has(text) && !isImported(index) ? [index] : []))
-    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
-    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property));
+/** Whether the innermost brackets around a token are braces. */
+function isInBraces(tokens: Tokens, index: number): boolean {
+  let depth = 0;
+  for (let position = index - 1; position >= 0; position -= 1) {
+    depth += BRACKET_DEPTH.get(kindAt(tokens, position)) ?? 0;
+    if (depth > 0) return kindAt(tokens, position) === SyntaxKind.OpenBraceToken;
+  }
+  return false;
 }
+
+/** Whether a name can be that of a property. A string can only be one in front of a colon. */
+function canNameProperty(tokens: Tokens, index: number): boolean {
+  const next = kindAt(tokens, index + 1);
+  return next === SyntaxKind.ColonToken || (VALUE_ENDS.has(next) && kindAt(tokens, index) === SyntaxKind.Identifier);
+}
+
+/** Whether a name is surely that of a property, and not an argument, an element, or a branch of a condition. */
+function isCertainProperty(tokens: Tokens, index: number): boolean {
+  const before = kindAt(tokens, index - 1);
+  if (kindAt(tokens, index + 1) === SyntaxKind.ColonToken) return before !== SyntaxKind.QuestionToken;
+  return PROPERTY_SEPARATORS.has(before) && isInBraces(tokens, index);
+}
+
+/** The file that a value names. Undefined when the AST has to tell what the value is. */
+function configuredFile(tokens: Tokens, clauses: readonly ImportClause[], start: number): VirtualRouteConfigReference | undefined {
+  const index = onlyToken(tokens, start);
+  if (index === null) return undefined;
+  const path = literalOf(tokens[index]);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[index]!.text);
+}
+
+/** The index of the value of a property. That of `{ name }` is the name itself. */
+function valueIndexOf(tokens: Tokens, property: number): number {
+  return kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property;
+}
+
+function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], property: number): VirtualRouteConfigReference {
+  const index = valueIndexOf(tokens, property);
+  const file = isCertainProperty(tokens, property) ? configuredFile(tokens, clauses, index) : undefined;
+  return file ?? { kind: "inline", valueStart: tokens[index]!.start };
+}
+
+/** The property name, which can have quotes. */
+const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
 
 /** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
 export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
   if (!source.includes("virtualRouteConfig")) return [];
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
-  return propertyValues(tokens, clauses, "virtualRouteConfig")
-    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
+  const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
+  return tokens
+    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
+    .filter((property) => canNameProperty(tokens, property))
+    // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
+    .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
+    // A file that is being edited can end before the value.
+    .filter((property) => valueIndexOf(tokens, property) < tokens.length)
+    .map((property) => configuredValue(tokens, clauses, property));
 }
 
 /** A later line of a block comment that does not start with `*`, such as code. */
