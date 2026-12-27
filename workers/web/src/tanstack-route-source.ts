@@ -220,6 +220,8 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
+    .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.
     .filter((property) => valueIndexOf(tokens, property) < tokens.length)
     .map((property) => configuredValue(tokens, clauses, property));

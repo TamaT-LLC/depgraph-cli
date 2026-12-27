@@ -993,6 +993,10 @@ test("a tree of virtual routes is the same however the config states it", async 
       'import "dotenv/config";', builderImport, `const tree = ${virtualAppTree};`,
     ) },
     "path in parentheses": { "vite.config.ts": routerConfig("virtualRouteConfig: (('./routes.ts'))"), "routes.ts": routesFile },
+    "import with the name of the option": {
+      "vite.config.ts": routerConfig("virtualRouteConfig: virtualRouteConfig", 'import { virtualRouteConfig } from "./tree";'),
+      "tree.ts": `${builderImport}\nexport const virtualRouteConfig = ${virtualAppTree};`,
+    },
     ...Object.fromEntries(["\\(", "'"].map((pattern) => [`path after the misread regular expression ${pattern}`, {
       "vite.config.ts": routerConfig(`keep(word) { if (word) /${pattern}/.test(word); },\nvirtualRouteConfig: "./routes.ts"`), "routes.ts": routesFile,
     }])),
