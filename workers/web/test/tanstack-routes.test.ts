@@ -366,6 +366,7 @@ test("a comment does not make a file the parent", async (context) => {
 test("a comment in a helper does not state a parent route", async (context) => {
   for (const comment of [
     '// createFileRoute("/posts")',
+    '// createFileRoute("/posts") handles /posts/*',
     '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
     '/** Links to `createFileRoute("/posts")`. */',
   ]) {
