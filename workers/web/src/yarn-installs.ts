@@ -103,15 +103,15 @@ export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions,
   return applied === undefined ? { range: dependency.declared, origin: dependency.directory } : { range: String(applied[1]), origin: "." };
 }
 
-/** Whether the pattern starts or ends with the package. A longer form can hold paths, so what is between them is not told apart. */
+/** A longer form can hold paths, so there each name before an `@` or at the end counts. */
 function canBeFor(pattern: string, name: string): boolean {
   if (!pattern.includes(name)) return false;
   const read = pattern.match(RESOLUTION_PATTERN)?.groups?.name;
-  return read === undefined ? outerNames(pattern).includes(name) : read === name;
+  return read === undefined ? spelledNames(pattern).includes(name) : read === name;
 }
 
-function outerNames(pattern: string): string[] {
-  return [/^(?:@[^/@]+\/)?[^/@]+/u, /(?<![^/])(?:@[^/@]+\/)?[^/@]+(?=(?:@[^/]*)?$)/u].flatMap((form) => pattern.match(form) ?? []);
+function spelledNames(pattern: string): string[] {
+  return pattern.match(/(?<![^/])(?:@[^/@]+\/)?[^/@]+(?=@|$)/gu) ?? [];
 }
 
 /** Whether a pattern for the same package also names the owner and the range, if any. */

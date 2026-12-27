@@ -579,7 +579,9 @@ test("a resolution that is not read concerns only the packages that it can be fo
     const selection = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
     assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), pattern);
   }
-  for (const pattern of ["@fx/app@workspace:packages/app/is-odd@npm:^3.0.1", "is-odd@patch:is-odd@npm%3A3.0.1#~/a/b.patch"]) {
+  for (const pattern of ["@fx/app@workspace:packages/app/is-odd@npm:^3.0.1", "is-odd@patch:is-odd@npm%3A3.0.1#~/a/b.patch",
+    "@fx/app/is-odd@patch:is-odd@npm%3A3.0.1#./b.patch", "@fx/app@workspace:packages/app/is-odd@patch:is-odd@npm%3A3.0.1#./b.patch",
+  ]) {
     const { reason } = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
     assert.doesNotMatch(reason ?? "", /from_lockfile/u, pattern);
   }
