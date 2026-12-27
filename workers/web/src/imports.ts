@@ -367,13 +367,42 @@ function followsPropertyAccess(previous: Token | undefined): boolean {
   return previous !== undefined && GENERIC_TSX_PROPERTY_ACCESS.has(previous.kind);
 }
 
-/**
- * Whether the token names a property or a variable, although it can be a keyword elsewhere.
- * `of` separates the two sides of a `for` only after a binding, which ends like an operand.
- */
-function isNameAfter(token: Token, previous: Token | undefined): boolean {
+const MODULE_SPECIFIER_PREDECESSORS = new Set([SyntaxKind.FromKeyword, SyntaxKind.ImportKeyword]);
+const OPERAND_PREFIX_KEYWORDS = new Set([
+  SyntaxKind.CaseKeyword,
+  SyntaxKind.DeleteKeyword,
+  SyntaxKind.DoKeyword,
+  SyntaxKind.ElseKeyword,
+  SyntaxKind.InKeyword,
+  SyntaxKind.InstanceOfKeyword,
+  SyntaxKind.ReturnKeyword,
+  SyntaxKind.ThrowKeyword,
+  SyntaxKind.TypeOfKeyword,
+  SyntaxKind.VoidKeyword,
+]);
+
+function isOperator(kind: SyntaxKind): boolean {
+  if (kind < SyntaxKind.FirstPunctuation || kind > SyntaxKind.LastPunctuation) return false;
+  // `x!` ends a binding, so `!` is not a sure sign of an operand.
+  return kind !== SyntaxKind.ExclamationToken && !EXPRESSION_END_TOKENS.has(kind);
+}
+
+/** Whether an operand has to follow, so that `of` there is a variable and not the `of` of a `for`. */
+function expectsOperand(previous: Token | undefined, previousIsOperand: boolean): boolean {
+  if (previous === undefined) return true;
+  return !previousIsOperand && (OPERAND_PREFIX_KEYWORDS.has(previous.kind) || isOperator(previous.kind));
+}
+
+function isStringValue(token: Token, previous: Token | undefined): boolean {
+  if (token.kind !== SyntaxKind.StringLiteral) return false;
+  return previous === undefined || !MODULE_SPECIFIER_PREDECESSORS.has(previous.kind);
+}
+
+/** Whether the tokens before it make the token an operand: a property name, the variable `of`, or a string that is no module specifier. */
+function isOperandInContext(token: Token, previous: Token | undefined, previousIsOperand: boolean): boolean {
   if (followsPropertyAccess(previous)) return true;
-  return token.kind === SyntaxKind.OfKeyword && !endsForBinding(previous?.kind);
+  if (token.kind === SyntaxKind.OfKeyword) return expectsOperand(previous, previousIsOperand);
+  return isStringValue(token, previous);
 }
 
 function isContextualGenericCallee(kind: SyntaxKind): boolean {
@@ -386,23 +415,10 @@ function isGenericCallee(kind: SyntaxKind): boolean {
   return GENERIC_TSX_CALL_PREDECESSORS.has(kind) || isContextualGenericCallee(kind);
 }
 
-function endsForBinding(kind: SyntaxKind | undefined): boolean {
-  if (kind === undefined) return false;
-  return kind === SyntaxKind.OfKeyword || kind === SyntaxKind.CloseBraceToken || isGenericCallee(kind);
-}
-
-/**
- * Whether `<` compares the string before it. On the next line it can also open
- * an element, after an import declaration that ends without a semicolon.
- */
-function comparesString(source: string, offset: number, previous: Token | undefined): boolean {
-  return previous?.kind === SyntaxKind.StringLiteral && !/[\r\n\u2028\u2029]/u.test(source.slice(previous.end, offset));
-}
-
 /** Whether `<` after this token opens type arguments or compares, so that no JSX element starts there. */
-function isOperandBeforeLessThan(previous: Token | undefined, isName: boolean): boolean {
+function isOperandBeforeLessThan(previous: Token | undefined, isOperand: boolean): boolean {
   if (previous === undefined) return false;
-  return isName || isGenericCallee(previous.kind) || COMPARED_VALUE_TOKENS.has(previous.kind);
+  return isOperand || isGenericCallee(previous.kind) || COMPARED_VALUE_TOKENS.has(previous.kind);
 }
 
 const GENERIC_ARROW_PARAMETER_DELIMITERS = new Set([SyntaxKind.CommaToken, SyntaxKind.EqualsToken]);
@@ -421,11 +437,11 @@ function startsGenericArrowParameters(scanner: ReturnType<typeof createScanner>,
   return next === SyntaxKind.ExtendsKeyword && !JSX_EXTENDS_ATTRIBUTE_FOLLOWERS.has(scanner.scan());
 }
 
-function cannotStartJsxElement(source: string, offset: number, previous: Token | undefined, isName: boolean): boolean {
+function cannotStartJsxElement(source: string, offset: number, previous: Token | undefined, isOperand: boolean): boolean {
   // A compared value, callee, or declaration name remains the predecessor
   // across whitespace and comments. JSX expressions instead follow tokens such as `=`,
   // `return`, `(`, or `=>`, so parenthesized JSX text stays in JSX mode.
-  if (isOperandBeforeLessThan(previous, isName) || comparesString(source, offset, previous)) return true;
+  if (isOperandBeforeLessThan(previous, isOperand)) return true;
   const scanner = createScanner(true, LanguageVariant.Standard, source, offset);
   scanner.scan(); // `<`
   let first = scanner.scan();
@@ -472,12 +488,12 @@ function looksLikeNamedJsxElementStart(source: string, offset: number, tagName: 
   return hasMatchingJsxClosingTag(source, tagEnd + 1, tagName);
 }
 
-function looksLikeJsxElementStart(source: string, offset: number, previous?: Token, isName = false): boolean {
+function looksLikeJsxElementStart(source: string, offset: number, previous?: Token, isOperand = false): boolean {
   JSX_OPEN_TAG_STICKY.lastIndex = offset;
   const match = JSX_OPEN_TAG_STICKY.exec(source);
   if (!match?.[1]) return false;
   if (match[1] === ">") return source.indexOf("</>", offset + 2) >= 0;
-  if (cannotStartJsxElement(source, offset, previous, isName)) return false;
+  if (cannotStartJsxElement(source, offset, previous, isOperand)) return false;
   return looksLikeNamedJsxElementStart(source, offset, match[1]);
 }
 
@@ -506,7 +522,7 @@ function scanTokens(
   const scanner = createScanner(skipTrivia, languageVariant, source);
   const tokens: Token[] = [];
   let previousSignificantToken: Token | undefined;
-  let previousSignificantTokenIsName = false;
+  let previousSignificantTokenIsOperand = false;
   let braceDepth = 0;
   const templateBases: number[] = [];
   let consumedOffset = 0;
@@ -566,11 +582,11 @@ function scanTokens(
       unterminated: scanner.isUnterminated(),
     };
     const previousToken = previousSignificantToken;
-    const previousTokenIsName = previousSignificantTokenIsName;
+    const previousTokenIsOperand = previousSignificantTokenIsOperand;
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokensOut?.push(token);
-      previousSignificantTokenIsName = isNameAfter(token, previousSignificantToken);
+      previousSignificantTokenIsOperand = isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
       previousSignificantToken = token;
     }
     consumedOffset = end;
@@ -579,7 +595,7 @@ function scanTokens(
       if (
         modeAtScan === "code"
         && kind === SyntaxKind.LessThanToken
-        && looksLikeJsxElementStart(source, start, previousToken, previousTokenIsName)
+        && looksLikeJsxElementStart(source, start, previousToken, previousTokenIsOperand)
       ) {
         if (jsxExpressions.length > 0) jsxCodeReturnDepths.push(jsxDepth);
         jsxMode = "tag";
