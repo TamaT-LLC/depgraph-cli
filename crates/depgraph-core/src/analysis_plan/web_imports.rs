@@ -93,6 +93,13 @@ fn ends_with_member_access(before: &str) -> bool {
         return false;
     };
     let code = &before[start + brace..];
+    // An apostrophe in the text of the page can make a string look like code.
+    if !code
+        .match_indices('.')
+        .any(|(index, _)| is_blank(&code[index + 1..]))
+    {
+        return false;
+    }
     let mut tokens = Vec::new();
     if code_tokens(code, &mut 0, false, 0, &mut tokens, &mut Vec::new()).is_err() {
         return false;
@@ -101,6 +108,25 @@ fn ends_with_member_access(before: &str) -> bool {
         [.., previous, last] => last.punct(b'.') && !previous.punct(b'.'),
         _ => false,
     }
+}
+
+/// Whether the text holds only spaces and comments.
+fn is_blank(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let after = if let Some(comment) = rest.strip_prefix("//") {
+            comment.split_once('\n')
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else {
+            None
+        };
+        let Some((_, after)) = after else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    true
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -669,6 +695,7 @@ import Card from "./Card.astro";
             r#"<p>it's</p>{/* Loads ./*.astro */ import("./a")}"#,
             "<p>it's</p>{ready && (\n  // Load {name}.\n  import.defer(\"./a\")\n)}",
             "<p>it's</p>{ready && (\n  // Load it. /* chunk */\n  import(\"./a\")\n)}",
+            "<p>{name}, it's</p>{t('Saved.')}\n{ready && (\n  import(\"./a\")\n)}",
             r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
         ] {
             assert_eq!(extract_astro(loader)?, ["./a"], "{loader}");
