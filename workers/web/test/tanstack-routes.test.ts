@@ -217,6 +217,7 @@ test("a file whose exported route cannot be read is still a route", async (conte
     // The backquote of the expression ends at that of the next template, whose rest then looks like the start of a comment.
     ["/`/", "const glob = `src/*`;", "/** The page. */"],
     ["/`/", "const headers = `\n/*\n  X-Frame-Options: DENY\n`;", "/** The page. */"],
+    ["/`/", "const redirects = `\\n/* /index.html 200\\n`;", "/** The page. */"],
     // The comment that the scanner sees ends in a glob, or at a comment right after a word.
     ["/\\/*$/", "", 'const files = import.meta.glob("src/**/*.tsx");'],
     ["/\\/*$/", "", "const page = load/* the page */();"],
@@ -386,6 +387,7 @@ test("a comment in a helper does not state a parent route", async (context) => {
     '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
     '/** Links to `createFileRoute("/posts")`. */',
     '/** createFileRoute("/posts") handles /posts/* */',
+    'export const base = "/posts";\n/**\n * createFileRoute("/posts") handles /posts/*\n */',
     '/**\n * createFileRoute("/posts") handles\n * /posts/*\n */',
   ]) {
     const root = await project(context, {
