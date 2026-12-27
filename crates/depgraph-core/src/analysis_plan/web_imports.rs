@@ -374,7 +374,9 @@ fn code_tokens<'a>(
                 *at = (end + 2).min(bytes.len());
             }
             b'\'' | b'"' => {
-                if let Some(value) = literal(text, at, byte) {
+                // Only the value of a JSX attribute goes past a line break.
+                let multiline = tokens.last().is_some_and(|token| token.punct(b'='));
+                if let Some(value) = literal(text, at, byte, multiline) {
                     tokens.push(Token::Literal(value));
                 }
             }
@@ -502,13 +504,13 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
     }
 }
 
-/// The value of a quoted string. An apostrophe in JSX text also begins one, so it
-/// ends with the line, as no string goes past an unescaped line break.
-fn literal(text: &str, at: &mut usize, quote: u8) -> Option<String> {
+/// The value of a quoted string. An apostrophe in JSX text also looks like the
+/// start of one, so a string that may not be `multiline` ends with its line.
+fn literal(text: &str, at: &mut usize, quote: u8, multiline: bool) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
-        if ch == '\n' {
+        if ch == '\n' && !multiline {
             return None;
         }
         *at += ch.len_utf8();
@@ -758,6 +760,18 @@ mod tests {
             ),
         ] {
             assert_eq!(extract(tags, true)?, modules, "{tags}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_quote_in_jsx_hides_no_later_import() -> Result<()> {
+        for text in [
+            "const a = <p>Don't</p>;\nconst b = () => import('./a');",
+            "<div className=\"a\n  b\" onClick={() => import('./a')} />",
+            "<input accept=\"image/png,\n  video/*\" />;\nconst b = () => import('./a');",
+        ] {
+            assert_eq!(extract(text, true)?, ["./a"], "{text}");
         }
         Ok(())
     }
