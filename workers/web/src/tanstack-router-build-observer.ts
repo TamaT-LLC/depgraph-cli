@@ -1151,12 +1151,10 @@ export function createTanStackRouterBuildObserverPlugin(
         const infoMethod = contextMethod(this, "getModuleInfo");
         if (idsMethod === null || infoMethod === null) fail("web.tanstack_router_build_module_graph_unavailable");
         const ids = [...idsMethod() as Iterable<unknown>];
-        if (ids.length > MAX_MODULES) fail("web.tanstack_router_build_module_limit_exceeded");
-        const modules = mergeModules(
-          buildModules(ids, infoMethod, bundle).map(([id, info]) => observedModule(id, info, state.repoRoot)),
-        );
-        const moduleById = new Map(modules.map((module) => [module.module_id, module]));
         if (Object.keys(bundle).length > MAX_OUTPUTS) fail("web.tanstack_router_build_output_limit_exceeded");
+        const rawModules = buildModules(ids, infoMethod, bundle, MAX_MODULES) ?? fail("web.tanstack_router_build_module_limit_exceeded");
+        const modules = mergeModules(rawModules.map(([id, info]) => observedModule(id, info, state.repoRoot)));
+        const moduleById = new Map(modules.map((module) => [module.module_id, module]));
         const outputs = observedOutputs(bundle, (value, isFile) => observedOutput(value, moduleById, state.repoRoot, isFile));
         if (state.config === null || state.viteVersion === null) fail("web.tanstack_router_build_hook_order_invalid");
         state.build = {

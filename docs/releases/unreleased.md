@@ -71,7 +71,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## TanStack のビルドの観測を、実物の Vite 7 と Vite 8 で通す
 
 - `depgraph resolve --build` の `tanstack-start` と `tanstack-router` が、Vite 8 を受け付けます。`tanstack-start` は Vite 7 と 8、`tanstack-router` は Vite 6、7、8 に対応します。Rsbuild には対応しません。
-- `tanstack-start` は、Vite 7 でも実際のサーバー側のビルドで必ず失敗していました。`react` や `node:async_hooks` のように、出力に入らず外部のまま残る import を不正としていたためです。これからは外部のモジュールとして記録します。Vite 8 がチャンクを書くときに足すモジュールは、仮想モジュールとして記録します。
+- `tanstack-start` は、Vite 7 でも実際のサーバー側のビルドで必ず失敗していました。`react` や `node:async_hooks` のように、出力に入らず外部のまま残る import を不正としていたためです。これからは出力どうしの関係から除き、バンドラーのモジュールグラフにあるものを外部のモジュールとして記録します。Vite 8 がチャンクを書くときに足すモジュールは、仮想モジュールとして記録します。
 - `tanstack-router` は、`\0vite/modulepreload-polyfill.js` のように `\0` で始まる ID を不正とし、`index.html` を入口にしたビルドで必ず失敗していました。これからは仮想モジュールとして読みます。
 - `existingVitePlugins` に、プロジェクトのプラグインの一覧を、Vite の設定と同じ書き方で渡せます。Vite が `enforce` で並べ替えると、これまでは `plugin_chain_invalid` で止まりました。
 - 観測が失敗したときは、最初の理由を表示します。これまで Vite 8 では、後から出る `web.tanstack_router_build_observation_incomplete` だけが見えました。

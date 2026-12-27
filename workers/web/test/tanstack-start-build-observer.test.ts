@@ -537,3 +537,14 @@ test("accepts the listed plugins in the order that Vite gives them", () => {
   configure(plugin, listed.toReversed());
   assert.equal(errorCode(() => configure(plugin, listed.slice(1))), "web.tanstack_start_build_plugin_chain_invalid");
 });
+
+test("rejects a listed plugin that Vite gives twice, also after the observer", () => {
+  const listed = [{ name: "project:listed" }];
+  for (const placed of [(plugin: unknown) => [...listed, ...listed, plugin], (plugin: unknown) => [...listed, plugin, ...listed]]) {
+    const plugin = createTanStackStartBuildObserverPlugin({
+      startVersion: "1.170.3", repoRoot: "/repo", existingVitePlugins: listed, sink: { write() {} },
+    });
+    const config = { mode: "production", base: "/", environments: { client: {}, ssr: {} }, plugins: placed(plugin) };
+    assert.equal(errorCode(() => plugin.configResolved(config)), "web.tanstack_start_build_plugin_chain_invalid");
+  }
+});
