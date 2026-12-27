@@ -2937,6 +2937,7 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
 }
 
 fn web_import_package_name(specifier: &str) -> &str {
+    let specifier = web_imports::without_query(specifier);
     let mut boundaries = specifier.match_indices('/');
     if specifier.starts_with('@') {
         boundaries.next();

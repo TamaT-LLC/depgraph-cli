@@ -550,6 +550,38 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
 }
 
 #[test]
+fn a_query_does_not_hide_the_declared_package() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write(
+        temp.path(),
+        "package.json",
+        r#"{"name":"site","version":"1.0.0","dependencies":{"lodash":"^4.0.0","@scope/ui":"^1.0.0"}}"#,
+    )?;
+    write(
+        temp.path(),
+        "index.ts",
+        "import \"lodash?base=https://example.com/\";\nimport \"@scope/ui/a.css#b\";\nimport \"missing?base=https://example.com/\";\nimport \"#lodash\";\nimport \"lodash?a!./x\";\n",
+    )?;
+    let plan = plan(temp.path())?;
+    let unit = executable(&plan, ".");
+    let resolutions = [
+        "lodash?base=https://example.com/",
+        "@scope/ui/a.css#b",
+        "missing?base=https://example.com/",
+        "#lodash",
+        "lodash?a!./x",
+    ]
+    .map(|specifier| {
+        let references = references(unit, specifier);
+        assert_eq!(references.len(), 1, "{specifier}: {references:?}");
+        references[0].resolution
+    });
+    use AnalysisDependencyResolution::{External, Unknown};
+    assert_eq!(resolutions, [External, External, Unknown, Unknown, Unknown]);
+    Ok(())
+}
+
+#[test]
 fn cloudflare_workers_path_alias_keeps_its_declaration_resolution() -> Result<()> {
     let temp = tempfile::tempdir()?;
     write(

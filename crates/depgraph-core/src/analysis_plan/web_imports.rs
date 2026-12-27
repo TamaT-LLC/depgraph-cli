@@ -340,15 +340,34 @@ pub(super) fn runtime_provided_module(specifier: &str) -> bool {
     RUNTIME_PROVIDED_MODULES.contains(&specifier)
 }
 
-/// Whether the specifier itself is a URL such as `https://host/x`. A virtual
-/// module can carry a URL in its query, as in `virtual:x?base=https://host/`.
-pub(super) fn url(specifier: &str) -> bool {
-    specifier.split_once("://").is_some_and(|(scheme, _)| {
+/// The scheme of `virtual:x` or `https://host/x`, and what follows its `:`.
+fn split_scheme(specifier: &str) -> Option<(&str, &str)> {
+    specifier.split_once(':').filter(|(scheme, _)| {
         scheme.starts_with(|first: char| first.is_ascii_alphabetic())
             && scheme
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
     })
+}
+
+/// Whether the specifier itself is a URL such as `https://host/x`. A virtual
+/// module can carry a URL in its query, as in `virtual:x?base=https://host/`.
+pub(super) fn url(specifier: &str) -> bool {
+    split_scheme(specifier).is_some_and(|(_, rest)| rest.starts_with("//"))
+}
+
+/// Drops a bundler query such as `?raw`, or a fragment, which names no package.
+/// A scheme reads its own query, and so does a loader in `loader?option!./x`.
+/// The Web worker does the same in `withoutQuery`.
+pub(super) fn without_query(specifier: &str) -> &str {
+    if split_scheme(specifier).is_some() || specifier.contains('!') {
+        return specifier;
+    }
+    // A `#` at the start names an import of the package itself.
+    let end = specifier
+        .match_indices(['?', '#'])
+        .find(|(index, _)| *index > 0);
+    end.map_or(specifier, |(index, _)| &specifier[..index])
 }
 
 /// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
