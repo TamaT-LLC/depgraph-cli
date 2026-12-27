@@ -51,6 +51,15 @@ const ENTRYPOINT_PROPERTY: ReadonlyArray<ReadonlySet<SyntaxKind>> = [
 ];
 
 const TYPE_OPERATORS = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
+const TYPE_PUNCTUATION = new Set([
+  SyntaxKind.AmpersandToken,
+  SyntaxKind.BarToken,
+  SyntaxKind.CloseBracketToken,
+  SyntaxKind.DotToken,
+  SyntaxKind.GreaterThanToken,
+  SyntaxKind.LessThanToken,
+  SyntaxKind.OpenBracketToken,
+]);
 
 type SyntaxToken = ReturnType<typeof scanTypeScriptSyntaxTokens>[number];
 
@@ -58,10 +67,15 @@ function hasKind(token: SyntaxToken | undefined, kinds: ReadonlySet<SyntaxKind>)
   return token !== undefined && kinds.has(token.kind);
 }
 
-/** The tokens around the key at the index, without a type of one word after the value, such as `as const`. */
-function propertyAround(tokens: readonly SyntaxToken[], index: number): SyntaxToken[] {
-  const property = tokens.slice(Math.max(index - 1, 0), index + 6);
-  return hasKind(property[4], TYPE_OPERATORS) ? property.toSpliced(4, 2) : property;
+function continuesType({ kind }: SyntaxToken): boolean {
+  return kind < SyntaxKind.FirstPunctuation || kind > SyntaxKind.LastPunctuation || TYPE_PUNCTUATION.has(kind);
+}
+
+/** The tokens around the key at the index, without the types after the value, such as `as const satisfies string`. */
+function propertyAround(tokens: readonly SyntaxToken[], index: number): Array<SyntaxToken | undefined> {
+  const start = index + 3;
+  const property = tokens.slice(Math.max(index - 1, 0), start);
+  return [...property, hasKind(tokens[start], TYPE_OPERATORS) ? tokens.slice(start).find((token) => !continuesType(token)) : tokens[start]];
 }
 
 /** A value that continues after the string, such as `"./a" + name`, is not read. */

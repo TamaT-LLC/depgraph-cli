@@ -90,8 +90,12 @@ test("a configuration outside every package marks nothing", async (context) => {
 test("a literal entrypoint of cloudflare.config.ts is an entry point", async (context) => {
   const config = 'export default { worker: {\n // entrypoint: "./src/unused.ts"\n entrypoint: "./src/worker.ts", "name": "w" } };';
   assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": config }), ["src/worker.ts"]);
-  for (const text of ['({ "entrypoint": `./src/worker.ts` })', "({ name, 'entrypoint': './src/worker.ts' /* the entry */ })", '({ entrypoint: "./src/worker.ts" as const })', '({ entrypoint: "./src/worker.ts" satisfies string })']) {
+  for (const text of ['({ "entrypoint": `./src/worker.ts` })', "({ name, 'entrypoint': './src/worker.ts' /* the entry */ })"]) {
     assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": `export default ${text};` }), ["src/worker.ts"], text);
+  }
+  for (const type of ["as const", "satisfies string", "as const satisfies string", "as string | undefined", 'satisfies Types.Path<"x">[]']) {
+    const text = `export default { entrypoint: "./src/worker.ts" ${type} };`;
+    assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": text }), ["src/worker.ts"], type);
   }
   const unread = [
     "const entrypoint = './src/unused.ts'; export default { worker: { entrypoint: `./src/${name}.ts` } };",
