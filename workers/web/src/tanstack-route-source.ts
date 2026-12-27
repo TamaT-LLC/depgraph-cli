@@ -185,23 +185,23 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
     .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
 }
 
+/** A later line of a block comment that does not start with `*`, such as code. */
+const UNSTARRED_LINE = /\n(?![ \t]*\*)/u;
+
 /**
- * Whether a block comment can be the scanner's misreading of an expression such
- * as `/\/*$/` after a parenthesis. Such a comment has no end, or ends with a
- * later one and so holds the start of that. A real comment can hold the same
- * characters in a path such as `/posts/*`: they follow a word there, and the
- * comment is the first text on its line.
+ * Whether a block comment can be the scanner's misreading of a regular
+ * expression such as `/\/*$/`. Such a comment has no end, or ends with the next
+ * real one. It then holds the start of that and the code between them, unlike
+ * a comment that only quotes a glob.
  */
-function canBeMisread({ text, start, unterminated }: TypeScriptSyntaxToken, source: string): boolean {
-  if (unterminated || !text.includes("/*", 2)) return unterminated;
-  const lineStart = source.lastIndexOf("\n", start) + 1;
-  return /\W\/\*/.test(text.slice(1)) || source.slice(lineStart, start).trim() !== "";
+function canBeMisread({ text, unterminated }: TypeScriptSyntaxToken): boolean {
+  return unterminated || (text.includes("/*", 2) && UNSTARRED_LINE.test(text));
 }
 
-/** The comments of a file, except those that the scanner can have misread. */
+/** The comments of a file, except those that can be misread code. */
 export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
   return scanTypeScriptSyntaxTokensWithTrivia(source, jsx).filter((token) => (
     token.kind === SyntaxKind.SingleLineCommentTrivia
-    || (token.kind === SyntaxKind.MultiLineCommentTrivia && !canBeMisread(token, source))
+    || (token.kind === SyntaxKind.MultiLineCommentTrivia && !canBeMisread(token))
   ));
 }
