@@ -544,7 +544,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     if (isConfigOf(name, TANSTACK_CONFIG_TOOLS)) {
       const plugin = readPluginSettings(rawSource);
       virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource) });
-      isTreeOfPlugin ||= plugin.has("virtualRouteConfig");
+      isTreeOfPlugin ||= plugin.isCalled && plugin.has("virtualRouteConfig");
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);

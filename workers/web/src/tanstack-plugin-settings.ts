@@ -1,5 +1,5 @@
 import { SyntaxKind } from "typescript/unstable/ast";
-import { scanTypeScriptSyntaxTokens } from "./imports";
+import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
 import { declarationIndexOf, importClauses, indexAfter, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
@@ -11,14 +11,18 @@ export interface PluginSettings {
   hasUnread: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
-  /** Whether the call gives the property to the plugin. */
+  /** Whether the options, or the config without a call, state the property. */
   has: (name: string) => boolean;
 }
 
-/** What can follow the name of an object without changing it. */
-const NAME_ENDS: Kinds = new Set([undefined, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
-const OPENERS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken]);
-const CLOSERS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken]);
+const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
+const CLOSER_OF: ReadonlyMap<SyntaxKind | undefined, SyntaxKind> = new Map([
+  [SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken],
+  [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken],
+  [SyntaxKind.OpenBracketToken, SyntaxKind.CloseBracketToken],
+]);
+const OPENERS: Kinds = new Set(CLOSER_OF.keys());
+const CLOSERS: Kinds = new Set(CLOSER_OF.values());
 /** A string before another token is a part of an expression. */
 const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 /** `tanstackStart`, `tanstackRouter`, and names of earlier versions such as `TanStackRouterVite`. */
@@ -45,6 +49,15 @@ function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
   return inner.slice(0, end < 0 ? inner.length : end);
 }
 
+function hasMatchingBrackets(tokens: Tokens): boolean {
+  const closers: Array<SyntaxKind | undefined> = [];
+  const isMatched = tokens.every(({ kind }) => {
+    if (OPENERS.has(kind)) closers.push(CLOSER_OF.get(kind));
+    return !CLOSERS.has(kind) || closers.pop() === kind;
+  });
+  return isMatched && closers.length === 0;
+}
+
 /** The names behind `import { tanstackStart as start }` and `import router from "@tanstack/router-plugin/vite"`. */
 function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
   const names = tokens.map(({ text }, index) => ({ text, index })).filter(({ text, index }) => PLUGIN_NAME.test(text) && kindAt(tokens, index + 1) === SyntaxKind.AsKeyword);
@@ -58,6 +71,8 @@ function importAliases(tokens: Tokens): ReadonlyMap<string, string> {
 interface PluginCall {
   name: string;
   options: Tokens;
+  /** Whether the brackets do not match, because the scanner can misread a regular expression such as `/\(/`. */
+  isMisread: boolean;
 }
 
 function pluginCalls(tokens: Tokens): PluginCall[] {
@@ -65,7 +80,10 @@ function pluginCalls(tokens: Tokens): PluginCall[] {
   return tokens
     .map(({ text }, index) => ({ name: aliases.get(text) ?? text, index }))
     .filter(({ name, index }) => PLUGIN_NAME.test(name) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken)
-    .map(({ name, index }) => ({ name, options: argumentTokens(tokens, index + 1) }));
+    .map(({ name, index }) => {
+      const options = argumentTokens(tokens, index + 1);
+      return { name, options, isMisread: !hasMatchingBrackets(tokens.slice(index + 1, index + 3 + options.length)) };
+    });
 }
 
 const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
@@ -95,38 +113,38 @@ function stringOfProperty(tokens: Tokens, property: number): string | null {
   return !isShorthand(tokens, property) && string && STRING_ENDS.has(kindAt(tokens, property + 3)) ? string.value : null;
 }
 
-/** The properties of an options object that hold more settings. */
-function nestedOptions(object: Tokens): number[] {
-  return NESTED_OPTIONS.flatMap((name) => propertyIndexes(object, name)).filter((index) => enclosingIndex(object, index) === 0);
+/** The parts between the commas of an argument list or of the inside of an object. */
+function commaParts(tokens: Tokens): Tokens[] {
+  let depth = 0;
+  const depths = tokens.map(({ kind }) => {
+    depth += Number(OPENERS.has(kind)) - Number(CLOSERS.has(kind));
+    return depth;
+  });
+  const commas = tokens.flatMap(({ kind }, index) => (depths[index] === 0 && kind === SyntaxKind.CommaToken ? [index] : []));
+  return [-1, ...commas].map((comma, position) => tokens.slice(comma + 1, commas[position])).filter(({ length }) => length > 0);
 }
 
-/** Whether a token is right in an options object or in one of its nested ones, and not in a call, a condition or another object. */
-function isInSettings(object: Tokens, index: number): boolean {
-  const opener = enclosingIndex(object, index);
-  return kindAt(object, 0) === SyntaxKind.OpenBraceToken && (opener === 0 || nestedOptions(object).some((property) => property + 2 === opener));
+/** Whether the brackets that open an expression also end it. */
+const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0).length + 2 === expression.length;
+
+/** An expression without the casts and the `!` behind it. */
+function withoutCasts(expression: Tokens): Tokens {
+  const cast = expression.findIndex(({ kind }, index) => CASTS.has(kind) && enclosingIndex(expression, index) < 0);
+  const uncast = cast < 0 ? expression : expression.slice(0, cast);
+  return kindAt(uncast, uncast.length - 1) === SyntaxKind.ExclamationToken ? uncast.slice(0, -1) : uncast;
 }
 
-const settingIndexes = (object: Tokens, name: string): number[] => propertyIndexes(object, name).filter((index) => isInSettings(object, index));
-
-/** The indexes of the spreads that add settings, unlike one in a list or in an object that holds none. */
-function settingSpreads(object: Tokens): number[] {
-  return object.flatMap(({ kind }, index) => (kind === SyntaxKind.DotDotDotToken && isInSettings(object, index) ? [index] : []));
+/** An expression without its casts and the parentheses around it. */
+function plainExpression(expression: Tokens): Tokens {
+  const plain = withoutCasts(expression);
+  return kindAt(plain, 0) === SyntaxKind.OpenParenToken && isEnclosed(plain) ? plainExpression(plain.slice(1, -1)) : plain;
 }
 
-/** The tokens up to the comma or the bracket that ends an expression. */
-function expressionTokens(tokens: Tokens, start: number): Tokens {
-  const inner = argumentTokens(tokens, start - 1);
-  const end = inner.findIndex(({ kind }, index) => kind === SyntaxKind.CommaToken && enclosingIndex(inner, index) < 0);
-  return end < 0 ? inner : inner.slice(0, end);
-}
-
-/** The expressions that options take their settings from: `options`, `{ ...options }`, `{ router: options }` and `{ router }`. */
-function optionSources(options: Tokens): Tokens[] {
-  if (options.length === 0) return [];
-  const nested = nestedOptions(options).map((property) => (isShorthand(options, property) ? property : property + 2));
-  return [0, ...settingSpreads(options).map((index) => index + 1), ...nested]
-    .filter((index) => kindAt(options, index) !== SyntaxKind.OpenBraceToken)
-    .map((index) => expressionTokens(options, index));
+/** The result of `() => options`, which the plugin of Router takes like `options`. */
+function functionResult(argument: Tokens): Tokens {
+  const isFunction = [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken, SyntaxKind.EqualsGreaterThanToken].every((kind, index) => kindAt(argument, index) === kind);
+  // Braces after the arrow are a function body.
+  return isFunction && kindAt(argument, 3) !== SyntaxKind.OpenBraceToken ? argument.slice(3) : argument;
 }
 
 /** The tokens of the object in `const name = { ... }`. */
@@ -137,38 +155,87 @@ function declaredObject(tokens: Tokens, name: string): Tokens | null {
   return kindAt(tokens, start) === SyntaxKind.OpenBraceToken ? tokens.slice(start, start + 2 + argumentTokens(tokens, start).length) : null;
 }
 
-interface NamedObjects {
-  objects: Tokens[];
-  /** Whether an expression is more than the name of an object in the file, such as an import, a call or a condition. */
+/** The object that an expression states or names. Null for any other one, such as an import, a call or a condition. */
+function objectOf(tokens: Tokens, expression: Tokens): Tokens | null {
+  if (kindAt(expression, 0) === SyntaxKind.OpenBraceToken) return isEnclosed(expression) ? expression : null;
+  return expression.length === 1 ? declaredObject(tokens, expression[0]!.text) : null;
+}
+
+/** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
+function valueOfMember(member: Tokens): Tokens | null {
+  if (kindAt(member, 1) === SyntaxKind.ColonToken) return member.slice(2);
+  return member.length === 1 ? member : null;
+}
+
+const textOf = (token: TypeScriptSyntaxToken): string => literalOf(token)?.value ?? token.text;
+
+/** What an expression says about one setting. */
+interface SettingReading {
+  /** Null for a value that is no string literal, and undefined for none. */
+  value: string | null | undefined;
+  /** Whether a part of the expression is no object of the file. */
   hasUnread: boolean;
+  /** Whether such a part shows the setting, as in `isPreview ? { name: value } : {}`. */
+  isPossible: boolean;
 }
 
-/** The object behind an expression that is only its name. */
-function sourceObject(tokens: Tokens, source: Tokens): Array<[string, Tokens]> {
-  const [name] = NAME_ENDS.has(kindAt(source, 1)) ? source : [];
-  const object = name ? declaredObject(tokens, name.text) : null;
-  return object ? [[name!.text, object]] : [];
+const NO_READING: SettingReading = { value: undefined, hasUnread: false, isPossible: false };
+/** Objects that nest or name each other deeper than this are not read. */
+const MAX_OBJECT_DEPTH = 64;
+
+/** The value of the later part, or else that of the earlier one, which a later part that only shows the setting hides. */
+function lastValue(earlier: SettingReading, later: SettingReading): SettingReading["value"] {
+  if (later.value !== undefined || earlier.value === undefined) return later.value;
+  return later.isPossible ? null : earlier.value;
 }
 
-/** Follows the names in the options to the objects that the file states. Any other expression can also give something else. */
-function namedObjects(tokens: Tokens, options: Tokens): NamedObjects {
-  const objects = new Map<string, Tokens>();
-  const sources = optionSources(options);
-  // The loop also visits the sources that it adds.
-  for (const source of sources) {
-    const added = sourceObject(tokens, source).filter(([name]) => !objects.has(name));
-    for (const [name, object] of added) objects.set(name, object);
-    sources.push(...added.flatMap(([, object]) => optionSources(object)));
-  }
-  return { objects: [...objects.values()], hasUnread: sources.some((source) => sourceObject(tokens, source).length === 0) };
+/** What two parts of an object say together. */
+function bothReadings(earlier: SettingReading, later: SettingReading): SettingReading {
+  return {
+    value: lastValue(earlier, later),
+    hasUnread: earlier.hasUnread || later.hasUnread,
+    isPossible: earlier.isPossible || later.isPossible,
+  };
 }
 
-/** Whether a spread behind a property, in the same object or one around it, can replace its value. */
-function isReplaceable(options: Tokens, name: string): boolean {
-  const spreads = settingSpreads(options);
-  return settingIndexes(options, name).some((property) => (
-    spreads.some((spread) => spread > property && enclosingIndex(options, spread) <= enclosingIndex(options, property))
-  ));
+function unreadReading(tokens: Tokens, expression: Tokens, name: string): SettingReading {
+  const shown = [expression, ...expression.map(({ text }) => declaredObject(tokens, text) ?? [])];
+  return { value: undefined, hasUnread: true, isPossible: shown.some((part) => propertyIndexes(part, name).length > 0) };
+}
+
+function stringOf(expression: Tokens): string | null {
+  return expression.length === 1 ? literalOf(expression[0])?.value ?? null : null;
+}
+
+/** Reads one setting from the options of a call, as running them would do. */
+function readSetting(tokens: Tokens, options: Tokens, name: string): SettingReading {
+  const readings = new Map<number, SettingReading>();
+  const readObject = (object: Tokens, depth: number): SettingReading => {
+    const { start } = object[0]!;
+    // An object that names itself adds nothing.
+    const reading = readings.get(start) ?? NO_READING;
+    if (readings.has(start)) return reading;
+    readings.set(start, reading);
+    const read = commaParts(argumentTokens(object, 0)).map((member) => readMember(member, depth)).reduce(bothReadings, NO_READING);
+    readings.set(start, read);
+    return read;
+  };
+  const readExpression = (source: Tokens, depth: number): SettingReading => {
+    const expression = plainExpression(source);
+    const object = depth < MAX_OBJECT_DEPTH ? objectOf(tokens, expression) : null;
+    return object ? readObject(object, depth + 1) : unreadReading(tokens, expression, name);
+  };
+  const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
+    if (property === name) return { ...NO_READING, value: stringOf(plainExpression(value)) };
+    return NESTED_OPTIONS.includes(property) ? readExpression(value, depth) : NO_READING;
+  };
+  const readMember = (member: Tokens, depth: number): SettingReading => {
+    if (kindAt(member, 0) === SyntaxKind.DotDotDotToken) return readExpression(member.slice(1), depth);
+    const value = valueOfMember(member);
+    return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
+  };
+  const [argument] = commaParts(options);
+  return argument ? readExpression(functionResult(argument), 0) : NO_READING;
 }
 
 /** The tokens outside of the import clauses, whose names state no property. */
@@ -177,14 +244,14 @@ function tokensWithoutImports(tokens: Tokens): Tokens {
   return tokens.filter((_, index) => !clauses.some(({ start, end }) => index >= start && index < end));
 }
 
-/** The settings of a config that does not call the plugin. A property anywhere in the file counts. */
-function uncalledSettings(tokens: Tokens): PluginSettings {
+/** The settings of tokens whose structure is not known. A property anywhere in them counts. */
+function looseSettings(tokens: Tokens): PluginSettings {
   const others = tokensWithoutImports(tokens);
   return {
     isCalled: false,
     isStart: false,
     hasUnread: false,
-    has: () => false,
+    has: (name) => propertyIndexes(others, name).length > 0,
     stringOf: (name) => onlyValue(propertyIndexes(others, name).map((index) => stringOfProperty(others, index))),
   };
 }
@@ -196,29 +263,24 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 }
 
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
-  const { options } = call;
-  const { objects, hasUnread } = namedObjects(tokens, options);
-  const statedBy = (object: Tokens, name: string): Array<string | null> => settingIndexes(object, name).map((index) => stringOfProperty(object, index));
+  const read = (name: string): SettingReading => readSetting(tokens, call.options, name);
+  const facts = { isCalled: true, isStart: isStartCall(call) };
+  if (call.isMisread) return { ...looseSettings(call.options), ...facts };
   return {
-    isCalled: true,
-    isStart: isStartCall(call),
-    hasUnread,
-    has: (name) => [options, ...objects].some((object) => settingIndexes(object, name).length > 0),
-    stringOf: (name) => {
-      const stated = statedBy(options, name);
-      const isFinal = stated.length > 0 && !isReplaceable(options, name);
-      return onlyValue([...stated, ...(isFinal ? [] : objects.flatMap((object) => statedBy(object, name)))]);
-    },
+    ...facts,
+    hasUnread: read("").hasUnread,
+    has: (name) => read(name).value !== undefined,
+    stringOf: (name) => read(name).value,
   };
 }
 
 /**
  * Reads the settings of the plugin from the tokens of a config module: the options that the call states, and the objects
- * that they name. Different values for one setting make it unknown.
+ * that they name. Without a call, different values for one setting make it unknown.
  */
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
   const [call] = pluginCalls(tokens).toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
-  return call ? calledSettings(tokens, call) : uncalledSettings(tokens);
+  return call ? calledSettings(tokens, call) : looseSettings(tokens);
 }
