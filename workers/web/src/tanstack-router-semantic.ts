@@ -709,15 +709,18 @@ export function collectTanStackRouterSemanticDelta(
   }
 
   const registered = new Map<string, "resolved" | "candidates">();
-  const parentDeclarations = new Set(registrations.map(({ relativePath, parentName }) => declarationNamed(relativePath, parentName)));
   const rootedPackages = new Set(input.repositoryEntries.filter(isTanStackRootEntry).map(({ relativeFile }) => input.ownerForPath(relativeFile)));
-  /** The `__root` files that the settings for names leave out, in packages with another root file. */
+  const virtualPackages = new Set(input.virtualRouteSources.map(({ relativePath }) => input.ownerForPath(relativePath)));
+  const isRootedByName = (owner: PackageRecord): boolean => rootedPackages.has(owner) && !virtualPackages.has(owner);
+  /**
+   * The `__root` files that the settings for names leave out, in packages with another root file. One that builds a tree
+   * in code is a root. The answer reads no other file, because another unit can own the file that adds the children.
+   */
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
-    .filter((file) => isTanStackRootFile(file) && rootedPackages.has(input.ownerForPath(file))));
-  /** Whether a declaration is an unused root of the file routes. One with children in code is the root of those. */
-  const isLeftOutRoot = (declaration: RouteDeclaration): boolean => leftOutRootFiles.has(declaration.relativePath) && !parentDeclarations.has(declaration);
-  for (const declaration of declarations.values()) if (declaration.kind !== "code" && !isLeftOutRoot(declaration)) {
+    .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
+    .filter((file) => !/\b(?:addChildren|createRouter)\b/u.test(input.sources.get(file) ?? "")));
+  for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
   for (const registration of registrations) {

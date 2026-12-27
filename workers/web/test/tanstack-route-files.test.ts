@@ -131,6 +131,9 @@ test("a root file that the names leave out is no route in code", async (context)
   const model = await scanFiles(context, { ...files, "src/routes/__root.tsx": oldRoot });
   assert.deepEqual(entriesOf(model), ["src/routes/~__root.tsx", "src/routes/~about.tsx"]);
   assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
+  // The config can name the file as the root of a virtual tree.
+  const virtual = 'import { rootRoute, route } from "@tanstack/virtual-file-routes"; export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [route("/about", "~about.tsx")]) })] };';
+  assert.ok(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": oldRoot, "vite.config.ts": virtual })).includes("src/routes/__root.tsx"));
   // Any other file and a root with children can be a tree in code.
   const preview = 'import { createRootRoute, createRouter } from "@tanstack/react-router"; const Route = createRootRoute(); export const router = createRouter({ routeTree: Route });';
   assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/preview.tsx": preview })), ["src/routes/preview.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
