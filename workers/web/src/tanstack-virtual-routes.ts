@@ -1,7 +1,6 @@
 import path from "node:path";
 import {
   isArrayLiteralExpression,
-  isBinaryExpression,
   isBindingElement,
   isCallExpression,
   isElementAccessExpression,
@@ -16,7 +15,6 @@ import {
   isVariableDeclaration,
   isVariableStatement,
   type ArrayLiteralExpression,
-  type BinaryExpression,
   type BindingElement,
   type CallExpression,
   type ElementAccessExpression,
@@ -29,9 +27,8 @@ import {
   type SourceFile,
   type VariableDeclaration,
   NodeFlags,
-  SyntaxKind,
 } from "typescript/unstable/ast";
-import { literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
+import { accessedProperty, isAssignment, literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
 import { exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
@@ -121,16 +118,6 @@ function rootVariable(node: Node): string[] {
   if (isAssignment(value)) return rootVariable(value.left);
   if (isAccess(value)) return rootVariable(value.expression);
   return isIdentifier(value) ? [value.text] : [];
-}
-
-const isAssignment = (node: Node): node is BinaryExpression => (
-  isBinaryExpression(node) && node.operatorToken.kind >= SyntaxKind.FirstAssignment && node.operatorToken.kind <= SyntaxKind.LastAssignment
-);
-
-/** The property that `routes.push` or `routes["push"]` names. */
-function accessedProperty(node: Node): string | null {
-  if (isPropertyAccessExpression(node)) return node.name.text;
-  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
 }
 
 /** The variable that `routes.push(a)` or `routes.children = [a]` changes. */

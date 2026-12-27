@@ -1,29 +1,38 @@
 import {
   isAsExpression,
+  isAssignmentOperator,
   isBinaryExpression,
   isComputedPropertyName,
   isConditionalExpression,
+  isElementAccessExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
+  isNonNullExpression,
   isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
+  isPropertyAccessExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
   isStringLiteral,
+  isTypeAssertion,
   SyntaxKind,
+  type AsExpression,
   type BinaryExpression,
   type Expression,
   type Node,
+  type NonNullExpression,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
   type PropertyAssignment,
+  type SatisfiesExpression,
   type ShorthandPropertyAssignment,
   type SourceFile,
   type SpreadAssignment,
+  type TypeAssertion,
 } from "typescript/unstable/ast";
 
 export function visit(node: Node, action: (node: Node) => void): void {
@@ -31,22 +40,35 @@ export function visit(node: Node, action: (node: Node) => void): void {
   node.forEachChild((child) => visit(child, action));
 }
 
+/** `a = b`, and also `a ??= b` and `a += b`. */
+export const isAssignment = (node: Node): node is BinaryExpression => isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind);
+
 export function unwrap(expression: Expression): Expression {
   let current = expression;
   while (isParenthesizedExpression(current)) current = current.expression;
   return current;
 }
 
-/** Leaves out `as` and `satisfies` too. */
+/** `value as Type`, `<Type>value`, `value satisfies Type` and `value!`. Running the code leaves only the value. */
+const isTyped = (node: Node): node is AsExpression | TypeAssertion | SatisfiesExpression | NonNullExpression => (
+  isAsExpression(node) || isTypeAssertion(node) || isSatisfiesExpression(node) || isNonNullExpression(node)
+);
+
 export function withoutTypes(expression: Expression): Expression {
   const value = unwrap(expression);
-  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
+  return isTyped(value) ? withoutTypes(value.expression) : value;
 }
 
 export function literal(expression: Expression | null | undefined): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
+}
+
+/** The property that `routes.push` or `routes["push"]` names. */
+export function accessedProperty(node: Node): string | null {
+  if (isPropertyAccessExpression(node)) return node.name.text;
+  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
 }
 
 export function propertyName(node: Node): string | null {
