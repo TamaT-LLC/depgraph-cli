@@ -3795,73 +3795,6 @@ fn consented_build_mode_runs_project_code_only_in_the_supervised_staging_area() 
         println!("cargo:rustc-link-lib=dylib=dl");
     }
 }
-
-#[test]
-fn build_layers_over_a_scan_that_kept_the_stored_snapshot() {
-    use std::collections::BTreeMap;
-
-    use depgraph_store::{CacheKey, CacheLayer, Store};
-
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().join("project");
-    write_buildable_crate(&root);
-    let root = root.canonicalize().unwrap();
-    let store_path = temporary.path().join("graph.sqlite");
-    seed_safe_rust_scan(&store_path, &root, "Cargo.toml");
-    let mut store = Store::open(&store_path).unwrap();
-    let snapshot = store.current_snapshot_id().unwrap().unwrap();
-    let dimension = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
-    let syntax = CacheKey::new(CacheLayer::Syntax, dimension("file_content", "unchanged"));
-    let semantic = CacheKey::new(CacheLayer::Semantic, dimension("syntax_key", &syntax.key));
-    for key in [&syntax, &semantic] {
-        store
-            .store_snapshot_cache(key, &snapshot, Some("safe-rust-scan"), None)
-            .unwrap();
-    }
-    store.start_scan("again", &root, false).unwrap();
-    let hit = store
-        .lookup_scan_cache(&syntax, &semantic, "again")
-        .unwrap()
-        .unwrap();
-    store
-        .promote_validated_scan_cache_hit("again", &hit)
-        .unwrap();
-    assert_eq!(
-        store.latest_successful_id().unwrap().as_deref(),
-        Some("again")
-    );
-    assert_eq!(store.current_snapshot_id().unwrap(), Some(snapshot.clone()));
-    drop(store);
-
-    let output = Command::cargo_bin("depgraph")
-        .unwrap()
-        .arg("--store")
-        .arg(&store_path)
-        .args(["resolve", "--build"])
-        .arg(&root)
-        .args(["--allow-project-code", "--json"])
-        .assert()
-        .code(0);
-    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
-    assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
-    let mut store = Store::open(&store_path).unwrap();
-    let build = store.current_snapshot_id().unwrap().unwrap();
-    let record = store.completed_snapshot(&build).unwrap().unwrap();
-    assert_eq!(record.source_kind, "build");
-    assert_eq!(record.parent_snapshot_id, Some(snapshot));
-
-    // The build is kept as the latest one of the scan that it is based on.
-    store
-        .prune_anonymous_snapshots(depgraph_store::SnapshotRetentionOptions {
-            keep_recent_anonymous: 0,
-            prune_unreferenced_attempts: true,
-            include_runtime_sessions: false,
-            dry_run: false,
-            vacuum: depgraph_store::RetentionVacuumMode::None,
-        })
-        .unwrap();
-    assert_eq!(store.current_snapshot_id().unwrap(), Some(build));
-}
 "#,
     )
     .unwrap();
@@ -4141,6 +4074,73 @@ fn build_layers_over_a_scan_that_kept_the_stored_snapshot() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("does not exist"));
+}
+
+#[test]
+fn build_layers_over_a_scan_that_kept_the_stored_snapshot() {
+    use std::collections::BTreeMap;
+
+    use depgraph_store::{CacheKey, CacheLayer, Store};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("project");
+    write_buildable_crate(&root);
+    let root = root.canonicalize().unwrap();
+    let store_path = temporary.path().join("graph.sqlite");
+    seed_safe_rust_scan(&store_path, &root, "Cargo.toml");
+    let mut store = Store::open(&store_path).unwrap();
+    let snapshot = store.current_snapshot_id().unwrap().unwrap();
+    let dimension = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
+    let syntax = CacheKey::new(CacheLayer::Syntax, dimension("file_content", "unchanged"));
+    let semantic = CacheKey::new(CacheLayer::Semantic, dimension("syntax_key", &syntax.key));
+    for key in [&syntax, &semantic] {
+        store
+            .store_snapshot_cache(key, &snapshot, Some("safe-rust-scan"), None)
+            .unwrap();
+    }
+    store.start_scan("again", &root, false).unwrap();
+    let hit = store
+        .lookup_scan_cache(&syntax, &semantic, "again")
+        .unwrap()
+        .unwrap();
+    store
+        .promote_validated_scan_cache_hit("again", &hit)
+        .unwrap();
+    assert_eq!(
+        store.latest_successful_id().unwrap().as_deref(),
+        Some("again")
+    );
+    assert_eq!(store.current_snapshot_id().unwrap(), Some(snapshot.clone()));
+    drop(store);
+
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(&store_path)
+        .args(["resolve", "--build"])
+        .arg(&root)
+        .args(["--allow-project-code", "--json"])
+        .assert()
+        .code(0);
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
+    let mut store = Store::open(&store_path).unwrap();
+    let build = store.current_snapshot_id().unwrap().unwrap();
+    let record = store.completed_snapshot(&build).unwrap().unwrap();
+    assert_eq!(record.source_kind, "build");
+    assert_eq!(record.parent_snapshot_id, Some(snapshot));
+
+    // The build is kept as the latest one of the scan that it is based on.
+    store
+        .prune_anonymous_snapshots(depgraph_store::SnapshotRetentionOptions {
+            keep_recent_anonymous: 0,
+            prune_unreferenced_attempts: true,
+            include_runtime_sessions: false,
+            dry_run: false,
+            vacuum: depgraph_store::RetentionVacuumMode::None,
+        })
+        .unwrap();
+    assert_eq!(store.current_snapshot_id().unwrap(), Some(build));
 }
 
 #[test]

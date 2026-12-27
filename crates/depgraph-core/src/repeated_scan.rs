@@ -32,8 +32,10 @@ use crate::{
 
 /// Stands for the format of the record, and for what is noted of a result.
 const CONTRACT: &str = "depgraph-completed-scan-v1";
-/// Results held back may take this much memory. Further ones go to files.
+/// Results held back may take this much memory.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+/// The events of further ones go to files, so the rest is left for their logs.
+const MAX_WHOLE_BYTES: usize = MAX_HELD_BYTES / 4 * 3;
 
 /// What a completed snapshot was built from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -206,13 +208,21 @@ impl RepeatedScan {
     pub(crate) fn hold(&mut self, unit_id: &str, output: UnitOutput) -> Option<UnitOutput> {
         let held = match output {
             UnitOutput::Read(output) => {
-                let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
-                let fits_memory = held_bytes <= MAX_HELD_BYTES;
-                if fits_memory {
-                    self.held_bytes = held_bytes;
+                let whole_bytes = self.held_bytes.saturating_add(output.memory_bytes());
+                let fits_memory = whole_bytes <= MAX_WHOLE_BYTES;
+                let held_bytes = if fits_memory {
+                    whole_bytes
+                } else {
+                    self.held_bytes.saturating_add(output.log_bytes())
+                };
+                if held_bytes > MAX_HELD_BYTES {
+                    return Some(UnitOutput::Read(output));
                 }
                 match HeldResult::of(unit_id, output, fits_memory) {
-                    Ok(held) => held,
+                    Ok(held) => {
+                        self.held_bytes = held_bytes;
+                        held
+                    }
                     Err(output) => return Some(UnitOutput::Read(output)),
                 }
             }
@@ -370,7 +380,7 @@ mod tests {
                 .is_none()
         );
         // The rest goes through a file.
-        scan.held_bytes = MAX_HELD_BYTES;
+        scan.held_bytes = MAX_WHOLE_BYTES;
         assert!(
             scan.hold("a", UnitOutput::Read(output(small.clone())))
                 .is_none()
@@ -395,5 +405,27 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_logs_of_results_in_files_are_held_in_memory_too() {
+        let record = CompletedScanRecord {
+            contract: CONTRACT.into(),
+            inputs: "inputs".into(),
+            snapshot_id: "snapshot".into(),
+            results: BTreeMap::new(),
+            checkpoints: CheckpointNotes::new(),
+        };
+        let mut scan = RepeatedScan::new(record, None);
+        // Two more logs fit, whatever the events take.
+        scan.held_bytes = MAX_HELD_BYTES - 2 * "log".len();
+        let held = ["a", "b", "c"].map(|unit| {
+            scan.hold(unit, UnitOutput::Read(output(events("scan", "node", "3"))))
+                .is_none()
+        });
+        assert_eq!(held, [true, true, false]);
+        assert_eq!(scan.held_bytes, MAX_HELD_BYTES);
+        let is_spilled = |(_, held): &(String, HeldResult)| matches!(held, HeldResult::File(..));
+        assert!(scan.held.iter().all(is_spilled));
     }
 }

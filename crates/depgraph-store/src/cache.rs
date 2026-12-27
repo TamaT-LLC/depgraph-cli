@@ -1296,7 +1296,7 @@ impl Store {
     }
 
     /// 呼び出し側は、対象のスキャンが staging であることを先に確認する。
-    fn clone_scan_rows(
+    pub(super) fn clone_scan_rows(
         tx: &Connection,
         source: super::CompletedSnapshotRecord,
         target_scan_id: &str,
@@ -1580,7 +1580,7 @@ fn cache_entry_metadata_rejection_check(
     Ok(None)
 }
 
-fn validate_snapshot_for_layer_on(
+pub(super) fn validate_snapshot_for_layer_on(
     connection: &Connection,
     layer: CacheLayer,
     snapshot_id: &str,
