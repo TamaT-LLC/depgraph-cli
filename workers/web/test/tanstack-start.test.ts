@@ -574,6 +574,8 @@ test("options that a later item can replace are not taken as stated", async (con
     ["{ requestMiddleware: [auth], [key]: [] }", [], 1],
     ["{ requestMiddleware: [auth], requestMiddleware: [log] }", ["log"], 0],
     ["{ ...overrides, requestMiddleware: [log], functionMiddleware: [] }", ["log"], 0],
+    ["{ requestMiddleware: [log], ...(key ? { defaultSsr: false } : {}), ...(key && { other: 1 }) }", ["log"], 0],
+    ["{ requestMiddleware: [log], ...(key ? { requestMiddleware: [] } : {}) }", [], 1],
   ] as const) {
     const model = await scanApp(context, start(options));
     assert.deepEqual(middlewareScopes(model), uses.flatMap((name) => [`/ -> ${name} (global-request)`, `getPosts -> ${name} (global-request)`]), options);
@@ -586,10 +588,12 @@ test("options that a later item can replace are not taken as stated", async (con
     ...route("spread", imports, "server: { handlers: { GET: list, ...overrides, PUT: list } }"),
     ...route("key", imports, "server: { handlers: { GET: list, [key]: list } }"),
     ...route("inner", imports, "server: { handlers: { GET: { handler: list, middleware: [auth], ...overrides } } }"),
+    ...route("getter", imports, "server: { handlers: { GET: { get handler() { return list; } } } }"),
+    ...route("beside", imports, "server: { handlers: { POST: list } }, ...(key ? { ssr: false } : {})"),
     ...route("list", imports, "server: { middleware: [auth], ...overrides }"),
     ...route("server", imports, "server: { middleware: [auth], handlers: { GET: list } }, ...overrides"),
   });
-  assert.deepEqual(handledMethods(routes), ["/inner GET -> ?", "/spread PUT -> list"]);
+  assert.deepEqual(handledMethods(routes), ["/beside POST -> list", "/inner GET -> ?", "/spread PUT -> list"]);
   assert.deepEqual(middlewareScopes(routes), []);
   assert.deepEqual(startWarnings(routes).map(([, file]) => file).sort(), ["inner", "key", "list", "server", "spread"].map((name) => `src/routes/${name}.tsx`));
 });

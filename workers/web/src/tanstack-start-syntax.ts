@@ -6,6 +6,7 @@ import {
   isFunctionDeclaration,
   isFunctionLikeDeclaration,
   isIdentifier,
+  isMethodDeclaration,
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
@@ -129,7 +130,9 @@ export function listItems(expression: Expression | null | undefined): Expression
 /** The value of `{ name: value }`, or the method of `{ name() {} }`. */
 function member(object: ObjectLiteralExpression, name: string): Node | null {
   const value = effectiveExpression(object, name);
-  return value ? withoutTypes(value) : effectiveItem(object, name) ?? null;
+  if (value) return withoutTypes(value);
+  const item = effectiveItem(object, name);
+  return item && isMethodDeclaration(item) ? item : null;
 }
 
 function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Omit<RouteHandler, "method" | "node"> {

@@ -1,16 +1,20 @@
 import {
   isAsExpression,
+  isBinaryExpression,
   isComputedPropertyName,
+  isConditionalExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
+  isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
   isStringLiteral,
+  SyntaxKind,
   type Expression,
   type Node,
   type ObjectLiteralElementLike,
@@ -78,9 +82,30 @@ export function setsName(item: ObjectLiteralElementLike, name: string): item is 
   return !isSpreadAssignment(item) && propertyName(item.name) === name;
 }
 
+/** The values that `a ? b : c` or `a && b` can have, without the `a` that a spread leaves out. */
+function branches(value: Expression): Expression[] {
+  if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
+  return isBinaryExpression(value) && value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken ? [value.right] : [];
+}
+
+/** The objects that a spread adds: both sides of `...(dev ? { ssr: false } : {})`. Null where one of them is not written in place. */
+function spreadObjects(expression: Expression): ObjectLiteralExpression[] | null {
+  const value = withoutTypes(expression);
+  if (isObjectLiteralExpression(value)) return [value];
+  const objects = branches(value).map(spreadObjects);
+  return objects.length > 0 && objects.every((found) => found !== null) ? objects.flat() : null;
+}
+
+/** Whether an item can set a name, though the code does not state that it does. */
+export function canSetName(item: ObjectLiteralElementLike, name: string): boolean {
+  if (!isSpreadAssignment(item)) return isUnclearItem(item);
+  const objects = spreadObjects(item.expression);
+  return objects === null || objects.some(({ properties }) => properties.some((inner) => setsName(inner, name) || canSetName(inner, name)));
+}
+
 /** The item that sets a name of an object: undefined without one, null where a later item can replace it. */
 export function effectiveItem({ properties }: ObjectLiteralExpression, name: string): NamedItem | null | undefined {
-  const last = properties.findLast((item) => isUnclearItem(item) || setsName(item, name));
+  const last = properties.findLast((item) => canSetName(item, name) || setsName(item, name));
   return last && (setsName(last, name) ? last : null);
 }
 

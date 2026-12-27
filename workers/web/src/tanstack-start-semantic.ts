@@ -25,7 +25,7 @@ import {
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
-import { effectiveExpression, effectiveItem, isUnclearItem, literal, namedImports, propertyExpression, propertyName, setsName, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, canSetName, literal, namedImports, propertyExpression, propertyName, setsName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
@@ -228,9 +228,9 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
-/** The spreads that can replace a member of an object, or add it where there is none. */
-function unclearAfter({ properties }: ObjectLiteralExpression, name: string): Node[] {
-  return properties.slice(properties.findLastIndex((item) => setsName(item, name)) + 1).filter(isUnclearItem);
+/** The items that can replace a member of an object, or add it where there is none. */
+function replacementsOf({ properties }: ObjectLiteralExpression, name: string): Node[] {
+  return properties.slice(properties.findLastIndex((item) => setsName(item, name)) + 1).filter((item) => canSetName(item, name));
 }
 
 /** The method of an object: undefined without one, null where only running the code tells it. */
@@ -898,7 +898,7 @@ export function collectTanStackStartSemanticDelta(
     addMiddlewareUses(route, uses, ROUTE_PLACE);
     for (const use of uses) appendGroupedItem(directMiddleware, route.id, use);
     addRouteHandlers(route, relativePath, server);
-    if (options) warnUnread(relativePath, unclearAfter(options, "server"));
+    if (options) warnUnread(relativePath, replacementsOf(options, "server"));
     // The URL has the path of a code route, also when its ID differs.
     if (propertyExpression(options, "path")) routesWithPath.add(route.id);
   }
