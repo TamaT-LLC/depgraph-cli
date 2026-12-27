@@ -31,8 +31,15 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
+const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
+const OPENING_BRACKETS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenBracketToken, SyntaxKind.OpenParenToken]);
+const CLOSING_BRACKETS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseParenToken]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
+/** The tokens after a declaration. Without a semicolon, the next statement follows. */
+const STATEMENT_ENDS: Kinds = new Set([
+  undefined, SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, ...DECLARATION_KEYWORDS, SyntaxKind.ExportKeyword, SyntaxKind.FunctionKeyword,
+]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -122,7 +129,7 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 
 /** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
 export type VirtualRouteConfigReference =
-  | { kind: "inline" }
+  | { kind: "inline"; valueStart: number }
   /** A path that the config states, relative to the package. */
   | { kind: "path"; path: string }
   | { kind: "import"; specifier: string; exportName: string };
@@ -158,10 +165,55 @@ function importReference(tokens: Tokens, clauses: readonly ImportClause[], varia
   })[0];
 }
 
-function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], valueIndex: number): VirtualRouteConfigReference | undefined {
-  if (!VALUE_ENDS.has(kindAt(tokens, valueIndex + 1))) return undefined;
-  const path = literalOf(tokens[valueIndex]);
-  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[valueIndex]!.text);
+/** The index of the only token of a value, which can have parentheses around it. Null when the value has more tokens. */
+function onlyToken(tokens: Tokens, start: number, ends: Kinds): number | null {
+  let index = start;
+  while (kindAt(tokens, index) === SyntaxKind.OpenParenToken) index += 1;
+  const end = index + 1 + index - start;
+  const isClosed = tokens.slice(index + 1, end).every(({ kind }) => kind === SyntaxKind.CloseParenToken);
+  return isClosed && ends.has(kindAt(tokens, end)) ? index : null;
+}
+
+/** Whether a constant can have another value at a place that reads it, because a parameter or a pattern has its name. */
+function isRedeclared(tokens: Tokens, declaration: number, use: number): boolean {
+  return tokens.some(({ text }, index) => (
+    text === tokens[declaration]!.text && index !== declaration && index !== use && kindAt(tokens, index - 1) !== SyntaxKind.ColonToken
+  ));
+}
+
+/** The string literal that a declaration such as `const a = "b"` gives a variable. */
+function declaredLiteral(tokens: Tokens, declaration: number): ExportedTanStackRoute["literal"] {
+  if (kindAt(tokens, declaration - 1) !== SyntaxKind.ConstKeyword || kindAt(tokens, declaration + 1) !== SyntaxKind.EqualsToken) return null;
+  const value = onlyToken(tokens, declaration + 2, STATEMENT_ENDS);
+  return value === null ? null : literalOf(tokens[value]);
+}
+
+/** The string literal that the constant at an index stands for. */
+function constantLiteral(tokens: Tokens, use: number): ExportedTanStackRoute["literal"] {
+  const declaration = declarationIndexOf(tokens, tokens[use]!.text);
+  return declaration === null || isRedeclared(tokens, declaration, use) ? null : declaredLiteral(tokens, declaration);
+}
+
+function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], start: number): VirtualRouteConfigReference | undefined {
+  const index = onlyToken(tokens, start, VALUE_ENDS);
+  if (index === null) return undefined;
+  const path = literalOf(tokens[index]) ?? constantLiteral(tokens, index);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[index]!.text);
+}
+
+/** Whether the innermost brackets around a token are braces. */
+function isInBraces(tokens: Tokens, index: number): boolean {
+  let closed = 0;
+  const opening = tokens.slice(0, index).findLast(({ kind }) => {
+    if (CLOSING_BRACKETS.has(kind)) closed += 1;
+    return OPENING_BRACKETS.has(kind) && closed-- === 0;
+  });
+  return opening?.kind === SyntaxKind.OpenBraceToken;
+}
+
+/** Whether a name is that of a property, and not an argument, an element or a branch of a condition. */
+function isPropertyName(tokens: Tokens, index: number): boolean {
+  return PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1)) && isInBraces(tokens, index);
 }
 
 /** The property name, which can have quotes. */
@@ -175,9 +227,9 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
-    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    .filter((property) => isPropertyName(tokens, property))
     .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
-    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline" });
+    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline", valueStart: tokens[valueIndex]!.start });
 }
 
 /** A later line of a block comment that does not start with `*`, such as code. */
