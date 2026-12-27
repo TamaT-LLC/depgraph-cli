@@ -31,6 +31,8 @@ export interface RouteEntry extends RouteFile {
    * of a generated tree has none.
    */
   treeRouteId?: string;
+  /** The same ID with the brackets that escape a character in the path of the file. */
+  escapedRouteId?: string;
   /** The variable that holds the route that a TanStack file exports. */
   routeVariable?: string;
   /** The URL of a TanStack file route without the base path. */
@@ -861,8 +863,8 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
 /** A file that the generator fills when it is empty. The other split files stay as they are. */
 const isScaffolded = (routePath: string): boolean => !isTanStackRoutePieceFile(routePath) || isLazyFile(routePath);
 
-/** The scanner can misread a regular expression and miss this export. Only simple values can come before it in the declaration. */
-const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])|^export\s*\{[^}]*\b(?:Server|API)?Route\b[^}]*\}(?!\s*from)/gmu;
+/** The scanner can misread a regular expression and miss this export. Only simple values can come before it in the declaration, and in a list it can be the old name of another export. The generator counts a type too. */
+const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])|^export\s*\{[^}]*\b(?:Server|API)?Route\b(?!\s+as\b)[^}]*\}(?!\s*from)/gmu;
 
 function mentionsRouteExport(source: string, relativeFile: string): boolean {
   return outsideComments([...source.matchAll(ROUTE_EXPORT)].map(({ index }) => ({ startOffset: index })), source, relativeFile).length > 0;
@@ -909,6 +911,14 @@ function withoutBrackets(escapedId: string): string {
 const LITERAL_START = /^\[_(?:\]|[^[\]]*\]$)/u;
 /** `blog[_]` and `[blog_]`. */
 const LITERAL_END = /(?:\[_\]|^\[[^[\]]*_\])$/u;
+
+/** The pathless layouts that a route leaves: `_auth` for the ID `/_auth_/public`. An escaped underscore leaves none. */
+export function brokenOutLayouts({ treeRouteId = "", escapedRouteId = treeRouteId }: RouteEntry): string[] {
+  const escaped = escapedRouteId.split("/");
+  return treeRouteId.split("/")
+    .filter((segment, index) => index > 0 && /^_.+_$/u.test(segment) && !LITERAL_START.test(escaped[index]!) && !LITERAL_END.test(escaped[index]!))
+    .map((segment) => segment.slice(0, -1));
+}
 
 /** The part of the URL that a segment of a route ID stands for. A pathless layout and a group have none. */
 function urlSegment(segment: string, escaped: string): string {
@@ -1159,6 +1169,7 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
         isGuess: !source,
         ...(routeId === undefined ? {} : { routeId }),
         ...(treeRouteId === undefined ? {} : { treeRouteId }),
+        ...(treeRouteId === pathRouteId ? { escapedRouteId: escapedId } : {}),
         ...(exported ? { routeVariable: exported.variable } : {}),
         absoluteFile: file,
         relativeFile,

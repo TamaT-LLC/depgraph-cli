@@ -166,11 +166,6 @@ function pathlessSegment(routeId: JsonValue | undefined, pattern: JsonValue | un
   return [segment, segment.replace(/_$/u, "")].includes(lastSegment(pattern)) ? "" : segment;
 }
 
-/** The pathless layouts that a route leaves: `_auth` for the ID `/_auth_/public`. */
-function brokenOutLayouts(treeRouteId: string | undefined): string[] {
-  return (treeRouteId ?? "").split("/").slice(1).filter((segment) => /^_.+_$/u.test(segment)).map((segment) => segment.slice(0, -1));
-}
-
 /** The place of the middleware that a route takes from one above it. */
 function inheritedPlace(route: GraphNode, treeRouteId: string | undefined): MiddlewarePlace {
   if (isRootRoute(route)) return INHERITED_ROOT_PLACE;
@@ -736,7 +731,7 @@ export function collectTanStackStartSemanticDelta(
     });
   }
 
-  const { declaredRoutes, treeRouteIds } = routeResult;
+  const { declaredRoutes, treeRouteIds, leftLayouts } = routeResult;
   // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
   const ownComponents = new Set<string>();
   for (const { kind, target, evidence: [place] } of edges.values()) {
@@ -928,7 +923,7 @@ export function collectTanStackStartSemanticDelta(
     }
     const sourceFile = input.sourceFiles.get(record.relativePath);
     if (!sourceFile) continue;
-    for (const breakout of brokenOutLayouts(treeRouteIds.get(record.node.id))) addBreakout(record, sourceFile, breakout);
+    for (const breakout of leftLayouts.get(record.node.id) ?? []) addBreakout(record, sourceFile, breakout);
   }
 
   /** Whether a variable keeps the result of `createStart`. A changed one and a function can stand for other options. */

@@ -44,6 +44,7 @@ import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, memberRootName, routeOp
 import { isLocalName } from "./tanstack-scope";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
+  brokenOutLayouts,
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
@@ -161,6 +162,8 @@ export interface TanStackRouterSemanticInput {
   repositoryEntries: readonly RouteEntry[];
   routeTree: RouteTree;
   virtualRouteSources: readonly VirtualRouteSource[];
+  /** The files among the file routes that are none. */
+  routeHelpers: readonly RouteFile[];
   /** ASTs of the parent route files that another unit emits. */
   contextSourceFiles: ReadonlyMap<string, SourceFile>;
   sources: ReadonlyMap<string, string>;
@@ -195,6 +198,8 @@ export interface TanStackRouterSemanticResult {
   declaredRoutes: readonly DeclaredRoute[];
   /** The place of each file route in the route tree, by node ID. It is known also without a literal ID in the file. */
   treeRouteIds: ReadonlyMap<string, string>;
+  /** The pathless layouts that each file route leaves, by node ID. */
+  leftLayouts: ReadonlyMap<string, readonly string[]>;
 }
 
 function evidence(
@@ -734,7 +739,18 @@ export function collectTanStackRouterSemanticDelta(
   }
 
   const registered = new Map<string, "resolved" | "candidates">();
-  for (const declaration of declarations.values()) if (declaration.kind === "root" || declaration.kind === "file" || declaration.kind === "lazy-file") {
+  const rootedPackages = new Set(input.repositoryEntries.filter(isTanStackRootEntry).map(({ relativeFile }) => input.ownerForPath(relativeFile)));
+  const virtualPackages = new Set(input.virtualRouteSources.map(({ relativePath }) => input.ownerForPath(relativePath)));
+  const isRootedByName = (owner: PackageRecord): boolean => rootedPackages.has(owner) && !virtualPackages.has(owner);
+  /**
+   * The `__root` files that the settings for names leave out, in packages with another root file. One that builds a tree
+   * in code is a root. The answer reads no other file, because another unit can own the file that adds the children.
+   */
+  const leftOutRootFiles = new Set(input.routeHelpers
+    .map(({ relativeFile }) => relativeFile)
+    .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
+    .filter((file) => !/\b(?:addChildren|createRouter)\b/u.test(input.sources.get(file) ?? "")));
+  for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
   for (const registration of registrations) {
@@ -1423,5 +1439,6 @@ export function collectTanStackRouterSemanticDelta(
     options: route.options,
   }));
   const treeRouteIds = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, entry.treeRouteId ?? ""]));
-  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds };
+  const leftLayouts = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, brokenOutLayouts(entry)]));
+  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds, leftLayouts };
 }
