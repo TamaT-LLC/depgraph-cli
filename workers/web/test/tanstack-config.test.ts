@@ -203,6 +203,8 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   }
   const named = `const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`;
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
+  // The plugin takes the result of a function as all of its settings.
+  assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": routerPlugin('() => ({ target: "react" })') })), []);
   const inline = await scanFiles(context, { ...files, "tsr.config.json": '{"virtualRouteConfig":{"type":"root","file":"__root.tsx"}}' });
   assert.deepEqual(configDiagnostics(inline), ["tsr.config.json: TanStack virtualRouteConfig does not name a file of this package"]);
 });

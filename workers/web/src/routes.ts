@@ -442,7 +442,7 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
     const value = settings[name];
     return value === undefined || typeof value === "string" ? value : null;
   };
-  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, hasUnread: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, isFunction: false, hasUnread: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
 }
 
 function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
@@ -483,12 +483,11 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   let nextPageExtensions: Set<string> | null = null;
   let astroPageRoots = [path.join(record.absolutePath, "src", "pages")];
   const virtualRouteConfigs: VirtualRouteConfig[] = [];
-  /** Whether the plugin itself gets a virtual tree, which replaces that of `tsr.config.json`. */
-  let isTreeOfPlugin = false;
+  const plugins: PluginSettings[] = [];
   const tools = tanStackDependency(record) ? [...CONFIG_TOOLS, ...TANSTACK_CONFIG_TOOLS] : CONFIG_TOOLS;
   const configs = (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => isConfigOf(file, tools));
   const tsrFile = tsrConfigFile(record, fileIndex);
-  const tsr = tsrFile === null ? null : await readTsrConfig(tsrFile, workspaceRoot, diagnostics);
+  const stated = tsrFile === null ? null : await readTsrConfig(tsrFile, workspaceRoot, diagnostics);
   const placeConfigs: PlaceConfig[] = [];
   for (const file of loadedConfigs(configs).sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
@@ -544,7 +543,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     if (isConfigOf(name, TANSTACK_CONFIG_TOOLS)) {
       const plugin = readPluginSettings(rawSource);
       virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource) });
-      isTreeOfPlugin ||= plugin.isCalled && plugin.has("virtualRouteConfig");
+      plugins.push(plugin);
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
@@ -554,6 +553,9 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
       diagnostics.push(...unreadOptions(plugin, relativeFile));
     }
   }
+  // The virtual tree that the plugin itself gets replaces that of the file.
+  const isTreeOfPlugin = plugins.some(({ isCalled, has }) => isCalled && has("virtualRouteConfig"));
+  const tsr = plugins.some(({ isFunction }) => isFunction) ? null : stated;
   const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);
   const tanstackRouteRoots = places.routes ? [places.routes] : [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   const tanstackGeneratedFiles = places.generated

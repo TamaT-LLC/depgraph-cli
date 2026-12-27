@@ -100,6 +100,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [plugin('{ ...{ dir: "a" } }'), "a"], [plugin('{ dir: "b", ...{ dir: "a" } }'), "a"], [plugin('({ dir: "a" })'), "a"], [plugin('() => ({ dir: "a" })'), "a"], [plugin('() => { return { dir: "a" }; }'), undefined],
     [plugin('{ router: ({ dir: ("a") } as const) }'), "a"], [`const options = { dir: "a" }; ${plugin("options!")}`, "a"], [`const options = { dir: "a", ...options }; ${plugin("options")}`, "a"],
     [plugin('{ dir: "a", ...(test ? { dir: "b" } : {}) }'), null], [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...(isApp && shared) }')}`, null], [plugin('{ dir: "a", ...(test ? { other: "b" } : {}) }'), "a"],
+    [`const shared = { dir: "b" }; const picked = { ...shared }; ${plugin('{ dir: "a", ...(test ? picked : {}) }')}`, null], [plugin('{ dir: "a", ...(test ? {} as Options : { dir: "b" }) }'), null],
+    [plugin('{ keep: (word) => { if (word) /\\(\\(/.test(word); }, dir: "a" }'), "a"], ['export default { keep: (word) => { if (word) /\\(\\(/.test(word); }, dir: "a" };', "a"],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
   ] as const) assert.equal(readPluginSettings(source).stringOf("dir"), expected, source);
@@ -110,6 +112,7 @@ test("tells whether a part of the options is not read", () => {
   for (const options of ["base", "{ ...base }", "{ router: base }", "local", "own.router", "load(own)", "() => { return own; }", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
     assert.equal(hasUnread(`tanstackRouter(${options})`), true, options);
   }
+  assert.equal(hasUnread("const options = { keep: (word) => { if (word) /\\(/.test(word); }, target: 1 }; tanstackRouter(options)"), true);
   for (const options of ["", "own", "own as Options", "() => own", "(own)", "{ ...{ target: 1 } }", "own, base", "{ ...own }", "{ router: own, target: base }", "{ target: base }"]) assert.equal(hasUnread(`tanstackRouter(${options})`), false, options);
 });
 

@@ -7,6 +7,8 @@ export interface PluginSettings {
   /** Whether the config calls the plugin. Without a call, a setting can belong to anything else. */
   isCalled: boolean;
   isStart: boolean;
+  /** Whether the options are the result of a function. The plugin then does not read `tsr.config.json`. */
+  isFunction: boolean;
   /** Whether a part of the options is not read, because it comes from another module or only running the config can tell it. */
   hasUnread: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
@@ -102,7 +104,7 @@ function enclosingIndex(tokens: Tokens, index: number): number {
 function propertyIndexes(tokens: Tokens, name: string): number[] {
   return tokens
     .flatMap((_, index) => (isNamed(tokens, index, name) && PROPERTY_STARTS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
-    .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword && kindAt(tokens, enclosingIndex(tokens, index)) === SyntaxKind.OpenBraceToken);
+    .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword);
 }
 
 const isShorthand = (tokens: Tokens, property: number): boolean => kindAt(tokens, property + 1) !== SyntaxKind.ColonToken;
@@ -140,11 +142,14 @@ function plainExpression(expression: Tokens): Tokens {
   return kindAt(plain, 0) === SyntaxKind.OpenParenToken && isEnclosed(plain) ? plainExpression(plain.slice(1, -1)) : plain;
 }
 
-/** The result of `() => options`, which the plugin of Router takes like `options`. */
+const isFunction = (argument: Tokens): boolean => (
+  [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken, SyntaxKind.EqualsGreaterThanToken].every((kind, index) => kindAt(argument, index) === kind)
+);
+
+/** The result of `() => options`, which the plugin of Router takes in place of `options`. */
 function functionResult(argument: Tokens): Tokens {
-  const isFunction = [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken, SyntaxKind.EqualsGreaterThanToken].every((kind, index) => kindAt(argument, index) === kind);
   // Braces after the arrow are a function body.
-  return isFunction && kindAt(argument, 3) !== SyntaxKind.OpenBraceToken ? argument.slice(3) : argument;
+  return isFunction(argument) && kindAt(argument, 3) !== SyntaxKind.OpenBraceToken ? argument.slice(3) : argument;
 }
 
 /** The tokens of the object in `const name = { ... }`. */
@@ -155,10 +160,16 @@ function declaredObject(tokens: Tokens, name: string): Tokens | null {
   return kindAt(tokens, start) === SyntaxKind.OpenBraceToken ? tokens.slice(start, start + 2 + argumentTokens(tokens, start).length) : null;
 }
 
+/** The object that an expression names. Null when the scanner misread it. */
+function namedObject(tokens: Tokens, name: string): Tokens | null {
+  const object = declaredObject(tokens, name);
+  return object && hasMatchingBrackets(object) ? object : null;
+}
+
 /** The object that an expression states or names. Null for any other one, such as an import, a call or a condition. */
 function objectOf(tokens: Tokens, expression: Tokens): Tokens | null {
   if (kindAt(expression, 0) === SyntaxKind.OpenBraceToken) return isEnclosed(expression) ? expression : null;
-  return expression.length === 1 ? declaredObject(tokens, expression[0]!.text) : null;
+  return expression.length === 1 ? namedObject(tokens, expression[0]!.text) : null;
 }
 
 /** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
@@ -198,9 +209,17 @@ function bothReadings(earlier: SettingReading, later: SettingReading): SettingRe
   };
 }
 
-function unreadReading(tokens: Tokens, expression: Tokens, name: string): SettingReading {
-  const shown = [expression, ...expression.map(({ text }) => declaredObject(tokens, text) ?? [])];
-  return { value: undefined, hasUnread: true, isPossible: shown.some((part) => propertyIndexes(part, name).length > 0) };
+/** Whether an expression or an object that it leads to shows a setting. */
+function showsSetting(tokens: Tokens, expression: Tokens, name: string): boolean {
+  const names = new Set<string>();
+  const shown = [expression];
+  // The loop also visits the objects that it adds.
+  for (const part of shown) {
+    const added = [...new Set(part.map(({ text }) => text))].filter((text) => !names.has(text));
+    for (const text of added) names.add(text);
+    shown.push(...added.flatMap((text) => [declaredObject(tokens, text) ?? []]));
+  }
+  return shown.some((part) => propertyIndexes(part, name).length > 0);
 }
 
 function stringOf(expression: Tokens): string | null {
@@ -221,9 +240,8 @@ function readSetting(tokens: Tokens, options: Tokens, name: string): SettingRead
     return read;
   };
   const readExpression = (source: Tokens, depth: number): SettingReading => {
-    const expression = plainExpression(source);
-    const object = depth < MAX_OBJECT_DEPTH ? objectOf(tokens, expression) : null;
-    return object ? readObject(object, depth + 1) : unreadReading(tokens, expression, name);
+    const object = depth < MAX_OBJECT_DEPTH ? objectOf(tokens, plainExpression(source)) : null;
+    return object ? readObject(object, depth + 1) : { value: undefined, hasUnread: true, isPossible: showsSetting(tokens, source, name) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === name) return { ...NO_READING, value: stringOf(plainExpression(value)) };
@@ -250,6 +268,7 @@ function looseSettings(tokens: Tokens): PluginSettings {
   return {
     isCalled: false,
     isStart: false,
+    isFunction: false,
     hasUnread: false,
     has: (name) => propertyIndexes(others, name).length > 0,
     stringOf: (name) => onlyValue(propertyIndexes(others, name).map((index) => stringOfProperty(others, index))),
@@ -264,7 +283,7 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const read = (name: string): SettingReading => readSetting(tokens, call.options, name);
-  const facts = { isCalled: true, isStart: isStartCall(call) };
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(call.options) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts };
   return {
     ...facts,
