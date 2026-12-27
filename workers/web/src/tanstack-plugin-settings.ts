@@ -17,6 +17,7 @@ export interface PluginSettings {
   has: (name: string) => boolean;
 }
 
+const MEMBER_ACCESS: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.QuestionDotToken]);
 /** The tokens that take a part of the object before them, or choose another value. */
 const OBJECT_CONTINUATIONS: Kinds = new Set([
   SyntaxKind.OpenBracketToken, SyntaxKind.DotToken, SyntaxKind.QuestionDotToken, SyntaxKind.QuestionToken,
@@ -28,6 +29,14 @@ const STATEMENT_ENDS: Kinds = new Set([
   SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword, SyntaxKind.ImportKeyword,
 ]);
 const VALUE_ENDS: Kinds = new Set([...STATEMENT_ENDS, SyntaxKind.CommaToken]);
+const VALUE_LASTS: Kinds = new Set([
+  SyntaxKind.Identifier, SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
+  SyntaxKind.RegularExpressionLiteral, SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword, SyntaxKind.ThisKeyword,
+  SyntaxKind.ConstKeyword,
+]);
+const WORD_OPERATORS: Kinds = new Set([
+  SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword, SyntaxKind.InKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.IsKeyword, SyntaxKind.ExtendsKeyword,
+]);
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
 const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
@@ -123,12 +132,12 @@ function stringOfProperty(tokens: Tokens, property: number): string | null {
   return kindAt(tokens, property + 1) === SyntaxKind.ColonToken && string && STRING_ENDS.has(kindAt(tokens, property + 3)) ? string.value : null;
 }
 
-/** The indexes of the tokens of some kinds that have no brackets around them. */
-function outerIndexes(tokens: Tokens, kinds: Kinds): number[] {
+/** The indexes of the tokens, of some kinds or of any, that have no brackets around them. */
+function outerIndexes(tokens: Tokens, kinds: Kinds | null): number[] {
   let depth = 0;
   return tokens.flatMap(({ kind }, index) => {
     depth += Number(OPENERS.has(kind)) - Number(CLOSERS.has(kind));
-    return depth === 0 && kinds.has(kind) ? [index] : [];
+    return depth === 0 && (kinds?.has(kind) ?? true) ? [index] : [];
   });
 }
 
@@ -179,6 +188,28 @@ function functionResult(argument: Tokens): Tokens {
   return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
 }
 
+/** Whether a token is a name, a string or a bracket that can end a value. */
+const canEndValue = (kind: SyntaxKind | undefined): boolean => VALUE_LASTS.has(kind) || CLOSERS.has(kind);
+
+/** Whether a token is a name or a keyword that is no operator. */
+const isWord = (kind: SyntaxKind): boolean => (
+  kind === SyntaxKind.Identifier || (kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword && !WORD_OPERATORS.has(kind))
+);
+
+/** Whether a token starts a statement without a semicolon before it: no operator is between it and the value. */
+function startsStatement(tokens: Tokens, index: number): boolean {
+  return isWord(kindAt(tokens, index)!) && canEndValue(kindAt(tokens, index - 1));
+}
+
+/** The index behind the value at the start of some tokens. */
+function valueEnd(tokens: Tokens): number | undefined {
+  // The value itself can start with `function`, and a type in front of it can have commas.
+  const start = indexAfterAssertion(tokens);
+  const ends = outerIndexes(tokens, VALUE_ENDS);
+  const statements = outerIndexes(tokens, null).filter((index) => startsStatement(tokens, index));
+  return [...ends, ...statements].filter((index) => index > start).sort((left, right) => left - right)[0];
+}
+
 /** The tokens behind the `=` of a declaration, from those behind its name. None when the declaration has no value. */
 function tokensAfterEquals(declaration: Tokens): Tokens {
   // Only a type can be before the `=`, and that can have commas.
@@ -192,9 +223,7 @@ function declaredValue(tokens: Tokens, name: string): Tokens | null {
   const declaration = declarationIndexOf(tokens, name);
   if (declaration === null) return null;
   const value = tokensAfterEquals(tokens.slice(declaration + 1));
-  // The value itself can start with `function`, and a type in front of it can have commas.
-  const start = indexAfterAssertion(value);
-  return value.length === 0 ? null : value.slice(0, outerIndexes(value, VALUE_ENDS).find((index) => index > start));
+  return value.length === 0 ? null : value.slice(0, valueEnd(value));
 }
 
 type ValueLookup = (name: string) => Tokens | null;
@@ -263,15 +292,23 @@ function bothReadings(earlier: SettingReading, later: SettingReading): SettingRe
   };
 }
 
+/** The names of the variables that an expression can use. The name of a property is none. */
+function referencedNames(expression: Tokens): string[] {
+  return expression.flatMap(({ text }, index) => {
+    const isKey = PROPERTY_SEPARATORS.has(kindAt(expression, index - 1)) && kindAt(expression, index + 1) === SyntaxKind.ColonToken;
+    return isKey || MEMBER_ACCESS.has(kindAt(expression, index - 1)) ? [] : [text];
+  });
+}
+
 /** Whether an expression or a variable that it leads to shows one of some settings. */
 function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
-  const names = new Set(expression.map(({ text }) => text));
+  const names = new Set(referencedNames(expression));
   const shown = [expression];
   // The loop also visits the names that it adds.
   for (const text of names) {
     const value = lookup(text) ?? [];
     shown.push(value);
-    for (const token of value) names.add(token.text);
+    for (const reference of referencedNames(value)) names.add(reference);
   }
   return shown.some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
 }
