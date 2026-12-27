@@ -246,10 +246,14 @@ export async function readUtf8Within(root: string, file: string, maxBytes: numbe
 
 /** As `readUtf8Within`, for a path from `resolveWithinRoot`. */
 export async function readResolvedUtf8Within(resolved: string, maxBytes: number): Promise<string | null> {
-  const handle = await open(resolved, "r").catch((error: unknown) => { noteFailure(error); return null; });
-  if (handle === null) return null;
-  try { return await readHandleWithin(resolved, handle, maxBytes); }
-  finally { await handle.close(); }
+  try {
+    const handle = await open(resolved, "r");
+    try { return await readHandleWithin(resolved, handle, maxBytes); }
+    finally { await handle.close(); }
+  } catch (error) {
+    noteFailure(error);
+    return null;
+  }
 }
 
 async function readHandleWithin(file: string, handle: FileHandle, maxBytes: number): Promise<string | null> {
