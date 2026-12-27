@@ -132,18 +132,15 @@ const isAssignment = (node: Node): node is BinaryExpression => (
 );
 
 /** The property that `routes.push` or `routes["push"]` names. */
-function accessedProperty(node: PropertyAccessExpression | ElementAccessExpression): string | null {
-  return isPropertyAccessExpression(node) ? node.name.text : literal(node.argumentExpression);
+function accessedProperty(node: Node): string | null {
+  if (isPropertyAccessExpression(node)) return node.name.text;
+  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
 }
-
-const changesArray = (node: Node): node is PropertyAccessExpression | ElementAccessExpression => (
-  (isPropertyAccessExpression(node) || isElementAccessExpression(node)) && ARRAY_CHANGES.has(accessedProperty(node) ?? "")
-);
 
 /** The variable that `routes.push(a)` or `routes.children = [a]` changes. */
 function changedVariable(node: Node): string[] {
   if (isAssignment(node)) return rootVariable(node.left);
-  return changesArray(node) ? rootVariable(node.expression) : [];
+  return ARRAY_CHANGES.has(accessedProperty(node) ?? "") ? rootVariable(node) : [];
 }
 
 const isDeclaration = (node: Node): node is VariableDeclaration | ParameterDeclaration | BindingElement => (

@@ -32,8 +32,10 @@ const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
 const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
-const OPENING_BRACKETS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.OpenBracketToken, SyntaxKind.OpenParenToken]);
-const CLOSING_BRACKETS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseParenToken]);
+const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
+  [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
+  [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
+]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
@@ -170,19 +172,14 @@ function onlyToken(tokens: Tokens, start: number): number | null {
   return isClosed && VALUE_ENDS.has(kindAt(tokens, end)) ? index : null;
 }
 
-/** 1 for an opening bracket, -1 for a closing one. */
-function depthChange({ kind }: TypeScriptSyntaxToken): number {
-  return Number(OPENING_BRACKETS.has(kind)) - Number(CLOSING_BRACKETS.has(kind));
-}
-
 /** Whether the innermost brackets around a token are braces. */
 function isInBraces(tokens: Tokens, index: number): boolean {
   let depth = 0;
-  const opening = tokens.slice(0, index).findLast((token) => {
-    depth += depthChange(token);
-    return depth > 0;
-  });
-  return opening?.kind === SyntaxKind.OpenBraceToken;
+  for (let position = index - 1; position >= 0; position -= 1) {
+    depth += BRACKET_DEPTH.get(kindAt(tokens, position)) ?? 0;
+    if (depth > 0) return kindAt(tokens, position) === SyntaxKind.OpenBraceToken;
+  }
+  return false;
 }
 
 /** Whether a name is surely that of a property, and not an argument, an element, or a branch of a condition. */
