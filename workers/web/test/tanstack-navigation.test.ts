@@ -324,11 +324,14 @@ test("options that the source does not show can add an origin or a target", asyn
       export function masked(overrides: any) { throw redirect({ to: "/login", mask: { ...overrides } }); }
       export function maskOrigin(overrides: any) { useNavigate({ from: "/posts/$id" })({ to: "/login", mask: { ...overrides, to: ".." } }); }
       export function keyed(key: "to") { const opts: any = {}; opts[key] = "/posts"; throw redirect(opts); }
+      export function alias(key: "to") { const opts: any = {}; opts[key] = "/posts"; const other = opts; throw redirect(other); }
+      export function inside(key: "to", ok: boolean) { const opts: any = {}; opts[key] = "/posts"; throw redirect(ok ? { replace: true, ...opts } : undefined); }
+      export function computed(key: "to") { throw redirect({ [key]: "/posts" }); }
       export function passed(overrides: any) { throw redirect(overrides); }
     `,
   });
   assert.deepEqual(navigations(model), [
-    "ApiLink -> /posts", "Attributes -> /login", "hook -> ?", "keyed -> ?", "known -> /posts", "maskOrigin -> /login", "masked -> /login", "own -> /posts", "spread -> /login", "spread -> ?",
+    "ApiLink -> /posts", "Attributes -> /login", "alias -> ?", "computed -> ?", "hook -> ?", "inside -> ?", "keyed -> ?", "known -> /posts", "maskOrigin -> /login", "masked -> /login", "own -> /posts", "spread -> /login", "spread -> ?",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["maskOrigin -> ?", "masked -> ?"]);
 });

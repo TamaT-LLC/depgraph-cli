@@ -112,17 +112,30 @@ interface SpreadItem {
 type OptionItem = PropertyItem | SpreadItem;
 /**
  * What the source says about an option: its value, null when nothing states it,
- * "hidden" when the code states it without showing the value, and "open" when the code does not say whether it states it.
+ * "hidden" when the code states it without showing the value, "possible" when the code sets an option whose name it does not show,
+ * as `options[key] = value` and `{ [key]: value }` do, and "open" for a value that the source does not show at all.
  */
-type OptionReading = Located | "hidden" | "open" | null;
+type OptionReading = Located | "hidden" | UncertainOption | null;
+type UncertainOption = "possible" | "open";
 /** Whether the source shows the value of an option. */
 const isShown = (option: OptionReading): option is Located => option !== null && typeof option !== "string";
 
+const isUncertain = (option: OptionReading): option is UncertainOption => option === "possible" || option === "open";
+
 /** Whether the code states an option. */
-const isStated = (option: OptionReading): option is Located | "hidden" => option !== null && option !== "open";
+const isStated = (option: OptionReading): option is Located | "hidden" => option !== null && !isUncertain(option);
 
 /** An option that other code can change. */
-const changedOption = (stated: OptionReading, unstated: OptionReading): OptionReading => (isStated(stated) ? "hidden" : unstated);
+function changedOption(option: OptionReading, change: UncertainOption): OptionReading {
+  if (isStated(option)) return "hidden";
+  return option === "possible" ? option : change;
+}
+
+/** One of several options, when the source does not say which one applies. */
+function eitherOption(options: readonly OptionReading[]): OptionReading {
+  if (options.some(isStated)) return "hidden";
+  return options.find((option) => option === "possible") ?? options.find(isUncertain) ?? null;
+}
 
 type JsxOpening = JsxOpeningElement | JsxSelfClosingElement;
 
@@ -385,13 +398,14 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
       .map(({ property }) => property);
   };
 
-  /** An option that `linkOptions` or `options[key] = value` can set, but that the source does not show. Such options lead somewhere, but nothing says that they have a mask. */
+  /** An option that `linkOptions` or a "possible" option can be. Such options lead somewhere, but nothing says that they have a mask. */
   const unseenOption = (name: string): OptionReading => (name === "mask" ? "open" : "hidden");
   const declaredOption = (relativePath: string, identifier: Identifier, value: Located, name: string): OptionReading => {
     const written = writtenOptions(relativePath, identifier);
     if (written.includes(name)) return "hidden";
     const stated = objectOption(value, name);
-    return isConstant(value.expression) && !written.includes(null) ? stated : changedOption(stated, "open");
+    if (written.includes(null)) return changedOption(stated, "possible");
+    return isConstant(value.expression) ? stated : changedOption(stated, "open");
   };
   const variableOption = (relativePath: string, identifier: Identifier, name: string): OptionReading => {
     const value = variableValue(relativePath, identifier);
@@ -400,7 +414,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const callOption = (relativePath: string, call: CallExpression, name: string): OptionReading => {
     if (!hasRole(relativePath, call, "options")) return "open";
     const stated = statedOption(relativePath, argumentItems(call), name);
-    return stated === "open" ? unseenOption(name) : stated;
+    return isUncertain(stated) ? unseenOption(name) : stated;
   };
   const optionReader = (name: string) => readsOnce(({ relativePath, expression }): OptionReading => {
     if (isObjectLiteralExpression(expression)) return statedOption(relativePath, objectItems(expression), name);
@@ -416,8 +430,8 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   /** The option of `ok ? { to: "/posts" } : other` and of `ok && { to: "/posts" }`. The source does not say which one applies, and a member is not followed. */
   function choiceOption(relativePath: string, value: Expression, name: string): OptionReading {
     const options = choices(value)?.map((expression) => objectOption({ relativePath, expression }, name));
-    if (!options) return isSharedMember(relativePath, value) ? unseenOption(name) : "open";
-    return options.reduce((known, option) => changedOption(option, known ?? option), null);
+    if (options) return eitherOption(options);
+    return isSharedMember(relativePath, value) ? unseenOption(name) : "open";
   }
   /** Whether a member is of a variable that holds `linkOptions`, as `links.home` can be. */
   function isSharedMember(relativePath: string, value: Expression): boolean {
@@ -425,19 +439,17 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const holder = root && variableValue(relativePath, root);
     return holder !== null && holdsCall(holder.expression, (call) => hasRole(holder.relativePath, call, "options"));
   }
-  /** Whether the code sets `options[key]` of a variable. */
-  const hasSetKeys = (relativePath: string, value: Expression): boolean => isIdentifier(value) && writtenOptions(relativePath, value).includes(null);
-  const openOption = (relativePath: string, { spread, place }: SpreadItem, name: string): OptionReading => {
+  const uncertainOption = (option: UncertainOption, place: SpreadItem["place"], name: string): OptionReading => {
     // The properties that a component adds to an element, as in `<Link to="/posts" {...props}>`, seldom state an option.
     if (place === "element") return null;
-    return place === "argument" && hasSetKeys(relativePath, withoutTypes(spread)) ? unseenOption(name) : "open";
+    return place === "argument" && option === "possible" ? unseenOption(name) : option;
   };
-  const spreadOption = (relativePath: string, item: SpreadItem, name: string): OptionReading => {
-    const option = objectOption({ relativePath, expression: item.spread }, name);
-    return option === "open" ? openOption(relativePath, item, name) : option;
+  const spreadOption = (relativePath: string, { spread, place }: SpreadItem, name: string): OptionReading => {
+    const option = objectOption({ relativePath, expression: spread }, name);
+    return isUncertain(option) ? uncertainOption(option, place, name) : option;
   };
   const propertyOption = (relativePath: string, item: PropertyItem, name: string): OptionReading => {
-    if (item.name === null) return "open";
+    if (item.name === null) return "possible";
     return item.name === name && item.value ? { relativePath, expression: item.value } : null;
   };
   const itemOption = (relativePath: string, item: OptionItem, name: string): OptionReading => (
@@ -447,13 +459,13 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   function statedOption(relativePath: string, items: readonly OptionItem[], name: string): OptionReading {
     return items.reduceRight<OptionReading>((later, item) => {
       const option = itemOption(relativePath, item, name);
-      return later === "open" ? changedOption(option, "open") : later ?? option;
+      return isUncertain(later) ? changedOption(option, later) : later ?? option;
     }, null);
   }
   /** The `to` of `mask={{ to: "/posts" }}`. A mask that cannot be read stands for itself. */
   const maskOption = (mask: Located): OptionReading => {
     const target = objectOption(mask, "to");
-    return target === "open" ? mask : target;
+    return isUncertain(target) ? mask : target;
   };
   const maskTarget = (mask: OptionReading): OptionReading => (isShown(mask) ? maskOption(mask) : mask);
   const maskOrigin = (mask: OptionReading): NavigationOrigin | null => (
