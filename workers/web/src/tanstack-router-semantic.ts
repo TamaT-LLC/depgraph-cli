@@ -41,6 +41,7 @@ import {
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { literal, namedImports, property, propertyExpression, unwrap, visit } from "./tanstack-ast";
+import { declarationFinder, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -157,6 +158,8 @@ export interface TanStackRouterSemanticInput {
   contextSourceFiles: ReadonlyMap<string, SourceFile>;
   sources: ReadonlyMap<string, string>;
   sourceFiles: ReadonlyMap<string, SourceFile>;
+  /** Without it, a route from another file is found only by a name that no other route has. */
+  moduleFile?: ModuleFile;
   definitions: TypeScriptRawDefinitionDelta;
   dependencies: TypeScriptRawDependencyDelta;
   definitionNode(key: string): GraphNode | null;
@@ -640,9 +643,16 @@ export function collectTanStackRouterSemanticDelta(
 
   const declarationKey = (relativePath: string, name: string): string => `${relativePath}\0${name}`;
   const declarations = new Map<string, RouteDeclaration>();
+  const declarationOf = declarationFinder(input.sourceFiles, input.moduleFile ?? (() => null));
+  const importedDeclaration = (used: FileName): RouteDeclaration | undefined => {
+    const found = declarationOf(used);
+    return found ? declarations.get(declarationKey(found.relativePath, found.name)) : undefined;
+  };
   const declarationNamed = (relativePath: string, name: string): RouteDeclaration | undefined => {
     const local = declarations.get(declarationKey(relativePath, name));
     if (local) return local;
+    const imported = importedDeclaration({ relativePath, name });
+    if (imported) return imported;
     const matches = [...declarations.values()].filter((declaration) => declaration.name === name);
     return matches.length === 1 ? matches[0] : undefined;
   };

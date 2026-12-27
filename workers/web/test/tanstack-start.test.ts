@@ -72,6 +72,16 @@ test("a server function is found however a route takes it", async (context) => {
   assert.deepEqual(startWarnings(model), []);
 });
 
+test("a code route takes the middleware of the root that it imports under another name", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/__root.tsx": 'import { createRootRoute } from "@tanstack/react-router"; import { log } from "../fn/auth"; export const Route = createRootRoute({ server: { middleware: [log] } });',
+    "src/admin.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { auth } from "./fn/auth"; const rootRoute = createRootRoute({ server: { middleware: [auth] } });',
+    "src/router.ts": `import { createRoute } from "@tanstack/react-router"; import { Route as rootRoute } from "./routes/__root";
+      const users = createRoute({ getParentRoute: () => rootRoute, path: "/users" }); rootRoute.addChildren([users]);`,
+  });
+  assert.deepEqual(relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/ -> auth", "/ -> log", "/users -> log"]);
+});
+
 test("a file route takes the middleware of the root in another file that its getParentRoute names", async (context) => {
   const model = await scanApp(context, {
     "src/routes/__root.tsx": "export {};",

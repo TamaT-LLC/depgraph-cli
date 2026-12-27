@@ -760,9 +760,11 @@ export function collectTanStackStartSemanticDelta(
   const codeRootInstances = new Set(rootRoutes
     .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
     .map(({ node }) => node.properties.router_instance));
-  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
-  const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
-    const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
+  /** Whether two routes belong to different trees. The code routes below a file root have an instance of their own. */
+  const isOtherTree = (root: RouteRecord, route: RouteRecord): boolean => {
+    // The instance of a file route does not tell to which root its `getParentRoute` leads.
+    if (root.relativePath !== route.relativePath && route.node.properties.route_kind !== "tanstack-code-route") return false;
+    const [rootInstance, routeInstance] = [root, route].map(({ node }) => node.properties.router_instance);
     return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
   };
   const parentsOf = new Map<string, GraphNode[]>();
@@ -783,7 +785,7 @@ export function collectTanStackStartSemanticDelta(
   /** The roots of the package, for a route whose parents do not lead to one. */
   const likelyRoots = (record: RouteRecord): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
     .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
-    .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
+    .filter((root) => !isOtherTree(root, record))
     .map(({ node }) => node);
   const rootsOf = (record: RouteRecord): GraphNode[] => {
     const roots = routesAbove(record.node).filter(isRootRoute);
