@@ -239,7 +239,7 @@ struct CargoPackage<'a> {
 }
 
 /// ファイルに最も近いパッケージ。`packages` はディレクトリから引ける。値が `None` の
-/// ディレクトリには、スキャンが読み飛ばした `Cargo.toml` がある。
+/// ディレクトリには、グラフにパッケージのない `Cargo.toml` がある。
 fn closest_cargo_package<'a>(
     packages: &BTreeMap<&str, Option<CargoPackage<'a>>>,
     path: &str,
@@ -388,11 +388,19 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
+    // スキャンの後に足した `Cargo.toml` のパッケージも、まだグラフにない。
     let mut cargo_packages: BTreeMap<_, _> = snapshot
         .file_coverage
         .iter()
-        .filter(|file| file.skipped && file.path.rsplit('/').next() == Some("Cargo.toml"))
-        .map(|file| (parent_directory(&file.path), None))
+        .filter(|file| file.skipped)
+        .map(|file| file.path.as_str())
+        .chain(
+            mappings
+                .iter()
+                .filter_map(|mapping| mapping.change.new_path.as_deref()),
+        )
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
+        .map(|path| (parent_directory(path), None))
         .collect();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
@@ -793,6 +801,44 @@ mod tests {
                 "{path}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tests_of_a_package_added_after_the_scan_do_not_name_the_package_above() -> anyhow::Result<()>
+    {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        let mut root = node("Cargo.toml", "package_instance", None);
+        root.properties = serde_json::from_value(json!({
+            "ecosystem": "cargo", "name": "root", "manifest_path": "Cargo.toml"
+        }))?;
+        graph.nodes.push(root);
+        let changed = [
+            "Cargo.toml",
+            "tools/new/Cargo.toml",
+            "tools/new/src/tests/mod.rs",
+            "tools/new/tests/smoke.rs",
+        ];
+        let result = impact_paths_set(
+            &graph,
+            changed,
+            ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+        )?;
+        let selection = select_affected_tests(
+            &graph,
+            TestImpact::ChangedSet(&result),
+            &CancellationToken::new(),
+        )?;
+        assert_eq!(selection.unmapped_test_files, changed[2..]);
+        assert_eq!(
+            selection.run_hints,
+            [TestRunHint::Cargo {
+                package: None,
+                manifest_path: None,
+                integration_test: Some("smoke".into()),
+            }]
+        );
         Ok(())
     }
 
