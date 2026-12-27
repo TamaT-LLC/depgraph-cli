@@ -37,7 +37,8 @@ const COMPARISON_ENDS: Kinds = new Set([
   SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken, SyntaxKind.ColonToken,
   SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.PlusToken, SyntaxKind.DotDotDotToken,
 ]);
-const CONDITION_ENDS: Kinds = new Set([SyntaxKind.AmpersandAmpersandToken, SyntaxKind.QuestionToken]);
+const QUESTION: Kinds = new Set([SyntaxKind.QuestionToken]);
+const AND: Kinds = new Set([SyntaxKind.AmpersandAmpersandToken]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
 const PREFIX_WORDS: Kinds = new Set([
   SyntaxKind.NewKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.AwaitKeyword, SyntaxKind.VoidKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.YieldKeyword,
@@ -172,8 +173,8 @@ function typeArguments(tokens: Tokens): Array<[number, number]> {
     // A type has no operators, and its arguments end before the brackets around them.
     openers = openers.filter((opener) => opener.depth < depth || (opener.depth === depth && !COMPARISON_ENDS.has(kind)));
     if (kind === SyntaxKind.LessThanToken) openers.push({ index, depth });
-    const opener = kind === SyntaxKind.GreaterThanToken ? openers.pop() : undefined;
-    return opener === undefined ? [] : [[opener.index, index]];
+    if (kind !== SyntaxKind.GreaterThanToken) return [];
+    return openers.splice(-1).filter((opener) => opener.depth === depth).map((opener) => [opener.index, index]);
   });
 }
 
@@ -221,9 +222,10 @@ function startsFunction(expression: Tokens): boolean {
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
 
-/** Whether an expression names a function that the file declares with `function`. */
-function namesFunction(tokens: Tokens, expression: Tokens): boolean {
-  return expression.length === 1 && tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === expression[0]!.text);
+/** The function that an expression names, when the file declares it with `function`. */
+function namedFunction(tokens: Tokens, expression: Tokens): Tokens | null {
+  const index = expression.length === 1 ? tokens.findIndex(({ text }, position) => text === expression[0]!.text && kindAt(tokens, position - 1) === SyntaxKind.FunctionKeyword) : -1;
+  return index < 0 ? null : tokens.slice(index - 1);
 }
 
 /** What a function body gives when it is only `{ return value }`, and else the body itself. */
@@ -232,11 +234,14 @@ function returnedValue(body: Tokens): Tokens {
   return isReturn ? argumentTokens(body, 1).filter(({ kind }, index, { length }) => kind !== SyntaxKind.SemicolonToken || index < length - 1) : body;
 }
 
-/** The body of a function expression. A function without an arrow has it in the first outer braces. */
+/** The body of a function expression, behind the arrow or in the first braces after the parameters. */
 function functionBody(expression: Tokens): Tokens {
-  const [arrow] = outerIndexes(expression, ARROW);
-  if (arrow !== undefined) return expression.slice(arrow + 1);
-  return expression.slice(expression.findIndex(({ kind }) => kind === SyntaxKind.OpenBraceToken));
+  const start = expression.findIndex(({ kind }) => kind === SyntaxKind.FunctionKeyword);
+  if (start < 0) return expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
+  const parameters = expression.findIndex(({ kind }) => kind === SyntaxKind.OpenParenToken);
+  const behind = expression.slice(parameters + 2 + argumentTokens(expression, parameters).length);
+  const body = behind.slice(behind.findIndex(({ kind }) => kind === SyntaxKind.OpenBraceToken));
+  return body.slice(0, argumentTokens(body, 0).length + 2);
 }
 
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
@@ -387,8 +392,8 @@ function referencedNames(expression: Tokens): string[] {
 /** The part of `test && options` and `test ? options : others` behind the condition, which itself adds nothing. */
 function withoutCondition(expression: Tokens): Tokens {
   const inner = isInParentheses(expression) ? expression.slice(1, -1) : expression;
-  const [end = -1] = outerIndexes(inner, CONDITION_ENDS);
-  return inner.slice(end + 1);
+  const [question] = outerIndexes(inner, QUESTION);
+  return inner.slice((question ?? outerIndexes(inner, AND).at(-1) ?? -1) + 1);
 }
 
 /** Whether an expression or a variable that it leads to shows one of some settings. */
@@ -474,8 +479,9 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const lookup = valueLookup(tokens);
   const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
-  const value = resolvedValue(lookup, argument);
-  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) || namesFunction(tokens, value) };
+  const variable = resolvedValue(lookup, argument);
+  const value = namedFunction(tokens, variable) ?? variable;
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
   const options = functionResult(value);
   // Start takes the settings of its router only from the nested objects.

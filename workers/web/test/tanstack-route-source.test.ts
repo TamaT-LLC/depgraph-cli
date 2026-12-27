@@ -121,6 +121,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [plugin('{ x: a < 1, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: () => { for (let i = 0; i < n.length; i++) {} }, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: a < b, dir, y: b > 2 }'), null],
     [`const extra = low < v && high > v ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null], [`const extra = major >= 5 ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null],
     [`const plugins = [docs({ dir: "x" })]; ${plugin('{ dir: "a", ...(plugins.length && { target: 1 }) }')}`, "a"], [`const other = { dir: "x" }; ${plugin('{ dir: "a", ...(other ? { target: 1 } : {}) }')}`, "a"],
+    [`function make({ mode }) { return { dir: "a" }; } ${plugin("make")}`, "a"], [plugin('function ({ mode }) { return { dir: "a" }; }'), "a"], [plugin("{ x: major < min, dir, keep(size) { return size > 1; } }"), null],
+    [`const env = { dir: "x" }; const isDev = env.mode; ${plugin('{ dir: "a", ...(isApp && isDev && { target: 1 }) }')}`, "a"],
     [plugin('{ ["router"]: { ["dir"]: "a" } }'), "a"],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
