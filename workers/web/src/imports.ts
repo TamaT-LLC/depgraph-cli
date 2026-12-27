@@ -415,12 +415,23 @@ const LITERAL_TYPE_TOKENS = new Set([
 
 type LiteralTypeAlias = "none" | "keyword" | "name" | "value";
 
-/** Follows `type Name = "a" | "b"` token by token. No comparison continues it, so `<` on the next line opens an element. */
+const LITERAL_TYPE_ALIAS_STEPS: Record<LiteralTypeAlias, { kinds: ReadonlySet<SyntaxKind>; next: LiteralTypeAlias }> = {
+  none: { kinds: new Set(), next: "none" },
+  keyword: { kinds: new Set([SyntaxKind.Identifier]), next: "name" },
+  name: { kinds: new Set([SyntaxKind.EqualsToken]), next: "value" },
+  value: { kinds: LITERAL_TYPE_TOKENS, next: "value" },
+};
+
+/** Follows `type Name = "a" | "b"` token by token. */
 function advanceLiteralTypeAlias(alias: LiteralTypeAlias, kind: SyntaxKind): LiteralTypeAlias {
   if (kind === SyntaxKind.TypeKeyword) return "keyword";
-  if (alias === "keyword" && kind === SyntaxKind.Identifier) return "name";
-  if (alias === "name" && kind === SyntaxKind.EqualsToken) return "value";
-  return alias === "value" && LITERAL_TYPE_TOKENS.has(kind) ? "value" : "none";
+  const { kinds, next } = LITERAL_TYPE_ALIAS_STEPS[alias];
+  return kinds.has(kind) ? next : "none";
+}
+
+/** Whether a line break ends the type alias at the previous token. No comparison continues a type, so `<` there opens an element. */
+function endsLiteralTypeAlias(alias: LiteralTypeAlias, source: string, previous: Token | undefined, start: number): boolean {
+  return alias === "value" && /[\r\n\u2028\u2029]/u.test(source.slice(previous?.end, start));
 }
 
 function isContextualGenericCallee(kind: SyntaxKind): boolean {
@@ -601,13 +612,13 @@ function scanTokens(
       unterminated: scanner.isUnterminated(),
     };
     const previousToken = previousSignificantToken;
-    const previousTokenIsOperand = previousSignificantTokenIsOperand;
+    const previousTokenIsOperand = previousSignificantTokenIsOperand
+      && !endsLiteralTypeAlias(literalTypeAlias, source, previousToken, start);
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokensOut?.push(token);
       literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, kind);
-      previousSignificantTokenIsOperand = literalTypeAlias !== "value"
-        && isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
+      previousSignificantTokenIsOperand = isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
       previousSignificantToken = token;
     }
     consumedOffset = end;
