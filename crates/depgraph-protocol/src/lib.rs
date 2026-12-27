@@ -17,7 +17,7 @@ pub mod parallel;
 mod stable_id;
 mod validator;
 
-pub use bounded_read::{BoundedReadError, read_bounded_repository_file};
+pub use bounded_read::{BoundedReadError, read_bounded_repository_file, read_confined_text};
 pub use compact_evidence::{
     COMPACT_EVIDENCE_ENCODING_V1, COMPACT_EVIDENCE_REQUEST_ENV, CompactEvidenceDecoder,
     EVIDENCE_ENCODING_PROPERTY, EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, EvidencePropertyDefaults,

@@ -34,7 +34,8 @@ use depgraph_protocol::{
     Evidence, EvidenceKind, EvidencePropertyDefaults, GraphEdge, GraphNode, Phase, Precision,
     Profile, Properties, ResolutionStatus, StableIdInput, apply_evidence_property_defaults,
     parallel::{both, map_long},
-    stable_id, stable_id_from_value, validate_semantic_graph_maps_with_shared_site_evidence,
+    read_confined_text, stable_id, stable_id_from_value,
+    validate_semantic_graph_maps_with_shared_site_evidence,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1156,21 +1157,8 @@ impl State {
         }
         paths.sort();
 
-        let mut canonical_dirs = HashMap::new();
-        for (path, _) in &paths {
-            if let Some(parent) = path.parent() {
-                canonical_dirs
-                    .entry(parent)
-                    .or_insert_with(|| canonical_dir_within(&self.root, parent));
-            }
-        }
         let analyzed = map_long(&paths, |(path, _)| {
-            let source = canonical_file_within_dirs(&self.root, path, &canonical_dirs).and_then(
-                |canonical| {
-                    fs::read_to_string(&canonical)
-                        .with_context(|| format!("read {}", relative_path(&self.root, path)))
-                },
-            )?;
+            let source = read_text_within(&self.root, path)?;
             let syntax = SourceSyntax::of(&source);
             anyhow::Ok((source, syntax))
         });
@@ -4873,31 +4861,12 @@ fn confined_skipped_ledger_path(root: &Path, path: &Path, relative: &str) -> Str
     }
 }
 
-/// The canonical path of a directory, unless it is outside `root`.
-fn canonical_dir_within(root: &Path, path: &Path) -> Option<PathBuf> {
-    path.canonicalize()
-        .ok()
-        .filter(|canonical| canonical.starts_with(root) && canonical.is_dir())
-}
-
-fn canonical_file_within_dirs(
-    root: &Path,
-    path: &Path,
-    canonical_dirs: &HashMap<&Path, Option<PathBuf>>,
-) -> Result<PathBuf> {
-    let canonical_parent = path
-        .parent()
-        .and_then(|parent| canonical_dirs.get(parent)?.as_ref());
-    let (Some(canonical_parent), Some(file_name)) = (canonical_parent, path.file_name()) else {
-        return canonical_file_within(root, path);
-    };
-    let candidate = canonical_parent.join(file_name);
-    let metadata = fs::symlink_metadata(&candidate)
-        .with_context(|| format!("canonicalize {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return canonical_file_within(root, path);
-    }
-    Ok(candidate)
+/// Reads a file, resolving its whole path right before. A directory that was
+/// replaced since it was listed must not lead to a file outside `root`.
+fn read_text_within(root: &Path, path: &Path) -> Result<String> {
+    let canonical = canonical_file_within(root, path)?;
+    read_confined_text(root, &canonical)
+        .with_context(|| format!("read {}", relative_path(root, path)))
 }
 
 fn canonical_file_within(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -7929,6 +7898,47 @@ pub fn consume(_: Local) {}
         assert!(result.coverage.completeness.is_empty());
         let serialized = serde_json::to_string(&(&result.nodes, &result.diagnostics)).unwrap();
         assert!(!serialized.contains("outside-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_is_not_read_through_a_directory_replaced_after_an_earlier_read() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for name in ["first.rs", "second.rs"] {
+            fs::write(root.join("src").join(name), "pub struct Local;\n").unwrap();
+            fs::write(outside.join(name), "pub struct Outside;\n").unwrap();
+        }
+        let first = root.join("src/first.rs");
+        let second = root.join("src/second.rs");
+        assert_eq!(
+            read_text_within(&root, &first).unwrap(),
+            "pub struct Local;\n"
+        );
+
+        fs::rename(root.join("src"), root.join("moved")).unwrap();
+        symlink(&outside, root.join("src")).unwrap();
+        for path in [&first, &second] {
+            let error = read_text_within(&root, path).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the canonical scan root")
+            );
+        }
+
+        // A link that stays below the root is followed, as before.
+        fs::remove_file(root.join("src")).unwrap();
+        symlink(root.join("moved"), root.join("src")).unwrap();
+        assert_eq!(
+            read_text_within(&root, &second).unwrap(),
+            "pub struct Local;\n"
+        );
     }
 
     #[cfg(unix)]
