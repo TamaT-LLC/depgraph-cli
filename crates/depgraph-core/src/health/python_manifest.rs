@@ -4,16 +4,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use depgraph_store::NodeRecord;
+
+use super::dependency::string_property;
+
 pub(crate) fn is_requirements_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     file_name.starts_with("requirements") && file_name.ends_with(".txt")
 }
 
+/// `dependency_metadata_nodes_sql` in the store selects the same names.
 pub(crate) fn is_python_manifest(path: &str) -> bool {
     matches!(
         path.rsplit('/').next(),
         Some("pyproject.toml" | "setup.cfg")
     ) || is_requirements_file(path)
+}
+
+/// The path of a manifest that the Python worker recorded, with or without declarations.
+pub(crate) fn scanned_manifest_path(node: &NodeRecord) -> Option<&str> {
+    string_property(node, "path").filter(|path| {
+        node.kind == "file"
+            && string_property(node, "language") == Some("python")
+            && is_python_manifest(path)
+    })
 }
 
 /// Distribution names compare case-insensitively with runs of `.`, `-`, and
