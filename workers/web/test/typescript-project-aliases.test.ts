@@ -145,6 +145,8 @@ test("an import that needs baseUrl is unresolved, not a published package", asyn
     "src/listed/x.ts": "export {};",
     "src/data/x.json": "{}",
     "src/taken/x.ts": "export {};",
+    "src/broken/x.ts": "export {};",
+    "node_modules/broken/package.json": "{",
     "partial/tsconfig.json": { extends: ["../tsconfig.base.json", "./missing.json"] },
     "partial/main.ts": "export {};",
     "named/tsconfig.json": { extends: "./shared.json" },
@@ -163,6 +165,8 @@ test("an import that needs baseUrl is unresolved, not a published package", asyn
   // `baseUrl` would not help here.
   assert.deepEqual(await resolve("src/main.ts", "app/missing"), ["external"]);
   assert.deepEqual(await resolve("src/main.ts", "taken/x"), ["external"]);
+  // The broken installation is the problem to report.
+  assert.equal((await outcomeOf("src/main.ts", "broken/x")).reason, "external_package_manifest_invalid,package_not_declared_or_locked");
   // The parent that was not read may set `baseUrl` or `paths` too.
   assert.deepEqual(await outcomeOf("partial/main.ts", "lib/x"), { status: "unresolved", reason: "tsconfig_base_url_not_applied", files: ["src/lib/x.ts"], complete: false });
   const main = path.join(root, "src/main.ts");

@@ -3381,6 +3381,12 @@ export class ModuleResolver {
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
 
+  /** Whether `node_modules` has the package, but not a manifest that can be read. `#isInstalled` looks for it first. */
+  #isBrokenInstallation(owner: PackageRecord, packageName: string, lookupDirectory: string): boolean {
+    const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
+    return lookup !== null && this.#externalPackageBoundaries.has(lookup.key);
+  }
+
   /** The files that an import would lead to if `baseUrl` were applied, also ones that TypeScript does not load. */
   #targetsFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): UnlocatedTargets {
     const projects = this.#projectsOf(path.resolve(sourceFile));
@@ -4184,7 +4190,8 @@ export class ModuleResolver {
     // An installation shows that the package exists, although nothing lists it.
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
-    const fromBaseUrl = isUnlisted ? this.#targetsFromBaseUrl(specifier, sourceFile, useTypesCondition) : NO_UNLOCATED_TARGETS;
+    const mayNeedBaseUrl = isUnlisted && !this.#isBrokenInstallation(owner, packageName, bareLookupDirectory);
+    const fromBaseUrl = mayNeedBaseUrl ? this.#targetsFromBaseUrl(specifier, sourceFile, useTypesCondition) : NO_UNLOCATED_TARGETS;
     if (fromBaseUrl.files.length > 0) return unresolvedWithoutBaseUrl(missedAlias, fromBaseUrl);
     if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
