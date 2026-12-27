@@ -3,6 +3,7 @@ import {
   isBlock,
   isCallExpression,
   isFunctionDeclaration,
+  isFunctionLikeDeclaration,
   isIdentifier,
   isMethodDeclaration,
   isObjectLiteralExpression,
@@ -29,7 +30,7 @@ import {
 import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
-import { isFunctionNode, isLocalName } from "./tanstack-scope";
+import { isLocalName } from "./tanstack-scope";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -53,7 +54,7 @@ export interface RouteHandler {
 /** The `return` statements of a function body, without those of the functions inside it. */
 function returnsIn(node: Node): ReturnStatement[] {
   const returns: ReturnStatement[] = isReturnStatement(node) ? [node] : [];
-  node.forEachChild((child) => { if (!isFunctionNode(child)) returns.push(...returnsIn(child)); });
+  node.forEachChild((child) => { if (!isFunctionLikeDeclaration(child)) returns.push(...returnsIn(child)); });
   return returns;
 }
 
@@ -66,7 +67,7 @@ function blockValue(block: Block): Expression | null {
 
 /** The value that a function returns in its body or in its only `return`. */
 function returnedValue(node: Node): Expression | null {
-  const body = isFunctionNode(node) ? node.body : undefined;
+  const body = isFunctionLikeDeclaration(node) ? node.body : undefined;
   if (!body) return null;
   return isBlock(body) ? blockValue(body) : withoutTypes(body);
 }
