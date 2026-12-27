@@ -87,7 +87,7 @@ export function compilerModuleRequests(
   preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
 ): TypeScriptPathRequest[] {
   return requestsWithComments(root, sources, preextractedByPath, (relative, text) => (
-    /\.[cm]?jsx?$/u.test(relative) ? (text.match(/\/\*\*[\s\S]*?\*\//gu) ?? []).join("\n") : ""
+    /\.[cm]?jsx?$/iu.test(relative) ? (text.match(/\/\*\*[\s\S]*?\*\//gu) ?? []).join("\n") : ""
   ));
 }
 

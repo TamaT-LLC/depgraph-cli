@@ -75,14 +75,8 @@ function usesTypes({ typeOnly, useTypesCondition }: ResolutionRequest): boolean 
   return typeOnly || useTypesCondition === true;
 }
 
-/** Projects of a file whose types have the same custom conditions. */
-interface ConditionedProjects {
-  customConditions: ReadonlySet<string>;
-  projects: readonly TypeScriptProject[];
-}
-
-/** A dependency as some projects of its file read it. */
-type ConditionedDependency = ResolutionRequest & ConditionedProjects;
+/** A dependency under one of the condition sets that may apply to its types. */
+type ConditionedDependency = ResolutionRequest & { customConditions: ReadonlySet<string> };
 
 export type ResolvedTarget =
   | { kind: "file"; absolutePath: string }
@@ -1492,8 +1486,8 @@ interface PackageEntrySelection {
    * does not check that their files exist.
    */
   droppedTargets?: ConditionalStringTarget[];
-  /** The branches that failed name no target, rather than an invalid or a blocked one. */
-  lacksOnlyTargets?: boolean;
+  /** The dropped targets may still apply, because no other branch fails whatever the unknown conditions are. */
+  mayApplyDropped?: boolean;
   /** The search decided every branch. A limit or an unsupported selector ends it early. */
   searchComplete: boolean;
   exportsDefined: boolean;
@@ -2044,7 +2038,7 @@ async function searchPackageTargets(
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[],
-): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "lacksOnlyTargets" | "searchComplete" | "reason">> {
+): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "mayApplyDropped" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
     : environments.map((environment) => ({
@@ -2074,8 +2068,8 @@ async function searchPackageTargets(
   if (targets.length === outcomes.length && targets.length > 0) return { targets, searchComplete, reason: null };
   const failure = [...SEARCH_FAILURE_REASONS[targetKind]]
     .find(([state]) => outcomes.some((outcome) => outcome.state === state));
-  const lacksOnlyTargets = outcomes.every(({ state }) => state === "target" || state === "missing");
-  return { targets: [], droppedTargets: targets, lacksOnlyTargets, searchComplete, reason: failure![1] };
+  const mayApplyDropped = dependsOnUnknownCondition(targets) && !outcomes.some(failsInAnyCondition);
+  return { targets: [], droppedTargets: targets, mayApplyDropped, searchComplete, reason: failure![1] };
 }
 
 async function packageEntrySelection(
@@ -2418,16 +2412,22 @@ function externalPackageReason(
 }
 
 /** A condition such as `@w/source` holds only when the runtime or the tsconfig names it. */
-function dependsOnUnknownCondition(declarations: readonly ConditionalStringTarget[]): boolean {
-  return declarations.some(({ guards }) => guards.some(({ op }) => op === "defined" || op === "not"));
+function dependsOnUnknownCondition(branches: ReadonlyArray<{ guards: readonly Condition[] }>): boolean {
+  return branches.some(({ guards }) => guards.some(({ op }) => op === "defined" || op === "not"));
+}
+
+/** Whether a branch names an unusable target, or is undecided, whatever the unknown conditions are. */
+function failsInAnyCondition(branch: ConditionalSearchResult): boolean {
+  if (branch.state === "blocked" || branch.state === "invalid") return !dependsOnUnknownCondition([branch]);
+  return branch.state !== "target" && branch.state !== "missing";
 }
 
 /**
  * The targets to look for. Where a condition is unknown, a branch without a
  * target or a file, such as `dist` before a build, leaves the others possible.
  */
-function declarationsOf({ targets, droppedTargets = [], lacksOnlyTargets }: PackageEntrySelection): readonly ConditionalStringTarget[] {
-  return lacksOnlyTargets && dependsOnUnknownCondition(droppedTargets) ? droppedTargets : targets;
+function declarationsOf({ targets, droppedTargets = [], mayApplyDropped }: PackageEntrySelection): readonly ConditionalStringTarget[] {
+  return mayApplyDropped ? droppedTargets : targets;
 }
 
 interface LocatedSelection {
@@ -3010,16 +3010,19 @@ export class ModuleResolver {
     return projects;
   }
 
-  /** The projects of a file by each distinct set of conditions that may apply to its types. */
-  #conditionedProjectsOf(sourceFile: string): ConditionedProjects[] {
-    const conditioned = this.#projectsOf(path.resolve(sourceFile))
-      .flatMap((project) => project.customConditionSets.map((customConditions) => ({ customConditions, project })));
-    return [...Map.groupBy(conditioned, ({ customConditions }) => conditionsKey(customConditions)).values()]
-      .map((group) => ({ customConditions: group[0]!.customConditions, projects: group.map(({ project }) => project) }));
+  #hasCustomConditions(sourceFile: string): boolean {
+    return this.#projectsOf(path.resolve(sourceFile)).some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0));
   }
 
-  #hasCustomConditions(sourceFile: string): boolean {
-    return this.#conditionedProjectsOf(sourceFile).some(({ customConditions }) => customConditions.size > 0);
+  /**
+   * Every distinct set of conditions that may apply to the types of a specifier.
+   * A project whose path alias finds a file reads no conditions.
+   */
+  #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
+    const sets = this.#projectsOf(path.resolve(sourceFile))
+      .filter(({ rules }) => !this.#resolveAliasRules(specifier, rules, false)?.files.length)
+      .flatMap(({ customConditionSets }) => customConditionSets);
+    return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
 
   /** Files of one directory with the same key get the same aliases. */
@@ -3146,10 +3149,7 @@ export class ModuleResolver {
 
   /** Every project of the file counts, because each one decides what the import means in it. */
   #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
-    return this.#resolveAliasIn(this.#projectsOf(path.resolve(sourceFile)), specifier, stripSpecifierSuffix);
-  }
-
-  #resolveAliasIn(projects: readonly TypeScriptProject[], specifier: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
+    const projects = this.#projectsOf(path.resolve(sourceFile));
     const lookups = projects
       .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
       .filter((lookup) => lookup !== null);
@@ -3166,9 +3166,9 @@ export class ModuleResolver {
   }
 
   /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
-  #hasUntypedAliasFile(dependency: ConditionedDependency): boolean {
-    if (!usesTypes(dependency)) return false;
-    const atRuntime = this.#resolveAliasIn(dependency.projects, dependency.specifier, true);
+  #hasUntypedAliasFile(specifier: string, sourceFile: string, useTypesCondition: boolean): boolean {
+    if (!useTypesCondition) return false;
+    const atRuntime = this.#resolveAlias(specifier, sourceFile, true);
     return atRuntime !== null && atRuntime.files.length > 0;
   }
 
@@ -3979,11 +3979,9 @@ export class ModuleResolver {
 
   /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
   async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
-    const groups = usesTypes(dependency)
-      ? this.#conditionedProjectsOf(sourceFile)
-      : [{ customConditions: NO_CUSTOM_CONDITIONS, projects: this.#projectsOf(path.resolve(sourceFile)) }];
-    const outcomes = await Promise.all(groups.map((group) => (
-      this.#resolve({ ...dependency, ...group }, sourceFile, owner, new Set(), 0, null, sourceDir)
+    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsFor(dependency.specifier, sourceFile) : [NO_CUSTOM_CONDITIONS];
+    const outcomes = await Promise.all(conditionSets.map((customConditions) => (
+      this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
     )));
     return outcomes.length === 1 ? outcomes[0]! : mergeConditionSets(outcomes);
   }
@@ -4054,7 +4052,7 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = missedAlias !== null ? null : this.#resolveAliasIn(dependency.projects, specifier, !useTypesCondition);
+    const aliases = missedAlias !== null ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
     const resolveWithoutAliases = async (): Promise<OrdinaryResolution> => {
       const resolution = await this.#resolve(dependency, sourceFile, owner, seen, depth, aliases, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(resolution)
@@ -4067,7 +4065,7 @@ export class ModuleResolver {
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(dependency) ? UNTYPED_ASSET : fallback),
+        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(specifier, sourceFile, useTypesCondition) ? UNTYPED_ASSET : fallback),
         unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
       };
     }
@@ -4305,24 +4303,12 @@ function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTarg
   return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
 }
 
-const PRECISIONS: readonly Precision[] = ["exact", "overapprox", "heuristic"];
-
-function lessPrecise(left: Resolution, right: Resolution): Resolution {
-  return PRECISIONS.indexOf(right.precision) > PRECISIONS.indexOf(left.precision) ? right : left;
-}
-
-/** The outcomes with a target. One that only guesses a package from the name adds nothing to the others. */
-function outcomesWithTargets(outcomes: readonly Resolution[]): readonly Resolution[] {
-  const listed = outcomes.filter(leadsToListedPackage);
-  return listed.length > 0 ? listed : outcomes.filter(({ targets }) => targets.length > 0);
-}
-
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
   const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
-  if (new Set(keys).size === 1) return withUnlocated(outcomes.reduce(lessPrecise), unlocated);
-  const found = outcomesWithTargets(outcomes);
+  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
+  const found = outcomes.filter(({ targets }) => targets.length > 0);
   const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
   const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));
   return {
