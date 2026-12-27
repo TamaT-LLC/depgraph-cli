@@ -70,6 +70,7 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
+const TREE_CALLS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
@@ -358,18 +359,11 @@ function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
 }
 
-/** Whether a call makes a tree in code: `route.addChildren(...)` or `createRouter(...)`. */
-function isTreeCall(node: Node, bindings: ReadonlyMap<string, string>): node is CallExpression {
-  if (!isCallExpression(node)) return false;
-  return calledMethod(node) === "addChildren" || bindings.get(identifierName(node.expression) ?? "") === "createRouter";
-}
-
-/** Whether a file makes a tree in code from one of the routes that it declares. */
-function buildsTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>, declared: readonly RouteDeclaration[]): boolean {
-  const names = new Set<string | null>(declared.map(({ name }) => name));
+/** Whether a file makes a tree in code: `route.addChildren(...)`, `createRouter(...)` or `Router.createRouter(...)`. */
+function buildsTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>): boolean {
   let isBuilt = false;
-  visit(sourceFile, (call) => {
-    if (isTreeCall(call, bindings)) visit(call, (node) => { isBuilt ||= names.has(identifierName(node)); });
+  visit(sourceFile, (node) => {
+    if (isCallExpression(node)) isBuilt ||= TREE_CALLS.has(calledMethod(node) ?? bindings.get(identifierName(node.expression) ?? ""));
   });
   return isBuilt;
 }
@@ -737,7 +731,7 @@ export function collectTanStackRouterSemanticDelta(
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
     .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
-    .filter((file) => bindingsByPath.has(file) && !buildsTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!, declarationsByPath.get(file)!)));
+    .filter((file) => bindingsByPath.has(file) && !buildsTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!)));
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
