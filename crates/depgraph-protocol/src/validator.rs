@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::io::{BufRead, Write as _};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -1229,25 +1230,44 @@ struct GraphIndex<'a> {
     edge_sites: Vec<Option<usize>>,
     /// The edges that have a known site, by the position of the site.
     site_edges: Vec<&'a GraphEdge>,
-    /// Where the edges of each site end in `site_edges`.
-    site_edge_ends: Vec<usize>,
+    /// Where the edges of each site are in `site_edges`.
+    site_edge_ranges: Vec<Range<usize>>,
 }
 
-/// The position of the site of each edge, unless the edge has no known site.
-fn positions_of_sites(
-    edges: &[&GraphEdge],
+/// The links between `edges` and `sites`: the position of the site of each edge,
+/// unless the edge has no known site, the edges by site, and where the edges of
+/// each site are among those.
+fn link_sites<'a>(
+    edges: &[&'a GraphEdge],
     sites: &BTreeMap<String, DependencySite>,
-) -> Vec<Option<usize>> {
+) -> (Vec<Option<usize>>, Vec<&'a GraphEdge>, Vec<Range<usize>>) {
     let positions = sites
         .keys()
         .enumerate()
         .map(|(position, id)| (id.as_str(), position))
         .collect::<HashMap<_, _>>();
-    map_all(
+    let edge_sites = map_all(
         edges,
         || (),
         |(), edge| positions.get(edge.site_id.as_deref()?).copied(),
-    )
+    );
+    let (site_edges, ends) = edges_by_site(edges, &edge_sites, sites.len());
+    let range_at = |position: usize| {
+        let start = position.checked_sub(1).map_or(0, |previous| ends[previous]);
+        start..ends[position]
+    };
+    let ranges = sites.iter().enumerate().map(|(position, (key, site))| {
+        // The caller may have indexed a site by another ID than its own. The
+        // edges that name its own ID are the ones that belong to it.
+        if *key == site.id {
+            range_at(position)
+        } else {
+            let own = positions.get(site.id.as_str());
+            own.map_or(0..0, |&position| range_at(position))
+        }
+    });
+    let ranges = ranges.collect();
+    (edge_sites, site_edges, ranges)
 }
 
 /// The edges by the position of their site, and where those of each site end. A
@@ -1291,11 +1311,10 @@ impl<'a> GraphIndex<'a> {
         };
         let index_links = || {
             let edges = edges.values().collect::<Vec<_>>();
-            let edge_sites = positions_of_sites(&edges, sites);
-            let (site_edges, site_edge_ends) = edges_by_site(&edges, &edge_sites, sites.len());
-            (edges, edge_sites, site_edges, site_edge_ends)
+            let links = link_sites(&edges, sites);
+            (edges, links)
         };
-        let ((nodes, node_list), (edges, edge_sites, site_edges, site_edge_ends)) =
+        let ((nodes, node_list), (edges, (edge_sites, site_edges, site_edge_ranges))) =
             both(nodes.len().min(edges.len()), index_nodes, index_links);
         Self {
             nodes,
@@ -1304,7 +1323,7 @@ impl<'a> GraphIndex<'a> {
             sites: sites.values().collect(),
             edge_sites,
             site_edges,
-            site_edge_ends,
+            site_edge_ranges,
         }
     }
 
@@ -1313,10 +1332,7 @@ impl<'a> GraphIndex<'a> {
     }
 
     fn edges_of_site(&self, site: usize) -> &[&'a GraphEdge] {
-        let start = site
-            .checked_sub(1)
-            .map_or(0, |previous| self.site_edge_ends[previous]);
-        &self.site_edges[start..self.site_edge_ends[site]]
+        &self.site_edges[self.site_edge_ranges[site].clone()]
     }
 
     /// The edges of the site with this ID, if the graph has that site.
@@ -1751,7 +1767,8 @@ fn validate_semantic_maps<'a>(
     let repeated_code_links = index
         .sites
         .iter()
-        .filter(|site| {
+        .enumerate()
+        .filter(|(_, site)| {
             is_framework_code_link_kind(&site.kind)
                 && !code_link_sources.insert((
                     site.kind.as_str(),
@@ -1759,7 +1776,7 @@ fn validate_semantic_maps<'a>(
                     site.source.as_str(),
                 ))
         })
-        .map(|site| site.id.as_str())
+        .map(|(position, _)| position)
         .collect::<HashSet<_>>();
     let check_site = |logical_profile_ids: &mut LogicalProfileIds<'a>,
                       position: usize,
@@ -1768,7 +1785,7 @@ fn validate_semantic_maps<'a>(
         let logical_profile_id =
             resolve_logical_profile_id(logical_profile_ids, site.profile_id.as_str(), profiles)?;
         validate_semantic_site(site, strict_dependency_site, logical_profile_id)?;
-        if repeated_code_links.contains(site.id.as_str()) {
+        if repeated_code_links.contains(&position) {
             return invariant(format!(
                 "framework semantic source {} must have at most one {} site",
                 site.source, site.kind
@@ -5386,6 +5403,89 @@ mod tests {
                 .locator,
             "src/lib.rs"
         );
+    }
+
+    #[test]
+    fn a_site_indexed_by_another_id_is_checked_against_the_edges_of_its_own() {
+        let nodes = ["src", "t1", "t2"].map(|id| {
+            let node = GraphNode {
+                id: id.to_owned(),
+                kind: "file".to_owned(),
+                locator: format!("src/{id}.ts"),
+                display_name: None,
+                properties: BTreeMap::new(),
+            };
+            (id.to_owned(), node)
+        });
+        let nodes = BTreeMap::from(nodes);
+        let indexed_site = |key: &str, id: &str, target: &str| {
+            let site = DependencySite {
+                id: id.to_owned(),
+                source: "src".to_owned(),
+                kind: "import".to_owned(),
+                specifier: "./dep".to_owned(),
+                resolution_status: ResolutionStatus::Resolved,
+                target_ids: vec![target.to_owned()],
+                profile_id: "p1".to_owned(),
+                condition: Condition::default(),
+                precision: Precision::Exact,
+                reason: None,
+                evidence: vec![span_evidence(EvidenceKind::Source, "src/src.ts")],
+            };
+            (key.to_owned(), site)
+        };
+        let edge = |id: &str, site: &str, target: &str, evidence: Vec<Evidence>| {
+            let edge = GraphEdge {
+                id: id.to_owned(),
+                source: "src".to_owned(),
+                target: target.to_owned(),
+                kind: "imports".to_owned(),
+                site_id: Some(site.to_owned()),
+                phase: Phase::Source,
+                environment: None,
+                profile_id: "p1".to_owned(),
+                condition: Condition::default(),
+                resolution_status: ResolutionStatus::Resolved,
+                precision: Precision::Exact,
+                generated: false,
+                evidence,
+            };
+            (id.to_owned(), edge)
+        };
+
+        let shared = Vec::new;
+        let own = || vec![span_evidence(EvidenceKind::Source, "src/src.ts")];
+        let validate_shared = super::validate_semantic_graph_maps_with_shared_site_evidence;
+        let validate_own = super::validate_semantic_graph_maps;
+        let sites = BTreeMap::from([indexed_site("s1", "s2", "t1")]);
+        let of_s1 = |evidence| BTreeMap::from([edge("e1", "s1", "t1", evidence)]);
+        let swapped = BTreeMap::from([
+            indexed_site("s1", "s2", "t2"),
+            indexed_site("s2", "s1", "t1"),
+        ]);
+        let of_both = |evidence: &dyn Fn() -> Vec<Evidence>| {
+            BTreeMap::from([
+                edge("e1", "s1", "t1", evidence()),
+                edge("e2", "s2", "t2", evidence()),
+            ])
+        };
+        for (single, both) in [
+            (
+                validate_shared(&nodes, &of_s1(shared()), &sites),
+                validate_shared(&nodes, &of_both(&shared), &swapped),
+            ),
+            (
+                validate_own(&nodes, &of_s1(own()), &sites),
+                validate_own(&nodes, &of_both(&own), &swapped),
+            ),
+        ] {
+            let message = single.expect_err("no edge names s2").to_string();
+            assert!(
+                message.contains("dependency site s2 has 1 targets but 0 edges"),
+                "{message}"
+            );
+            both.expect("each site has the edge that names its own ID");
+        }
     }
 
     #[test]
