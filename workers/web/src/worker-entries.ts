@@ -1,7 +1,7 @@
 import path from "node:path";
+import { SyntaxKind } from "typescript/unstable/ast";
 import { isWithinRoot, readUtf8 } from "./fs";
-import { parseStaticJsonc } from "./imports";
-import { withoutComments } from "./routes";
+import { parseStaticJsonc, scanTypeScriptSyntaxTokens } from "./imports";
 import { owningPackage, type Workspace } from "./workspace";
 
 type EntryReader = (config: string) => string[];
@@ -23,21 +23,39 @@ function jsonEntries(config: string): string[] {
   return [settings, ...environments].map(({ main }) => main).filter((main) => typeof main === "string");
 }
 
+const TOML_STRING_OR_COMMENT = /"""(?:\\[\s\S]|[^\\])*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|#[^\r\n]*/gu;
 const ENVIRONMENT_TABLE = /^\s*\[\s*env\s*\.\s*(?:[\w-]+|"[^"]*"|'[^']*')\s*\]/u;
 
-/** Reads `main` before the first table and in `[env.<name>]`. Other spellings, such as `env.staging.main`, are not read. */
+/**
+ * Reads `main` before the first table and in `[env.<name>]`, when its value is a string of one line.
+ * Other spellings, such as `env.staging.main`, are not read.
+ */
 function tomlEntries(config: string): string[] {
-  const [top = "", ...tables] = config.replace(/^\uFEFF/u, "").split(/^(?=[ \t]*\[)/mu);
+  const lines = config.replace(/^\uFEFF/u, "").replace(TOML_STRING_OR_COMMENT, (text) => /^(?:#|"""|''')/u.test(text) ? "" : text);
+  // The line in front keeps a table on the first line apart from the top level.
+  const [top = "", ...tables] = `\n${lines}`.split(/^(?=[ \t]*\[.*\][ \t\r]*$)/mu);
   return [top, ...tables.filter((table) => ENVIRONMENT_TABLE.test(table))]
-    .flatMap((table) => quotedValues(table, /^[ \t]*main[ \t]*=[ \t]*(["'])([^"'\\\r\n]*)\1/gmu));
+    .flatMap((table) => [...table.matchAll(/^[ \t]*main[ \t]*=[ \t]*(["'])([^"'\\\r\n]*)\1[ \t\r]*$/gmu)])
+    .map((match) => match[2]!);
 }
 
+/** The tokens of `entrypoint: "<path>"` in an object, with the tokens on both sides that show where the property starts and ends. */
+const ENTRYPOINT_PROPERTY: ReadonlyArray<ReadonlySet<SyntaxKind>> = [
+  new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]),
+  new Set([SyntaxKind.Identifier, SyntaxKind.StringLiteral]),
+  new Set([SyntaxKind.ColonToken]),
+  new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]),
+  new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]),
+];
+
+/** A value that continues after the string, such as `"./a" + name`, is not read. */
 function cloudflareEntries(config: string): string[] {
-  return quotedValues(withoutComments(config), /\bentrypoint["']?\s*:\s*(["'`])([^"'`\\]*)\1/gu);
-}
-
-function quotedValues(text: string, pattern: RegExp): string[] {
-  return [...text.matchAll(pattern)].map((match) => match[2]!);
+  const tokens = scanTypeScriptSyntaxTokens(config);
+  return tokens.flatMap(({ value }, index) => {
+    if (value !== "entrypoint") return [];
+    const property = tokens.slice(Math.max(index - 1, 0), index + 4);
+    return ENTRYPOINT_PROPERTY.every((kinds, offset) => kinds.has(property[offset]?.kind ?? SyntaxKind.Unknown)) ? [property[3]!.value] : [];
+  });
 }
 
 /**

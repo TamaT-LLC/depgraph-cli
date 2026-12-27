@@ -53,6 +53,23 @@ test("the files that wrangler starts are entry points", async (context) => {
   }
 });
 
+test("main of another table or inside a string is not an entry point", async (context) => {
+  const staging = '[env.staging]\nmain = "src/staging.ts"\n';
+  const texts = [
+    `[vars]\nmain = "src/unused.ts"\n${staging}`,
+    `\uFEFF[[rules]]\nmain = "src/unused.ts"\n${staging}`,
+    `note = """\nmain = "src/unused.ts"\n\\"""\nmain = "src/unused.ts"\n"""\n${staging}`,
+    `note = '''\n[env.x]\nmain = "src/unused.ts"\n'''\n${staging}`,
+    `note = "# '''"\n${staging}note = "'''"\n`,
+    `# """\n${staging}# """\n`,
+  ];
+  for (const text of texts) {
+    assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.toml": text }), ["src/staging.ts"], text);
+  }
+  const array = 'dirs = [\n  ["src"],\n]\nmain = "src/worker.ts"\n';
+  assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.toml": array }), ["src/worker.ts"]);
+});
+
 test("a configuration that names no file of the package marks nothing", async (context) => {
   for (const text of ["{broken", "[]", '{"main":1}', '{"main":"src/missing.ts"}', '{"main":"../outside.ts"}', '{"env":["src/worker.ts"]}']) {
     assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.json": text }), [], text);
@@ -71,8 +88,20 @@ test("a configuration outside every package marks nothing", async (context) => {
 test("a literal entrypoint of cloudflare.config.ts is an entry point", async (context) => {
   const config = 'export default { worker: {\n // entrypoint: "./src/unused.ts"\n entrypoint: "./src/worker.ts", "name": "w" } };';
   assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": config }), ["src/worker.ts"]);
-  const computed = "const entrypoint = './src/unused.ts'; export default { worker: { entrypoint: `./src/${name}.ts` } };";
-  assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": computed }), []);
+  for (const text of ['({ "entrypoint": `./src/worker.ts` })', "({ name, 'entrypoint': './src/worker.ts' /* the entry */ })"]) {
+    assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": `export default ${text};` }), ["src/worker.ts"], text);
+  }
+  const unread = [
+    "const entrypoint = './src/unused.ts'; export default { worker: { entrypoint: `./src/${name}.ts` } };",
+    `const example = 'entrypoint: "./src/unused.ts"'; export default {};`,
+    `const example = \`{ entrypoint: "./src/unused.ts" }\`; export default {};`,
+    `export default { worker: { entrypoint: "./src/unused.ts" + suffix } };`,
+    `export default { worker: { entrypoint: "./src/unused.ts".replace("unused", name) } };`,
+    `export default { worker: other ? entrypoint : "./src/unused.ts" };`,
+  ];
+  for (const text of unread) {
+    assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": text }), [], text);
+  }
 });
 
 test("a configuration of Wrangler marks the files of its own package and of the packages below its directory", async (context) => {
