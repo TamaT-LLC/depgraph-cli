@@ -8,6 +8,7 @@ import {
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
+  isNonNullExpression,
   isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
@@ -17,16 +18,21 @@ import {
   isShorthandPropertyAssignment,
   isSpreadAssignment,
   isStringLiteral,
+  isTypeAssertion,
   SyntaxKind,
+  type AsExpression,
   type BinaryExpression,
   type Expression,
   type Node,
+  type NonNullExpression,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
   type PropertyAssignment,
+  type SatisfiesExpression,
   type ShorthandPropertyAssignment,
   type SourceFile,
   type SpreadAssignment,
+  type TypeAssertion,
 } from "typescript/unstable/ast";
 
 export function visit(node: Node, action: (node: Node) => void): void {
@@ -43,10 +49,14 @@ export function unwrap(expression: Expression): Expression {
   return current;
 }
 
-/** Leaves out `as` and `satisfies` too. */
+/** `value as Type`, `<Type>value`, `value satisfies Type` and `value!`. Running the code leaves only the value. */
+const isTyped = (node: Node): node is AsExpression | TypeAssertion | SatisfiesExpression | NonNullExpression => (
+  isAsExpression(node) || isTypeAssertion(node) || isSatisfiesExpression(node) || isNonNullExpression(node)
+);
+
 export function withoutTypes(expression: Expression): Expression {
   const value = unwrap(expression);
-  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
+  return isTyped(value) ? withoutTypes(value.expression) : value;
 }
 
 export function literal(expression: Expression | null | undefined): string | null {

@@ -24,6 +24,7 @@ const TARGET_WRAPPERS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.SatisfiesExpression,
   SyntaxKind.SpreadAssignment,
   SyntaxKind.SpreadElement,
+  SyntaxKind.TypeAssertionExpression,
 ]);
 
 /** The part of an assignment, of a loop or of an item in a pattern that gets a value. */
