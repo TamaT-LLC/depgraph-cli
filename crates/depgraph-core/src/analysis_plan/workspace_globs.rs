@@ -336,6 +336,7 @@ mod tests {
             "../../../../fixtures/web-workspace-globs-v1.json"
         ))?;
         assert!(!table.cases.is_empty());
+        let (mut undecided_cases, mut fully_decided_cases) = (0, 0);
         for Case {
             patterns,
             members,
@@ -371,8 +372,15 @@ mod tests {
                     undecided.iter().collect::<Vec<_>>(),
                     "{patterns:?}"
                 );
+                if undecided.is_empty() {
+                    fully_decided_cases += 1;
+                } else {
+                    undecided_cases += 1;
+                }
             }
         }
+        assert!(undecided_cases > 0);
+        assert!(fully_decided_cases > 0);
         Ok(())
     }
 

@@ -14,6 +14,8 @@ interface Table {
 test("workspace patterns select the members of the shared table", async () => {
   const table: Table = JSON.parse(await readFile(new URL("../../../fixtures/web-workspace-globs-v1.json", import.meta.url), "utf8"));
   assert.ok(table.cases.length > 0);
+  let undecidedCases = 0;
+  let fullyDecidedCases = 0;
   for (const { patterns, members, unsupported = [], undecided } of table.cases) {
     const globs = workspaceGlobs(patterns);
     assert.deepEqual(table.directories.filter((directory) => globs.includes(directory)), members, JSON.stringify(patterns));
@@ -21,7 +23,11 @@ test("workspace patterns select the members of the shared table", async () => {
     if (undecided === undefined) continue;
     const possible = table.directories.filter((directory) => !globs.includes(directory) && globs.mayInclude(directory));
     assert.deepEqual(possible, undecided, JSON.stringify(patterns));
+    if (undecided.length > 0) undecidedCases += 1;
+    else fullyDecidedCases += 1;
   }
+  assert.ok(undecidedCases > 0);
+  assert.ok(fullyDecidedCases > 0);
 });
 
 test("hostile workspace patterns are bounded", () => {
