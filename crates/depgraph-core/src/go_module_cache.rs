@@ -12,13 +12,10 @@ use std::{
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Mutex, PoisonError},
 };
 
-use depgraph_protocol::parallel::{available_threads, joined};
+use depgraph_protocol::parallel::map_few;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -176,7 +173,7 @@ impl GoModuleCache {
     /// they cost next to nothing.
     pub(crate) fn recorded_states(&self, listed: &ListedModules) -> CachedModules {
         let keys = module_keys(listed);
-        let states = in_parallel(&keys, |key| self.read(key, recorded_source));
+        let states = map_few(&keys, MAX_READERS, |key| self.read(key, recorded_source));
         by_version(&keys, states)
     }
 
@@ -191,7 +188,7 @@ impl GoModuleCache {
             .filter(|key| !self.modules.contains_key(key))
             .cloned()
             .collect::<Vec<_>>();
-        let known = in_parallel(&unknown, |key| {
+        let known = map_few(&unknown, MAX_READERS, |key| {
             let (size, freshness) = self.look_at(key);
             KnownModule {
                 size,
@@ -220,7 +217,7 @@ impl GoModuleCache {
 
         // The largest first, so that none is left to one reader at the end.
         unread.sort_by_key(|key| Reverse(self.modules[key].size.bytes));
-        let states = in_parallel(&unread, |key| self.read(key, hash_source));
+        let states = map_few(&unread, MAX_READERS, |key| self.read(key, hash_source));
         for (key, state) in unread.into_iter().zip(states) {
             if let Some(module) = self.modules.get_mut(key) {
                 module.state = Some(state);
@@ -248,7 +245,7 @@ impl GoModuleCache {
             .is_none_or(|root| worker_module_cache(root) == self.directory);
         is_same_directory
             && self.witnessed.get(fingerprint).is_some_and(|keys| {
-                in_parallel(keys, |key| self.is_unchanged(key))
+                map_few(keys, MAX_READERS, |key| self.is_unchanged(key))
                     .into_iter()
                     .all(|is_unchanged| is_unchanged)
             })
@@ -405,30 +402,6 @@ fn module_cache_of(
         }
     };
     path_outside_root(canonical_root, &go_path.join("pkg").join("mod"))
-}
-
-/// A few items that take long each. The shared helpers count on many short
-/// ones.
-fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let work_on = || {
-        std::iter::from_fn(|| {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            items.get(index).map(|item| (index, work(item)))
-        })
-        .collect::<Vec<_>>()
-    };
-    let readers = available_threads().min(MAX_READERS).min(items.len());
-    let mut done = std::thread::scope(|scope| {
-        let others = (1..readers)
-            .map(|_| scope.spawn(work_on))
-            .collect::<Vec<_>>();
-        let mut done = work_on();
-        done.extend(others.into_iter().flat_map(joined));
-        done
-    });
-    done.sort_unstable_by_key(|(index, _)| *index);
-    done.into_iter().map(|(_, result)| result).collect()
 }
 
 struct ModulePaths {

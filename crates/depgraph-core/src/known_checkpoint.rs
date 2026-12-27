@@ -1,10 +1,10 @@
 //! Checkpoints that the scan before has read already.
 //!
 //! Reading a checkpoint back takes most of the time and memory of a scan that
-//! finds everything as it was. When the inputs are those of the current
-//! snapshot and the file still holds the same bytes, its events are the ones
-//! that the scan before checked, so what the executor needs of them can be
-//! noted once. The events are read only if the Store takes them after all.
+//! finds most of it as it was. When a unit has the same key as in the scan of the
+//! current snapshot and the file still holds the same bytes, its events are the
+//! ones that that scan checked, so what the executor needs of them can be noted
+//! once. The events are read only if the Store needs them after all.
 
 use std::{
     collections::BTreeMap,
@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analysis_checkpoint::UnitCheckpointStore,
+    analysis_checkpoint::{StagedEvents, StoredEvents, UnitCheckpointStore},
     analysis_execution::{AnalysisExecutionContext, AnalysisWorkItem, read_checkpoint},
     analysis_unit_diagnosis::{AnalysisUnitDiagnosisExample, AnalysisUnitWorkerFacts},
     rust_unit_inputs::{IncludeTarget, includes_are_unchanged},
@@ -29,8 +29,7 @@ use crate::{
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KnownCheckpoint {
-    pub payload_digest: String,
-    pub protocol_events: u64,
+    pub events: StoredEvents,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub loader: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,11 +52,9 @@ impl KnownCheckpoint {
         checkpoints: &UnitCheckpointStore,
         root: &Path,
     ) -> bool {
-        item.checkpoint_key.as_ref().is_some_and(|key| {
-            checkpoints
-                .holds_payload(key, &self.payload_digest)
-                .unwrap_or(false)
-        }) && includes_are_unchanged(root, &self.include_targets)
+        item.checkpoint_key.as_ref() == Some(&self.events.key)
+            && self.events.are_unchanged(checkpoints)
+            && includes_are_unchanged(root, &self.include_targets)
     }
 }
 
@@ -91,7 +88,8 @@ impl KnownCheckpoints {
 
 /// What the Store takes of a unit.
 pub(crate) enum UnitOutput {
-    Read(WorkerOutput),
+    /// With its events in the checkpoint that is being stored, if there is one.
+    Read(WorkerOutput, Option<Box<StagedEvents>>),
     /// The events are still in the checkpoint.
     Unread(Box<UnreadResult>),
 }
@@ -100,7 +98,7 @@ impl UnitOutput {
     /// The output with its events.
     pub(crate) fn read(self, context: &AnalysisExecutionContext<'_>) -> WorkerOutput {
         match self {
-            Self::Read(output) => output,
+            Self::Read(output, _) => output,
             Self::Unread(unread) => unread.read(context),
         }
     }
@@ -117,7 +115,7 @@ pub(crate) struct UnreadResult {
 
 impl UnreadResult {
     /// Reads the events and checks them like the output of a worker.
-    fn read(self, context: &AnalysisExecutionContext<'_>) -> WorkerOutput {
+    pub(crate) fn read(self, context: &AnalysisExecutionContext<'_>) -> WorkerOutput {
         let config = &context.config.scan;
         read_checkpoint(
             &self.item,
@@ -126,7 +124,7 @@ impl UnreadResult {
             context.scan_id,
             config,
         )
-        .filter(|(_, read)| read.payload_digest == self.known.payload_digest)
+        .filter(|(_, read)| read.events == self.known.events)
         .map_or_else(
             || WorkerOutput {
                 error: Some("the unit's checkpoint changed while the scan was running".into()),

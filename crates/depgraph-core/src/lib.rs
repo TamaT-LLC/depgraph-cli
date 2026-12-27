@@ -16,6 +16,7 @@ pub mod build;
 pub mod build_evidence;
 pub mod cache;
 pub mod cancellation;
+mod changed_records;
 pub mod compiler_invocation;
 pub mod compiler_mir;
 pub mod compiler_pack;

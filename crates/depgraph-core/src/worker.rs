@@ -32,8 +32,8 @@ use walkdir::WalkDir;
 
 mod events;
 use events::AcceptedEvents;
-pub(crate) use events::EncodedEvent;
 pub use events::WorkerEvents;
+pub(crate) use events::{EncodedEvent, encoded_event_name};
 
 use crate::{
     BOUNDED_QUERY_RELEASE_SMOKE_FIXTURE_PATH, BOUNDED_QUERY_RELEASE_SMOKE_QUERY,
@@ -270,9 +270,9 @@ pub struct WorkerOutput<A = AdapterKind> {
     pub peak_memory_bytes: Option<u64>,
 }
 
-impl WorkerOutput {
+impl<A> WorkerOutput<A> {
     /// The output of a worker that wrote nothing.
-    pub(crate) fn empty(adapter: AdapterKind) -> Self {
+    pub(crate) fn empty(adapter: A) -> Self {
         Self {
             adapter,
             events: WorkerEvents::default(),
@@ -284,7 +284,20 @@ impl WorkerOutput {
             peak_memory_bytes: None,
         }
     }
+}
 
+impl<A: Copy + Into<RepositoryAdapter>> WorkerOutput<A> {
+    /// The output without its events, of a worker that did not fail.
+    pub(crate) fn without_events(&self) -> WorkerOutput<RepositoryAdapter> {
+        WorkerOutput {
+            stderr: self.stderr.clone(),
+            stderr_truncated: self.stderr_truncated,
+            ..WorkerOutput::empty(self.adapter.into())
+        }
+    }
+}
+
+impl WorkerOutput {
     /// The memory that the output holds, without its small fixed part.
     pub(crate) fn memory_bytes(&self) -> usize {
         let error = self.error.as_ref().map_or(0, String::len);
@@ -3376,7 +3389,7 @@ fn json_string_byte_len(value: &str) -> Result<usize> {
     Ok(serde_json::to_string(value)?.len())
 }
 
-fn set_protocol_event_scan_id(event: &mut ProtocolEvent, scan_id: &str) {
+pub(crate) fn set_protocol_event_scan_id(event: &mut ProtocolEvent, scan_id: &str) {
     let common = match event {
         ProtocolEvent::ScanStarted(inner) => &mut inner.common,
         ProtocolEvent::ProfileDeclared(inner) => &mut inner.common,

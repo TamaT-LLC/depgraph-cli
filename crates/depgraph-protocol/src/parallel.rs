@@ -4,9 +4,14 @@
 //! including the error that comes first in input order.
 
 use std::{
+    iter,
     num::NonZeroUsize,
     panic::resume_unwind,
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -178,6 +183,33 @@ pub fn check_all<'a, T: Sync, S, E: Send>(
     });
     let first = failures.into_iter().flatten().min_by_key(|(at, _)| *at);
     first.map_or(Ok(()), |(_, error)| Err(error))
+}
+
+/// Maps a few items that take long each on up to `max_threads` threads, and
+/// collects the results in item order. The other helpers count on many short
+/// items.
+pub fn map_few<T: Sync, R: Send>(
+    items: &[T],
+    max_threads: usize,
+    map: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        iter::from_fn(|| {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            items.get(index).map(|item| (index, map(item)))
+        })
+        .collect::<Vec<_>>()
+    };
+    let threads = available_threads().min(max_threads).min(items.len());
+    let mut mapped = thread::scope(|scope| {
+        let others = (1..threads).map(|_| scope.spawn(work)).collect::<Vec<_>>();
+        let mut mapped = work();
+        mapped.extend(others.into_iter().flat_map(joined));
+        mapped
+    });
+    mapped.sort_unstable_by_key(|(index, _)| *index);
+    mapped.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Runs both, at the same time when they go through many `items`.

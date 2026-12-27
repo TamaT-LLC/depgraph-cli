@@ -26,9 +26,10 @@ use uuid::Uuid;
 
 use crate::{
     analysis_canonical::SourceBatchAliases,
+    analysis_checkpoint::{StoredEvents, UnitCheckpointStore},
     analysis_execution::{
         AnalysisExecutionContext, AnalysisExecutionProgress, AnalysisInputValidation,
-        AnalysisWorkItem, TypedReferenceFingerprint, execute_analysis_units,
+        AnalysisUnitProgress, AnalysisWorkItem, TypedReferenceFingerprint, execute_analysis_units,
         execute_analysis_units_with_known, execute_analysis_units_with_retained_typed,
         observe_analysis_replacement_units, observe_analysis_unit_slot, publish_progress,
         publish_unit_progress,
@@ -59,7 +60,7 @@ use crate::{
     },
     profile_selection_preview::plan_repository_profiles,
     profile_selection_rank::profile_selection_doctor_status,
-    repeated_scan::{self, RepeatedScan},
+    repeated_scan::{self, PythonResult, RepeatedScan, ScanInputs, StoredResults},
     repository_inventory::{
         InventoryFilter, SCAN_FILTER, build_repository_file_inventory, with_inventory_filter,
     },
@@ -1148,39 +1149,75 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     )?;
     // What each unit returns, by unit ID, for the next scan to compare with.
     let mut results = BTreeMap::new();
-    // A policy is evaluated on the rows of its own scan, which has to store them.
-    let is_repeatable =
-        promotion.mode == ScanPromotionMode::Immediate && config.policy.rules.is_empty();
     let scan_inputs = cache_plan
         .as_ref()
-        .filter(|_| is_repeatable)
-        .map(|plan| repeated_scan::scan_inputs_digest(plan, config, &profile_plan.plan_id))
+        .filter(|_| promotion.mode == ScanPromotionMode::Immediate)
+        .map(|plan| ScanInputs::of(plan, config, &profile_plan.plan_id))
         .transpose()?;
     let digest_of = |events: &WorkerEvents, is_complete: bool| {
         (scan_inputs.is_some() && is_complete)
             .then(|| repeated_scan::result_digest(events, &scan_id))
             .flatten()
     };
-    let mut record = match (&scan_inputs, &checkpoint_store_path) {
-        (Some(inputs), Some(path)) => store
-            .repeatable_snapshot(&scan_id)
-            .unwrap_or_else(|error| {
+    let checkpoints = checkpoint_store_path
+        .as_deref()
+        .filter(|_| scan_inputs.is_some())
+        .and_then(|path| {
+            UnitCheckpointStore::open(path, config.scan.max_protocol_bytes)
+                .inspect_err(|error| {
+                    tracing::warn!(scan_id, %error, "analysis checkpoints cannot be used");
+                })
+                .ok()
+        })
+        .map(Arc::new);
+    let scan_before = match (&scan_inputs, &checkpoints) {
+        (Some(inputs), Some(checkpoints)) => {
+            let snapshot_id = store.copyable_snapshot(&scan_id).unwrap_or_else(|error| {
                 tracing::warn!(scan_id, %error, "the stored scan cannot be compared with");
                 None
-            })
-            .and_then(|snapshot| repeated_scan::read_record(path, config, inputs, &snapshot)),
+            });
+            repeated_scan::read_scan_before(checkpoints, inputs, snapshot_id.as_deref())
+        }
         _ => None,
     };
-    let known_checkpoints = scan_inputs.is_some().then(|| {
-        let notes = record
-            .as_mut()
-            .map(|it| std::mem::take(&mut it.checkpoints));
-        KnownCheckpoints::new(notes.unwrap_or_default())
-    });
     let mut checkpoint_notes = CheckpointNotes::new();
-    let mut repeated = record.map(|record| {
-        let seal_check = store.start_seal_check(&record.snapshot_id);
-        RepeatedScan::new(record, seal_check)
+    let stored_results_before = scan_before
+        .as_ref()
+        .map(|it| it.record.stored_results.clone());
+    let mut stored_results = StoredResults::new();
+    // Keeps, for the next scan, what no checkpoint holds.
+    let store_result = |before: Option<&RepeatedScan>,
+                        unit_id: &str,
+                        digest: &str,
+                        events: &WorkerEvents|
+     -> Option<StoredEvents> {
+        if let Some(stored) = before.and_then(|scan| scan.stored_result(unit_id, digest)) {
+            return Some(stored.clone());
+        }
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        checkpoints
+            .as_ref()?
+            .store_result(&scan_id, unit_id, events)
+            .unwrap_or_else(|error| {
+                tracing::warn!(unit_id, %error, "the result of a unit could not be stored");
+                None
+            })
+    };
+    let mut repeated = None;
+    if let Some(before) = scan_before {
+        // A policy is evaluated on the rows of its own scan.
+        let is_repeat = before.has_same_inputs
+            && config.policy.rules.is_empty()
+            && matches!(store.repeatable_snapshot(&scan_id), Ok(Some(_)));
+        let seal_check = store.start_seal_check(&before.record.snapshot_id);
+        let mut scan = RepeatedScan::new(before, is_repeat, seal_check);
+        repeated = scan.has_copy_if_needed(store, &scan_id).then_some(scan);
+    }
+    let known_checkpoints = scan_inputs.is_some().then(|| {
+        let notes = repeated.as_ref().map(RepeatedScan::checkpoint_notes);
+        KnownCheckpoints::new(notes.cloned().unwrap_or_default())
     });
     // 再分割で増える行の後に Python の進捗と台帳を同じ順で追加する。
     let python_work = python.as_ref().map(|spec| {
@@ -1193,10 +1230,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let mut performance_phases = Vec::new();
     let mut protocol_event_count = 0_u64;
     let mut ingest_ms = 0_u64;
-    let mut global_upserts = BTreeMap::new();
-    let mut file_coverage_ledgers = BTreeMap::new();
-    let mut analysis_unit_file_paths = BTreeMap::new();
-    let mut pending_analysis_unit_completions = BTreeMap::new();
+    let mut ingested = IngestedResults::default();
     // Failures are keyed by work unit so a re-split can withdraw the failure
     // of a superseded unit before its replacements run (a replacement that
     // owns the same paths shares the unit ID); they join `failures` once
@@ -1263,15 +1297,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             ))
         } else {
             match bind_worker_output_to_profile_plan(output, &profile_plan) {
-                Ok(output) => ingest_worker_output(
-                    store,
-                    &scan_id,
-                    output,
-                    Some(&mut global_upserts),
-                    Some(&mut file_coverage_ledgers),
-                    Some(&mut analysis_unit_file_paths),
-                    Some(&mut pending_analysis_unit_completions),
-                ),
+                Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested),
                 // Ingestion retains worker stderr as an adapter log; a binding
                 // rejection must keep that diagnosis trail available too.
                 Err(binding) => {
@@ -1317,35 +1343,46 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 (UnitOutput::Unread(unread), digest)
             }
             (output, _) => {
-                let output = output.read(&execution_context);
+                let (output, staged) = match output {
+                    UnitOutput::Read(output, staged) => (output, staged),
+                    UnitOutput::Unread(unread) => (unread.read(&execution_context), None),
+                };
                 let digest = digest_of(&output.events, output.error.is_none());
-                (UnitOutput::Read(output), digest)
+                (UnitOutput::Read(output, staged), digest)
             }
         };
         if profiling {
             protocol_event_count += match &output {
-                UnitOutput::Read(output) => {
+                UnitOutput::Read(output, _) => {
                     performance_phases.extend(worker_phase_performance(output));
                     output.events.len() as u64
                 }
-                UnitOutput::Unread(_) => checkpoint.as_ref().map_or(0, |it| it.protocol_events),
+                UnitOutput::Unread(_) => checkpoint.as_ref().map_or(0, |it| it.events.count),
             };
         }
+        if let (UnitOutput::Read(output, _), None, Some(digest)) = (&output, &checkpoint, &digest) {
+            let stored = store_result(repeated.as_ref(), unit_id, digest, &output.events);
+            stored_results.extend(stored.map(|stored| (unit_id.to_owned(), stored)));
+        }
         let to_ingest = match repeated.as_mut() {
-            Some(scan) if scan.repeats(unit_id, digest.as_deref()) => scan.hold(unit_id, output),
-            _ => Some(output),
+            Some(scan) => scan.hold(unit_id, output, digest.as_deref(), checkpoint.as_deref()),
+            None => Some(output),
         };
-        let complete = match to_ingest {
-            Some(output) => {
-                // A cancelled scan does not take the time to store them.
-                if !cancellation.is_cancelled() {
-                    if let Some(known) = &known_checkpoints {
-                        known.forget();
-                    }
-                    ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)?;
-                }
-                ingest(store, unit_id, output.read(&execution_context))?
+        if cancellation.is_cancelled() {
+            // It does not take the time to store what is held back.
+            repeated.iter_mut().for_each(RepeatedScan::drop_copy);
+        } else if to_ingest.is_some()
+            || repeated
+                .as_mut()
+                .is_some_and(|scan| !scan.has_copy_if_needed(store, &scan_id))
+        {
+            if let Some(known) = &known_checkpoints {
+                known.forget();
             }
+            ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)?;
+        }
+        let complete = match to_ingest {
+            Some(output) => ingest(store, unit_id, output.read(&execution_context))?,
             None => true,
         };
         results.extend(digest.map(|digest| (unit_id.to_owned(), digest)));
@@ -1391,7 +1428,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         )
         .await?;
         let mut consume = |store: &mut Store, unit_id: &str, output: WorkerOutput| {
-            consume(store, unit_id, UnitOutput::Read(output), None)
+            consume(store, unit_id, UnitOutput::Read(output, None), None)
         };
         // A unit whose worker exceeded its memory, time, or output limit is re-planned at
         // the next finer boundary of the same discovery plan; its replacements
@@ -1685,12 +1722,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     defer_rust_memory_prefixes.store(false, Ordering::Relaxed);
     let mut analysis =
         restore_deferred_analysis_failures(execution, &deferred_failures, |unit_id, output| {
-            consume(store, unit_id, UnitOutput::Read(output), None)
+            consume(store, unit_id, UnitOutput::Read(output, None), None)
         })
         .inspect_err(|_| {
-            if !cancellation.is_cancelled()
-                && let Err(error) =
-                    ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)
+            if let Err(error) =
+                ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)
             {
                 tracing::warn!(scan_id, %error, "results held back by a failed scan are lost");
             }
@@ -1726,7 +1762,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     };
     if let (Some((_, record)), Some((_, output))) = (&python_work, &python_output) {
         let digest = digest_of(&output.events, output.error.is_none());
-        results.extend(digest.map(|digest| (record.unit_id.clone(), digest)));
+        if let Some(digest) = digest {
+            let stored = store_result(repeated.as_ref(), &record.unit_id, &digest, &output.events);
+            stored_results.extend(stored.map(|stored| (record.unit_id.clone(), stored)));
+            results.insert(record.unit_id.clone(), digest);
+        }
     }
     let repeated_snapshot = match &mut repeated {
         Some(scan) if !cancellation.is_cancelled() && scan.repeats_all(&results) => {
@@ -1740,39 +1780,69 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         }
         _ => None,
     };
-    let mut graph = if cancellation.is_cancelled() {
-        // The current snapshot has their graph, so nothing is lost with them.
-        let dropped = repeated.take().map(RepeatedScan::into_unit_ids);
-        for unit in &mut analysis.units {
-            if dropped
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&unit.unit_id))
-            {
-                unit.status = "cancelled".into();
-                unit.reused = false;
-            }
-        }
-        ScanGraph::Staged
-    } else if let Some(snapshot) = repeated_snapshot {
+    let is_repeated = repeated_snapshot.is_some();
+    let mut graph = ScanGraph::Staged;
+    // What the Store took if it updated the stored graph.
+    let mut updated = None;
+    if let Some(snapshot) = repeated_snapshot {
         let logs = repeated.take().map(RepeatedScan::into_logs);
         for (adapter, (stderr, truncated)) in logs.into_iter().flatten() {
             store.save_adapter_log(&scan_id, adapter, &stderr, truncated)?;
         }
-        ScanGraph::Repeated(snapshot)
-    } else {
+        graph = ScanGraph::Repeated(snapshot);
+    } else if !cancellation.is_cancelled() {
         let ingest_started = Instant::now();
-        ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)?;
+        if let Some(scan) = &mut repeated {
+            let python = python_work.as_ref().zip(python_output.as_ref()).map(
+                |((_, record), (_, output))| PythonResult {
+                    unit_id: &record.unit_id,
+                    output,
+                    digest: results.get(&record.unit_id),
+                },
+            );
+            // If the copy is given up, the Store has seen none of the results.
+            let mut taken = IngestedResults::default();
+            let ingest = |store: &mut Store, output| {
+                let output = bind_worker_output_to_profile_plan(output, &profile_plan)
+                    .map_err(|rejection| rejection.error)?;
+                ingest_unit_output(store, &scan_id, output, &mut taken)
+            };
+            let finished = scan
+                .finish_copy(store, &scan_id, &cancellation, python, ingest)
+                .await;
+            let is_updated = finished.unwrap_or_else(|error| {
+                let error = format!("{error:#}");
+                tracing::warn!(scan_id, error, "the scan stores its graph anew");
+                false
+            });
+            if is_updated {
+                updated = Some(taken);
+                repeated = None;
+            }
+        }
+        while !cancellation.is_cancelled()
+            && let Some((unit_id, output)) = repeated.as_mut().and_then(RepeatedScan::release_first)
+        {
+            ingest(store, &unit_id, output.read(&execution_context))?;
+            // The caller notices a cancellation only while this future waits.
+            tokio::task::yield_now().await;
+        }
         ingest_ms += elapsed_ms(ingest_started);
-        ScanGraph::Staged
-    };
+    }
+    let is_updated = updated.is_some();
+    let mut ingested = updated.unwrap_or(ingested);
+    // A cancelled scan stores none of what is still held back.
+    if let Some(dropped) = repeated.take().map(RepeatedScan::into_unit_ids) {
+        for unit in &mut analysis.units {
+            if dropped.contains(&unit.unit_id) {
+                unit.status = "cancelled".into();
+                unit.reused = false;
+            }
+        }
+    }
     // Nothing is read from a checkpoint any more.
-    if known_checkpoints.is_some()
-        && let Some(path) = &checkpoint_store_path
-        && let Err(error) = crate::analysis_checkpoint::UnitCheckpointStore::open(
-            path,
-            config.scan.max_protocol_bytes,
-        )
-        .and_then(|checkpoints| checkpoints.prune())
+    if let Some(checkpoints) = &checkpoints
+        && let Err(error) = checkpoints.prune()
     {
         tracing::warn!(scan_id, %error, "analysis checkpoint directory could not be pruned");
     }
@@ -1785,16 +1855,14 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let analysis_unit_failures = analysis_unit_failures
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A result that was held back counted as taken until the Store saw it.
-    for unit in &mut analysis.units {
-        if unit.status == "completed" && analysis_unit_failures.contains_key(&unit.unit_id) {
-            unit.status = "failed".into();
-            unit.failure_reason = Some("ingestion-failed".into());
-            unit.reused = false;
-        }
-    }
+    note_rejected_results(
+        &mut analysis.units,
+        &analysis_unit_failures,
+        &checkpoint_notes,
+        checkpoints.as_deref(),
+    );
     if let Some((spec, record)) = python_work {
-        let mut progress = crate::analysis_execution::AnalysisUnitProgress {
+        let mut progress = AnalysisUnitProgress {
             unit_id: record.unit_id.clone(),
             adapter: record.adapter.clone(),
             status: "cancelled".into(),
@@ -1838,8 +1906,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 && !cancellation.is_cancelled()
                 && failures.is_empty()
                 && analysis.units.iter().any(|unit| unit.status == "completed");
-            let is_repeated = matches!(graph, ScanGraph::Repeated(_));
-            let result = if is_repeated || optional_failure {
+            let result = if is_updated {
+                Ok(())
+            } else if is_repeated || optional_failure {
                 store.save_adapter_log(
                     &scan_id,
                     spec.adapter.name(),
@@ -1853,15 +1922,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 }
             } else {
                 match bind_worker_output_to_profile_plan(output, &profile_plan) {
-                    Ok(output) => ingest_worker_output(
-                        store,
-                        &scan_id,
-                        output,
-                        Some(&mut global_upserts),
-                        None,
-                        None,
-                        None,
-                    ),
+                    Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested),
                     Err(binding) => {
                         store.save_adapter_log(
                             &scan_id,
@@ -1916,9 +1977,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let allow_semantic_join = failures.is_empty() && !cancellation.is_cancelled();
     if let Err(error) = finalize_analysis_unit_completions(
         store,
-        &mut pending_analysis_unit_completions,
-        &analysis_unit_file_paths,
-        &file_coverage_ledgers,
+        &mut ingested.pending_unit_completions,
+        &ingested.unit_file_paths,
+        &ingested.file_coverage_ledgers,
         allow_semantic_join,
     ) {
         failures.push(ScanFailure::with_classification(
@@ -2268,16 +2329,24 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             )?
         }
     };
-    let notes_changed = known_checkpoints.is_some_and(|known| known.notes != checkpoint_notes);
+    let notes_changed = known_checkpoints.is_some_and(|known| known.notes != checkpoint_notes)
+        || stored_results_before.is_some_and(|before| before != stored_results);
     if outcome.status == "completed"
         && (matches!(graph, ScanGraph::Staged) || notes_changed)
         && results.len() == unit_count
-        && let (Some(inputs), Some(path)) = (scan_inputs, &checkpoint_store_path)
+        && let (Some(inputs), Some(checkpoints)) = (scan_inputs, &checkpoints)
         && let Err(error) = store
             .snapshot_id_for_source("scan", &scan_id)
             .and_then(|snapshot_id| snapshot_id.context("the scan has no snapshot"))
             .and_then(|id| {
-                repeated_scan::write_record(path, config, inputs, id, results, checkpoint_notes)
+                repeated_scan::write_record(
+                    checkpoints,
+                    inputs,
+                    id,
+                    results,
+                    checkpoint_notes,
+                    stored_results,
+                )
             })
     {
         tracing::warn!(scan_id, %error, "the results of the scan could not be noted");
@@ -2322,22 +2391,54 @@ impl ScanGraph {
 }
 
 /// Hands the Store the results held back by a scan that turned out to differ
-/// from the one before.
+/// from the one before, until the scan is cancelled.
 fn ingest_held_results(
     store: &mut Store,
     context: &AnalysisExecutionContext<'_>,
     repeated: &mut Option<RepeatedScan>,
     ingest: &mut impl FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
 ) -> Result<()> {
-    for held in repeated
-        .take()
-        .into_iter()
-        .flat_map(RepeatedScan::into_held)
-    {
-        let (unit_id, output) = held?;
+    repeated.iter_mut().for_each(RepeatedScan::drop_copy);
+    while !context.cancellation.is_cancelled() {
+        let Some((unit_id, output)) = repeated.as_mut().and_then(RepeatedScan::release_first)
+        else {
+            *repeated = None;
+            break;
+        };
         ingest(store, &unit_id, output.read(context))?;
     }
     Ok(())
+}
+
+/// Has the units fail whose results the Store did not accept. A result that was
+/// held back counted as accepted until then, so its checkpoint may be stored; the
+/// next scan has to run the unit again instead.
+fn note_rejected_results(
+    units: &mut [AnalysisUnitProgress],
+    failures: &BTreeMap<String, String>,
+    checkpoint_notes: &CheckpointNotes,
+    checkpoints: Option<&UnitCheckpointStore>,
+) {
+    let rejected = units
+        .iter_mut()
+        .filter(|unit| unit.status == "completed" && failures.contains_key(&unit.unit_id));
+    for unit in rejected {
+        unit.status = "failed".into();
+        unit.failure_reason = Some("ingestion-failed".into());
+        unit.reused = false;
+        let Some(checkpoint) = checkpoint_notes.get(&unit.unit_id) else {
+            continue;
+        };
+        if let Some(diagnosis) = &mut unit.diagnosis {
+            diagnosis.checkpoint = "not-stored:ingestion-failed".into();
+        }
+        if let Some(checkpoints) = checkpoints
+            && let Err(error) = checkpoints.invalidate(&checkpoint.events.key)
+        {
+            let unit_id = &unit.unit_id;
+            tracing::warn!(unit_id, %error, "a rejected checkpoint could not be removed");
+        }
+    }
 }
 
 fn finish_changed_input_scan(
@@ -3086,6 +3187,15 @@ fn merge_file_coverage_events(
     merge_file_coverage_events_with_unit_paths(events, adapter, ledgers, None)
 }
 
+/// What the ingestion of the next result has to know of those before it.
+#[derive(Default)]
+struct IngestedResults {
+    global_upserts: BTreeMap<(String, String), [u8; 32]>,
+    file_coverage_ledgers: BTreeMap<(String, String), FileCoverageLedger>,
+    unit_file_paths: AnalysisUnitFilePaths,
+    pending_unit_completions: PendingAnalysisUnitCompletions,
+}
+
 type AnalysisUnitFilePaths = BTreeMap<(AdapterKind, String), BTreeSet<String>>;
 type PendingAnalysisUnitCompletions = BTreeMap<(AdapterKind, String, String), Vec<Value>>;
 type FileCoverageStageDelta = (
@@ -3372,19 +3482,25 @@ fn check_profile_upsert(
 }
 
 /// A graph event with the identity of its record, once it is finished.
-struct GraphEvent {
+pub(crate) struct GraphEvent {
     encoded: EncodedEvent,
     /// Its place among the graph events of the worker.
     position: usize,
-    record: GraphRecordIdentity,
+    pub(crate) record: GraphRecordIdentity,
     /// Whether the record was merged with one of an earlier worker.
     merged: bool,
     failure: Option<anyhow::Error>,
 }
 
+impl GraphEvent {
+    pub(crate) fn kind(&self) -> Option<GraphEventKind> {
+        self.encoded.kind()
+    }
+}
+
 /// Finishes `events` in place, on several threads when there are many.
 /// Returns the events before the first failure along with it.
-fn finish_graph_events(
+pub(crate) fn finish_graph_events(
     events: impl Iterator<Item = EncodedEvent>,
     aliases: Option<&SourceBatchAliases>,
     previous_web_nodes: &HashMap<String, Value>,
@@ -3476,7 +3592,7 @@ fn check_graph_upserts(
 ) -> Result<()> {
     let kind = events
         .first()
-        .and_then(|event| GraphEventKind::of_event_name(event.encoded.name()?))
+        .and_then(GraphEvent::kind)
         .context("event is not a graph event")?
         .record_key();
     let mut upserts = Vec::with_capacity(events.len());
@@ -3521,6 +3637,24 @@ fn conflicting_upsert<'a>(
         .iter()
         .take_while(|upsert| !upsert.merged)
         .find(|upsert| &upsert.record.digest != expected)
+}
+
+/// Ingests what an analysis unit returned after the results in `ingested`.
+fn ingest_unit_output(
+    store: &mut Store,
+    scan_id: &str,
+    output: WorkerOutput<impl Into<RepositoryAdapter>>,
+    ingested: &mut IngestedResults,
+) -> Result<()> {
+    ingest_worker_output(
+        store,
+        scan_id,
+        output,
+        Some(&mut ingested.global_upserts),
+        Some(&mut ingested.file_coverage_ledgers),
+        Some(&mut ingested.unit_file_paths),
+        Some(&mut ingested.pending_unit_completions),
+    )
 }
 
 fn ingest_worker_output(
@@ -4340,7 +4474,6 @@ fn analysis_contract_version(records: &[AnalysisUnitLedgerRecord]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis_checkpoint::UnitCheckpointStore;
     use crate::cache::prepare_scan_cache;
     use depgraph_store::{CACHE_CONTRACT_VERSION, CacheKey};
 
@@ -5787,7 +5920,7 @@ mod tests {
             for (unit, before) in units.iter().zip(&cold.units) {
                 assert!(unit.reused);
                 assert_eq!(unit.protocol_events, before.protocol_events);
-                let worker_facts = |unit: &crate::analysis_execution::AnalysisUnitProgress| {
+                let worker_facts = |unit: &AnalysisUnitProgress| {
                     let diagnosis = unit.diagnosis.clone()?;
                     Some((diagnosis.worker, diagnosis.examples))
                 };
@@ -5854,6 +5987,178 @@ mod tests {
         // The scan noted its own results, so the next one repeats it.
         checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
         assert_eq!(store.current_snapshot_id()?, Some(stored_again));
+        Ok(())
+    }
+
+    /// A repository of a dozen TypeScript files in a row and a Python module.
+    fn chain_project(directory: &Path) -> Result<(PathBuf, Store)> {
+        let (root, store) = web_project(directory)?;
+        for index in 1..12 {
+            let before = index - 1;
+            let source = format!(
+                "import {{ f{before} }} from './f{before}';\n\
+                 export function f{index}() {{ return f{before}(); }}\n"
+            );
+            std::fs::write(root.join(format!("f{index}.ts")), source)?;
+        }
+        std::fs::write(root.join("f0.ts"), "export function f0() { return 1; }\n")?;
+        std::fs::write(
+            root.join("tool.py"),
+            "import json\n\ndef run():\n    return json.dumps(1)\n",
+        )?;
+        Ok((root, store))
+    }
+
+    /// Scans the changed repository into `store` and into a new Store, and
+    /// answers whether the first scan updated a copy of the stored graph.
+    async fn scan_as_if_first(store: &mut Store, root: &Path, config: &Config) -> Result<bool> {
+        let updated = crate::repeated_scan::updated_copies();
+        let (graph, _) = checkpoint_scan(store, root, config, ScanCacheMode::Enabled).await?;
+        let is_updated = crate::repeated_scan::updated_copies() > updated;
+        let temp = tempfile::tempdir()?;
+        let mut fresh = Store::open(temp.path().join("fresh.sqlite"))?;
+        let (expected, _) =
+            checkpoint_scan(&mut fresh, root, config, ScanCacheMode::Enabled).await?;
+        assert_same_graph(&graph, &expected);
+        Ok(is_updated)
+    }
+
+    #[tokio::test]
+    async fn a_scan_after_an_edit_stores_the_graph_of_a_first_scan() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = chain_project(temp.path())?;
+        let config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let edits = [
+            ("notes.txt", Some("no source"), true),
+            (
+                "f11.ts",
+                Some("import { f3 } from './f3';\nexport const f11 = () => f3();\n"),
+                true,
+            ),
+            // The other results name the files of their project.
+            ("new.ts", Some("import { f5 } from './f5'; f5();\n"), false),
+            ("new.ts", None, false),
+            (
+                "tool.py",
+                Some("import os\n\ndef run():\n    return os.getcwd()\n"),
+                true,
+            ),
+            (
+                "f7.ts",
+                Some("import { f6 } from './f6'; export function f7( {\n"),
+                true,
+            ),
+            (
+                "f7.ts",
+                Some("import { f6 } from './f6';\nexport function f7() { return f6(); }\n"),
+                true,
+            ),
+        ];
+        for (file, text, updates_copy) in edits {
+            let path = root.join(file);
+            match text {
+                Some(text) => std::fs::write(path, text)?,
+                None => std::fs::remove_file(path)?,
+            }
+            assert_eq!(
+                scan_as_if_first(&mut store, &root, &config).await?,
+                updates_copy,
+                "{file}: {text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_cannot_update_the_stored_graph_stores_its_own() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = chain_project(temp.path())?;
+        let mut config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+
+        // Most of the graph is new.
+        for index in 0..12 {
+            std::fs::write(root.join(format!("f{index}.ts")), "export {};\n")?;
+        }
+        assert!(!scan_as_if_first(&mut store, &root, &config).await?);
+
+        // What the changed units returned before is lost.
+        std::fs::write(root.join("f0.ts"), "export const f0 = 1;\n")?;
+        let store_path = store.database_path().context("no store file")?;
+        let checkpoints = UnitCheckpointStore::open(&store_path, config.scan.max_protocol_bytes)?;
+        let mut record =
+            serde_json::to_value(checkpoints.read_completed_scan().context("no record")?)?;
+        record["checkpoints"] = json!({});
+        record["stored_results"] = json!({});
+        checkpoints.write_completed_scan(&serde_json::from_value(record)?)?;
+        assert!(!scan_as_if_first(&mut store, &root, &config).await?);
+
+        // Another configuration can make another graph of the same results.
+        config.scan.max_stderr_bytes -= 1;
+        assert!(!scan_as_if_first(&mut store, &root, &config).await?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_checkpoint_of_a_rejected_result_is_removed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let checkpoints = UnitCheckpointStore::open(&temp.path().join("s.db"), 1 << 20)?;
+        let stream = [
+            json!({"event": "scan_started"}),
+            json!({"event": "scan_completed"}),
+        ];
+        let store = |unit_id: &str| -> Result<(String, Arc<KnownCheckpoint>)> {
+            let events = checkpoints
+                .store_result("scan", unit_id, &WorkerEvents::from(stream.to_vec()))?
+                .context("the result was not stored")?;
+            let note = serde_json::from_value(json!({"events": events}))?;
+            Ok((unit_id.to_owned(), Arc::new(note)))
+        };
+        let notes = CheckpointNotes::from([store("taken")?, store("new")?, store("reused")?]);
+        let unit = |unit_id: &str, reused: bool| -> Result<AnalysisUnitProgress> {
+            Ok(serde_json::from_value(json!({
+                "unit_id": unit_id, "adapter": "web", "status": "completed", "reused": reused,
+                "diagnosis": {"checkpoint": "stored-complete"},
+            }))?)
+        };
+        let mut units = [
+            unit("taken", true)?,
+            unit("new", false)?,
+            unit("reused", true)?,
+            unit("no checkpoint", false)?,
+        ];
+        let failures = ["new", "reused", "no checkpoint"];
+        let failures = failures.map(|unit_id| (unit_id.to_owned(), "conflict".to_owned()));
+        note_rejected_results(&mut units, &failures.into(), &notes, Some(&checkpoints));
+
+        let outcome = |unit: &AnalysisUnitProgress| {
+            let diagnosis = unit.diagnosis.clone().unwrap_or_default();
+            (unit.status.clone(), unit.reused, diagnosis.checkpoint)
+        };
+        let expected = |status: &str, reused, checkpoint: &str| {
+            (status.to_owned(), reused, checkpoint.to_owned())
+        };
+        assert_eq!(
+            units.each_ref().map(outcome),
+            [
+                expected("completed", true, "stored-complete"),
+                expected("failed", false, "not-stored:ingestion-failed"),
+                expected("failed", false, "not-stored:ingestion-failed"),
+                expected("failed", false, "stored-complete"),
+            ]
+        );
+        let is_kept = |unit_id: &str| checkpoints.contains(&notes[unit_id].events.key);
+        assert_eq!(
+            ["taken", "new", "reused"].map(is_kept),
+            [true, false, false]
+        );
         Ok(())
     }
 

@@ -186,6 +186,21 @@ impl Store {
             .pragma_update(None, "wal_autocheckpoint", pages)?)
     }
 
+    /// Has the log copied that another connection made longer.
+    pub(crate) fn copy_log_in_background(&self) {
+        if let Some(BackgroundCheckpoints {
+            copier: Some((requests, _)),
+            changes_at_last_request: changes,
+            ..
+        }) = &self.background_checkpoints
+        {
+            let _ = requests.send(CopyRequest {
+                changes: *changes,
+                waiting: None,
+            });
+        }
+    }
+
     pub(crate) fn request_background_checkpoint(&mut self) {
         if let Some(checkpoints) = &mut self.background_checkpoints {
             checkpoints.note_commit(&self.connection);

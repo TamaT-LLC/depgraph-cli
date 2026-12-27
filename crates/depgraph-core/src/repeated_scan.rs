@@ -1,63 +1,122 @@
-//! A scan that finds everything as it was has the graph of the scan before.
+//! A scan has most of its graph in common with the scan before.
 //!
 //! The Store takes several times longer to write and check a graph than the
 //! units take to return it from their checkpoints. So a scan notes, beside the
-//! checkpoints, what each unit returned and which snapshot came of it. When a
-//! later scan has the same inputs, it holds the results of its units back while
-//! they equal the noted ones. If all do, the attempt is completed with the
-//! snapshot that the Store already has. If one does not, the Store takes the
-//! results held back, and the rest as usual.
+//! checkpoints, what each unit returned and which snapshot came of it. A later
+//! scan holds the results of its units back. If its inputs and all results
+//! equal the noted ones, the attempt is completed with the snapshot that the
+//! Store already has. Otherwise the Store copies the graph of that snapshot
+//! while the units run, and at the end takes from their results only what the
+//! copy does not have. When neither works, for one because a unit failed, the
+//! Store takes the results held back, and the rest as usual.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+    time::Duration,
 };
 
-use anyhow::Result;
-use depgraph_protocol::{GraphEventKind, parallel::map_ahead};
-use depgraph_store::SealCheck;
+use anyhow::{Context, Result};
+use depgraph_protocol::parallel::{both, map_ahead, map_few};
+use depgraph_store::{GraphCopying, SealCheck, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use tokio::{task::yield_now, time::sleep};
 
 use crate::{
     analysis_canonical::normalize_source_batch_profiles,
-    analysis_checkpoint::UnitCheckpointStore,
+    analysis_checkpoint::{KeptEvents, StagedEvents, StoredEvents, UnitCheckpointStore},
     cache::ScanCachePlan,
+    cancellation::CancellationToken,
+    changed_records::{ChangedRecords, RecordId, ResultRecords},
     config::Config,
-    known_checkpoint::{CheckpointNotes, UnitOutput, UnreadResult},
-    worker::{EncodedEvent, WorkerEvents, WorkerOutput},
+    known_checkpoint::{CheckpointNotes, KnownCheckpoint, UnitOutput, UnreadResult},
+    worker::{EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, repository},
 };
 
 /// Stands for the format of the record, and for what is noted of a result.
-const CONTRACT: &str = "depgraph-completed-scan-v1";
+const CONTRACT: &str = "depgraph-completed-scan-v2";
+/// Results that are read from the disk at a time.
+const MAX_READERS: usize = 4;
+/// How long a scan waits before it looks again whether the graph is copied.
+const COPY_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 /// Results held back may take this much memory. Further ones go to files.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+/// A copy of the graph saves nothing once more than one record has changed for
+/// this many events of the scan before.
+const EVENTS_PER_CHANGED_RECORD: u64 = 4;
 
 /// What a completed snapshot was built from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompletedScanRecord {
     contract: String,
-    inputs: String,
+    inputs: ScanInputs,
     pub(crate) snapshot_id: String,
     /// The digest of the result of each unit, by unit ID.
     results: BTreeMap<String, String>,
     /// What the checkpoints hold that gave these results, by unit ID.
     #[serde(default)]
     pub(crate) checkpoints: CheckpointNotes,
+    /// Where the results are that no checkpoint holds, by unit ID.
+    #[serde(default)]
+    pub(crate) stored_results: StoredResults,
 }
 
-/// Everything that decides, besides the results of the units, which graph the
-/// Store holds after a scan.
-pub(crate) fn scan_inputs_digest(
-    cache_plan: &ScanCachePlan,
-    config: &Config,
-    profile_plan_id: &str,
-) -> Result<String> {
-    let inputs = serde_json::to_vec(&(CONTRACT, &cache_plan.syntax.key, config, profile_plan_id))?;
-    Ok(format!("{:x}", Sha256::digest(inputs)))
+impl CompletedScanRecord {
+    /// What the unit returned.
+    fn events_of(&self, unit_id: &str) -> Option<&StoredEvents> {
+        let checkpoint = self.checkpoints.get(unit_id).map(|known| &known.events);
+        checkpoint.or_else(|| self.stored_results.get(unit_id))
+    }
+}
+
+/// Results that no checkpoint holds, by unit ID.
+pub(crate) type StoredResults = BTreeMap<String, StoredEvents>;
+
+/// What decides, besides the results of the units, which graph the Store holds
+/// after a scan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScanInputs {
+    /// The digest of all of it.
+    all: String,
+    /// The digest of what decides which records the Store makes of a result:
+    /// everything but the content of the repository, which decides only the
+    /// results.
+    setup: String,
+}
+
+impl ScanInputs {
+    pub(crate) fn of(
+        cache_plan: &ScanCachePlan,
+        config: &Config,
+        profile_plan_id: &str,
+    ) -> Result<Self> {
+        let digest =
+            |inputs: Vec<u8>| -> String { format!("{:x}", Sha256::digest(inputs.as_slice())) };
+        let syntax = &cache_plan.syntax;
+        let mut setup = syntax.dimensions.clone();
+        setup
+            .remove("file_content")
+            .context("the scan has no content digest")?;
+        Ok(Self {
+            all: digest(serde_json::to_vec(&(
+                CONTRACT,
+                &syntax.key,
+                config,
+                profile_plan_id,
+            ))?),
+            setup: digest(serde_json::to_vec(&(
+                CONTRACT,
+                env!("CARGO_PKG_VERSION"),
+                setup,
+                config,
+            ))?),
+        })
+    }
 }
 
 /// Digest of what the Store makes of the events of one unit. `None` when the
@@ -67,12 +126,7 @@ pub(crate) fn scan_inputs_digest(
 /// leaves out of a profile, such as the time that a loader took, have the same
 /// digest.
 pub(crate) fn result_digest(events: &WorkerEvents, scan_id: &str) -> Option<String> {
-    let graph_event = |event: &EncodedEvent| {
-        event
-            .name()
-            .and_then(GraphEventKind::of_event_name)
-            .is_some()
-    };
+    let graph_event = |event: &EncodedEvent| event.kind().is_some();
     let mut control = events
         .as_encoded()
         .iter()
@@ -108,10 +162,12 @@ fn digest_without_scan_id(event: &str, scan_id: &str) -> sha2::digest::Output<Sh
     hasher.finalize()
 }
 
-/// A result that is held back.
+/// A result that is held back. The output of one that is kept or in a file has no
+/// events.
 enum HeldResult {
     Memory(WorkerOutput),
-    /// The events are in the file, and not in the output.
+    /// The events are those that its new checkpoint got.
+    Kept(WorkerOutput, KeptEvents),
     File(WorkerOutput, NamedTempFile),
     Checkpoint(Box<UnreadResult>),
 }
@@ -121,10 +177,15 @@ impl HeldResult {
     fn of(
         unit_id: &str,
         mut output: WorkerOutput,
+        staged: Option<Box<StagedEvents>>,
         fits_memory: bool,
     ) -> Result<Self, WorkerOutput> {
         if fits_memory {
             return Ok(Self::Memory(output));
+        }
+        if let Some(Ok(events)) = staged.map(|staged| staged.keep()) {
+            output.events = WorkerEvents::default();
+            return Ok(Self::Kept(output, events));
         }
         match output.spill_events() {
             Ok(events) => Ok(Self::File(output, events)),
@@ -135,46 +196,106 @@ impl HeldResult {
         }
     }
 
-    fn restore(self) -> Result<UnitOutput> {
-        Ok(match self {
-            Self::Memory(output) => UnitOutput::Read(output),
-            Self::File(mut output, events) => {
-                output.restore_events(events)?;
-                UnitOutput::Read(output)
-            }
-            Self::Checkpoint(unread) => UnitOutput::Unread(unread),
-        })
+    /// Calls `visit` with the JSON texts of the events, some at a time and in
+    /// order.
+    fn visit(
+        &self,
+        checkpoints: &UnitCheckpointStore,
+        mut visit: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Memory(output) => visit(&output.events.texts()),
+            Self::Kept(_, events) => events.visit(checkpoints, visit),
+            Self::File(_, events) => WorkerEvents::visit_spilled(events, visit),
+            Self::Checkpoint(unread) => unread.known.events.visit(checkpoints, visit),
+        }
     }
 
-    /// The adapter with the log of its worker, and whether the log was cut.
-    fn into_log(self) -> (&'static str, (String, bool)) {
+    fn without_events(&self) -> WorkerOutput<repository::AdapterKind> {
         match self {
-            Self::Memory(output) | Self::File(output, _) => {
-                let log = (output.stderr, output.stderr_truncated);
-                (output.adapter.name(), log)
+            Self::Memory(output) | Self::Kept(output, _) | Self::File(output, _) => {
+                output.without_events()
             }
             // No worker ran.
-            Self::Checkpoint(unread) => (unread.item.spec.adapter.name(), Default::default()),
+            Self::Checkpoint(unread) => WorkerOutput::empty(unread.item.spec.adapter.into()),
         }
+    }
+
+    /// Its output with the events, or with an error if they cannot be read back.
+    fn restore(self, checkpoints: &UnitCheckpointStore) -> UnitOutput {
+        let (mut output, restored) = match self {
+            Self::Memory(output) => (output, Ok(())),
+            Self::Kept(mut output, events) => {
+                let restored = events.visit(checkpoints, |events| {
+                    events.iter().for_each(|json| output.events.push_json(json));
+                    Ok(())
+                });
+                (output, restored)
+            }
+            Self::File(mut output, events) => {
+                let restored = output.restore_events(events);
+                (output, restored)
+            }
+            Self::Checkpoint(unread) => return UnitOutput::Unread(unread),
+        };
+        if let Err(error) = restored {
+            output.events = WorkerEvents::default();
+            output.error = Some(format!(
+                "the unit's result could not be read back: {error:#}"
+            ));
+            output.failure_kind = Some(WorkerFailureKind::Other);
+        }
+        UnitOutput::Read(output, None)
     }
 }
 
-/// A scan that so far gives the results of the scan before.
+/// What a completed scan noted of itself.
+pub(crate) struct ScanBefore {
+    pub(crate) record: CompletedScanRecord,
+    pub(crate) has_same_inputs: bool,
+    checkpoints: Arc<UnitCheckpointStore>,
+}
+
+/// What the Python worker returned. The digest is `None` unless that is
+/// complete.
+pub(crate) struct PythonResult<'a> {
+    pub(crate) unit_id: &'a str,
+    pub(crate) output: &'a WorkerOutput<repository::AdapterKind>,
+    pub(crate) digest: Option<&'a String>,
+}
+
+struct HeldUnit {
+    unit_id: String,
+    result: HeldResult,
+    /// Whether the scan before had another result of the unit, or none.
+    is_changed: bool,
+}
+
+/// A scan that so far has much of its graph in common with the scan before.
 pub(crate) struct RepeatedScan {
     record: CompletedScanRecord,
-    /// Runs while the scan does, and stops when the scan turns out to differ.
+    checkpoints: Arc<UnitCheckpointStore>,
+    /// Whether the scan gets the snapshot of the scan before if it gets its
+    /// results.
+    is_repeat: bool,
+    /// Runs while the scan does, and stops when the stored graph is of no use.
     seal_check: Option<SealCheck>,
-    /// By unit ID, in the order in which they came.
-    held: Vec<(String, HeldResult)>,
+    /// The stored graph with the ID of this scan, once this scan needs its own.
+    copying: Option<GraphCopying>,
+    /// In the order in which they came.
+    held: VecDeque<HeldUnit>,
     held_bytes: usize,
 }
 
 impl RepeatedScan {
-    pub(crate) fn new(record: CompletedScanRecord, seal_check: Option<SealCheck>) -> Self {
+    pub(crate) fn new(before: ScanBefore, is_repeat: bool, seal_check: Option<SealCheck>) -> Self {
         Self {
-            record,
+            record: before.record,
+            checkpoints: before.checkpoints,
+            is_repeat,
             seal_check,
-            held: Vec::new(),
+            copying: None,
+            held: VecDeque::new(),
             held_bytes: 0,
         }
     }
@@ -183,13 +304,12 @@ impl RepeatedScan {
         &self.record.snapshot_id
     }
 
-    pub(crate) fn take_seal_check(&mut self) -> Option<SealCheck> {
-        self.seal_check.take()
+    pub(crate) fn checkpoint_notes(&self) -> &CheckpointNotes {
+        &self.record.checkpoints
     }
 
-    /// Whether the unit returned what it returned in the scan before.
-    pub(crate) fn repeats(&self, unit_id: &str, digest: Option<&str>) -> bool {
-        digest.is_some() && self.record.results.get(unit_id).map(String::as_str) == digest
+    pub(crate) fn take_seal_check(&mut self) -> Option<SealCheck> {
+        self.seal_check.take()
     }
 
     /// The digest of what the unit returned in the scan before.
@@ -197,90 +317,353 @@ impl RepeatedScan {
         self.record.results.get(unit_id)
     }
 
-    /// Whether these are the results of the scan before, all of them.
-    pub(crate) fn repeats_all(&self, results: &BTreeMap<String, String>) -> bool {
-        self.record.results == *results
+    /// Where the result of the unit is stored if it is that of the scan before
+    /// and no checkpoint holds it.
+    pub(crate) fn stored_result(&self, unit_id: &str, digest: &str) -> Option<&StoredEvents> {
+        let is_same = self.record.results.get(unit_id).map(String::as_str) == Some(digest);
+        let stored = self.record.stored_results.get(unit_id);
+        stored.filter(|stored| is_same && self.checkpoints.contains(&stored.key))
     }
 
-    /// Holds a result back, or returns it when there is no room for it.
-    pub(crate) fn hold(&mut self, unit_id: &str, output: UnitOutput) -> Option<UnitOutput> {
-        let held = match output {
-            UnitOutput::Read(output) => {
+    /// Whether this scan gets the snapshot of the scan before, as `results` are
+    /// all of its results.
+    pub(crate) fn repeats_all(&self, results: &BTreeMap<String, String>) -> bool {
+        self.is_repeat && self.record.results == *results
+    }
+
+    /// Starts to copy the stored graph once the scan needs one of its own.
+    /// Answers `false` when it needs one and there can be no copy, so that
+    /// nothing is gained by holding results back.
+    ///
+    /// While there is a copy, `store` cannot write.
+    pub(crate) fn has_copy_if_needed(&mut self, store: &Store, scan_id: &str) -> bool {
+        let is_changed = |unit: &HeldUnit| unit.is_changed;
+        if self.copying.is_some() || (self.is_repeat && !self.held.iter().any(is_changed)) {
+            return true;
+        }
+        self.copying = store
+            .start_graph_copy(scan_id, &self.record.snapshot_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(scan_id, %error, "the stored graph cannot be copied");
+                None
+            });
+        self.copying.is_some()
+    }
+
+    /// Gives up the copy of the stored graph and the check of its seal. The Store
+    /// can write again.
+    pub(crate) fn drop_copy(&mut self) {
+        self.copying = None;
+        self.seal_check = None;
+    }
+
+    /// Holds a result back. Returns it when there is no room for it, or when the
+    /// Store has to take all of it: `digest` is `None` for a result that is not
+    /// complete, and what the unit returned before may be lost.
+    pub(crate) fn hold(
+        &mut self,
+        unit_id: &str,
+        output: UnitOutput,
+        digest: Option<&str>,
+        checkpoint: Option<&KnownCheckpoint>,
+    ) -> Option<UnitOutput> {
+        let Some(digest) = digest else {
+            return Some(output);
+        };
+        let before = self.record.results.get(unit_id);
+        let is_changed = before.is_none_or(|before| before != digest);
+        // A new checkpoint with the same key takes the place of the earlier one.
+        let is_kept = self.record.events_of(unit_id).is_some_and(|stored| {
+            self.checkpoints.contains(&stored.key)
+                && checkpoint.is_none_or(|new| new.events.key != stored.key)
+        });
+        if is_changed && before.is_some() && !is_kept {
+            tracing::info!(unit_id, "the earlier result of the unit was not kept");
+            return Some(output);
+        }
+        let result = match output {
+            UnitOutput::Read(output, staged) => {
                 let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
                 let fits_memory = held_bytes <= MAX_HELD_BYTES;
                 if fits_memory {
                     self.held_bytes = held_bytes;
                 }
-                match HeldResult::of(unit_id, output, fits_memory) {
+                match HeldResult::of(unit_id, output, staged, fits_memory) {
                     Ok(held) => held,
-                    Err(output) => return Some(UnitOutput::Read(output)),
+                    Err(output) => return Some(UnitOutput::Read(output, None)),
                 }
             }
             UnitOutput::Unread(unread) => HeldResult::Checkpoint(unread),
         };
-        self.held.push((unit_id.to_owned(), held));
+        self.held.push_back(HeldUnit {
+            unit_id: unit_id.to_owned(),
+            result,
+            is_changed,
+        });
         None
+    }
+
+    /// Gives the copied graph what is new in this scan, and lets `store` read
+    /// it. All results are held back but that of the Python worker, which runs
+    /// last. `ingest` takes one result into the Store that it is given, and
+    /// fails if that does not accept it.
+    ///
+    /// Answers whether the copy is the graph of the scan now. If not, as when
+    /// the scan is cancelled, nothing is left of it.
+    pub(crate) async fn finish_copy(
+        &mut self,
+        store: &mut Store,
+        scan_id: &str,
+        cancellation: &CancellationToken,
+        python: Option<PythonResult<'_>>,
+        mut ingest: impl FnMut(&mut Store, WorkerOutput<repository::AdapterKind>) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(copying) = self.copying.take() else {
+            return Ok(false);
+        };
+        if matches!(python, Some(PythonResult { digest: None, .. })) {
+            return Ok(false);
+        }
+        let events = (self.record.results.keys())
+            .filter_map(|unit_id| self.record.events_of(unit_id))
+            .map(|stored| stored.count)
+            .sum::<u64>();
+        let limit = (events / EVENTS_PER_CHANGED_RECORD) as usize;
+        let changed = self
+            .changed_records(python.as_ref(), limit, cancellation)
+            .await?;
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        if changed.len() > limit {
+            tracing::info!(scan_id, limit, "most of the graph is new");
+            return Ok(false);
+        }
+        let selected = self.select(&changed, scan_id, python.as_ref(), cancellation)?;
+        let Some(selected) = selected else {
+            return Ok(false);
+        };
+        yield_now().await;
+        while !copying.is_finished() && !cancellation.is_cancelled() {
+            sleep(COPY_CHECK_INTERVAL).await;
+        }
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        let mut copy = copying.finish()?;
+        copy.remove(changed.sorted())?;
+        for result in selected {
+            ingest(copy.store(), result)?;
+            yield_now().await;
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+        }
+        copy.commit(store, self.seal_check.take())?;
+        tracing::info!(
+            scan_id,
+            changed = changed.len(),
+            "the stored graph was updated"
+        );
+        #[cfg(test)]
+        UPDATED_COPIES.set(UPDATED_COPIES.get() + 1);
+        Ok(true)
+    }
+
+    /// The records that the results of this scan make up differently. Leaves some
+    /// out if there are more than `limit`, or once the scan is cancelled.
+    async fn changed_records(
+        &self,
+        python: Option<&PythonResult<'_>>,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ChangedRecords> {
+        let mut changed = ChangedRecords::default();
+        for unit in self.held.iter().filter(|unit| unit.is_changed) {
+            changed.extend(self.difference(&unit.unit_id, |after| {
+                unit.result
+                    .visit(&self.checkpoints, |events| after.add(events))
+            })?);
+            // The caller notices a cancellation only while this future waits.
+            yield_now().await;
+            if changed.len() > limit || cancellation.is_cancelled() {
+                return Ok(changed);
+            }
+        }
+        let changed_python =
+            python.filter(|python| self.record.results.get(python.unit_id) != python.digest);
+        if let Some(python) = changed_python {
+            changed.extend(self.difference(python.unit_id, |after| {
+                after.add(&python.output.events.texts())
+            })?);
+        }
+        let units = (self.held.iter())
+            .map(|unit| unit.unit_id.as_str())
+            .chain(python.map(|python| python.unit_id))
+            .collect::<BTreeSet<_>>();
+        let results = self.record.results.keys();
+        for removed in results.filter(|unit_id| !units.contains(unit_id.as_str())) {
+            changed.extend(self.difference(removed, |_| Ok(()))?);
+            yield_now().await;
+            if changed.len() > limit || cancellation.is_cancelled() {
+                break;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The records of which the unit no longer says the same. `add_result` adds
+    /// what it says now.
+    fn difference(
+        &self,
+        unit_id: &str,
+        add_result: impl FnOnce(&mut ResultRecords) -> Result<()>,
+    ) -> Result<impl Iterator<Item = RecordId>> {
+        let before = self.record.events_of(unit_id);
+        let mut after = ResultRecords::default();
+        let (before, added) = both(
+            before.map_or(0, |stored| stored.count as usize),
+            || self.records_before(unit_id),
+            || add_result(&mut after),
+        );
+        added?;
+        Ok(before?.difference(after))
+    }
+
+    /// What the Store has to take of each result, in the order in which they
+    /// came. `None` once the scan is cancelled.
+    fn select(
+        &self,
+        changed: &ChangedRecords,
+        scan_id: &str,
+        python: Option<&PythonResult<'_>>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<WorkerOutput<repository::AdapterKind>>>> {
+        let held = self.held.iter().collect::<Vec<_>>();
+        let select_of = |unit: &&HeldUnit| {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let mut output = unit.result.without_events();
+            unit.result.visit(&self.checkpoints, |events| {
+                changed.select(events, scan_id, &mut output.events)
+            })?;
+            Ok(Some(output))
+        };
+        let selected = map_few(&held, MAX_READERS, select_of);
+        let selected = selected.into_iter().collect::<Result<Option<Vec<_>>>>()?;
+        let Some(mut selected) = selected else {
+            return Ok(None);
+        };
+        if let Some(python) = python {
+            let mut output = python.output.without_events();
+            changed.select(&python.output.events.texts(), scan_id, &mut output.events)?;
+            selected.push(output);
+        }
+        Ok(Some(selected))
+    }
+
+    /// What the unit returned in the scan before.
+    fn records_before(&self, unit_id: &str) -> Result<ResultRecords> {
+        let mut records = ResultRecords::default();
+        if self.record.results.contains_key(unit_id) {
+            let stored = self.record.events_of(unit_id);
+            let stored =
+                stored.with_context(|| format!("the earlier result of {unit_id} was not kept"))?;
+            stored
+                .visit(&self.checkpoints, |events| records.add(events))
+                .with_context(|| format!("the earlier result of {unit_id}"))?;
+        }
+        Ok(records)
     }
 
     /// The last log of each adapter, and whether it was cut.
     pub(crate) fn into_logs(self) -> BTreeMap<&'static str, (String, bool)> {
         self.held
             .into_iter()
-            .map(|(_, held)| held.into_log())
+            .map(|unit| {
+                let output = unit.result.without_events();
+                let log = (output.stderr, output.stderr_truncated);
+                (output.adapter.name(), log)
+            })
             .collect()
     }
 
     pub(crate) fn into_unit_ids(self) -> BTreeSet<String> {
-        self.held.into_iter().map(|(unit_id, _)| unit_id).collect()
+        self.held.into_iter().map(|unit| unit.unit_id).collect()
     }
 
-    /// The results held back, in the order in which they came. One at a time is
-    /// read back from its file.
-    pub(crate) fn into_held(self) -> impl Iterator<Item = Result<(String, UnitOutput)>> {
-        self.held
-            .into_iter()
-            .map(|(unit_id, held)| Ok((unit_id, held.restore()?)))
+    /// Gives up the copy of the stored graph and the first of the results held
+    /// back, in the order in which they came. The Store can write again.
+    pub(crate) fn release_first(&mut self) -> Option<(String, UnitOutput)> {
+        self.drop_copy();
+        let unit = self.held.pop_front()?;
+        Some((unit.unit_id, unit.result.restore(&self.checkpoints)))
     }
 }
 
-/// The record of the scan that `snapshot_id` came of, if it had these inputs.
-pub(crate) fn read_record(
-    store_path: &Path,
-    config: &Config,
-    inputs: &str,
-    snapshot_id: &str,
-) -> Option<CompletedScanRecord> {
-    UnitCheckpointStore::open(store_path, config.scan.max_protocol_bytes)
-        .ok()?
-        .read_completed_scan()
-        .filter(|record| {
-            record.contract == CONTRACT
-                && record.inputs == inputs
-                && record.snapshot_id == snapshot_id
-        })
+/// The scan before, if `snapshot_id` came of it and the Store makes of its
+/// results what it made of them then. Also removes the results of other scans
+/// that were stored to be compared with.
+pub(crate) fn read_scan_before(
+    checkpoints: &Arc<UnitCheckpointStore>,
+    inputs: &ScanInputs,
+    snapshot_id: Option<&str>,
+) -> Option<ScanBefore> {
+    let record = checkpoints.read_completed_scan();
+    let kept = record
+        .iter()
+        .flat_map(|record| record.stored_results.values());
+    if let Err(error) = checkpoints.remove_results_except(kept.map(|stored| &stored.key)) {
+        tracing::warn!(%error, "stored results of earlier scans could not be removed");
+    }
+    let record = record.filter(|record| {
+        record.contract == CONTRACT
+            && record.inputs.setup == inputs.setup
+            && Some(record.snapshot_id.as_str()) == snapshot_id
+    })?;
+    Some(ScanBefore {
+        has_same_inputs: record.inputs == *inputs,
+        record,
+        checkpoints: Arc::clone(checkpoints),
+    })
 }
 
 pub(crate) fn write_record(
-    store_path: &Path,
-    config: &Config,
-    inputs: String,
+    checkpoints: &UnitCheckpointStore,
+    inputs: ScanInputs,
     snapshot_id: String,
     results: BTreeMap<String, String>,
-    checkpoints: CheckpointNotes,
+    checkpoint_notes: CheckpointNotes,
+    stored_results: StoredResults,
 ) -> Result<()> {
-    UnitCheckpointStore::open(store_path, config.scan.max_protocol_bytes)?.write_completed_scan(
-        &CompletedScanRecord {
-            contract: CONTRACT.to_owned(),
-            inputs,
-            snapshot_id,
-            results,
-            checkpoints,
-        },
-    )
+    checkpoints.write_completed_scan(&CompletedScanRecord {
+        contract: CONTRACT.to_owned(),
+        inputs,
+        snapshot_id,
+        results,
+        checkpoints: checkpoint_notes,
+        stored_results,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPDATED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often a scan of this thread kept a copied graph.
+#[cfg(test)]
+pub(crate) fn updated_copies() -> usize {
+    UPDATED_COPIES.get()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use std::path::Path;
+
     use serde_json::json;
 
     use super::*;
@@ -350,40 +733,150 @@ mod tests {
         assert_ne!(digest("scan-1", "other", "3"), first);
     }
 
+    /// A scan in which unit `b` returned something with the digest `digest`.
+    fn scan_before(directory: &Path, stored_results: StoredResults) -> Result<ScanBefore> {
+        let checkpoints = UnitCheckpointStore::open(&directory.join("s.db"), 1 << 20)?;
+        Ok(ScanBefore {
+            record: CompletedScanRecord {
+                contract: CONTRACT.into(),
+                inputs: ScanInputs {
+                    all: "inputs".into(),
+                    setup: "setup".into(),
+                },
+                snapshot_id: "snapshot".into(),
+                results: BTreeMap::from([("b".into(), "digest".into())]),
+                checkpoints: CheckpointNotes::new(),
+                stored_results,
+            },
+            has_same_inputs: true,
+            checkpoints: Arc::new(checkpoints),
+        })
+    }
+
+    #[test]
+    fn a_result_is_held_only_while_the_earlier_one_can_be_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let result = || {
+            let mut nodes = events("scan", "node", "3").to_values();
+            nodes.retain(|event| event["event"] == "node_upsert");
+            UnitOutput::Read(output(nodes.into()), None)
+        };
+        let stored = |scan_id: &str| -> Result<StoredEvents> {
+            let stream = json!([{"event": "scan_started"}, {"event": "scan_completed"}]);
+            let stream: Vec<Value> = serde_json::from_value(stream)?;
+            let stored = scan_before(directory.path(), StoredResults::new())?
+                .checkpoints
+                .store_result(scan_id, "b", &stream.into())?;
+            stored.context("the result was not stored")
+        };
+        let note = |events: StoredEvents| -> Result<KnownCheckpoint> {
+            Ok(serde_json::from_value(json!({"events": events}))?)
+        };
+        let before = stored("before")?;
+        let kept = StoredResults::from([("b".into(), before.clone())]);
+        let mut scan = RepeatedScan::new(scan_before(directory.path(), kept)?, true, None);
+        let replacing = note(before)?;
+        let other = note(stored("after")?)?;
+        assert!(
+            scan.hold("b", result(), Some("new"), Some(&replacing))
+                .is_some()
+        );
+        assert!(
+            scan.hold("b", result(), Some("digest"), Some(&replacing))
+                .is_none()
+        );
+        assert!(
+            scan.hold("b", result(), Some("new"), Some(&other))
+                .is_none()
+        );
+
+        let changed = ChangedRecords::default();
+        let cancellation = CancellationToken::new();
+        let selected = scan.select(&changed, "scan", None, &cancellation)?;
+        assert_eq!(selected.map(|selected| selected.len()), Some(2));
+        cancellation.cancel();
+        let selected = scan.select(&changed, "scan", None, &cancellation)?;
+        assert!(selected.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_is_read_back_whatever_becomes_of_its_checkpoint() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let scan_of = || -> Result<RepeatedScan> {
+            let before = scan_before(directory.path(), StoredResults::new())?;
+            let mut scan = RepeatedScan::new(before, true, None);
+            // Nothing fits in memory.
+            scan.held_bytes = MAX_HELD_BYTES;
+            Ok(scan)
+        };
+        let stream = json!([{"event": "scan_started"}, {"event": "scan_completed"}]);
+        let stream = WorkerEvents::from(serde_json::from_value::<Vec<Value>>(stream)?);
+        let key = serde_json::from_value(json!({
+            "unit_id": "b", "input_digest": "", "execution_digest": "", "root_digest": "",
+        }))?;
+        let is_kept = |scan: &RepeatedScan| matches!(scan.held[0].result, HeldResult::Kept(..));
+        let hold = |scan: &mut RepeatedScan| -> Result<_> {
+            let staged = (scan.checkpoints.stage_encoded(&key, &stream)?)
+                .context("the result was not staged")?;
+            let result = UnitOutput::Read(output(stream.clone()), Some(staged.events()));
+            let to_ingest = scan.hold("b", result, Some("digest"), None);
+            assert!(to_ingest.is_none() && is_kept(scan));
+            Ok(staged)
+        };
+        let release = |scan: &mut RepeatedScan| match scan.release_first() {
+            Some((_, UnitOutput::Read(output, None))) => (output.events, output.error),
+            _ => (WorkerEvents::default(), Some("no result".into())),
+        };
+
+        // Not committed yet, dropped, and committed and then removed.
+        let mut scan = scan_of()?;
+        let staged = hold(&mut scan)?;
+        assert_eq!(release(&mut scan), (stream.clone(), None));
+        drop(staged);
+        drop(hold(&mut scan)?);
+        assert_eq!(release(&mut scan), (stream.clone(), None));
+        let staged = hold(&mut scan)?;
+        scan.checkpoints.commit_without_prune(staged)?;
+        scan.checkpoints.invalidate(&key)?;
+        assert_eq!(release(&mut scan), (stream.clone(), None));
+        // Nothing is left of any.
+        let files = directory.path().join(".depgraph/analysis-checkpoints-v1");
+        for of_store in fs::read_dir(files)? {
+            assert_eq!(fs::read_dir(of_store?.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn results_held_back_come_out_unchanged_and_in_order() -> Result<()> {
-        let record = CompletedScanRecord {
-            contract: CONTRACT.into(),
-            inputs: "inputs".into(),
-            snapshot_id: "snapshot".into(),
-            results: BTreeMap::from([("b".into(), "digest".into())]),
-            checkpoints: CheckpointNotes::new(),
-        };
-        let mut scan = RepeatedScan::new(record, None);
-        assert!(scan.repeats("b", Some("digest")));
-        assert!(!scan.repeats("b", Some("other")));
-        assert!(!scan.repeats("a", None));
-
+        let directory = tempfile::tempdir()?;
+        let before = scan_before(directory.path(), StoredResults::new())?;
+        let mut scan = RepeatedScan::new(before, true, None);
         let small = events("scan", "node", "3");
-        assert!(
-            scan.hold("b", UnitOutput::Read(output(small.clone())))
-                .is_none()
-        );
+        let hold = |scan: &mut RepeatedScan, unit_id: &str, digest: Option<&str>| {
+            let result = UnitOutput::Read(output(small.clone()), None);
+            scan.hold(unit_id, result, digest, None).is_none()
+        };
+        // An incomplete result, and one whose predecessor is lost.
+        assert!(!hold(&mut scan, "a", None));
+        assert!(!hold(&mut scan, "b", Some("other")));
+
+        assert!(hold(&mut scan, "b", Some("digest")));
         // The rest goes through a file.
         scan.held_bytes = MAX_HELD_BYTES;
-        assert!(
-            scan.hold("a", UnitOutput::Read(output(small.clone())))
-                .is_none()
-        );
-        let is_spilled = |(_, held): &(String, HeldResult)| matches!(held, HeldResult::File(..));
+        assert!(hold(&mut scan, "a", Some("new")));
+        let is_spilled = |unit: &HeldUnit| matches!(unit.result, HeldResult::File(..));
         assert_eq!(
             scan.held.iter().map(is_spilled).collect::<Vec<_>>(),
             [false, true]
         );
-        let held = scan
-            .into_held()
-            .map(|held| match held? {
-                (unit_id, UnitOutput::Read(output)) => Ok((unit_id, output.events, output.stderr)),
+        let held = std::iter::from_fn(|| scan.release_first())
+            .map(|held| match held {
+                (unit_id, UnitOutput::Read(output, _)) => {
+                    Ok((unit_id, output.events, output.stderr))
+                }
                 (unit_id, UnitOutput::Unread(_)) => anyhow::bail!("{unit_id} is not read"),
             })
             .collect::<Result<Vec<_>>>()?;

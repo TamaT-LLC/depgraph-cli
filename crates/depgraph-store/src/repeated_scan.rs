@@ -4,28 +4,19 @@
 //! as before; the caller has compared them. The Store checks the rest of what a
 //! snapshot is identified by, and that the stored graph is intact.
 
-use std::{
-    panic::resume_unwind,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-};
-
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
     AdapterLogRecord, AnalysisUnitLedgerRecord, CompletedScanSnapshot, CoverageRecord,
     DiagnosticRecord, Store,
+    background_work::BackgroundWork,
     cache::{attach_scan_to_snapshot, complete_safe_scan, now, select_latest_successful},
     ensure_scan_staging,
     incremental::scan_is_semantic_noop_overlay,
     load_adapter_logs, load_completed_snapshot_record, load_diagnostics,
-    parallel_scan::open_stoppable_reader,
+    parallel_scan::begin_reading,
     read,
-    read_cache::open_same_file,
     snapshot::{promote_completed_snapshot_with_seal_state, verify_completed_snapshot_seal},
 };
 
@@ -47,25 +38,7 @@ pub struct SealCheck {
     /// The state of the database, as the connection of the scan sees it, when
     /// the check started.
     data_version: i64,
-    must_stop: Arc<AtomicBool>,
-    checking: Option<JoinHandle<Result<()>>>,
-}
-
-impl SealCheck {
-    fn finish(mut self) -> Result<()> {
-        let checking = self.checking.take().context("the check runs only once")?;
-        checking.join().unwrap_or_else(|panic| resume_unwind(panic))
-    }
-}
-
-impl Drop for SealCheck {
-    fn drop(&mut self) {
-        self.must_stop.store(true, Ordering::Relaxed);
-        if let Some(checking) = self.checking.take() {
-            // Nobody waits for its outcome any more.
-            let _ = checking.join();
-        }
-    }
+    checking: BackgroundWork<()>,
 }
 
 impl Store {
@@ -94,19 +67,16 @@ impl Store {
     pub fn start_seal_check(&self, snapshot_id: &str) -> Option<SealCheck> {
         // Taken first, so a write of another connection in the meantime shows.
         let data_version = data_version(&self.connection).ok()?;
-        let must_stop = Arc::new(AtomicBool::new(false));
-        let reader = open_same_file(&self.connection, |path| {
-            open_stoppable_reader(path, &must_stop)
-        })?;
         let snapshot_id = snapshot_id.to_owned();
-        let checking = thread::Builder::new()
-            .name("seal-check".into())
-            .spawn(move || verify_completed_snapshot_seal(&reader, &snapshot_id))
-            .ok()?;
+        let checking = BackgroundWork::start(
+            "seal-check",
+            &self.connection,
+            begin_reading,
+            move |reader| verify_completed_snapshot_seal(&reader, &snapshot_id),
+        )?;
         Some(SealCheck {
             data_version,
-            must_stop,
-            checking: Some(checking),
+            checking,
         })
     }
 
@@ -120,14 +90,7 @@ impl Store {
     ) -> Result<RepeatedSnapshot> {
         let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
             .context("the snapshot that the scan repeats is not the current one")?;
-        let data_version = data_version(&self.connection)?;
-        // A check of what another connection has changed since stops here.
-        let check = check.filter(|check| check.data_version == data_version);
-        let is_intact = check.is_some_and(|check| check.finish().is_ok());
-        if !is_intact {
-            // The check may have failed for a reason of its own connection.
-            verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
-        }
+        let data_version = self.verify_stored_graph(snapshot_id, check)?;
         Ok(RepeatedSnapshot {
             snapshot_id: snapshot_id.to_owned(),
             data_version,
@@ -138,6 +101,24 @@ impl Store {
                 .context("the repeated scan has no unit ledger")?
                 .semantic_complete_units,
         })
+    }
+
+    /// Checks that the stored graph of the snapshot is intact, or takes the
+    /// outcome of `check`. Answers with the state of the database that it saw.
+    pub(super) fn verify_stored_graph(
+        &self,
+        snapshot_id: &str,
+        check: Option<SealCheck>,
+    ) -> Result<i64> {
+        let data_version = data_version(&self.connection)?;
+        // A check of what another connection has changed since stops here.
+        let check = check.filter(|check| check.data_version == data_version);
+        let is_intact = check.is_some_and(|check| check.checking.finish().is_ok());
+        if !is_intact {
+            // The check may have failed for a reason of its own connection.
+            verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        }
+        Ok(data_version)
     }
 
     /// Completes the staging scan with the snapshot that it repeats, which
@@ -209,35 +190,27 @@ pub(super) fn replace_adapter_logs(logs: &mut Vec<AdapterLogRecord>, own: Vec<Ad
     logs.sort_unstable_by(|left, right| left.adapter.cmp(&right.adapter));
 }
 
-/// The current snapshot and its scan, if only the results of the units could
-/// tell it from the snapshot of the staging scan.
-fn repeatable_source(connection: &Connection, scan_id: &str) -> Result<Option<(String, String)>> {
-    let source = connection
+/// The current snapshot and its scan, if the staging scan can start from a copy
+/// of its graph.
+pub(super) fn copyable_source(
+    connection: &Connection,
+    scan_id: &str,
+) -> Result<Option<(String, String)>> {
+    let source: Option<(String, String)> = connection
         .query_row(
             "SELECT snapshot.id, source.id
                FROM scans AS scan
                JOIN current_completed_snapshot AS current ON current.singleton=1
                JOIN completed_snapshots AS snapshot ON snapshot.id=current.snapshot_id
                JOIN scans AS source ON source.id=snapshot.scan_id
-               JOIN analysis_scan_metadata AS plan ON plan.scan_id=scan.id
-               JOIN analysis_scan_metadata AS source_plan ON source_plan.scan_id=source.id
               WHERE scan.id=?1
-                AND scan.parent_snapshot_id=snapshot.id
                 AND snapshot.source_kind='scan'
-                AND snapshot.source_revision IS scan.source_revision
                 AND source.root=scan.root
                 AND source.status='completed'
                 AND source.project_code_executed=0
-                AND source.protocol_version=scan.protocol_version
-                AND source.health_policy_config_digest IS scan.health_policy_config_digest
-                AND source.health_analyzer_version IS scan.health_analyzer_version
-                AND source.health_finding_contract_version
-                    IS scan.health_finding_contract_version
-                AND source_plan.contract_version=plan.contract_version
-                AND source_plan.plan_id IS plan.plan_id
-                AND source_plan.input_digest IS plan.input_digest",
+                AND source.protocol_version=scan.protocol_version",
             [scan_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     match source {
@@ -245,6 +218,38 @@ fn repeatable_source(connection: &Connection, scan_id: &str) -> Result<Option<(S
         Some((_, source)) if scan_is_semantic_noop_overlay(connection, &source)? => Ok(None),
         source => Ok(source),
     }
+}
+
+/// The current snapshot and its scan, if only the results of the units could
+/// tell it from the snapshot of the staging scan.
+fn repeatable_source(connection: &Connection, scan_id: &str) -> Result<Option<(String, String)>> {
+    let Some((snapshot_id, source_scan_id)) = copyable_source(connection, scan_id)? else {
+        return Ok(None);
+    };
+    let is_repeatable = connection
+        .query_row(
+            "SELECT 1
+               FROM scans AS scan
+               JOIN completed_snapshots AS snapshot ON snapshot.id=scan.parent_snapshot_id
+               JOIN scans AS source ON source.id=snapshot.scan_id
+               JOIN analysis_scan_metadata AS plan ON plan.scan_id=scan.id
+               JOIN analysis_scan_metadata AS source_plan ON source_plan.scan_id=source.id
+              WHERE scan.id=?1
+                AND snapshot.id=?2
+                AND snapshot.source_revision IS scan.source_revision
+                AND source.health_policy_config_digest IS scan.health_policy_config_digest
+                AND source.health_analyzer_version IS scan.health_analyzer_version
+                AND source.health_finding_contract_version
+                    IS scan.health_finding_contract_version
+                AND source_plan.contract_version=plan.contract_version
+                AND source_plan.plan_id IS plan.plan_id
+                AND source_plan.input_digest IS plan.input_digest",
+            [scan_id, &snapshot_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(is_repeatable.then_some((snapshot_id, source_scan_id)))
 }
 
 /// The scan of `snapshot_id`, if the staging scan can still repeat it.
@@ -274,7 +279,7 @@ fn without_outcome(unit: AnalysisUnitLedgerRecord) -> AnalysisUnitLedgerRecord {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use serde_json::{Value, json};
@@ -284,14 +289,14 @@ mod tests {
 
     const UNIT_CONTRACT: &str = "depgraph-analysis-unit-v2";
 
-    struct Attempt<'a> {
+    pub(crate) struct Attempt<'a> {
         root: &'a str,
         revision: &'a str,
         plan_id: &'a str,
         input: &'a str,
     }
 
-    const FIRST: Attempt<'_> = Attempt {
+    pub(crate) const FIRST: Attempt<'_> = Attempt {
         root: "/fixture",
         revision: "revision",
         plan_id: "plan",
@@ -323,7 +328,7 @@ mod tests {
     }
 
     /// Starts a scan and plans its one unit.
-    fn start(store: &mut Store, scan_id: &str, attempt: &Attempt<'_>) -> Result<()> {
+    pub(crate) fn start(store: &mut Store, scan_id: &str, attempt: &Attempt<'_>) -> Result<()> {
         store.start_scan_with_revision(
             scan_id,
             Path::new(attempt.root),
@@ -351,16 +356,19 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) fn golden_events(scan_id: &str) -> Result<Vec<Value>> {
+        include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson")
+            .lines()
+            .map(|line| {
+                let mut event: Value = serde_json::from_str(line)?;
+                event["scan_id"] = json!(scan_id);
+                Ok(event)
+            })
+            .collect()
+    }
+
     fn ingest_graph(store: &mut Store, scan_id: &str) -> Result<()> {
-        let events =
-            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson")
-                .lines()
-                .map(|line| {
-                    let mut event: Value = serde_json::from_str(line)?;
-                    event["scan_id"] = json!(scan_id);
-                    Ok(event)
-                })
-                .collect::<Result<Vec<_>>>()?;
+        let events = golden_events(scan_id)?;
         let is_edge = |event: &&Value| event["event"] == "edge_upsert";
         let (edges, others): (Vec<_>, Vec<_>) = events.iter().partition(is_edge);
         store.ingest_events(&others)?;
@@ -372,7 +380,7 @@ mod tests {
         scan_into(Store::open_in_memory()?)
     }
 
-    fn scan_into(mut store: Store) -> Result<(Store, String)> {
+    pub(crate) fn scan_into(mut store: Store) -> Result<(Store, String)> {
         start(&mut store, "first", &FIRST)?;
         ingest_graph(&mut store, "first")?;
         finish_unit(&mut store, "first", false)?;
@@ -381,7 +389,7 @@ mod tests {
         Ok((store, snapshot))
     }
 
-    fn count(store: &Store, table: &str, scan_id: &str) -> Result<i64> {
+    pub(crate) fn count(store: &Store, table: &str, scan_id: &str) -> Result<i64> {
         Ok(store.connection.query_row(
             &format!("SELECT count(*) FROM {table} WHERE scan_id=?1"),
             [scan_id],
