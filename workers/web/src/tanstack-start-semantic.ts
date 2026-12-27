@@ -2,6 +2,7 @@ import path from "node:path";
 import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isCallExpression,
+  isComputedPropertyName,
   isIdentifier,
   isObjectLiteralExpression,
   isPropertyAssignment,
@@ -9,6 +10,7 @@ import {
   type CallExpression,
   type Expression,
   type Node,
+  type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
 import {
@@ -27,8 +29,9 @@ import { literal, namedImports, propertyExpression, propertyName, unwrap, visit,
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
 import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
-import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
-import { asObject, chainDeclarations, isLocalName, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
+import { isLocalName } from "./tanstack-scope";
+import { collectTanStackRouterSemanticDelta, type DeclaredRoute, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
+import { asObject, chainDeclarations, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
   compareUtf8,
@@ -212,6 +215,12 @@ function identifierText(expression: Expression | null | undefined): string | nul
   return isIdentifier(value) ? value.text : null;
 }
 
+/** The name of an expression, unless the code around it declares the name for something else. */
+function topLevelName(expression: Expression | undefined): string | null {
+  const name = identifierText(expression);
+  return name !== null && isLocalName(expression!, name) ? null : name;
+}
+
 /** The functions that the router calls to load a route. `loader` can also be an object with a `handler`. */
 function routeHooks(options: ObjectLiteralExpression | null): Expression[] {
   const loader = propertyExpression(options, "loader");
@@ -235,11 +244,17 @@ function spreadsAfter({ properties }: ObjectLiteralExpression, name: string): No
   return properties.slice(index + 1).filter(isSpreadAssignment);
 }
 
+/** Whether an item is the method, or a spread or a computed name that can replace one before it. */
+function canSetMethod(item: ObjectLiteralElementLike): boolean {
+  if (isSpreadAssignment(item)) return true;
+  const name = propertyName(item.name);
+  return name === "method" || (name === null && isComputedPropertyName(item.name));
+}
+
 /** The method of an object: undefined without one, null where only running the code tells it. */
 function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
-  // A spread can replace a method before it.
-  const method = properties.findLast((item) => isSpreadAssignment(item) || propertyName(item.name) === "method");
-  return method && (isPropertyAssignment(method) ? literal(withoutTypes(method.initializer)) : null);
+  const method = properties.findLast(canSetMethod);
+  return method && (isPropertyAssignment(method) && propertyName(method.name) ? literal(withoutTypes(method.initializer)) : null);
 }
 
 function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
@@ -537,18 +552,25 @@ export function collectTanStackStartSemanticDelta(
   };
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
   const makesServerFunctions = ({ isFunction }: ChainDeclaration, { factory }: StartedChain): boolean => isFunction && factory === "createServerFn";
-  /** Reads a chain together with the declarations that it starts from. Null when it does not come from a Start API. */
-  const startedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): StartedChain | null => {
-    const base = STARTED_CHAINS.get(startFactory(chain)) ?? inheritedChain(chain, visited);
+  const extensionsOf = Map.groupBy(chains, factoryOf);
+  /** The Start API that each chain comes from, also through other declarations. */
+  const startedFrom = new Map<ChainDeclaration, StartedChain>();
+  const addStarted = (chain: ChainDeclaration, base: StartedChain | undefined): void => {
     // The arguments of a function that makes server functions are not the options of one, so it is not read.
-    if (!base || makesServerFunctions(chain, base)) return null;
-    const steps = chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath, isInherited: false }));
-    return { ...base, steps: [...base.steps, ...steps] };
+    if (base && !makesServerFunctions(chain, base)) startedFrom.set(chain, base);
   };
-  const inheritedChain = (chain: ChainDeclaration, visited: readonly ChainDeclaration[]): StartedChain | null => {
-    const base = visited.includes(chain) ? null : factoryOf(chain);
-    const started = base && startedChain(base, [...visited, chain]);
-    return started && { ...started, steps: started.steps.map((step) => ({ ...step, isInherited: true })) };
+  for (const chain of chains) addStarted(chain, STARTED_CHAINS.get(startFactory(chain)));
+  for (const [factory, base] of startedFrom) for (const chain of extensionsOf.get(factory) ?? []) addStarted(chain, base);
+  /** Reads a chain together with the declarations that it starts from. Null when it does not come from a Start API. */
+  const startedChain = (chain: ChainDeclaration): StartedChain | null => {
+    const base = startedFrom.get(chain);
+    if (!base) return null;
+    const line = [chain];
+    while (!STARTED_CHAINS.has(startFactory(line.at(-1)!))) line.push(factoryOf(line.at(-1)!)!);
+    const steps = line.reverse().flatMap((declaration) => (
+      declaration.steps.map((step) => ({ ...step, relativePath: declaration.relativePath, isInherited: declaration !== chain }))
+    ));
+    return { ...base, steps };
   };
   const spanIn = (relativePath: string, node: Node): Span => spanFor(input.sources.get(relativePath) ?? "", node);
   const definitionNode = (definition: TypeScriptRawDefinition | null): GraphNode | null => (definition ? input.definitionNode(definition.key) : null);
@@ -631,9 +653,9 @@ export function collectTanStackStartSemanticDelta(
   };
   for (const chain of chains) {
     const { relativePath, name, declaration } = chain;
-    const started = startedChain(chain);
-    if (!started) continue;
-    const { factory, steps } = started;
+    const base = startedFrom.get(chain);
+    if (!base) continue;
+    const { factory } = base;
     const isMiddleware = factory === "createMiddleware";
     if (!chain.isConstant) {
       warnAt(relativePath, declaration, "web.tanstack_start_mutable_declaration_unsupported",
@@ -641,11 +663,12 @@ export function collectTanStackStartSemanticDelta(
         "tanstack_start_mutable_declaration_unsupported");
       continue;
     }
-    const symbol = definitionNode(definitionNamed(relativePath, name));
-    // Without a handler it is a factory, which no code can call as a server function.
     const handler = handlerOf(chain);
-    if (isMiddleware) addMiddleware(chain, started, symbol);
-    else if (handler) addServerFunction(chain, steps, handler, symbol);
+    // Without a handler it is a factory, which no code can call as a server function.
+    if (!isMiddleware && !handler) continue;
+    const symbol = definitionNode(definitionNamed(relativePath, name));
+    if (isMiddleware) addMiddleware(chain, startedChain(chain)!, symbol);
+    else if (handler) addServerFunction(chain, startedChain(chain)!.steps, handler, symbol);
   }
 
   /** The middleware that a chain stands for in a list. */
@@ -771,7 +794,7 @@ export function collectTanStackStartSemanticDelta(
   };
   /** Adds the call of a server function at `node`, if the expression names one. */
   const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
-    const name = identifierText(expression);
+    const name = topLevelName(expression);
     if (name === null) return;
     const target = declared(serverFunctions, { relativePath, name });
     const caller = target && callerOf(relativePath, node);
@@ -790,7 +813,7 @@ export function collectTanStackStartSemanticDelta(
   for (const [relativePath, sourceFile] of supportedSourceFiles) {
     const imports = startImports.get(relativePath);
     // The hook gives the component a function that calls the server function.
-    const isHook = (called: Expression): boolean => imports?.get(identifierText(called) ?? "") === "useServerFn";
+    const isHook = (called: Expression): boolean => imports?.get(topLevelName(called) ?? "") === "useServerFn";
     visit(sourceFile, (node) => {
       if (isCallExpression(node)) addRpcCall(relativePath, isHook(node.expression) ? node.arguments[0] : node.expression, node);
     });
@@ -869,10 +892,32 @@ export function collectTanStackStartSemanticDelta(
     return [...above];
   };
   /** The roots of the package, for a route whose parents do not lead to one. */
-  const likelyRoots = (record: RouteRecord): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
+  const likelyRoots = (record: RouteRecord): GraphNode[] => rootRoutes
     .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
     .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
     .map(({ node }) => node);
+  const routesByName = new Map(declaredRoutes.map((route) => [fileNameKey(route), route]));
+  const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => (
+    parentName === null ? undefined : declared(routesByName, { relativePath, name: parentName })
+  );
+  /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. Only `createRoute` needs one. */
+  const topRoute = (route: DeclaredRoute): GraphNode | null => {
+    const lineage = new Set([route]);
+    for (const child of lineage) {
+      const parent = declaredParentOf(child);
+      if (parent) lineage.add(parent);
+    }
+    const top = [...lineage].at(-1)!;
+    return top.kind === "code" ? null : top.node;
+  };
+  const declarationsByNode = Map.groupBy(declaredRoutes, ({ node }) => node);
+  /** The roots whose middleware runs before a route. */
+  const rootsOf = (record: RouteRecord): GraphNode[] => {
+    if (isRootRoute(record.node)) return [];
+    const tops = declarationsByNode.get(record.node)?.map(topRoute) ?? [record.node];
+    const roots = new Set(tops.flatMap((top) => (top ? [top, ...routesAbove(top)].filter(isRootRoute) : [])));
+    return roots.size > 0 ? [...roots] : likelyRoots(record);
+  };
   const addBreakout = (record: RouteRecord, sourceFile: Node, breakout: string): void => {
     const boundary = addNode(breakoutMiddlewareNode(input.ownerForPath(record.relativePath), record.relativePath, breakout));
     addRelation(
@@ -897,9 +942,8 @@ export function collectTanStackStartSemanticDelta(
   };
   for (const record of routeRecords) {
     for (const half of otherHalves(record)) addMiddlewareUses(record.node, directMiddleware.get(half.id) ?? [], ROUTE_PLACE);
-    const above = routesAbove(record.node);
-    const isBelowRoot = above.some(isRootRoute);
-    for (const ancestor of isBelowRoot ? above : [...above, ...likelyRoots(record)]) {
+    const layouts = routesAbove(record.node).filter((route) => !isRootRoute(route));
+    for (const ancestor of [...layouts, ...rootsOf(record)]) {
       const place = routesWithPath.has(ancestor.id) ? INHERITED_LAYOUT_PLACE : inheritedPlace(ancestor, treeRouteIds.get(ancestor.id));
       addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], place);
     }
