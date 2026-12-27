@@ -73,7 +73,7 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
-const TREE_BUILDERS: ReadonlySet<string> = new Set(["addChildren", "createRouter"]);
+const TREE_BUILDERS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
@@ -372,7 +372,7 @@ function usedNames(sourceFile: SourceFile): Set<string> {
 /** Whether a file can make a tree in code, because it uses `addChildren` or `createRouter` in any way. An import alone is no use. */
 function canBuildTree(sourceFile: SourceFile): boolean {
   const bindings = namedImports(sourceFile);
-  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(bindings.get(name) ?? name));
+  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(name) || TREE_BUILDERS.has(bindings.get(name)));
 }
 
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
