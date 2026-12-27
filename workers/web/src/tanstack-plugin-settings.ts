@@ -90,7 +90,8 @@ const PROPERTY_NAME_ENDS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.Com
 const DEFAULT_IMPORT_ENDS: Kinds = new Set([SyntaxKind.FromKeyword, SyntaxKind.CommaToken]);
 /** The objects in the options that hold more settings. */
 const NESTED_OPTIONS = ["router", "tsr"];
-const ROUTER_SETTINGS: ReadonlySet<string> = new Set(["routesDirectory", "generatedRouteTree", "virtualRouteConfig"]);
+/** The options of Start itself. It takes any other setting from the nested objects. */
+const START_OPTIONS: ReadonlySet<string> = new Set(["srcDirectory", "tsr"]);
 const isStartCall = ({ name }: PluginCall): boolean => /start/iu.test(name);
 
 /** The tokens between the parentheses of a call. */
@@ -512,14 +513,13 @@ function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
   const options = functionResult(value);
-  // Start takes the settings of its router only from the nested objects.
-  const holdersOf = (name: string): Array<string | null> => (facts.isStart && ROUTER_SETTINGS.has(name) ? NESTED_OPTIONS : [null, ...NESTED_OPTIONS]);
+  const holdersOf = (name: string): Array<string | null> => (facts.isStart && !START_OPTIONS.has(name) ? NESTED_OPTIONS : [null, ...NESTED_OPTIONS]);
   const read = (name: string): SettingReading[] => (
     options.length === 0 ? [] : holdersOf(name).map((holder) => readSetting(lookup, options, name, holder))
   );
   return {
     ...facts,
-    hasUnread: read("").some(({ hasUnread }) => hasUnread),
+    hasUnread: read("srcDirectory").some(({ hasUnread }) => hasUnread),
     has: (name) => read(name).some(({ isStated, value }) => isStated && value !== undefined),
     stringOf: (name) => onlyValue(read(name).map(({ value }) => value).filter((value) => value !== undefined)),
   };

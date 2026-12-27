@@ -80,7 +80,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const router = { dir: "a" }; ${plugin("{ router }")}`, "a"], [`const options = { dir: "a" }; ${plugin("{ router: options }")}`, "a"],
     [`const shared = { dir: "b" }; ${plugin('{ ...shared, dir: "a" }')}`, "a"], [`const shared = { dir: "b" }; ${plugin("{ ...shared, dir: dir() }")}`, null],
     [`const options = { dir: "a" }; ${plugin("options")}; Array.from([])`, "a"],
-    [`function tanstackRouterPlugin() { return tanstackRouter({ dir: "a" }); }`, "a"], [`test ? tanstackRouter() : tanstackStart({ dir: "a" });`, "a"],
+    [`function tanstackRouterPlugin() { return tanstackRouter({ dir: "a" }); }`, "a"], [`test ? tanstackRouter() : tanstackStart({ router: { dir: "a" } });`, "a"], [`tanstackStart({ dir: "a" });`, undefined],
     [`${plugin("{ header: [...header], nested: { ...nested } }")}; docs({ dir: "b" })`, undefined], [`${plugin("{ router: { ...shared } }")}; const shared = { dir: "a" };`, "a"],
     [`interface Options { dir: string } const options: Options = { dir: "a" }; ${plugin("options")}`, "a"],
     [`import { options } from "./options"; ${plugin("options")}; docs({ dir: "b" })`, undefined], [`import { options } from "./options"; ${plugin('{ dir: "a", ...options }')}; docs({ dir: "b" })`, "a"],
