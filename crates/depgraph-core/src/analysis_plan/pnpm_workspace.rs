@@ -9,7 +9,7 @@ use serde_json::Value;
 /// workspace, so they are not read either.
 pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
     // Settings alone declare no packages, whatever their form is.
-    if !source.contains("packages") {
+    if !source.contains("packages") && !has_character_escape(source) {
         return Some(Vec::new());
     }
     let text = source.replace("\r\n", "\n").replace('\r', "\n");
@@ -49,18 +49,28 @@ fn read_block_mapping(content: &str) -> Option<Vec<String>> {
         .chain(line_starts(content))
         .filter_map(after_packages_key);
     let Some(value) = values.next() else {
-        // Keys such as `? packages`, `!!str packages`, `<<`, and those
-        // after a `%YAML` line are not read.
-        let has_unread_key = content
-            .lines()
-            .any(|line| line.starts_with(['?', '!', '&', '%']) || line.starts_with("<<"));
-        return (!has_unread_key).then(Vec::new);
+        return (!content.lines().any(starts_unread_key)).then(Vec::new);
     };
     if values.next().is_some() {
         return None;
     }
     let next_key = line_starts(value).find(|text| is_next_key(text));
     read_value(&value[..value.len() - next_key.map_or(0, str::len)])
+}
+
+/// Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, `"pack\u0061ges"`,
+/// and those after a `%YAML` line are not read.
+fn starts_unread_key(line: &str) -> bool {
+    line.starts_with(['?', '!', '&', '%', '*'])
+        || line.starts_with("<<")
+        || (line.starts_with('"') && has_character_escape(line))
+}
+
+/// Whether the text can spell a letter by its code.
+fn has_character_escape(text: &str) -> bool {
+    ["\\x", "\\u", "\\U"]
+        .iter()
+        .any(|escape| text.contains(escape))
 }
 
 /// The text from the start of each line after the first.
@@ -186,6 +196,9 @@ fn read_scalar(text: &str, is_flow: bool) -> Option<(String, &str)> {
         (text[1..end - 1].replace("''", "'"), end)
     } else {
         let end = plain_end(text, is_flow)?;
+        if is_other_type(&text[..end]) {
+            return None;
+        }
         (text[..end].to_owned(), end)
     };
     Some((valid_pattern(&value)?, &text[end..]))
@@ -196,6 +209,60 @@ fn read_scalar(text: &str, is_flow: bool) -> Option<(String, &str)> {
 fn valid_pattern(value: &str) -> Option<String> {
     let is_valid = !value.is_empty() && !value.chars().any(char::is_control);
     is_valid.then(|| value.to_owned())
+}
+
+/// Whether pnpm reads a plain scalar as null, a boolean, a number, or a date.
+/// It then rejects the file.
+fn is_other_type(value: &str) -> bool {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    matches!(
+        value,
+        "~" | "null" | "Null" | "NULL" | ".nan" | ".NaN" | ".NAN"
+    ) || matches!(
+        value,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) || matches!(unsigned, ".inf" | ".Inf" | ".INF")
+        || is_radix_integer(unsigned)
+        // pnpm reads `-.5` as a string.
+        || (is_decimal(unsigned) && !(unsigned.starts_with('.') && unsigned != value))
+        || is_timestamp(value)
+}
+
+fn is_radix_integer(text: &str) -> bool {
+    [("0b", 2), ("0o", 8), ("0x", 16)]
+        .iter()
+        .filter_map(|(prefix, radix)| Some((text.strip_prefix(prefix)?, *radix)))
+        .any(|(digits, radix)| !digits.is_empty() && digits.chars().all(|ch| ch.is_digit(radix)))
+}
+
+fn is_decimal(text: &str) -> bool {
+    text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') && text.parse::<f64>().is_ok()
+}
+
+/// `2024-01-01`, which a time can follow.
+fn is_timestamp(text: &str) -> bool {
+    let Some((date, time)) = text.split_at_checked(10) else {
+        return false;
+    };
+    let is_time_start = |time: &str| {
+        let time = time
+            .strip_prefix(['T', 't'])
+            .unwrap_or_else(|| time.trim_start_matches([' ', '\t']));
+        has_shape(time, "0:00:00") || has_shape(time, "00:00:00")
+    };
+    has_shape(date, "0000-00-00") && (time.is_empty() || is_time_start(time))
+}
+
+/// Whether the text starts with the shape, where `0` stands for any digit.
+fn has_shape(text: &str, shape: &str) -> bool {
+    text.len() >= shape.len()
+        && text.bytes().zip(shape.bytes()).all(|(byte, expected)| {
+            if expected == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == expected
+            }
+        })
 }
 
 fn single_quoted_end(text: &str) -> Option<usize> {
