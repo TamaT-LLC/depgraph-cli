@@ -173,15 +173,25 @@ function onlyToken(tokens: Tokens, start: number): number | null {
   return isClosed && VALUE_ENDS.has(kindAt(tokens, end)) ? index : null;
 }
 
-/** Whether the innermost brackets around a token are braces. */
-function isInBraces(tokens: Tokens, index: number): boolean {
+/** The indexes of the brackets that open around a token, from the inside out. */
+function enclosingIndexes(tokens: Tokens, index: number): number[] {
+  const openers: number[] = [];
   let depth = 0;
   for (let position = index - 1; position >= 0; position -= 1) {
     depth += BRACKET_DEPTH.get(kindAt(tokens, position)) ?? 0;
-    if (depth > 0) return kindAt(tokens, position) === SyntaxKind.OpenBraceToken;
+    if (depth > openers.length) openers.push(position);
   }
-  return false;
+  return openers;
 }
+
+/** Whether a brace opens the object in `const name = { ... }`, and nothing else in the file has that name. */
+function isUnusedObject(tokens: Tokens, opener: number): boolean {
+  const isDeclared = kindAt(tokens, opener - 1) === SyntaxKind.EqualsToken && DECLARATION_KEYWORDS.has(kindAt(tokens, opener - 3));
+  return isDeclared && kindAt(tokens, opener - 4) !== SyntaxKind.ExportKeyword && tokens.filter(({ text }) => text === tokens[opener - 2]!.text).length === 1;
+}
+
+/** Whether the innermost brackets around a token are braces. */
+const isInBraces = (tokens: Tokens, index: number): boolean => kindAt(tokens, enclosingIndexes(tokens, index)[0] ?? -1) === SyntaxKind.OpenBraceToken;
 
 /** Whether a name can be that of a property. A string can only be one in front of a colon. */
 function canNameProperty(tokens: Tokens, index: number): boolean {
@@ -218,15 +228,16 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], prope
 /** The property name, which can have quotes. */
 const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
 
-/** Finds the values of `virtualRouteConfig` in a config file from its tokens. `reaches` tells by its offset whether a property can belong to the plugin. */
-export function readVirtualRouteConfigs(source: string, reaches: (startOffset: number) => boolean): VirtualRouteConfigReference[] {
+/** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
+export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
   if (!source.includes("virtualRouteConfig")) return [];
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
   return tokens
-    .flatMap(({ text, start }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) && reaches(start) ? [index] : []))
+    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => canNameProperty(tokens, property))
+    .filter((property) => !enclosingIndexes(tokens, property).some((opener) => isUnusedObject(tokens, opener)))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.

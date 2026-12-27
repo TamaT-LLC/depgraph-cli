@@ -151,7 +151,7 @@ test("tells whether a part of the options is not read", () => {
 test("knows options that are the result of a function", () => {
   const isFunction = (options: string): boolean => readPluginSettings(`const own = {}; const load = () => own; function make() { return own; } let later; const other = () => own; const named = function () {}; const called = function () { return own; }(); run(function shadowed() { const shadowed = {}; }); tanstackRouter(${options})`).isFunction;
   for (const options of ["() => own", "(): Options => own", "(() => own)", "function () { return own; }", "async () => own", "_ => own", "load", "make", "named"]) assert.equal(isFunction(options), true, options);
-  for (const options of ["", "own", "{ target: () => own }", "(own)", "later", "shadowed", "function () { return own; }()", "called", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
+  for (const options of ["", "own", "{ target: () => own }", "(own)", "later", "shadowed", "function () { return own; }()", "(function () { return own; })()", "called", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
 });
 
 test("knows a call of the plugin by the exported name or the import", () => {

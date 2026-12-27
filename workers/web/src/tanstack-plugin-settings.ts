@@ -13,8 +13,6 @@ export interface PluginSettings {
   hasUnread: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
-  /** Whether a call of the plugin leads to the token at an offset of the source. Without a call, any token can belong to it. */
-  reaches: (startOffset: number) => boolean;
   /** Whether the options, or the config without a call, state the property. */
   has: (name: string) => boolean;
 }
@@ -227,7 +225,9 @@ function plainExpression(expression: Tokens): Tokens {
 }
 
 /** Whether an expression starts with `function` or `async function`. */
-const isDeclaredFunction = (expression: Tokens): boolean => expression.slice(0, 2).some(({ kind }) => kind === SyntaxKind.FunctionKeyword);
+const isDeclaredFunction = (expression: Tokens): boolean => (
+  kindAt(expression, kindAt(expression, 0) === SyntaxKind.AsyncKeyword ? 1 : 0) === SyntaxKind.FunctionKeyword
+);
 
 /** Whether an expression is a function, and not the result of calling one. */
 function startsFunction(expression: Tokens): boolean {
@@ -429,22 +429,17 @@ function withoutCondition(expression: Tokens): Tokens {
   return inner.slice(end + 1);
 }
 
-/** The tokens of an expression and of the variables that it leads to. */
-function reachedTokens(lookup: ValueLookup, expression: Tokens): Tokens[] {
+/** Whether an expression or a variable that it leads to shows one of some settings. */
+function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
   const names = new Set(referencedNames(expression));
-  const reached = [expression];
+  const shown = [expression];
   // The loop also visits the names that it adds.
   for (const text of names) {
     const value = withoutCondition(lookup(text) ?? []);
-    reached.push(value);
+    shown.push(value);
     for (const reference of referencedNames(value)) names.add(reference);
   }
-  return reached;
-}
-
-/** Whether an expression or a variable that it leads to shows one of some settings. */
-function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
-  return reachedTokens(lookup, expression).some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
+  return shown.some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
 }
 
 function stringOf(expression: Tokens): string | null {
@@ -503,7 +498,6 @@ function looseSettings(tokens: Tokens): PluginSettings {
     isStart: false,
     isFunction: false,
     hasUnread: false,
-    reaches: () => true,
     has: (name) => propertyIndexes(others, name).length > 0,
     stringOf: (name) => onlyValue(propertyIndexes(others, name).map((index) => stringOfProperty(others, index))),
   };
@@ -515,12 +509,7 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
   return different.length > 0 ? null : value;
 }
 
-/** Finds also the functions that a file declares. */
-const lookupWithFunctions = (tokens: Tokens, lookup: ValueLookup): ValueLookup => (
-  (name) => lookup(name) ?? namedFunction(tokens, tokens.filter(({ text }) => text === name).slice(0, 1))
-);
-
-function calledSettings(tokens: Tokens, calls: readonly PluginCall[], call: PluginCall): PluginSettings {
+function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const lookup = valueLookup(tokens);
   const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
   const variable = resolvedValue(lookup, argument);
@@ -532,10 +521,8 @@ function calledSettings(tokens: Tokens, calls: readonly PluginCall[], call: Plug
   const read = (name: string): SettingReading[] => (
     options.length === 0 ? [] : holdersOf(name).map((holder) => readSetting(lookup, options, name, holder))
   );
-  const starts = new Set(calls.flatMap(({ options: stated }) => reachedTokens(lookupWithFunctions(tokens, lookup), stated)).flatMap((part) => part.map(({ start }) => start)));
   return {
     ...facts,
-    reaches: (startOffset) => calls.some(({ isMisread }) => isMisread) || starts.has(startOffset),
     hasUnread: read("srcDirectory").some(({ hasUnread }) => hasUnread),
     has: (name) => read(name).some(({ isStated, value }) => isStated && value !== undefined),
     stringOf: (name) => onlyValue(read(name).map(({ value }) => value).filter((value) => value !== undefined)),
@@ -549,7 +536,6 @@ function calledSettings(tokens: Tokens, calls: readonly PluginCall[], call: Plug
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
-  const calls = pluginCalls(tokens);
-  const [call] = calls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
-  return call ? calledSettings(tokens, calls, call) : looseSettings(tokens);
+  const [call] = pluginCalls(tokens).toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
+  return call ? calledSettings(tokens, call) : looseSettings(tokens);
 }

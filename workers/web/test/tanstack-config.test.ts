@@ -207,9 +207,15 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": wrapped })), ["/", "/plugin"]);
   const named = `const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`;
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
-  // Without a tree in the file, an object that no plugin gets still adds none.
+  // Without a tree in the file, an object that nothing uses still adds none.
   const { "tsr.config.json": _, ...withoutJson } = files;
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const unused = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}` })), []);
+  for (const config of [
+    `export const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
+    'const withRouter = (options) => tanstackRouter({ ...options }); export default { plugins: [withRouter({ virtualRouteConfig: "./plugin.ts" })] };',
+    'const { router } = { router: { virtualRouteConfig: "./plugin.ts" } }; tanstackRouter(router);',
+    'let options = {}; options = { virtualRouteConfig: "./plugin.ts" }; tanstackRouter(options);',
+  ]) assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": config })), ["/", "/plugin"], config);
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const base = { virtualRouteConfig: "./plugin.ts" }; const options = () => ({ ...base }); ${routerPlugin("options")}` })), ["/", "/plugin"]);
   // The plugin takes the result of a function as all of its settings.
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": routerPlugin('() => ({ target: "react" })') })), []);
