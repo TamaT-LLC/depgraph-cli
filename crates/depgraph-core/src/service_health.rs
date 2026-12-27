@@ -57,7 +57,8 @@ use crate::{
         MAX_HEALTH_MANIFESTS, MAX_HEALTH_PLANNER_ROWS, MAX_HEALTH_RANGE_CHECKPOINT_BYTES,
         MAX_HEALTH_RANGE_RESPLIT_DEPTH, MAX_HEALTH_RANGES, MAX_HEALTH_REMEDIATIONS_PER_FINDING,
         MAX_HEALTH_SUPPRESSIONS_PER_FINDING, MAX_HEALTH_TOTAL_MANIFEST_BYTES,
-        MAX_HOTSPOT_PATH_BYTES, MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_HOTSPOT_SUBJECTS,
+        MAX_HEALTH_UNDECLARING_MANIFESTS, MAX_HOTSPOT_PATH_BYTES,
+        MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_HOTSPOT_SUBJECTS,
     },
 };
 
@@ -1455,6 +1456,7 @@ fn load_manifests(
     }
     let mut snapshot_hashes_by_path = BTreeMap::<String, BTreeSet<String>>::new();
     let mut snapshot_hash_work = 0_usize;
+    let mut undeclaring_paths = BTreeSet::new();
     for node in &snapshot.nodes {
         health_service_step(
             &mut snapshot_hash_work,
@@ -1474,6 +1476,11 @@ fn load_manifests(
                     .or_default()
                     .insert(hash.to_owned());
             }
+        }
+        if let Some(path) = python_manifest::scanned_manifest_path(node)
+            && !paths.contains(path)
+        {
+            undeclaring_paths.insert(path);
         }
     }
     let mut manifests = Vec::new();
@@ -1538,7 +1545,63 @@ fn load_manifests(
             Err(_) => return Err(DepgraphServiceError::InvalidInput),
         }
     }
+    extend_with_first_declarations(
+        &mut manifests,
+        root,
+        &undeclaring_paths,
+        &snapshot_hashes_by_path,
+        cancellation,
+    )?;
     Ok(manifests)
+}
+
+/// Add the manifests that had no declaration when they were scanned and have one now.
+/// Most of them only configure tools, so neither one that cannot be read nor the limits
+/// fail the request.
+fn extend_with_first_declarations(
+    manifests: &mut Vec<ManifestIdentity>,
+    root: &Path,
+    undeclaring_paths: &BTreeSet<&str>,
+    snapshot_hashes_by_path: &BTreeMap<String, BTreeSet<String>>,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<()> {
+    let mut remaining_bytes = MAX_HEALTH_TOTAL_MANIFEST_BYTES;
+    for path in undeclaring_paths
+        .iter()
+        .copied()
+        .take(MAX_HEALTH_UNDECLARING_MANIFESTS)
+    {
+        if cancellation.is_cancelled() {
+            return Err(DepgraphServiceError::Cancelled);
+        }
+        let Ok(relative) = RepositoryRelativePath::parse(path) else {
+            continue;
+        };
+        let Ok((digest, bytes)) = read_confined_manifest(root, relative.as_str()) else {
+            continue;
+        };
+        let Some(remaining) = remaining_bytes.checked_sub(bytes.len()) else {
+            break;
+        };
+        remaining_bytes = remaining;
+        // The worker found no declaration in these bytes, or rejected them.
+        if snapshot_hashes_by_path
+            .get(path)
+            .is_some_and(|hashes| hashes.contains(&digest))
+        {
+            continue;
+        }
+        let declared = parse_declared_dependencies(path, &bytes).unwrap_or_default();
+        if !declared.is_empty() {
+            manifests.push(ManifestIdentity {
+                path: path.to_owned(),
+                digest,
+                declared,
+                drifted: true,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn health_service_step(
