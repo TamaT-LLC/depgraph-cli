@@ -3193,6 +3193,40 @@ mod tests {
     }
 
     #[test]
+    fn a_python_manifest_without_declarations_is_projected_beside_other_nodes_of_its_file() {
+        let file = |id: &str, path: &str, language: &str| {
+            let mut node = ecosystem_file(id, path, language);
+            node.properties["content_hash"] = json!("sha256:a");
+            node
+        };
+        let snapshot = ecosystem_graph(
+            ecosystem_profile("python", "python"),
+            vec![
+                file("a-web", "docs/requirements.txt", "web"),
+                file("b-python", "docs/requirements.txt", "python"),
+                file("c-python", "docs/requirements.txt", "python"),
+                file("notes", "requirements/notes.txt", "python"),
+                file("web", "requirements.txt", "web"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let projected = project_snapshot(&snapshot, 500);
+        let ids = projected.nodes.iter().map(|node| node.id.as_str());
+        assert_eq!(ids.collect::<Vec<_>>(), ["a-web", "b-python"]);
+        for snapshot in [&snapshot, &projected] {
+            let manifests = snapshot
+                .nodes
+                .iter()
+                .filter_map(crate::health::python_manifest::scanned_manifest_path);
+            assert_eq!(
+                manifests.collect::<BTreeSet<_>>(),
+                BTreeSet::from(["docs/requirements.txt"])
+            );
+        }
+    }
+
+    #[test]
     fn issue_829_python_declarations_belong_to_the_manifest_in_their_evidence() {
         let mut project = ecosystem_file("project", ".", "python");
         project.kind = "package_instance".to_owned();
