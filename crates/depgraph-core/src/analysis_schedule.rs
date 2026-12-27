@@ -391,6 +391,14 @@ impl AnalysisInputProof {
             })
     }
 
+    /// Whether the external modules still are what the results that were used
+    /// again were made from. Checked before the scan is published.
+    pub(crate) fn reused_go_modules_still_match(&self) -> bool {
+        self.module_cache
+            .get()
+            .is_none_or(GoModuleCache::reused_still_hold)
+    }
+
     /// Validate a newly produced checkpoint against a fresh repository
     /// witness. This must not use the pre-reuse memo because a worker can
     /// observe a different input set after that memo was populated.
@@ -2293,6 +2301,28 @@ mod tests {
         std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
         assert!(!stored.matches_go_modules("modules", CheckpointWrite));
         assert!(!reused.matches_go_modules("modules", Reuse));
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_that_changes_after_a_result_was_reused_is_noticed() -> Result<()> {
+        use AnalysisInputValidation::Reuse;
+        let cache = tempfile::tempdir()?;
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let listed = crate::go_module_cache::tests::listed();
+        let mut modules = GoModuleCache::at(cache.path());
+        modules.states(&listed);
+        modules.note_witness("modules", &listed);
+        let proof = AnalysisInputProof::new(String::new());
+        assert!(proof.reused_go_modules_still_match());
+        proof.module_cache.get_or_init(|| modules);
+        assert!(proof.matches_go_modules("modules", Reuse));
+        assert!(proof.reused_go_modules_still_match());
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        // The next reuse may share the check of the first. The scan is not
+        // published with either.
+        let _ = proof.matches_go_modules("modules", Reuse);
+        assert!(!proof.reused_go_modules_still_match());
         Ok(())
     }
 

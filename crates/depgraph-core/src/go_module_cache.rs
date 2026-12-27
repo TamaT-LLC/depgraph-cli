@@ -127,6 +127,8 @@ pub(crate) struct GoModuleCache {
     recorded: BTreeMap<ModuleKey, CachedModule>,
     recorded_size: ModuleSize,
     longest_check: Mutex<Duration>,
+    /// The modules of all results that may be used again.
+    reused: Mutex<BTreeSet<ModuleKey>>,
     /// The modules that each witness was computed from.
     witnessed: BTreeMap<String, Vec<ModuleKey>>,
 }
@@ -305,22 +307,66 @@ impl GoModuleCache {
     }
 
     /// Whether they were so a moment ago, for a result that is used again.
-    /// Many are, one after another.
+    /// Many are, one after another. What changes in between is only found by
+    /// [`reused_still_hold`](Self::reused_still_hold).
     pub(crate) fn held_lately(&self, fingerprint: &str) -> bool {
         let max_age = *lock(&self.longest_check) * SHARED_CHECKS;
-        self.held_within(fingerprint, max_age.max(SHARED_CHECK_AGE))
+        let holds = self.held_within(fingerprint, max_age.max(SHARED_CHECK_AGE));
+        if holds {
+            let keys = self.witnessed.get(fingerprint).into_iter().flatten();
+            lock(&self.reused).extend(keys.cloned());
+        }
+        holds
+    }
+
+    /// Whether everything that the results used again were made from is still
+    /// there, once no unit runs any more. What wasn't there took no part in
+    /// them, and Go may have downloaded or extracted it since.
+    pub(crate) fn reused_still_hold(&self) -> bool {
+        let reused = lock(&self.reused);
+        if reused.is_empty() || self.directory.is_none() {
+            return true;
+        }
+        let keys = reused.iter().collect::<Vec<_>>();
+        self.is_same_directory()
+            && in_parallel(&keys, |key| self.still_has_what_was_found(key))
+                .into_iter()
+                .all(|holds| holds)
+    }
+
+    fn still_has_what_was_found(&self, key: &ModuleKey) -> bool {
+        let Some((state, checked)) = (self.modules.get(key))
+            .and_then(|module| Some((module.state.as_ref()?, &module.checked)))
+        else {
+            return false;
+        };
+        let (_, now) = self.look_at(key);
+        if now != Freshness::Unstamped && now == lock(checked).freshness {
+            return true;
+        }
+        let is_found = |part: &CachedPart| matches!(part, CachedPart::Found(_));
+        let found = ModuleKey {
+            version: key.version.clone(),
+            reads_source: is_found(&state.source),
+            reads_manifest: is_found(&state.manifest),
+        };
+        let now = self.read(&found, hash_source);
+        (!found.reads_source || now.source == state.source)
+            && (!found.reads_manifest || now.manifest == state.manifest)
+    }
+
+    fn is_same_directory(&self) -> bool {
+        self.root
+            .as_deref()
+            .is_none_or(|root| worker_module_cache(root) == self.directory)
     }
 
     fn held_within(&self, fingerprint: &str, max_age: Duration) -> bool {
         let started = Instant::now();
-        let is_same_directory = self
-            .root
-            .as_deref()
-            .is_none_or(|root| worker_module_cache(root) == self.directory);
         let Some(keys) = self
             .witnessed
             .get(fingerprint)
-            .filter(|_| is_same_directory)
+            .filter(|_| self.is_same_directory())
         else {
             return false;
         };
@@ -983,6 +1029,54 @@ pub(crate) mod tests {
             assert!(!is_unchanged(cache), "{file}");
             assert!(is_unchanged(&hashed), "{file}");
         }
+    }
+
+    #[test]
+    fn what_go_downloads_meanwhile_takes_back_no_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = install_module(directory.path());
+        let download = download_directory(directory.path());
+        let manifest = download.join("v1.0.0.mod");
+        fs::write(download.join("v1.0.0.zip"), "").unwrap();
+        let reuse = || {
+            let mut cache = GoModuleCache::at(directory.path());
+            cache.states(&listed());
+            cache.note_witness("witness", &listed());
+            assert!(cache.reused_still_hold());
+            assert!(cache.held_lately("witness"));
+            assert!(cache.reused_still_hold());
+            cache
+        };
+        fs::remove_dir_all(&source).unwrap();
+        let not_extracted = reuse();
+        fs::remove_file(&manifest).unwrap();
+        let not_downloaded = reuse();
+        install_module(directory.path());
+        let present = reuse();
+        for cache in [&not_extracted, &not_downloaded] {
+            assert!(!cache.still_holds("witness"));
+            assert!(cache.reused_still_hold());
+        }
+        fs::write(source.join("dep.go"), "package dep // edited\n").unwrap();
+        let hold = || [&not_extracted, &not_downloaded, &present].map(|it| it.reused_still_hold());
+        assert_eq!(hold(), [true, true, false]);
+        fs::write(manifest, "module example.test/other\n").unwrap();
+        assert_eq!(hold(), [false, true, false]);
+    }
+
+    /// Go makes the directory in the first scan that needs a module.
+    #[test]
+    fn a_cache_that_is_made_meanwhile_takes_back_no_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cache = GoModuleCache {
+            root: Some(root.path().to_path_buf()),
+            ..GoModuleCache::default()
+        };
+        cache.states(&listed());
+        cache.note_witness("witness", &listed());
+        assert!(cache.reused_still_hold());
+        lock(&cache.reused).extend(module_keys(&listed()));
+        assert!(cache.reused_still_hold());
     }
 
     #[test]

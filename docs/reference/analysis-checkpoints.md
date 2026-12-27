@@ -203,7 +203,9 @@ the module cache that the worker will use:
   lists.
 - A result is stored, or used again, only if its modules still are what they
   were before the first unit ran. Results that are used again one after another
-  share one check.
+  share one check, and their modules are checked once more before the scan is
+  published. A scan that finds a change there ends as one whose files changed. What
+  Go downloaded or extracted meanwhile is no change.
 
 The key of a syntax unit doesn't depend on the module cache.
 
