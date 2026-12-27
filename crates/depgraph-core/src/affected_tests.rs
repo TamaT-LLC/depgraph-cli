@@ -198,13 +198,15 @@ fn hint(
             let target = field("target_name")
                 .filter(|_| field("target_kind") == Some("test"))
                 .or_else(|| path.and_then(integration_target));
-            (target.is_some() || package.is_some()).then(|| TestRunHint::Cargo {
-                package: cargo_package
-                    .and_then(|package| package.name)
-                    .or(package)
-                    .map(str::to_owned),
-                manifest_path: cargo_package.map(|package| package.manifest_path.to_owned()),
-                integration_test: target.map(str::to_owned),
+            (target.is_some() || package.is_some() || cargo_package.is_some()).then(|| {
+                TestRunHint::Cargo {
+                    package: cargo_package
+                        .and_then(|package| package.name)
+                        .or(package)
+                        .map(str::to_owned),
+                    manifest_path: cargo_package.map(|package| package.manifest_path.to_owned()),
+                    integration_test: target.map(str::to_owned),
+                }
             })
         }
         "go" => {
@@ -754,6 +756,43 @@ mod tests {
                 integration_test: Some("smoke".into()),
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_test_module_runs_the_tests_of_its_package() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        let mut package = node("tools/app/Cargo.toml", "package_instance", None);
+        package.properties = serde_json::from_value(json!({
+            "ecosystem": "cargo", "name": "app", "manifest_path": "tools/app/Cargo.toml"
+        }))?;
+        graph.nodes.push(package);
+        for path in [
+            "tools/app/src/tests/mod.rs",
+            "tools/app/tests/common/mod.rs",
+        ] {
+            let result = impact_paths_set(
+                &graph,
+                [path],
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert_eq!(selection.unmapped_test_files, [path]);
+            assert_eq!(
+                selection.run_hints,
+                [TestRunHint::Cargo {
+                    package: Some("app".into()),
+                    manifest_path: Some("tools/app/Cargo.toml".into()),
+                    integration_test: None,
+                }],
+                "{path}"
+            );
+        }
         Ok(())
     }
 
