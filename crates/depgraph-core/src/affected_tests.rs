@@ -388,18 +388,18 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
-    // スキャンの後に足した `Cargo.toml` のパッケージも、まだグラフにない。
+    // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
+    // 足した) は None のまま残り、上のパッケージを引かせない。
     let mut cargo_packages: BTreeMap<_, _> = snapshot
         .file_coverage
         .iter()
-        .filter(|file| file.skipped)
         .map(|file| file.path.as_str())
         .chain(
             mappings
                 .iter()
                 .filter_map(|mapping| mapping.change.new_path.as_deref()),
         )
-        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml") && !removed.contains(*path))
         .map(|path| (parent_directory(path), None))
         .collect();
     for node in &snapshot.nodes {
@@ -805,8 +805,8 @@ mod tests {
     }
 
     #[test]
-    fn tests_of_a_package_added_after_the_scan_do_not_name_the_package_above() -> anyhow::Result<()>
-    {
+    fn a_manifest_without_a_package_hides_the_package_above_until_it_is_deleted()
+    -> anyhow::Result<()> {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
         let mut root = node("Cargo.toml", "package_instance", None);
@@ -814,30 +814,59 @@ mod tests {
             "ecosystem": "cargo", "name": "root", "manifest_path": "Cargo.toml"
         }))?;
         graph.nodes.push(root);
-        let changed = [
-            "Cargo.toml",
-            "tools/new/Cargo.toml",
-            "tools/new/src/tests/mod.rs",
-            "tools/new/tests/smoke.rs",
+        // `[workspace]` だけのファイルも、読み終えたファイルとして記録される。
+        graph.file_coverage = vec![serde_json::from_value(json!({
+            "adapter": "rust", "path": "tools/workspace/Cargo.toml", "discovered_sites": 0,
+            "emitted_sites": 0, "skipped_sites": 0, "skipped": false, "reason": null
+        }))?];
+        let select = |tests: [&str; 2], deleted: Option<&str>| -> anyhow::Result<_> {
+            let added = ["Cargo.toml", "tools/new/Cargo.toml"];
+            let mut changes =
+                crate::impact::paths_changed_set(added.into_iter().chain(tests), || false)?;
+            if let Some(path) = deleted {
+                let mut change = changes
+                    .changes
+                    .iter()
+                    .find(|change| change.new_path.as_deref() == Some(path))
+                    .expect("added path")
+                    .clone();
+                change.status = "deleted".into();
+                change.old_path = change.new_path.take();
+                change.sources = vec!["worktree".into()];
+                changes.changes.push(change);
+            }
+            let result = crate::impact::impact_changed_set(
+                &graph,
+                &changes,
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert_eq!(selection.unmapped_test_files, tests);
+            Ok(selection.run_hints)
+        };
+        let cargo = |package: Option<&str>, target: Option<&str>| TestRunHint::Cargo {
+            package: package.map(str::to_owned),
+            manifest_path: package.map(|_| "Cargo.toml".into()),
+            integration_test: target.map(str::to_owned),
+        };
+        let new = ["tools/new/src/tests/mod.rs", "tools/new/tests/smoke.rs"];
+        let workspace = [
+            "tools/workspace/src/tests/mod.rs",
+            "tools/workspace/tests/smoke.rs",
         ];
-        let result = impact_paths_set(
-            &graph,
-            changed,
-            ImpactFilters::new(None, vec![], vec![], 20, 20)?,
-        )?;
-        let selection = select_affected_tests(
-            &graph,
-            TestImpact::ChangedSet(&result),
-            &CancellationToken::new(),
-        )?;
-        assert_eq!(selection.unmapped_test_files, changed[2..]);
+        for tests in [new, workspace] {
+            assert_eq!(select(tests, None)?, [cargo(None, Some("smoke"))]);
+        }
         assert_eq!(
-            selection.run_hints,
-            [TestRunHint::Cargo {
-                package: None,
-                manifest_path: None,
-                integration_test: Some("smoke".into()),
-            }]
+            select(new, Some("tools/new/Cargo.toml"))?,
+            [
+                cargo(Some("root"), None),
+                cargo(Some("root"), Some("smoke"))
+            ]
         );
         Ok(())
     }
