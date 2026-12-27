@@ -37,16 +37,26 @@ export function openScanCache(directory: string | undefined): ScanCache {
   if (directory === undefined || !path.isAbsolute(directory)) return NO_SCAN_CACHE;
   if (attempt(() => statSync(directory).isDirectory()) !== true) return NO_SCAN_CACHE;
   return <T>(kind: string, inputs: readonly string[]): ScanCacheEntry<T> => {
-    const file = path.join(directory, entryName(kind, inputs));
+    const name = entryName(kind, inputs);
+    const file = path.join(directory, name);
+    const seal = (text: string): string => contentHash(`${name}\n${text}`);
+    let isDamaged = false;
     return {
-      read: () => attempt(() => JSON.parse(readFileSync(file, "utf8")) as T),
+      read: () => attempt(() => {
+        const entry = readFileSync(file, "utf8");
+        const text = entry.slice(entry.indexOf("\n") + 1);
+        // Only what `write` wrote for this name has the shape of `T`.
+        isDamaged = entry !== `${seal(text)}\n${text}`;
+        return isDamaged ? undefined : JSON.parse(text) as T;
+      }),
       write: (value) => {
-        if (existsSync(file)) return;
+        if (!isDamaged && existsSync(file)) return;
         // Another unit may read or write the same entry at the same time, so
         // the entry appears only when it is complete.
         const temporary = path.join(directory, `${randomUUID()}.tmp`);
         try {
-          writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+          const text = JSON.stringify(value);
+          writeFileSync(temporary, `${seal(text)}\n${text}`, { flag: "wx", mode: 0o600 });
           renameSync(temporary, file);
         } catch {
           attempt(() => rmSync(temporary, { force: true }));
