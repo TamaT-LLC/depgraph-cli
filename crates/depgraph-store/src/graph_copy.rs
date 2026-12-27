@@ -397,14 +397,16 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let (mut store, snapshot) = scan_into(Store::open(directory.path().join("store.db"))?)?;
         start(&mut store, "again", &FIRST)?;
-        let check = store.start_seal_check(&snapshot);
-        assert!(check.is_some());
+        let check = store.start_seal_check(&snapshot).context("no check")?;
         let copy = store.start_graph_copy("again", &snapshot)?;
         let mut copy = copy.context("the graph cannot be copied")?;
         copy.finish()?;
+        while !check.checking.is_finished() {
+            std::thread::yield_now();
+        }
         // Another check would fail now.
         forge(&store)?;
-        store.update_graph_copy(&copy)?.commit(check)
+        store.update_graph_copy(&copy)?.commit(Some(check))
     }
 
     #[test]
