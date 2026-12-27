@@ -188,21 +188,24 @@ impl Store {
         repeated: &RepeatedSnapshot,
     ) -> Result<()> {
         let snapshot_id = repeated.snapshot_id.as_str();
-        self.change_staging_scan(scan_id, |tx| {
-            let own_logs = load_adapter_logs(tx, scan_id)?;
-            for table in ["diagnostics", "adapter_logs"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
-            }
-            // Checked again, right before it is copied: this path is rare.
-            validate_snapshot_for_layer_on(tx, CacheLayer::Semantic, snapshot_id)?;
-            let source = load_completed_snapshot_record(tx, snapshot_id)?
-                .context("the snapshot that the scan repeats has disappeared")?;
-            Self::clone_scan_rows(tx, source, scan_id)?;
-            for log in own_logs {
-                write_adapter_log(tx, scan_id, &log.adapter, &log.stderr, log.truncated)?;
-            }
-            Ok(())
-        })
+        let tx = self.connection.transaction()?;
+        ensure_scan_staging(&tx, scan_id)?;
+        let source = load_completed_snapshot_record(&tx, snapshot_id)?
+            .context("the snapshot that the scan repeats has disappeared")?;
+        let own_logs = load_adapter_logs(&tx, scan_id)?;
+        for table in ["diagnostics", "adapter_logs"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+        }
+        Self::clone_scan_rows(&tx, source, scan_id)?;
+        for log in own_logs {
+            write_adapter_log(&tx, scan_id, &log.adapter, &log.stderr, log.truncated)?;
+        }
+        // Checked again once nothing more is written, so that the graph was the
+        // stored one all the while. This path is rare.
+        validate_snapshot_for_layer_on(&tx, CacheLayer::Semantic, snapshot_id)?;
+        tx.commit()?;
+        self.request_background_checkpoint();
+        Ok(())
     }
 
     /// The scan whose rows are the graph of `scan_id`: another one if the scan
@@ -644,14 +647,23 @@ mod tests {
 
     #[test]
     fn a_graph_that_a_trigger_changes_meanwhile_is_not_restored() -> Result<()> {
-        let (mut store, snapshot) = scanned_store()?;
-        start(&mut store, "again", &FIRST)?;
-        store.save_adapter_log("again", "web", "own log", false)?;
-        let repeated = store.verify_repeated_snapshot("again", &snapshot, None)?;
-        add_trigger(&store, "", "DELETE", "adapter_logs")?;
-        assert!(store.restore_repeated_graph("again", &repeated).is_err());
-        assert_eq!(count(&store, "nodes", "again")?, 0);
-        assert!(store.verify_snapshot_integrity(&snapshot)?.valid);
+        for (event, table) in [
+            ("DELETE", "adapter_logs"),
+            ("INSERT", "nodes"),
+            ("UPDATE", "scans"),
+            ("INSERT", "adapter_logs"),
+        ] {
+            let (mut store, snapshot) = scanned_store()?;
+            start(&mut store, "again", &FIRST)?;
+            store.save_adapter_log("again", "web", "own log", false)?;
+            let repeated = store.verify_repeated_snapshot("again", &snapshot, None)?;
+            add_trigger(&store, "", event, table)?;
+            let outcome = store.restore_repeated_graph("again", &repeated);
+            assert!(outcome.is_err(), "{event} {table}");
+            assert_eq!(count(&store, "nodes", "again")?, 0, "{event} {table}");
+            assert_eq!(count(&store, "adapter_logs", "again")?, 1);
+            assert!(store.verify_snapshot_integrity(&snapshot)?.valid);
+        }
         Ok(())
     }
 
