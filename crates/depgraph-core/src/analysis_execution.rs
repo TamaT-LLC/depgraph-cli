@@ -1380,6 +1380,8 @@ where
                     finished,
                 },
             ))) => {
+                // The notice of its start may not have come yet.
+                self.progress.units[index].status = "running".into();
                 self.note_duration(index, started, finished);
                 publish_unit_progress(&self.progress, index);
                 Some(self.finish_run(index, item, output)?)
@@ -2830,7 +2832,15 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
             }
             cancellation.cancel();
         };
-        let (progress, ()) = tokio::join!(run, cancel);
+        let progress = async {
+            tokio::pin!(run);
+            tokio::select! {
+                // The worker may never be ready.
+                progress = &mut run => progress,
+                () = cancel => run.await,
+            }
+        };
+        let progress = progress.await;
         let log = read_log().lines().map(str::to_owned).collect();
         Ok((progress?, ingested, log))
     }
