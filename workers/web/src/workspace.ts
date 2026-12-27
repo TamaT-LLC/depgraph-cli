@@ -474,11 +474,11 @@ function linkedDirectory(root: string, { owner, name }: InstallRequest, imported
   return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
 }
 
-/** `workspace:` takes the names and ranges of `npm:`. Its ranges also admit prereleases. */
-function contradictsLink(alias: string, specifier: string, linked: PackageRecord): boolean {
-  const asked = specifier.replace(/^workspace:(?!\.)/u, "npm:");
-  const version = asked === specifier ? linked.version : linked.version.replace(/-.*$/u, "");
-  return contradictsSpecifier(alias, asked, linked.name, version);
+/** `workspace:lib@^1.0.0` asks for a package like `npm:`. A range after `workspace:` also admits prereleases. */
+function contradictsLink(alias: string, specifier: string, { name, version }: PackageRecord): boolean {
+  const asked = specifier.replace(/^workspace:(?=[^.].*@)/u, "npm:").replace(/^workspace:/u, "");
+  const readsPrerelease = asked === specifier || /\d-/u.test(rangeOfSpecifier(asked));
+  return contradictsSpecifier(alias, asked, name, readsPrerelease ? version : version.replace(/-.*$/u, ""));
 }
 
 /**
