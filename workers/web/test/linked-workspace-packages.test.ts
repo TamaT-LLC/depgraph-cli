@@ -340,8 +340,8 @@ test("many overrides for one package cost little", async (context) => {
   assert.doesNotMatch(selection.reason ?? "", /from_lockfile/u);
   // Comparing the range with each of them takes many seconds.
   assert.ok(performance.now() - start < 2_000);
-  const few = Object.fromEntries(Object.entries(overrides).slice(0, 2));
-  assert.deepEqual(await selectPublished(context, { lock, root: { overrides: few } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  const others = Object.fromEntries(Array.from({ length: count }, (_, index) => [`other-${index}`, { "@fx/lib": "2.0.0" }]));
+  assert.deepEqual(await selectPublished(context, { lock, root: { overrides: others } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
 });
 
 test("npm does not take an install from before a change of the range", async (context) => {
@@ -565,13 +565,13 @@ test("Yarn 1 takes the entry of the declared range", async (context) => {
   assert.deepEqual(selection, placed("yarn:@fx/ext@1.2.0#resolved:https://registry.example/ext-1.2.0.tgz"));
   // Yarn 1 does not match this pattern, and lists the range beside the version where one does match.
   const app = { dependencies: { "@fx/ext": "^1.0.0" } };
-  for (const pattern of ["@fx/app/@fx/ext", "@fx/app/**/@fx/ext", "**/other/@fx/ext", "**/other/**/@fx/ext"]) {
+  for (const pattern of ["@fx/app/@fx/ext", "@fx/app/**/@fx/ext", "**/other/@fx/ext", "**/other/**/@fx/ext", "**/other*/@fx/ext"]) {
     assert.deepEqual(await selectYarn(context, "@fx/ext", { lock, app, root: { resolutions: { [pattern]: "1.3.0" } } }), selection, pattern);
   }
   // Yarn 1 does not read a reference.
   assert.deepEqual(await selectYarn(context, "@fx/ext", { lock, app, root: { resolutions: { "@fx/ext": "$@fx/ext" } } }), selection);
   // The lockfile is older than these.
-  for (const pattern of ["@fx/ext", "**/@fx/ext", "**/@fx/app/@fx/ext"]) {
+  for (const pattern of ["@fx/ext", "**/@fx/ext", "**/@fx/app/@fx/ext", "**/@fx/a*/@fx/ext"]) {
     const { reason } = await selectYarn(context, "@fx/ext", { lock, app, root: { resolutions: { [pattern]: "1.3.0" } } });
     assert.doesNotMatch(reason ?? "", /from_lockfile/u, pattern);
   }

@@ -1307,8 +1307,8 @@ function rootOverrides(manager: string, manifest: Record<string, unknown>): Inst
   return installOverrides(overrides, manifest).filter(({ parent }) => parent === null || parent.name !== manifest.name);
 }
 
-/** The root manifest sets how many there are, and each install is compared with all of them. */
-const MAX_OVERRIDES_PER_PACKAGE = 128;
+/** The root manifest sets how many there are for one install. */
+const MAX_COMPARED_OVERRIDES = 128;
 
 /**
  * Keeps the installs that the root manifest still leads to, because it may have
@@ -1325,14 +1325,14 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string
 
 /** One of the overrides for the install has to admit the locked version, or without any the declared range. */
 function isExplained({ importer, catalogRange, instance, isOverridden }: PlacedInstall, overrides: readonly InstallOverride[]): boolean {
-  if (overrides.length > MAX_OVERRIDES_PER_PACKAGE) return false;
-  const applicable = overrides.filter(({ parent, target }) => (parent === null || canBeImporter(parent, importer)) && !isForOtherRange(target, catalogRange));
+  const reaching = overrides.filter(({ parent }) => parent === null || wildcardMatches(parent.name, importer.name));
+  if (reaching.length > MAX_COMPARED_OVERRIDES) return false;
+  const applicable = reaching.filter(({ parent, target }) => !isForOtherVersion(parent, importer) && !isForOtherRange(target, catalogRange));
   return applicable.length === 0 ? !isOverridden : applicable.some(({ range }) => admits(range, instance.version));
 }
 
-/** Whether the parent of an override is not certainly another package, or another version, than the importer. */
-function canBeImporter(parent: PnpmOverrideSelector, { name, version }: LockedImporter): boolean {
-  return parent.name === name && !(typeof version === "string" && isOutside(parent.range ?? "*", version));
+function isForOtherVersion(parent: PnpmOverrideSelector | null, { version }: LockedImporter): boolean {
+  return typeof version === "string" && isOutside(parent?.range ?? "*", version);
 }
 
 function isForOtherRange(target: PnpmOverrideSelector, declared: string): boolean {
