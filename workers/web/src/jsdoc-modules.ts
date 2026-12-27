@@ -21,9 +21,9 @@ export function jsdocModules(file: string, text: string): string[] {
     .flatMap((token) => tagsOf(token.text.slice(0, -"*/".length)).flatMap(modulesOfTag));
 }
 
-/** Each tag of a comment without its `@`. */
+/** Each tag of a comment without its `@`. Backticks with a placeholder are a template literal type, not a code sample. */
 function tagsOf(comment: string): string[] {
-  return comment.replace(CODE_SAMPLES, "").split(/(?<=[\s*}])@(?=[A-Za-z])/u).slice(1);
+  return comment.replace(CODE_SAMPLES, (sample) => sample.includes("${") ? sample : "").split(/(?<=[\s*}])@(?=[A-Za-z])/u).slice(1);
 }
 
 function modulesOfTag(tag: string): string[] {
