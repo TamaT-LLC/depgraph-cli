@@ -376,7 +376,7 @@ pub(crate) fn map_rows<R: Send, O: Send>(
     let readers = if connections_for(rows) < thread_count(rows) {
         Readers::default()
     } else {
-        open_readers(connection, scan_id, rows)
+        open_readers(connection, rows)
     };
     if readers.is_empty() {
         return produce_then_map(
