@@ -38,12 +38,13 @@ use crate::{
     config::{Config, ScanConfig},
     known_checkpoint::{KnownCheckpoint, KnownCheckpoints, UnitOutput, UnreadResult},
     repository_inventory::{InventoryFilter, SCAN_FILTER},
+    results_ahead::{FinishedEvents, ResultsAhead},
     rust_unit_inputs::{include_targets, includes_are_unchanged},
     scan::ScanCacheMode,
     worker::{
-        AdapterKind, GO_BUILD_CACHE_ENV, KeptWorkers, WEB_SCAN_CACHE_ENV, WorkerEvents,
-        WorkerOutput, WorkerSpec, WorkerUnitInput, execute_worker_unit,
-        replay_analysis_checkpoint_raw,
+        AdapterKind, ArrivingEvents, GO_BUILD_CACHE_ENV, KeptWorkers, LargeStreams,
+        WEB_SCAN_CACHE_ENV, WorkerEvents, WorkerOutput, WorkerSpec, WorkerUnitInput,
+        execute_worker_unit, replay_analysis_checkpoint_raw,
     },
 };
 
@@ -606,6 +607,9 @@ where
 /// holds the same bytes is not read. `consume` also gets what a later scan has
 /// to know of the checkpoint of each result. The caller prunes the checkpoints
 /// once it has read those that it needs.
+///
+/// `results_ahead` gets the events of a large result while they arrive, if
+/// `consume` gets that result next.
 pub(crate) async fn execute_analysis_units_with_known<F, V>(
     store: &mut Store,
     context: &AnalysisExecutionContext<'_>,
@@ -613,6 +617,7 @@ pub(crate) async fn execute_analysis_units_with_known<F, V>(
     consume: F,
     validate_inputs: V,
     known: Option<&KnownCheckpoints>,
+    results_ahead: Option<&ResultsAhead>,
 ) -> Result<AnalysisExecutionProgress>
 where
     F: FnMut(&mut Store, &str, UnitOutput, Option<Arc<KnownCheckpoint>>) -> Result<bool>,
@@ -621,6 +626,7 @@ where
     let options = ExecutionOptions {
         verify_checkpoints: must_verify_checkpoints(),
         known,
+        results_ahead,
         ..ExecutionOptions::default()
     };
     let clock = MonotonicAnalysisClock;
@@ -678,7 +684,7 @@ where
         ExecutionOptions {
             retained_typed,
             verify_checkpoints: must_verify_checkpoints(),
-            known: None,
+            ..ExecutionOptions::default()
         },
     )
     .await
@@ -783,6 +789,7 @@ struct ExecutionOptions<'a> {
     retained_typed: &'a [TypedReferenceFingerprint],
     verify_checkpoints: bool,
     known: Option<&'a KnownCheckpoints>,
+    results_ahead: Option<&'a ResultsAhead>,
 }
 
 async fn execute_analysis_units_with_clock<F, V>(
@@ -897,6 +904,8 @@ where
     };
     publish_progress(&progress);
     let (start_notices, noticed_starts) = mpsc::unbounded_channel();
+    let (large_streams, noticed_streams) = mpsc::unbounded_channel();
+    let results_ahead = options.results_ahead;
     let mut schedule = UnitSchedule {
         context,
         options,
@@ -915,6 +924,10 @@ where
         slots: UnitSlots::new(config.scan.max_concurrent_units),
         start_notices,
         noticed_starts,
+        large_streams,
+        noticed_streams,
+        arriving: BTreeMap::new(),
+        ahead: None,
         running: JoinSet::new(),
         running_units: BTreeMap::new(),
         ready: BTreeMap::new(),
@@ -928,7 +941,9 @@ where
         if cancellation.is_cancelled() {
             schedule.cancel_waiting_units();
         }
-        while let Some(result) = schedule.ready.remove(&schedule.ingested) {
+        while schedule.ahead.is_none()
+            && let Some(result) = schedule.ready.remove(&schedule.ingested)
+        {
             let index = schedule.ingested;
             schedule.slots.pass(index);
             if let Some(UnitResult {
@@ -940,8 +955,12 @@ where
             }) = result
             {
                 schedule.note_output(index, reused, &output, known.as_deref());
-                let (complete, advanced) =
-                    schedule.work_beside(|| consume(store, &unit_id, output, known));
+                let slots = schedule.slots.clone();
+                let (complete, advanced) = schedule.work_beside(|| {
+                    let complete = consume(store, &unit_id, output, known);
+                    slots.store_is_free();
+                    complete
+                });
                 schedule.finish_ingestion(index, &unit_id, reused, staged, complete?);
                 advanced?;
             } else {
@@ -957,11 +976,24 @@ where
             cancellation.cancel_for_budget();
         }
         schedule.prepare_units()?;
-        if schedule.ready.contains_key(&schedule.ingested) {
+        if schedule.ahead.is_none() && schedule.ready.contains_key(&schedule.ingested) {
             continue;
         }
-        match schedule.next_task().await {
-            Some(result) => schedule.finish_task(result)?,
+        schedule.start_ahead();
+        match schedule.next_news().await {
+            Some(UnitNews::Finished(result)) => schedule.finish_task(*result)?,
+            Some(UnitNews::Ahead(finished)) => {
+                let (more_come, advanced) = schedule.work_beside(|| {
+                    !cancellation.is_cancelled()
+                        && results_ahead.is_some_and(|results_ahead| {
+                            results_ahead.ingest(store, context.scan_id, &finished)
+                        })
+                });
+                advanced?;
+                schedule.go_on_ahead(more_come.then_some(finished));
+                // The caller notices a cancellation only while this future waits.
+                tokio::task::yield_now().await;
+            }
             None if cancellation.is_cancelled() && schedule.has_waiting_units() => {}
             None => break,
         }
@@ -1047,6 +1079,13 @@ impl ScheduleTaskLocals {
     }
 }
 
+/// What the schedule waits for.
+enum UnitNews {
+    Finished(Box<UnitTaskJoin>),
+    /// Some events of the next result may wait for the Store.
+    Ahead(FinishedEvents),
+}
+
 /// The units of one executor: which wait, which run, and what waits for the
 /// Store. Its steps never touch the Store, so they go on while the Store takes
 /// a result, see [`UnitSchedule::work_beside`].
@@ -1073,6 +1112,12 @@ struct UnitSchedule<'a, V> {
     slots: UnitSlots,
     start_notices: mpsc::UnboundedSender<(tokio::task::Id, Instant)>,
     noticed_starts: mpsc::UnboundedReceiver<(tokio::task::Id, Instant)>,
+    large_streams: mpsc::UnboundedSender<(usize, ArrivingEvents)>,
+    noticed_streams: mpsc::UnboundedReceiver<(usize, ArrivingEvents)>,
+    /// The large streams of running units that wait for their turn at the Store.
+    arriving: BTreeMap<usize, ArrivingEvents>,
+    /// What the Store takes ahead of the result of the next unit.
+    ahead: Option<FinishedEvents>,
     /// What the Store takes at each index: `None` for a unit that never started
     /// because the scan was cancelled first.
     ready: BTreeMap<usize, Option<UnitResult>>,
@@ -1376,6 +1421,10 @@ where
         let stage = kept_worker_stage(&item).map(ToOwned::to_owned);
         let more_units = (stage.as_deref()).is_some_and(|stage| self.more_units_than(stage, 0));
         let start_notices = self.start_notices.clone();
+        let large_streams = (self.options.results_ahead).map(|_| LargeStreams {
+            index,
+            announce: self.large_streams.clone(),
+        });
         let task = self.running.spawn(async move {
             if !slot.start(&cancellation).await {
                 return None;
@@ -1442,6 +1491,7 @@ where
                             more_units,
                             scan_cache,
                             runtime_versions: Some(runtime_versions),
+                            large_streams,
                         },
                         kept_worker,
                     )
@@ -1511,6 +1561,8 @@ where
             .running_units
             .remove(&task_id)
             .context("analysis task has no owning unit")?;
+        // The whole result is there now, so nothing is gained by starting on it.
+        self.arriving.remove(&index);
         let result = match result {
             Ok(None) => None,
             Ok(Some((item, UnitTaskResult::NotReplayed { expected_digest }))) => {
@@ -1731,13 +1783,50 @@ where
         })
     }
 
-    /// The next task that ends. `None` when none runs.
-    async fn next_task(&mut self) -> Option<UnitTaskJoin> {
+    /// Starts to take the result of the next unit ahead if its worker still
+    /// writes a large one.
+    fn start_ahead(&mut self) {
+        if self.ahead.is_none()
+            && let Some(arriving) = self.arriving.remove(&self.ingested)
+        {
+            self.slots.keep_store_busy();
+            self.ahead = Some(FinishedEvents::of(arriving));
+        }
+    }
+
+    /// Goes on with what is left of the result that is taken ahead.
+    fn go_on_ahead(&mut self, finished: Option<FinishedEvents>) {
+        self.ahead = finished;
+        if self.ahead.is_none() {
+            self.slots.store_is_free();
+        }
+    }
+
+    /// What happens next to a running unit. `None` when none runs.
+    async fn next_news(&mut self) -> Option<UnitNews> {
         loop {
             tokio::select! {
                 biased;
                 Some(notice) = self.noticed_starts.recv() => self.note_start(notice),
-                result = self.running.join_next_with_id() => return result,
+                // Before a finished unit: this thread is the only one that can
+                // use the Store.
+                () = async {
+                    match &mut self.ahead {
+                        Some(finished) => finished.news().await,
+                        None => std::future::pending().await,
+                    }
+                } => return self.ahead.take().map(UnitNews::Ahead),
+                Some((index, events)) = self.noticed_streams.recv() => {
+                    // The notice of a unit that finished right away may come late.
+                    if self.running_units.values().any(|unit| unit.index == index) {
+                        self.arriving.insert(index, events);
+                        self.start_ahead();
+                    }
+                }
+                result = self.running.join_next_with_id(),
+                    if self.ahead.is_none() || !self.running.is_empty() => {
+                    return result.map(|result| UnitNews::Finished(Box::new(result)));
+                }
             }
         }
     }
@@ -1748,7 +1837,6 @@ where
     fn work_beside<T>(&mut self, ingest: impl FnOnce() -> T) -> (T, Result<()>) {
         let runtime = tokio::runtime::Handle::current();
         let task_locals = ScheduleTaskLocals::current();
-        let slots = self.slots.clone();
         let (ingesting, ingested) = oneshot::channel();
         std::thread::scope(|scope| {
             let schedule =
@@ -1756,9 +1844,7 @@ where
             let result = {
                 // The schedule stops when this is dropped, also by a panic.
                 let _ingesting = ingesting;
-                let result = ingest();
-                slots.store_is_free();
-                result
+                ingest()
             };
             (result, joined(schedule))
         })
@@ -1770,7 +1856,9 @@ where
             tokio::select! {
                 biased;
                 _ = &mut ingested => return Ok(()),
-                Some(result) = self.next_task() => self.finish_task(result)?,
+                Some(news) = self.next_news() => if let UnitNews::Finished(result) = news {
+                    self.finish_task(*result)?;
+                },
             }
         }
     }
@@ -3072,6 +3160,133 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
             running += if line.starts_with("start ") { 1 } else { -1 };
             assert!(running <= 2, "{log:?}");
         }
+        Ok(())
+    }
+
+    /// Runs two units that return 200 nodes each. The worker of the first writes
+    /// them and ends once `when_stored` says so, which happens after the Store has
+    /// some of them. Returns what `consume` got: the unit, the number of its
+    /// events, and whether rows of it were stored ahead.
+    async fn run_ahead_of_a_large_result(
+        cancellation: &CancellationToken,
+        cancel_when_stored: bool,
+    ) -> Result<(AnalysisExecutionProgress, Vec<(String, usize, bool)>)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let worker = temp.path().join("worker.mjs");
+        let stored = temp.path().join("stored");
+        let script = r#"
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const arg = key => args[args.indexOf(key) + 1];
+const unit = JSON.parse(fs.readFileSync(arg('--analysis-unit'), 'utf8')).unit_id;
+const common = { protocol_version:'1.0', scan_id:arg('--scan-id'), adapter:'go', adapter_version:'0.1.0' };
+const coverage = { profiles:1, files_discovered:0, files_analyzed:0, files_skipped:0, dependency_sites:0, resolved:0, candidates:0, external:0, unresolved:0, unsupported_syntax:0, project_code_executed:false, completeness:['syntax-complete'], reasons:[] };
+const profile = { id:'go:'+unit, language:'go', features:[], environment:{}, properties:{ analysis_unit_contract:'depgraph-analysis-unit-v1', analysis_unit_id:unit, analysis_unit_root:'.', analysis_stage:'syntax' } };
+const nodes = Array.from({ length:200 }, (_, number) => ({ event:'node_upsert', node:{ id:`${unit}:${number}`, kind:'symbol', locator:`${unit}#${number}`, display_name:'n', properties:{ text:'x'.repeat(8000) } } }));
+let seq = 0;
+const write = events => new Promise(done => process.stdout.write(events.map(event => JSON.stringify({ ...common, ...event, seq:++seq }) + '\n').join(''), done));
+await write([{ event:'scan_started', root:arg('--root'), project_code_executed:false, safe_mode:true }, { event:'profile_declared', profile }, ...nodes]);
+const deadline = Date.now() + 20000;
+while (unit === 'first' && !fs.existsSync(STORED)) {
+  if (Date.now() > deadline) process.exit(1);
+  await new Promise(done => setTimeout(done, 5));
+}
+await write([{ event:'profile_completed', profile_id:profile.id, coverage }, { event:'scan_completed', coverage }]);
+"#;
+        let script = script.replace("STORED", &serde_json::to_string(&stored)?);
+        std::fs::write(&worker, script)?;
+        let work = ["first", "second"].map(|unit| AnalysisWorkItem {
+            read_witness: None,
+            key_parts: BTreeMap::new(),
+            unit_id: unit.into(),
+            request: Some(json!({
+                "contract_version":"depgraph-analysis-unit-v1","unit_id":unit,
+                "unit_root":".","stage":"syntax","source_paths":[]
+            })),
+            checkpoint_key: None,
+            spec: WorkerSpec {
+                adapter: AdapterKind::Go,
+                program: "node".into(),
+                leading_args: vec![worker.clone().into_os_string()],
+                display: "read-ahead fixture".into(),
+                artifact_path: worker.clone(),
+                runtime_requirement: None,
+                expected_version: None,
+                release_attested: false,
+                attested_rust_sysroot: None,
+            },
+        });
+        let config = Config::default();
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        store.start_scan("read-ahead", &root, false)?;
+        let context = AnalysisExecutionContext {
+            root: &root,
+            scan_id: "read-ahead",
+            config: &config,
+            cache_mode: ScanCacheMode::Disabled,
+            cancellation,
+            tool_fingerprints: &ToolFingerprintMemo::default(),
+        };
+        let results_ahead = ResultsAhead::default();
+        let mut taken = Vec::new();
+        let run = execute_analysis_units_with_known(
+            &mut store,
+            &context,
+            work.into(),
+            |store, unit_id, output, _| {
+                let output = output.read(&context);
+                let is_ahead = results_ahead.take_of(store, &output)?.is_some();
+                assert_eq!(store.has_rows_ahead(), is_ahead);
+                store.discard_rows_ahead()?;
+                taken.push((unit_id.to_owned(), output.events.len(), is_ahead));
+                Ok(output.error.is_none())
+            },
+            |_, _| true,
+            None,
+            Some(&results_ahead),
+        );
+        // This only goes on while the executor waits.
+        let when_stored = async {
+            while results_ahead.stored_events() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if cancel_when_stored {
+                cancellation.cancel();
+                return Ok(());
+            }
+            std::fs::write(&stored, "")
+        };
+        let (progress, written) = tokio::join!(run, when_stored);
+        written?;
+        Ok((progress?, taken))
+    }
+
+    #[tokio::test]
+    async fn the_next_result_is_stored_while_its_worker_writes() -> Result<()> {
+        let (progress, taken) =
+            run_ahead_of_a_large_result(&CancellationToken::new(), false).await?;
+        assert!(progress.units.iter().all(|unit| unit.status == "completed"));
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0], ("first".into(), 204, true));
+        // The second may be complete before its turn.
+        assert_eq!((taken[1].0.as_str(), taken[1].1), ("second", 204));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_is_cancelled_while_it_stores_ahead() -> Result<()> {
+        let started = Instant::now();
+        let (progress, taken) =
+            run_ahead_of_a_large_result(&CancellationToken::new(), true).await?;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(progress.stop_reason.as_deref(), Some("cancelled"));
+        assert!(progress.units.iter().all(|unit| unit.status == "cancelled"));
+        // The part that arrived is taken as an ordinary result.
+        let (unit, events, is_ahead) = &taken[0];
+        assert!(unit == "first" && *events > 64 && !is_ahead);
         Ok(())
     }
 

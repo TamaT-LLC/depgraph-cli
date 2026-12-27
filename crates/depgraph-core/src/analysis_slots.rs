@@ -70,7 +70,8 @@ struct UnitQueue {
     results: BTreeMap<usize, usize>,
     /// The unit whose result the Store takes next.
     next_ingest: usize,
-    /// Whether the Store is taking the result of the unit before that.
+    /// Whether the Store is taking the result of the unit before that, or rows of
+    /// this one while its worker still writes.
     store_is_busy: bool,
 }
 
@@ -191,7 +192,16 @@ impl UnitSlots {
         self.queue.borrow().next_ingest
     }
 
-    /// Notes that the Store has taken the result it was given.
+    /// Notes that the Store takes the next result while its worker writes it.
+    pub(crate) fn keep_store_busy(&self) {
+        self.queue.send_if_modified(|queue| {
+            queue.store_is_busy = true;
+            // The executor asks again whenever it goes on.
+            false
+        });
+    }
+
+    /// Notes that the Store has taken what it was given.
     pub(crate) fn store_is_free(&self) {
         self.queue.send_if_modified(|queue| {
             queue.store_is_busy = false;

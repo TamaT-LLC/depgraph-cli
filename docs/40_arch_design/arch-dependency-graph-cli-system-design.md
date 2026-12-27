@@ -282,7 +282,7 @@ core は各言語の詳細な AST / HIR 型を直接保持しない。
 
 ### 6.2 Language Worker
 
-worker は独立 process とし、versioned NDJSON を stdout へ返す。ログは stderr へ出す。core は worker が書いている間に stdout を読み進めて検証し、worker の終了と検証の両方が済んでから結果を使う。
+worker は独立 process とし、versioned NDJSON を stdout へ返す。ログは stderr へ出す。core は worker が書いている間に stdout を読み進めて検証し、worker の終了と検証の両方が済んでから結果を使う。検証が追いつかないときは、読むのを止めて worker を待たせる。待たせるのは 1 回につき制限時間の 1 割までで、超えたらその結果は待たせずに読み切る。待たせたときは、制限時間をそこから数え直す。制限時間を進み具合で延ばさない worker（Python など）は待たせない。大きな結果の行は、その前に Store の開いた transaction へ入れることがあるが、commit は同じ条件を満たしてから行う。
 
 - `depgraph-rust-worker`
 - `depgraph-go-worker`

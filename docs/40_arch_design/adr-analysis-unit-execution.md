@@ -39,6 +39,7 @@ The scheduler derives every batch from the pre-split plan before any worker star
 Go workers also advertising `analysis-unit-typed-v1` receive a separate `typed` stage between them.
 A later stage waits for the output of the last chunk of the stage before it in its own unit; other units can proceed concurrently.
 The Go semantic stage waits longer, until every typed chunk of its unit has been saved and ingested.
+When the next result in schedule order has at least 50,000 events, its nodes, sites, edges and diagnostics enter Store while the worker still writes them, in a transaction that stays open until the result is complete, validated and accepted. A result that fails, or that differs from what arrived, rolls them back and is ingested as a whole. Web results and attempts that may copy the current snapshot are always ingested as a whole.
 Web stages use source batches; TypeScript retains the project context while AST transfer and dependency extraction select the current batch.
 Side-effect imports retain direct file-target AST witnesses without recursively
 collecting unused declarations. A later named reference upgrades a witness to
@@ -110,6 +111,7 @@ max_context_source_bytes = 67108864
 
 The worker timeout measures inactivity during normal scans.
 New completed phases and increasing work counters extend it; duplicate messages and phase starts do not.
+It also starts anew when core holds up the worker because its output arrives faster than it is checked.
 A compiler API that cannot report intermediate progress remains subject to this budget.
 Standalone worker and delta requests retain their existing timeout contract.
 

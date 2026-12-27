@@ -1,5 +1,6 @@
 //! Progress is an advancing work counter or a new completed phase, never a
 //! repeated log line or a heartbeat. It extends a unit's inactivity deadline.
+//! So does holding up a worker that writes faster than its output is checked.
 
 use std::collections::{BTreeMap, BTreeSet};
 

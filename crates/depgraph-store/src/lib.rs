@@ -42,6 +42,7 @@ mod repeated_scan;
 mod retention;
 mod root_notation;
 mod row_scan;
+mod rows_ahead;
 mod runtime;
 mod schema;
 mod snapshot;
@@ -110,6 +111,7 @@ pub use records::*;
 pub use repeated_scan::{RepeatedSnapshot, SealCheck};
 pub use retention::inspect_store_metadata_read_only;
 use root_notation::RootNotations;
+use rows_ahead::RowsAhead;
 pub use runtime::{
     PreparedRuntimeImport, RuntimeEdgeContext, RuntimeImportRecoveryIdentity, RuntimeImportResult,
     RuntimeSessionDelta, RuntimeSessionRecord, runtime_context_for_edge,
@@ -434,6 +436,7 @@ pub struct Store {
     prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
     health_node_facts: RefCell<Option<health_dependency::CachedHealthNodeFacts>>,
     background_checkpoints: Option<BackgroundCheckpoints>,
+    rows_ahead: Option<RowsAhead>,
 }
 
 impl Store {
@@ -451,6 +454,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            rows_ahead: None,
         };
         store.migrate()?;
         Ok(store)
@@ -490,6 +494,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            rows_ahead: None,
         };
         let current = store.schema_version()?;
         if !(minimum_schema..=maximum_schema).contains(&current) {
@@ -509,6 +514,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            rows_ahead: None,
         };
         store.migrate()?;
         Ok(store)
@@ -1589,11 +1595,11 @@ impl Store {
     /// the diagnostics and which of several events with one ID wins. Nodes,
     /// sites and edges in ID order are written fastest, because the store keeps
     /// them in that order.
-    pub fn ingest_graph_events(
+    pub fn ingest_graph_events<T: AsRef<str> + Sync>(
         &mut self,
         scan_id: &str,
         before: &[Value],
-        graph_events: Vec<Box<str>>,
+        graph_events: Vec<T>,
         after: &[Value],
         unit: Option<&AnalysisUnitResult<'_>>,
     ) -> Result<()> {
@@ -1603,26 +1609,13 @@ impl Store {
             return Ok(());
         }
         self.change_staging_scan(scan_id, |tx| {
-            let mut next_diagnostic_ordinal = None;
-            for event in before {
-                ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
-            }
-            let deferred_indexes = defer_graph_indexes(tx, graph_events.len())?;
-            ingest_graph_events_in_transaction(
-                tx,
-                &graph_events,
-                scan_id,
-                &mut next_diagnostic_ordinal,
-            )?;
-            // Building an index takes memory as well.
-            drop(graph_events);
-            for create_index in deferred_indexes {
-                tx.execute_batch(&create_index)?;
-            }
-            for event in after {
-                ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
-            }
-            unit.map_or(Ok(()), |unit| finish_analysis_unit(tx, scan_id, unit))
+            ingest_around_graph(tx, scan_id, before, after, unit, None, |ordinal| {
+                let deferred_indexes = defer_graph_indexes(tx, graph_events.len())?;
+                ingest_graph_events_in_transaction(tx, &graph_events, scan_id, ordinal)?;
+                // Building an index takes memory as well.
+                drop(graph_events);
+                Ok(deferred_indexes)
+            })
         })
     }
 
@@ -3630,11 +3623,36 @@ fn insert_graph_row(
     }
 }
 
+/// Ingests the events before and after the graph events of a worker, and
+/// terminalizes the ledger row of its unit. `ingest_graph` ingests the graph
+/// events, or has done so, and returns the statements that create the indexes
+/// that it dropped.
+fn ingest_around_graph(
+    tx: &Connection,
+    scan_id: &str,
+    before: &[Value],
+    after: &[Value],
+    unit: Option<&AnalysisUnitResult<'_>>,
+    mut next_diagnostic_ordinal: Option<i64>,
+    ingest_graph: impl FnOnce(&mut Option<i64>) -> Result<Vec<String>>,
+) -> Result<()> {
+    for event in before {
+        ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
+    }
+    for create_index in ingest_graph(&mut next_diagnostic_ordinal)? {
+        tx.execute_batch(&create_index)?;
+    }
+    for event in after {
+        ingest_checked_event(tx, event, scan_id, &mut next_diagnostic_ordinal)?;
+    }
+    unit.map_or(Ok(()), |unit| finish_analysis_unit(tx, scan_id, unit))
+}
+
 /// Ingests graph events that are still JSON text. The rows are prepared on
 /// other threads and inserted in the order of `events`.
-fn ingest_graph_events_in_transaction(
+fn ingest_graph_events_in_transaction<T: AsRef<str> + Sync>(
     tx: &Connection,
-    events: &[Box<str>],
+    events: &[T],
     scan_id: &str,
     next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
@@ -3642,7 +3660,7 @@ fn ingest_graph_events_in_transaction(
         events,
         JsonTape::default,
         |tape, event| -> Result<Option<GraphRow<'_>>> {
-            let Some(json) = tape.parse(event) else {
+            let Some(json) = tape.parse(event.as_ref()) else {
                 return Ok(None);
             };
             let json = JsonView::Written(json);
@@ -3660,7 +3678,7 @@ fn ingest_graph_events_in_transaction(
                     // Not written the way serde_json writes it: rare, so it is
                     // parsed here.
                     None => {
-                        let event = serde_json::from_str::<Value>(event)?;
+                        let event = serde_json::from_str::<Value>(event.as_ref())?;
                         ingest_checked_event(tx, &event, scan_id, next_diagnostic_ordinal)?;
                     }
                 }
@@ -3748,24 +3766,41 @@ fn finish_analysis_unit(
 /// after `new_rows` insertions costs less than updating them for every row,
 /// and returns the statements that create them.
 ///
-/// Building an index reads the whole table, but it sorts the keys instead of
-/// changing pages at random positions. It wins while the tables hold no more
-/// rows than are added. Other connections never see the tables without their
-/// indexes, because both steps belong to `tx`.
+/// Other connections never see the tables without their indexes, because both
+/// steps belong to `tx`.
 fn defer_graph_indexes(tx: &Connection, new_rows: usize) -> Result<Vec<String>> {
-    if new_rows < LARGE_INGESTION_EVENTS {
+    if new_rows < LARGE_INGESTION_EVENTS || !is_rebuilding_faster(stored_graph_rows(tx)?, new_rows)
+    {
         return Ok(Vec::new());
     }
-    let stored_rows: i64 = tx.query_row(
+    drop_graph_indexes(tx)
+}
+
+/// Whether building the secondary indexes of the graph tables again is faster
+/// than updating them for each of `new_rows`.
+///
+/// Building an index reads the whole table, but it sorts the keys instead of
+/// changing pages at random positions. Both take about as long when the tables
+/// hold twice the rows that are added.
+fn is_rebuilding_faster(stored_rows: usize, new_rows: usize) -> bool {
+    stored_rows <= new_rows.saturating_mul(2)
+}
+
+/// About how many nodes, sites and edges the store holds.
+fn stored_graph_rows(connection: &Connection) -> Result<usize> {
+    let rows: i64 = connection.query_row(
         "SELECT (SELECT COALESCE(MAX(rowid), 0) FROM nodes)
               + (SELECT COALESCE(MAX(rowid), 0) FROM sites)
               + (SELECT COALESCE(MAX(rowid), 0) FROM edges)",
         [],
         |row| row.get(0),
     )?;
-    if usize::try_from(stored_rows)? > new_rows {
-        return Ok(Vec::new());
-    }
+    Ok(usize::try_from(rows)?)
+}
+
+/// Drops the secondary indexes of the graph tables, and returns the statements
+/// that create them.
+fn drop_graph_indexes(tx: &Connection) -> Result<Vec<String>> {
     let indexes = tx
         .prepare(
             "SELECT name, sql FROM sqlite_schema

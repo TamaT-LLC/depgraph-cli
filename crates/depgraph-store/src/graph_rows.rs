@@ -653,4 +653,112 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A node, a site, an edge and a diagnostic for each of `numbers`, in that
+    /// order, as text.
+    fn numbered_events(numbers: std::ops::Range<usize>) -> Vec<String> {
+        let events = events();
+        let of_kind = |(event, key): (&Value, &str)| {
+            let event = event.clone();
+            let key = key.to_owned();
+            numbers.clone().map(move |number| {
+                let mut event = event.clone();
+                event[&key]["id"] = json!(format!("{key}:{number:05}"));
+                if key == "edge" {
+                    event[&key]["site_id"] = json!(format!("site:{number:05}"));
+                }
+                event.to_string()
+            })
+        };
+        (events.iter().zip(["node", "site", "edge", "diagnostic"]))
+            .flat_map(of_kind)
+            .collect()
+    }
+
+    #[test]
+    fn rows_stored_ahead_are_like_those_of_a_complete_result() -> Result<()> {
+        let before = [json!({"event":"profile_declared","scan_id":"scan","profile":{"id":"p"}})];
+        let after = [
+            json!({"event":"file_completed","scan_id":"scan","adapter":"web",
+            "path":"a.ts","discovered_sites":0,"emitted_sites":0,"skipped":false}),
+        ];
+        let few = numbered_events(0..1_000);
+        let many = numbered_events(1_000..3_000);
+        let store = || -> Result<Store> {
+            let mut store = Store::open_in_memory()?;
+            store.start_scan("scan", Path::new("/fixture"), false)?;
+            store.ingest_graph_events("scan", &before, few.clone(), &[], None)?;
+            Ok(store)
+        };
+        let mut complete = store()?;
+        let earlier = graph_rows(&complete)?;
+        let expected_indexes = indexes(&complete)?;
+        complete.ingest_graph_events("scan", &before, many.clone(), &after, None)?;
+        let expected = graph_rows(&complete)?;
+
+        // The indexes are dropped when the 3,000 rows of the store with an index
+        // are no more than twice the new ones: at the first batch, at the second,
+        // or never.
+        for (expected_events, batch, events, dropped_after) in [
+            (many.len(), 1_000, &many[..], 1),
+            (0, 1_000, &many[..], 2),
+            (0, 500, &many[..1_000], usize::MAX),
+        ] {
+            let mut ahead = store()?;
+            ahead.start_rows_ahead("scan", expected_events)?;
+            for (at, batch) in events.chunks(batch).enumerate() {
+                ahead.ingest_rows_ahead(batch)?;
+                assert_eq!(
+                    indexes(&ahead)? != expected_indexes,
+                    at + 1 >= dropped_after,
+                    "batch {at} of {expected_events} expected events"
+                );
+            }
+            // What was stored ahead goes back as a whole.
+            ahead.discard_rows_ahead()?;
+            assert!(!ahead.has_rows_ahead() && ahead.connection.is_autocommit());
+            assert!(graph_rows(&ahead)? == earlier);
+            assert_eq!(indexes(&ahead)?, expected_indexes);
+
+            // Starting again also takes back what was left.
+            ahead.start_rows_ahead("scan", 0)?;
+            ahead.ingest_rows_ahead(&few[..10])?;
+            ahead.start_rows_ahead("scan", expected_events)?;
+            for batch in many.chunks(batch) {
+                ahead.ingest_rows_ahead(batch)?;
+            }
+            ahead.finish_rows_ahead(&before, &after, None)?;
+            assert!(!ahead.has_rows_ahead() && ahead.connection.is_autocommit());
+            assert!(graph_rows(&ahead)? == expected);
+            assert_eq!(indexes(&ahead)?, expected_indexes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rows_ahead_need_a_scan_in_progress_and_a_valid_end() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        assert!(store.start_rows_ahead("unknown", 0).is_err());
+        store.discard_rows_ahead()?;
+        assert!(store.connection.is_autocommit());
+        assert!(store.ingest_rows_ahead(&["{}"]).is_err());
+        assert!(store.finish_rows_ahead(&[], &[], None).is_err());
+
+        store.start_scan("scan", Path::new("/fixture"), false)?;
+        store.start_rows_ahead("scan", 0)?;
+        store.ingest_rows_ahead(&numbered_events(0..10))?;
+        let other = json!({"event":"scan_started","scan_id":"other"});
+        assert!(store.finish_rows_ahead(&[other], &[], None).is_err());
+        // The rows still wait, so they can be taken back.
+        assert!(store.has_rows_ahead());
+        store.discard_rows_ahead()?;
+        assert_eq!(graph_rows(&store)?.len(), 0);
+
+        // SQLite ends the transaction itself when the disk is full.
+        store.start_rows_ahead("scan", 0)?;
+        store.connection.execute_batch("ROLLBACK")?;
+        store.discard_rows_ahead()?;
+        assert!(!store.has_rows_ahead());
+        Ok(())
+    }
 }
