@@ -373,6 +373,7 @@ test("a comment in a helper does not state a parent route", async (context) => {
     '/** Links to `createFileRoute("/posts")`. */',
     '/** createFileRoute("/posts") handles /posts/* */',
     '/**\n * createFileRoute("/posts") handles\n * /posts/*\n */',
+    'export const size = 1; /* routes/*.tsx: createFileRoute("/posts") */',
   ]) {
     const root = await project(context, {
       "package.json": manifest("comment"),
