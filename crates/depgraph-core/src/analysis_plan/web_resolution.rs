@@ -368,12 +368,14 @@ pub(super) fn resolve_in_root_dirs(
     if paths.iter().flatten().all(|other| unit_of(other) == own) {
         return None;
     }
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let lower_case = extension.to_ascii_lowercase();
     // `files` leaves out an image, so its path decides.
-    let is_asset = path
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension));
-    // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
+    let is_asset = ASSET_EXTENSIONS.contains(&lower_case.as_str());
+    // The plan reads neither a suffixed name nor the entry in the manifest of a
+    // directory, and `files` leaves out a script with an upper-case extension.
     let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
+        || (extension != lower_case && matches!(lower_case.as_str(), "js" | "jsx" | "mjs" | "cjs"))
         || paths
             .iter()
             .flatten()
@@ -459,15 +461,14 @@ enum WorkerLookup {
 
 /// Exactly the files that the worker tries for a relative import of `path`, as
 /// `fileBaseCandidates` in `imports.ts` lists them. A file that only
-/// [`source_candidates`] has must not hide one in another root directory. The
-/// inventory has no source with an upper-case extension, so none is replaced.
+/// [`source_candidates`] has must not hide one in another root directory.
 fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
     let name_start = path.rfind('/').map_or(0, |index| index + 1);
     let (stem, extension) = match path[name_start..].rfind('.') {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
         _ => (path, ""),
     };
-    let substitutes: &[&str] = match extension {
+    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
         ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
         ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
         ".mjs" => &[".mts", ".d.mts", ".mjs"],

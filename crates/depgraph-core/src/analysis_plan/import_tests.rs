@@ -1161,8 +1161,10 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
         // An import for types passes over JSON, and one for values does not.
         ("apps/web/src/value/index.json", "./value", OPEN),
         ("apps/web/src/value", "./value", OTHER),
-        // The inventory of the plan leaves out this file, which the worker finds.
-        ("apps/web/src/value.JS", "./value.JS", OWN),
+        // The inventory of the plan leaves out `value.JS`, which the worker finds first.
+        ("apps/web/src/value.JS", "./value.JS", OPEN),
+        ("apps/web/src/unrelated.ts", "./value.JS", OPEN),
+        ("apps/web/src/value.ts", "./value.JS", OWN),
     ] {
         assert_eq!(
             target_of(own_file, specifier)?,
