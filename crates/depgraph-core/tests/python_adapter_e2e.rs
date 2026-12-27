@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::Result;
 use depgraph_core::{
-    BlockerKind, CancellationToken, FindingKind, ImpactFilters, ScanCacheMode, doctor_for_root,
+    BlockerKind, CancellationToken, FindingKind, HealthFinding, ImpactFilters, ScanCacheMode,
+    doctor_for_root,
     service::{
         DepgraphCapability, DepgraphCapabilitySet, DepgraphService, DepgraphServiceConfig,
         HealthFindingsRequest, ImpactRequest, ScanRequest,
@@ -147,6 +148,21 @@ async fn python_static_scan_persists_graph_without_running_project_code() -> Res
     Ok(())
 }
 
+fn health_findings(
+    service: &DepgraphService,
+    kinds: Vec<FindingKind>,
+) -> Result<Vec<HealthFinding>> {
+    let mut snapshot = service.start_snapshot_request("current")?;
+    Ok(service
+        .health_findings(
+            &mut snapshot,
+            &HealthFindingsRequest::try_new(kinds, vec![], vec![], 100)?,
+            &CancellationToken::new(),
+        )?
+        .findings()
+        .to_vec())
+}
+
 #[tokio::test]
 async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -159,6 +175,8 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
         ),
         ("setup.cfg", "[options]\ninstall_requires =\n    from-cfg\n"),
         ("requirements-dev.txt", "test-runner==1\n"),
+        // The graph has no declaration of this one.
+        ("requirements-empty.txt", "# None yet.\n"),
         (
             "app.py",
             "import web_client\nimport from_cfg\nimport other\n",
@@ -171,21 +189,15 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
     let request = ScanRequest::new(false, ScanCacheMode::Enabled);
     assert_eq!(service.scan(&request).await?.outcome().exit_code, 0);
 
-    let findings = || -> Result<Vec<_>> {
-        let mut snapshot = service.start_snapshot_request("current")?;
-        let kinds = vec![
-            FindingKind::UnusedDependency,
-            FindingKind::TestOnlyDependency,
-            FindingKind::ManifestMismatch,
-        ];
-        Ok(service
-            .health_findings(
-                &mut snapshot,
-                &HealthFindingsRequest::try_new(kinds, vec![], vec![], 100)?,
-                &CancellationToken::new(),
-            )?
-            .findings()
-            .to_vec())
+    let findings = || {
+        health_findings(
+            &service,
+            vec![
+                FindingKind::UnusedDependency,
+                FindingKind::TestOnlyDependency,
+                FindingKind::ManifestMismatch,
+            ],
+        )
     };
     let scanned = findings()?;
     assert_eq!(scanned.len(), 1, "{scanned:#?}");
@@ -203,6 +215,7 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
         root.join("pyproject.toml"),
         "[project]\nname='demo'\ndependencies=['web.client', 'added']\n",
     )?;
+    fs::write(root.join("requirements-empty.txt"), "first\n")?;
     let edited = findings()?;
     let mismatches: BTreeSet<_> = edited
         .iter()
@@ -214,7 +227,37 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
         BTreeSet::from([
             "graph dependency site is absent from the request-fixed manifest: other-name",
             "manifest pyproject.toml declares added but the snapshot has no matching site",
+            "manifest requirements-empty.txt declares first but the snapshot has no matching site",
         ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_829_a_rejected_python_manifest_is_no_mismatch_until_it_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir_all(&root)?;
+    let manifest = "[options]\ninstall_requires =\n    unread\n";
+    // The worker rejects the repeated section.
+    fs::write(root.join("setup.cfg"), format!("{manifest}[options]\n"))?;
+    let service = service(&root, &temp.path().join("graph.sqlite"))?;
+    let request = ScanRequest::new(false, ScanCacheMode::Enabled);
+    service.scan(&request).await?;
+
+    let mismatches = || -> Result<Vec<_>> {
+        Ok(
+            health_findings(&service, vec![FindingKind::ManifestMismatch])?
+                .into_iter()
+                .map(|finding| finding.reason)
+                .collect(),
+        )
+    };
+    assert_eq!(mismatches()?, Vec::<String>::new());
+    fs::write(root.join("setup.cfg"), manifest)?;
+    assert_eq!(
+        mismatches()?,
+        ["manifest setup.cfg declares unread but the snapshot has no matching site"]
     );
     Ok(())
 }
