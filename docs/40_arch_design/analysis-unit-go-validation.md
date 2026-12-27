@@ -160,9 +160,9 @@ requests to package roots; the worker's hybrid loader then:
 
 SSA is built with `ssautil.Packages` over that declared program
 (`package-with-declaration-deps`). CHA is the only call-graph algorithm;
-RTA/VTA require bodies on every dependency and are not attempted. After
-`ssa.Program.Build` the worker drops `Syntax` and `TypesInfo` before CHA and
-mapping, and reports `go_ssa_mapping` progress every 64 pending call sites.
+RTA/VTA require bodies on every dependency and are not attempted. Once the SSA
+packages exist, the worker drops `Syntax` and `TypesInfo` before it builds their
+functions, and reports `go_ssa_mapping` progress every 64 pending call sites.
 The core sets `GOMEMLIMIT` to 75% of `scan.max_worker_memory_bytes` on every
 Go worker, leaving headroom for memory outside the Go runtime and child
 processes. The 250 ms RSS watch still enforces the configured limit over the
