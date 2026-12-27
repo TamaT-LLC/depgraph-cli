@@ -352,8 +352,26 @@ function routeReference(expression: Expression): string | null {
   return isIdentifier(receiver) ? receiver.text : null;
 }
 
+const identifierName = (node: Node): string | null => (isIdentifier(node) ? node.text : null);
+
 function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
+}
+
+/** Whether a call makes a tree in code: `route.addChildren(...)` or `createRouter(...)`. */
+function isTreeCall(node: Node, bindings: ReadonlyMap<string, string>): node is CallExpression {
+  if (!isCallExpression(node)) return false;
+  return calledMethod(node) === "addChildren" || bindings.get(identifierName(node.expression) ?? "") === "createRouter";
+}
+
+/** Whether a file makes a tree in code from one of the routes that it declares. */
+function buildsTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>, declared: readonly RouteDeclaration[]): boolean {
+  const names = new Set<string | null>(declared.map(({ name }) => name));
+  let isBuilt = false;
+  visit(sourceFile, (call) => {
+    if (isTreeCall(call, bindings)) visit(call, (node) => { isBuilt ||= names.has(identifierName(node)); });
+  });
+  return isBuilt;
 }
 
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
@@ -719,7 +737,7 @@ export function collectTanStackRouterSemanticDelta(
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
     .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
-    .filter((file) => !/\b(?:addChildren|createRouter)\b/u.test(input.sources.get(file) ?? "")));
+    .filter((file) => bindingsByPath.has(file) && !buildsTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!, declarationsByPath.get(file)!)));
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
