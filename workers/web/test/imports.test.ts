@@ -2240,25 +2240,21 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
   }
 });
 
-test("a pnpm link does not stand for a package that changed after the lockfile was written", async (context) => {
+test("a pnpm link stands for the package that its specifier and the lockfile name", async (context) => {
   for (const [specifier, version, lib, isLinked] of [
-    ["workspace:^2.0.0", "link:../lib", "1.0.0", false],
-    ["workspace:lib@^2.0.0", "link:../lib", "1.0.0", false],
-    ["workspace:lib@^1.0.0", "link:../lib", "1.2.0", true],
-    ["workspace:^1.0.0", "link:../lib", "1.0.0-beta.1", true],
-    ["workspace:^1.0.0", "link:../lib", "2.0.0-beta.1", false],
+    // pnpm writes these links, whether or not the version fits.
+    ["workspace:^1.0.0", "link:../lib", "1.2.0", true],
+    ["workspace:^2.0.0", "link:../lib", "1.0.0", true],
+    ["workspace:lib@^2.0.0", "link:../lib", "1.0.0", true],
     ["workspace:1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
-    ["workspace:lib@1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
     ["workspace:latest", "link:../lib", "1.0.0", true],
-    ["workspace:>=1.0.0 <2.0.0", "link:../lib", "2.0.0-beta.1", true],
-    ["workspace:>=1.0.0 <2.0.0", "link:../lib", "2.0.0", false],
     ["workspace:^", "link:../lib", "1.0.0", true],
-    ["workspace:~", "link:../lib", "1.0.0", true],
     ["workspace:../lib", "link:../lib", "1.0.0", true],
     // The lockfile or the specifier names another package, which was at that path.
     ["catalog:", "renamed@file:packages/lib(ms@2.0.0)", "1.0.0", false],
     ["npm:other@^1.0.0", "link:../lib", "1.0.0", false],
     ["workspace:other@*", "link:../lib", "1.0.0", false],
+    ["workspace:@scope/lib@*", "link:../lib", "1.0.0", false],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       name: "lib",
@@ -2270,11 +2266,6 @@ test("a pnpm link does not stand for a package that changed after the lockfile w
     });
     const label = `${specifier} ${version} ${lib}`;
     assert.equal(selection.workspacePackages.length === 1 && selection.precision === "exact", isLinked, label);
-    // `workspace:` never leads to the registry.
-    if (specifier.startsWith("workspace:")) {
-      assert.deepEqual(selection.workspacePackages.map(({ relativePath }) => relativePath), ["packages/lib"], label);
-      assert.deepEqual(selection.externalInstances, [], label);
-    }
     if (version.startsWith("renamed@")) assert.deepEqual(selection.externalInstances.map(({ locator }) => locator), [`pnpm:${version}`]);
   }
 });

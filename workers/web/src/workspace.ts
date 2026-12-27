@@ -475,27 +475,13 @@ function linkedDirectory(root: string, { owner, name }: InstallRequest, imported
 }
 
 /**
- * `workspace:lib@^1.0.0` asks for a package like `npm:`. A range after `workspace:`
- * also admits prereleases, even `2.0.0-beta.1` for `<2.0.0`, but not for `^1.0.0`.
+ * pnpm 10 and 11 link `workspace:^2.0.0` to a package of another version when
+ * none fits, but only to the package that `workspace:lib@^2.0.0` names.
  */
 function contradictsLink(alias: string, specifier: string, { name, version }: PackageRecord): boolean {
   if (!specifier.startsWith("workspace:")) return contradictsSpecifier(alias, specifier, name, version);
-  const reference = specifier.slice("workspace:".length);
-  const asked = /^[^.].*@/u.test(reference) ? `npm:${reference}` : reference;
-  const compared = /\d-|</u.test(rangeOfSpecifier(asked)) ? version : version.split("-", 1)[0]!;
-  return contradictsSpecifier(alias, asked, name, compared);
-}
-
-/** `workspace:` never means a package from the registry, so a package that does not fit is still the best guess. */
-function contradictedLinkSelection(linked: PackageRecord, specifier: string): PackageInstallSelection | null {
-  if (!specifier.startsWith("workspace:")) return null;
-  return {
-    workspacePackages: [linked],
-    externalInstances: [],
-    declaredLocal: true,
-    precision: "heuristic",
-    reason: "workspace_package_resolution_not_proven",
-  };
+  const named = specifier.match(/^workspace:(@?[^@./][^@]*)@/u)?.[1];
+  return named !== undefined && named !== name;
 }
 
 /**
@@ -512,7 +498,7 @@ function linkedPackageSelection(
 ): PackageInstallSelection | null {
   const isNamed = [linked.name, lockedPackage(name, version).name].every((found) => found === name);
   if (!isNamed || linked.workspaceRoot !== owner.workspaceRoot) return installed;
-  if (contradictsLink(name, specifier, linked)) return contradictedLinkSelection(linked, specifier);
+  if (contradictsLink(name, specifier, linked)) return null;
   return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
 }
 
