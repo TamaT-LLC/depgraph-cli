@@ -369,8 +369,8 @@ const BUN_PACKAGES: WorkspaceFixture = {
   lib: { dependencies: { "is-number": "catalog:old" } },
 };
 
-async function selectBun(context: TestContext, root: Manifest, importer: string, name: string, app: Manifest = {}) {
-  const workspace = await discoverFixture(context, { ...BUN_PACKAGES, app: { ...BUN_PACKAGES.app, ...app }, root });
+async function selectBun(context: TestContext, root: Manifest, importer: string, name: string, fixture: WorkspaceFixture = {}) {
+  const workspace = await discoverFixture(context, { ...BUN_PACKAGES, ...fixture, root });
   const owner = workspace.packages.find((record) => record.name === importer)!;
   const { externalInstances, ...selection } = selectPackageInstallCandidates(workspace, owner, name);
   return { ...selection, externalInstances: externalInstances.map(({ locator }) => locator) };
@@ -412,12 +412,8 @@ test("Bun reads the default catalog from either field", async (context) => {
 test("an override stands in for an entry that the Bun catalog lacks", async (context) => {
   const app = { dependencies: { ms: "catalog:" } };
   const lock = ["bun.lock", BUN_LOCK.replace('"ms":"^2.1.0"', '"ms":"catalog:"')] as const;
-  const select = async (overrides: Manifest) => {
-    const workspace = await discoverFixture(context, { lock, app, root: { workspaces: BUN_ROOT.workspaces, overrides } });
-    return selectPackageInstallCandidates(workspace, workspace.packages.find(({ name }) => name === "@fx/app")!, "ms");
-  };
-  const overridden = await select({ ms: "2.0.0" });
-  assert.deepEqual([overridden.precision, overridden.reason], ["exact", OVERRIDDEN]);
+  const select = (overrides: Manifest) => selectBun(context, { workspaces: BUN_ROOT.workspaces, overrides }, "@fx/app", "ms", { lock, app });
+  assert.deepEqual(await select({ ms: "2.0.0" }), placed("bun:ms@2.0.0", OVERRIDDEN));
   for (const overrides of [{}, { "ms@^2": "2.0.0" }, { ms: "catalog:" }]) {
     assert.notEqual((await select(overrides)).precision, "exact", JSON.stringify(overrides));
   }
@@ -476,7 +472,7 @@ test("Bun reads the forms of an override that npm, pnpm, and Yarn write", async 
 test("an override for one importer follows its manifest, not the lockfile", async (context) => {
   const { workspaces } = BUN_ROOT;
   const select = (app: Manifest, overrides: Manifest) => (
-    selectBun(context, { workspaces, overrides }, "@fx/app", "ms", app)
+    selectBun(context, { workspaces, overrides }, "@fx/app", "ms", { app: { ...BUN_PACKAGES.app, ...app } })
   );
   const overridden = placed("bun:ms@2.0.0", OVERRIDDEN);
   assert.deepEqual(await select({}, { "@fx/app@1>ms": "2.0.0" }), overridden);

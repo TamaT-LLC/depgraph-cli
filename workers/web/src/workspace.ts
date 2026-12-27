@@ -1179,7 +1179,7 @@ function placedInstalls(importers: LockedImporters, catalogs: Record<string, unk
       const instance = lookup(directory, importer, name);
       if (instance === null) return [];
       const catalogRange = catalogRangeOf(catalogs, name, installRange);
-      const isOverridden = catalogRange === null || isOutside(catalogRange, instance.version);
+      const isOverridden = !admits(catalogRange, instance.version);
       return [[pnpmImporterKey(directory, name), { directory, name, range: installRange, catalogRange, instance, isOverridden }]];
     })
   )));
@@ -1293,6 +1293,7 @@ type ScopeManifests = ReadonlyMap<string, Record<string, unknown> | null>;
  * changed after the lockfile was written.
  */
 function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string, manifests: ScopeManifests): PlacedInstalls {
+  if (installs.size === 0) return installs;
   const root = manifests.get(".") ?? {};
   const importers = lockedImporters([...manifests]);
   const overrides = Map.groupBy(rootOverrides(manager, root), ({ target }) => target.name);
@@ -1322,9 +1323,9 @@ function isForOtherVersion(parent: PnpmOverrideSelector | null, { version }: Loc
 }
 
 function isForOtherRange(target: PnpmOverrideSelector, declared: string | null): boolean {
+  if (target.range === null) return false;
   // Bun applies one with a range to no `catalog:` that the catalog lacks.
-  if (declared === null) return target.range !== null;
-  return target.range !== null && areDisjoint(target.range, declared);
+  return declared === null || areDisjoint(target.range, declared);
 }
 
 function admits(range: string | null | undefined, version: string): boolean {
