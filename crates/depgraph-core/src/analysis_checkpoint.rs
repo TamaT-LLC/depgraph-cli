@@ -11,6 +11,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -149,22 +150,9 @@ impl UnitCheckpointStore {
     ) -> Result<Option<Vec<crate::analysis_split::AnalysisSplitRefinement>>> {
         let path = self.directory.join(format!("refinements-{key}.json"));
         let limit = self.max_bytes.min(1024 * 1024);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = read_checkpoint_file(&path, limit)? else {
+            return Ok(None);
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit as u64
-        {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        open_checkpoint(&path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Ok(None);
-        }
         let Ok(value) = serde_json::from_slice::<RefinementCheckpoint>(&bytes) else {
             return Ok(None);
         };
@@ -251,24 +239,9 @@ impl UnitCheckpointStore {
         key: &UnitCheckpointKey,
     ) -> Result<Option<(RawCheckpointEvents, String)>> {
         let path = self.checkpoint_path(key)?;
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = read_checkpoint_file(&path, self.max_bytes)? else {
+            return Ok(None);
         };
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() > self.max_bytes as u64
-        {
-            return Ok(None);
-        }
-        let file = open_checkpoint(&path)?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(self.max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > self.max_bytes {
-            return Ok(None);
-        }
         if let Some(events) = find_top_level_events(&bytes) {
             let mut header_bytes = Vec::with_capacity(bytes.len() - events.range.len() + 2);
             header_bytes.extend_from_slice(&bytes[..events.range.start]);
@@ -310,13 +283,11 @@ impl UnitCheckpointStore {
         payload_digest: &str,
     ) -> Result<bool> {
         let path = self.checkpoint_path(key)?;
-        let mut file = open_checkpoint(&path)?;
-        let metadata = file.metadata()?;
+        let Some((mut file, bytes)) = open_checkpoint(&path, self.max_bytes)? else {
+            return Ok(false);
+        };
         let prefix = compact_prefix(key, payload_digest)?;
-        let events_bytes = metadata.len().checked_sub(prefix.len() as u64 + 1);
-        let Some(events_bytes) =
-            events_bytes.filter(|_| metadata.is_file() && metadata.len() <= self.max_bytes as u64)
-        else {
+        let Some(events_bytes) = bytes.checked_sub(prefix.len() as u64 + 1) else {
             return Ok(false);
         };
         let mut observed_prefix = vec![0; prefix.len()];
@@ -488,6 +459,18 @@ impl UnitCheckpointStore {
     }
 }
 
+/// Drops the checkpoints that no longer count when it goes out of scope. That
+/// is once all are written, and none is read any more.
+pub(crate) struct PruneGuard(pub Arc<UnitCheckpointStore>);
+
+impl Drop for PruneGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.prune() {
+            tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
+        }
+    }
+}
+
 fn remove_oldest(
     mut entries: Vec<(std::time::SystemTime, PathBuf, u64)>,
     max_count: usize,
@@ -637,17 +620,23 @@ impl UnitCheckpointStore {
         self.directory.join(COMPLETED_SCAN_FILE)
     }
 
+    /// The record of the scan before, unless a part of it is missing or changed.
     pub(crate) fn read_completed_scan(&self) -> Option<CompletedScanRecord> {
-        self.read_side_file_up_to(COMPLETED_SCAN_MAX_BYTES, &self.completed_scan_path())
-            .ok()
-            .flatten()
+        let sealed: SealedScanRecord<CompletedScanRecord> = self
+            .read_side_file_up_to(COMPLETED_SCAN_MAX_BYTES, &self.completed_scan_path())
+            .ok()??;
+        let digest = json_digest(&sealed.record).ok()?;
+        (digest == sealed.digest).then_some(sealed.record)
     }
 
     pub(crate) fn write_completed_scan(&self, record: &CompletedScanRecord) -> Result<()> {
         self.write_side_file_up_to(
             COMPLETED_SCAN_MAX_BYTES,
             &self.completed_scan_path(),
-            record,
+            &SealedScanRecord {
+                digest: json_digest(record)?,
+                record,
+            },
         )
     }
 
@@ -661,21 +650,10 @@ impl UnitCheckpointStore {
         path: &Path,
     ) -> Result<Option<T>> {
         let limit = self.max_bytes.min(limit);
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > limit as u64 {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        open_checkpoint(path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok((bytes.len() <= limit)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten())
+        Ok(
+            read_checkpoint_file(path, limit)?
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        )
     }
 
     fn write_side_file(&self, path: &Path, value: &impl Serialize) -> Result<()> {
@@ -789,6 +767,19 @@ pub(crate) fn valid_lockfile_reads(reads: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// A record with the digest of its JSON. A field that is lost would otherwise
+/// read as its default.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SealedScanRecord<R> {
+    digest: String,
+    record: R,
+}
+
+fn json_digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -987,15 +978,39 @@ fn ensure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_checkpoint(path: &Path) -> Result<fs::File> {
+/// The regular file at `path` with its length, unless there is none or it is
+/// longer than `limit`. Something else in its place is not opened. It is an
+/// error when the file is replaced or removed meanwhile.
+fn open_checkpoint(path: &Path, limit: usize) -> Result<Option<(fs::File, u64)>> {
+    let is_checkpoint =
+        |metadata: &fs::Metadata| metadata.is_file() && metadata.len() <= limit as u64;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_checkpoint(&metadata) => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // A pipe that has replaced the file meanwhile would wait for a writer.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    Ok(is_checkpoint(&metadata).then_some((file, metadata.len())))
+}
+
+/// The bytes of the file that [`open_checkpoint`] opens.
+fn read_checkpoint_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let Some((file, length)) = open_checkpoint(path, limit)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= limit).then_some(bytes))
 }
 
 /// A compact checkpoint file up to its array of events.
@@ -1485,6 +1500,56 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_record_that_has_lost_a_field_is_not_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
+        let record: CompletedScanRecord = serde_json::from_value(json!({
+            "contract": "contract", "inputs": "inputs", "snapshot_id": "snapshot",
+            "results": {"unit": "digest"},
+            "checkpoints": {"unit": {
+                "payload_digest": "digest", "protocol_events": 2, "is_partial": true,
+                "include_targets": [
+                    {"source": "src/lib.rs", "specifier": "page.html", "is_resolved": true},
+                ],
+            }},
+        }))?;
+        store.write_completed_scan(&record)?;
+        assert_eq!(store.read_completed_scan(), Some(record));
+
+        let path = store.completed_scan_path();
+        let written: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for field in ["include_targets", "is_partial"] {
+            let mut changed = written.clone();
+            let known = changed["record"]["checkpoints"]["unit"].as_object_mut();
+            assert!(known.is_some_and(|known| known.remove(field).is_some()));
+            fs::write(&path, serde_json::to_vec(&changed)?)?;
+            assert_eq!(store.read_completed_scan(), None, "{field}");
+        }
+        Ok(())
+    }
+
+    // A pipe that nobody writes to would block whoever opens it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_is_not_opened() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
+        for path in [store.checkpoint_path(&key())?, store.completed_scan_path()] {
+            let is_made = std::process::Command::new("mkfifo").arg(path).status()?;
+            assert!(is_made.success());
+        }
+        let (sender, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let is_held = store.holds_payload(&key(), "digest").ok();
+            let is_absent = store.read_raw(&key()).is_ok_and(|events| events.is_none());
+            sender.send((is_held, is_absent, store.read_completed_scan()))
+        });
+        let observed = finished.recv_timeout(std::time::Duration::from_secs(30))?;
+        assert_eq!(observed, (Some(false), true, None));
+        Ok(())
+    }
+
+    #[test]
     fn a_payload_is_held_only_while_the_file_has_the_same_bytes() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
@@ -1493,7 +1558,7 @@ mod tests {
             .context("not staged")?;
         let digest = staged.payload_digest.clone();
         let path = staged.target.clone();
-        assert!(store.holds_payload(&key(), &digest).is_err());
+        assert!(!store.holds_payload(&key(), &digest)?);
         store.commit_without_prune(staged)?;
         assert!(store.holds_payload(&key(), &digest)?);
         assert_eq!(

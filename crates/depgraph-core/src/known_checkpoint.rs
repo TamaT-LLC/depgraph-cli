@@ -38,7 +38,6 @@ pub(crate) struct KnownCheckpoint {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<AnalysisUnitDiagnosisExample>,
     /// Whether the stage stopped short of its completeness claim.
-    #[serde(default)]
     pub is_partial: bool,
     /// The inputs of a Rust unit that its key does not cover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
