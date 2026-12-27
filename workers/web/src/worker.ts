@@ -351,6 +351,7 @@ async function writeEvents(events: Iterable<unknown>): Promise<void> {
 }
 
 async function main(args: string[], keptCompiler?: KeptCompiler): Promise<void> {
+  startReadRecords();
   let options: Options | VersionOptions;
   try {
     options = parseArgs(args);
@@ -463,7 +464,6 @@ async function runUnits(firstArgs: string[]): Promise<void> {
   const keptCompiler: KeptCompiler = { open: null };
   const collectGarbage = garbageCollector();
   const runUnit = async (unitArgs: string[]): Promise<void> => {
-    startReadRecords();
     await main(unitArgs, keptCompiler);
     if (process.exitCode !== undefined) await exitWorkerAfterFlushing(Number(process.exitCode));
     process.stdout.write(UNIT_FINISHED_LINE);

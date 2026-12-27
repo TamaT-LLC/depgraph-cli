@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncWriteExt, ReadBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
@@ -39,6 +40,8 @@ pub(super) struct WorkerProcess {
     pub stderr: ChildStderr,
     /// Kept for as long as the process runs in it.
     pub _working_directory: NeutralWorkingDirectory,
+    /// Files that were made for the process and that it may still read.
+    pub _request_files: Vec<NamedTempFile>,
 }
 
 /// A worker that finished a unit and waits for the next. Its process tree ends
@@ -138,16 +141,21 @@ impl KeptWorkers {
         let mut waiting = self.waiting();
         let worker = (waiting.iter().rposition(|worker| worker.runs(spec)))
             .map(|position| waiting.remove(position));
-        let excess = waiting.len().saturating_sub(free_slots);
-        waiting.drain(..excess);
+        end_oldest(&mut waiting, free_slots);
         drop(waiting);
         worker.filter(|worker| worker.holds_less_than(self.max_kept_bytes))
     }
 
     /// Ends the workers that no unit will need any more.
     pub(crate) fn end_all_but(&self, units: usize) {
-        self.waiting().truncate(units);
+        end_oldest(&mut self.waiting(), units);
     }
+}
+
+/// Ends the workers that wait the longest, until `count` are left. The files
+/// that the others know are more likely those of the next unit.
+fn end_oldest(waiting: &mut Vec<KeptWorker>, count: usize) {
+    waiting.drain(..waiting.len().saturating_sub(count));
 }
 
 /// The output of one unit. It ends with the stream, or with the line that
@@ -297,6 +305,7 @@ mod tests {
         assert!(given_back.await.is_err());
         Ok(())
     }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn waiting_workers_only_take_free_slots() -> Result<()> {
@@ -318,6 +327,7 @@ mod tests {
                 stdout: child.stdout.take().context("stdout")?,
                 stderr: child.stderr.take().context("stderr")?,
                 _working_directory: neutral_working_directory(Path::new("/tmp"))?,
+                _request_files: Vec::new(),
                 child,
             };
             Ok(KeptWorker::new(&spec(worker), process))
@@ -330,7 +340,10 @@ mod tests {
         assert_eq!(workers.waiting().len(), 2);
         assert!(workers.take(&spec("web"), 1).is_some());
         assert_eq!(workers.waiting().len(), 1);
+        // The one that waits the longest ends first.
+        workers.keep(waiting("last")?);
         workers.end_all_but(1);
+        assert!(workers.waiting()[0].runs(&spec("last")));
         assert_eq!(workers.waiting().len(), 1);
         workers.end_all_but(0);
         assert!(workers.waiting().is_empty());

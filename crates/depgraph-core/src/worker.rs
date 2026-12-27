@@ -2048,12 +2048,8 @@ pub(crate) async fn execute_python_worker(
             config,
             profiles,
             WorkerRequestFiles {
-                delta_request: None,
                 inventory: Some(file.path()),
-                unit_request: None,
-                more_units: false,
-                scan_cache: None,
-                runtime_versions: None,
+                ..WorkerRequestFiles::default()
             },
             async {
                 cancellation.cancelled().await;
@@ -2133,29 +2129,22 @@ async fn execute_worker_unit_in(
         scan_cache: input.scan_cache.as_ref(),
         runtime_versions: input.runtime_versions.as_deref(),
     };
-    let cancellation = async {
+    let mut cancellation = std::pin::pin!(async {
         input.cancellation.cancelled().await;
         Ok(())
-    };
-    let mut result = if let Some(worker) = kept_worker {
-        match worker.request(files.unit_request, &input.inventory).await {
-            Ok(process) => {
-                let cancellation = std::pin::pin!(cancellation);
-                run_in_worker(process, spec, root, scan_id, config, &files, cancellation).await
-            }
-            Err(error) => Err(error),
+    });
+    let process = match kept_worker {
+        Some(worker) => worker.request(files.unit_request, &input.inventory).await,
+        None => {
+            let cancellation = cancellation.as_mut();
+            launch_worker(spec, root, scan_id, config, profiles, &files, cancellation).await
         }
-    } else {
-        execute_worker_inner_with_request(
-            spec,
-            root,
-            scan_id,
-            config,
-            profiles,
-            files,
-            cancellation,
-        )
-        .await
+    };
+    let mut result = match process {
+        Ok(process) => {
+            run_in_worker(process, spec, root, scan_id, config, &files, cancellation).await
+        }
+        Err(error) => Err(error),
     };
     let kept_worker = (result.as_mut().ok()).and_then(|execution| execution.kept_worker.take());
     (worker_output(spec.adapter, result), kept_worker)
@@ -2256,17 +2245,14 @@ where
         profiles,
         WorkerRequestFiles {
             delta_request,
-            inventory: None,
-            unit_request: None,
-            more_units: false,
-            scan_cache: None,
-            runtime_versions: None,
+            ..WorkerRequestFiles::default()
         },
         cancellation,
     )
     .await
 }
 
+#[derive(Default)]
 struct WorkerRequestFiles<'a> {
     delta_request: Option<&'a WorkerDeltaRequest>,
     inventory: Option<&'a Path>,
@@ -2276,8 +2262,7 @@ struct WorkerRequestFiles<'a> {
     runtime_versions: Option<&'a RuntimeVersionCache>,
 }
 
-/// Starts a worker on its first unit. The files that it was given are removed
-/// when they are dropped, so they have to outlive the unit.
+/// Starts a worker on its first unit.
 async fn launch_worker<F>(
     spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
@@ -2286,7 +2271,7 @@ async fn launch_worker<F>(
     profiles: &ProfileConfig,
     input: &WorkerRequestFiles<'_>,
     cancellation: Pin<&mut F>,
-) -> Result<(WorkerProcess, Vec<tempfile::NamedTempFile>)>
+) -> Result<WorkerProcess>
 where
     F: Future<Output = std::io::Result<()>>,
 {
@@ -2474,16 +2459,16 @@ where
         .take()
         .context("worker stderr pipe is unavailable")?;
     let requests = child.stdin.take();
-    let process = WorkerProcess {
+    let request_files = [generated_inventory, delta_request_file];
+    Ok(WorkerProcess {
         child,
         guard,
         requests,
         stdout,
         stderr,
         _working_directory: working_directory,
-    };
-    let request_files = [generated_inventory, delta_request_file];
-    Ok((process, request_files.into_iter().flatten().collect()))
+        _request_files: request_files.into_iter().flatten().collect(),
+    })
 }
 
 /// How a unit ended.
@@ -2506,7 +2491,7 @@ where
     F: Future<Output = std::io::Result<()>>,
 {
     tokio::pin!(cancellation);
-    let (process, _request_files) = launch_worker(
+    let process = launch_worker(
         spec,
         root,
         scan_id,

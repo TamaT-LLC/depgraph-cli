@@ -113,7 +113,7 @@ const resolvedPaths = new Map<string, string>();
 /** SHA-256 of the bytes this unit read, by canonical path. */
 const readDigests = new Map<string, string>();
 
-/** Starts the records of what a unit reads. A worker that runs several units calls it before each. */
+/** Starts the records of what a unit reads. A process may run several units. */
 export function startReadRecords(): void {
   unexpectedFailure = false;
   for (const records of [probedPaths, linkTargets, resolvedPaths, readDigests]) records.clear();

@@ -142,7 +142,7 @@ interface OpenCompiler {
   /** Whether it stays open for the next analysis. */
   readonly stays: boolean;
   files: ReadonlyMap<string, string>;
-  fileSystem: VirtualFileSystem;
+  index: FileIndex;
   /** The project that is open, built from exactly the current files. */
   snapshot: Snapshot | null;
 }
@@ -150,6 +150,8 @@ interface OpenCompiler {
 /** Holds the compiler that one analysis left open for the next one. */
 export interface KeptCompiler {
   open: OpenCompiler | null;
+  /** Read once: it is a part of the worker, not of the repository. */
+  standardLibrary?: BundledStandardLibrary;
 }
 
 /**
@@ -414,12 +416,22 @@ function addDirectory(
   }
 }
 
-type VirtualFileSystem = Required<Pick<
-  FileSystem,
-  "readFile" | "fileExists" | "directoryExists" | "getAccessibleEntries" | "realpath"
->>;
+async function standardLibraryFor(
+  kept: KeptCompiler | undefined,
+  load: () => Promise<BundledStandardLibrary>,
+): Promise<BundledStandardLibrary> {
+  const library = kept?.standardLibrary ?? await load();
+  if (kept !== undefined) kept.standardLibrary = library;
+  return library;
+}
 
-function virtualFileSystem(files: ReadonlyMap<string, string>): VirtualFileSystem {
+/** The files that the compiler can read, by path key. */
+interface FileIndex {
+  readonly content: ReadonlyMap<string, string>;
+  readonly directories: ReadonlyMap<string, FileSystemEntries>;
+}
+
+function indexFiles(files: ReadonlyMap<string, string>): FileIndex {
   const content = new Map<string, string>();
   const directories = new Map<string, { path: string; files: Set<string>; directories: Set<string> }>();
   for (const [file, source] of files) {
@@ -436,12 +448,17 @@ function virtualFileSystem(files: ReadonlyMap<string, string>): VirtualFileSyste
       directories: [...entry.directories].sort(),
     });
   }
+  return { content, directories: sortedEntries };
+}
+
+/** The client takes each function once, so they look up the current files. */
+function virtualFileSystem(current: () => FileIndex): FileSystem {
   const emptyEntries: FileSystemEntries = { files: [], directories: [] };
   return {
-    readFile: (fileName): string | null => content.get(pathKey(fileName)) ?? null,
-    fileExists: (fileName): boolean => content.has(pathKey(fileName)),
-    directoryExists: (directoryName): boolean => directories.has(pathKey(directoryName)),
-    getAccessibleEntries: (directoryName): FileSystemEntries => sortedEntries.get(pathKey(directoryName)) ?? emptyEntries,
+    readFile: (fileName): string | null => current().content.get(pathKey(fileName)) ?? null,
+    fileExists: (fileName): boolean => current().content.has(pathKey(fileName)),
+    directoryExists: (directoryName): boolean => current().directories.has(pathKey(directoryName)),
+    getAccessibleEntries: (directoryName): FileSystemEntries => current().directories.get(pathKey(directoryName)) ?? emptyEntries,
     // Returning a value for every request prevents fallback to the native
     // filesystem while retaining the compiler's normal lexical path rules.
     realpath: (fileName): string => path.normalize(path.resolve(fileName)),
@@ -828,21 +845,14 @@ function addExternalDeclarations(
 
 function startCompiler(compiler: string, stays: boolean): OpenCompiler {
   const open: OpenCompiler = {
-    // The client takes each function once, so they look up the current files.
     api: new API({
       cwd: NEUTRAL_CWD,
-      fs: {
-        readFile: (fileName) => open.fileSystem.readFile(fileName),
-        fileExists: (fileName) => open.fileSystem.fileExists(fileName),
-        directoryExists: (directoryName) => open.fileSystem.directoryExists(directoryName),
-        getAccessibleEntries: (directoryName) => open.fileSystem.getAccessibleEntries(directoryName),
-        realpath: (fileName) => open.fileSystem.realpath(fileName),
-      },
+      fs: virtualFileSystem(() => open.index),
       tsserverPath: compiler,
     }),
     stays,
     files: new Map(),
-    fileSystem: virtualFileSystem(new Map()),
+    index: indexFiles(new Map()),
     snapshot: null,
   };
   return open;
@@ -871,7 +881,7 @@ async function openProject(compiler: OpenCompiler, files: ReadonlyMap<string, st
   const fileChanges = changedFiles(compiler.files, files);
   if (previous !== null && isUnchanged(fileChanges)) return previous;
   compiler.files = files;
-  compiler.fileSystem = virtualFileSystem(files);
+  compiler.index = indexFiles(files);
   compiler.snapshot = await (previous === null
     ? firstSnapshot(compiler)
     : nextSnapshot(compiler, previous, fileChanges));
@@ -929,9 +939,9 @@ async function analyzeTypeScriptProjectInner(
   const compiler = testRuntime?.compiler ?? await resolveTypeScriptCompiler();
   let standardLibrary: BundledStandardLibrary;
   try {
-    standardLibrary = await loadBundledStandardLibrary(
-      compiler,
-      testRuntime?.standardLibraryRoot,
+    standardLibrary = await standardLibraryFor(
+      options.keptCompiler,
+      () => loadBundledStandardLibrary(compiler, testRuntime?.standardLibraryRoot),
     );
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);

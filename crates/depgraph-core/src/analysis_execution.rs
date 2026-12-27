@@ -1787,7 +1787,7 @@ fn scan_cache_env(
 ) -> Option<&'static str> {
     match item.spec.adapter {
         AdapterKind::Go if binding.is_some() => Some(GO_BUILD_CACHE_ENV),
-        AdapterKind::Web if takes_more_units(item) => Some(WEB_SCAN_CACHE_ENV),
+        AdapterKind::Web if item.request.is_some() => Some(WEB_SCAN_CACHE_ENV),
         _ => None,
     }
 }
