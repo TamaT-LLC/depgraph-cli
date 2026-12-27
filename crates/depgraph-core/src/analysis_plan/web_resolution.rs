@@ -347,8 +347,9 @@ pub(super) fn resolve_in_root_dirs(
     }
     let specifier = specifier.split(['?', '#']).next()?;
     let path = join_relative(parent_directory(source), specifier)?;
-    let owner_of = |path: &str| owner_of_first_file(worker_candidates(path), files, units);
-    if owner_of(&path).is_some() {
+    let owner_of =
+        |path: &str, lookup| owner_of_first_file(worker_candidates(path, lookup), files, units);
+    if owner_of(&path, WorkerLookup::Types).is_some() {
         return None;
     }
     let paths = root_dirs
@@ -376,10 +377,18 @@ pub(super) fn resolve_in_root_dirs(
     }
     let owners = paths
         .iter()
-        .map(|paths| paths.iter().find_map(|path| owner_of(path)))
+        .map(|paths| {
+            paths
+                .iter()
+                .find_map(|path| owner_of(path, WorkerLookup::Runtime))
+        })
         .collect::<BTreeSet<_>>();
     if owners.iter().all(Option::is_none) {
         return None;
+    }
+    // Only an import for types passes over the file, and the plan does not tell them apart.
+    if owner_of(&path, WorkerLookup::Runtime).is_some() {
+        return Some((None, AnalysisDependencyResolution::Unknown));
     }
     Some(shared_owner(owners))
 }
@@ -436,32 +445,56 @@ fn owner_of_first_file(
     })
 }
 
+/// What a relative import without an extension may load.
+#[derive(Clone, Copy)]
+enum WorkerLookup {
+    /// Also `.json` and `.astro` files.
+    Runtime,
+    Types,
+}
+
 /// Exactly the files that the worker tries for a relative import of `path`, as
 /// `fileBaseCandidates` in `imports.ts` lists them. A file that only
 /// [`source_candidates`] has must not hide one in another root directory.
-fn worker_candidates(path: &str) -> Vec<String> {
+fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
     let name_start = path.rfind('/').map_or(0, |index| index + 1);
     let (stem, extension) = match path[name_start..].rfind('.') {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
         _ => (path, ""),
     };
-    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
+    let lower_case = extension.to_ascii_lowercase();
+    let substitutes: &[&str] = match lower_case.as_str() {
         ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
         ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
         ".mjs" => &[".mts", ".d.mts", ".mjs"],
         ".cjs" => &[".cts", ".d.cts", ".cjs"],
         ".ts" | ".tsx" | ".mts" | ".cts" | ".json" | ".astro" => return vec![path.to_owned()],
         _ => {
-            let extensions = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".astro"];
-            let appended = ["", "/index"]
-                .into_iter()
-                .flat_map(|index| extensions.map(|extension| format!("{path}{index}{extension}")));
-            return std::iter::once(path.to_owned()).chain(appended).collect();
+            let extensions: &[&str] = match lookup {
+                WorkerLookup::Runtime => {
+                    &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".astro"]
+                }
+                WorkerLookup::Types => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+            };
+            let appended = ["", "/index"].into_iter().flat_map(|index| {
+                extensions
+                    .iter()
+                    .map(move |extension| format!("{path}{index}{extension}"))
+            });
+            // A file without any extension is not tried.
+            let named = (!extension.is_empty()).then(|| path.to_owned());
+            return named.into_iter().chain(appended).collect();
         }
     };
     substitutes
         .iter()
-        .map(|substitute| format!("{stem}{substitute}"))
+        .map(|substitute| {
+            if *substitute == lower_case {
+                path.to_owned()
+            } else {
+                format!("{stem}{substitute}")
+            }
+        })
         .collect()
 }
 

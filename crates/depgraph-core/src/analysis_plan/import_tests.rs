@@ -1148,6 +1148,7 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
     };
     const OWN: Option<usize> = Some(0);
     const OTHER: Option<usize> = Some(1);
+    const OPEN: Option<usize> = None;
     for (own_file, specifier, expected) in [
         ("apps/web/src/value.mts", "./value", OTHER),
         ("apps/web/src/value.mts", "./value.mjs", OWN),
@@ -1157,6 +1158,10 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
         ("apps/web/src/value.ts", "./value.mjs", OTHER),
         ("apps/web/src/value/index.ts", "./value", OWN),
         ("apps/web/src/value/index.mts", "./value", OTHER),
+        // An import for types passes over JSON, and one for values does not.
+        ("apps/web/src/value/index.json", "./value", OPEN),
+        ("apps/web/src/value", "./value", OTHER),
+        ("apps/web/src/value.JS", "./value.JS", OWN),
     ] {
         assert_eq!(
             target_of(own_file, specifier)?,
