@@ -216,6 +216,8 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
     'const done = (async () => { await build({ plugins: [tanstackRouter({ virtualRouteConfig: "./plugin.ts" })] }); })();',
     'const built = { result: build(tanstackRouter({ virtualRouteConfig: "./plugin.ts" })) };',
     'const helper = { test(id) { if (id) /\\{/.test(id); } }; export default { plugins: [tanstackRouter({ virtualRouteConfig: "./plugin.ts" })] };',
+    'const helper = { test(id) { if (id) /\\{/.test(id); } }; const options = { virtualRouteConfig: "./plugin.ts" }; export default { plugins: [tanstackRouter(options)] };',
+    'const options = { virtualRouteConfig: "./plugin.ts" }; const quote = (id) => { if (id) /`/.test(id); }; export default { plugins: [tanstackRouter(options)] };',
     'const { router } = { router: { virtualRouteConfig: "./plugin.ts" } }; tanstackRouter(router);',
     'let options = {}; options = { virtualRouteConfig: "./plugin.ts" }; tanstackRouter(options);',
   ]) assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": config })), ["/", "/plugin"], config);

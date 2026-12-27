@@ -190,6 +190,11 @@ function isUnusedObject(tokens: Tokens, opener: number): boolean {
   return isDeclared && kindAt(tokens, opener - 4) !== SyntaxKind.ExportKeyword && tokens.filter(({ text }) => text === tokens[opener - 2]!.text).length === 1;
 }
 
+/** Whether the scanner surely misread a regular expression such as `/\{/`. It can then hide the use of a variable or the end of an object. */
+const isMisread = (tokens: Tokens): boolean => (
+  tokens.some(({ unterminated }) => unterminated) || tokens.reduce((depth, { kind }) => depth + (BRACKET_DEPTH.get(kind) ?? 0), 0) !== 0
+);
+
 /** Whether a property is in an object that nothing uses. One inside of a call or a list can still reach the plugin. */
 function isInUnusedObject(tokens: Tokens, property: number): boolean {
   const openers = enclosingIndexes(tokens, property);
@@ -244,7 +249,7 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => canNameProperty(tokens, property))
-    .filter((property) => !isInUnusedObject(tokens, property))
+    .filter((property) => isMisread(tokens) || !isInUnusedObject(tokens, property))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.
