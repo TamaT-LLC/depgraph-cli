@@ -870,8 +870,8 @@ fn remove_abandoned_web_caches(own: &Path) {
             && entry
                 .metadata()
                 .is_ok_and(|metadata| is_old_directory_of_same_user(&metadata, &own))
-            && !is_in_use(&entry.path())
-            && let Err(error) = fs::remove_dir_all(entry.path())
+            && is_left_unused(&entry.path())
+            && let Err(error) = remove_marked_directory(&entry.path())
         {
             tracing::debug!(%error, "abandoned Web scan cache could not be removed");
         }
@@ -905,15 +905,31 @@ fn is_old_directory_of_same_user(metadata: &fs::Metadata, own: &fs::Metadata) ->
             .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER))
 }
 
-/// Whether a scan that runs, or is suspended, holds the directory. Without
-/// locks on the file system, its age has to tell.
-fn is_in_use(directory: &Path) -> bool {
-    // A network file system locks only a file that is open for writing.
-    let in_use = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(directory.join(IN_USE_FILE));
-    in_use.is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+/// Whether a scan marked the directory as in use and has ended since. A
+/// directory without the mark can be of another program, and where files cannot
+/// be locked a scan may still run, so both stay.
+fn is_left_unused(directory: &Path) -> bool {
+    let mark = directory.join(IN_USE_FILE);
+    fs::symlink_metadata(&mark).is_ok_and(|metadata| metadata.is_file())
+        // A network file system locks only a file that is open for writing.
+        && fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mark)
+            .is_ok_and(|file| file.try_lock().is_ok())
+}
+
+/// Remove the mark last, so that a later scan can go on when this stops halfway.
+fn remove_marked_directory(directory: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if entry.file_name() != IN_USE_FILE {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(directory)
 }
 
 #[cfg(windows)]
@@ -1385,8 +1401,15 @@ mod tests {
             let unrelated = [
                 "depgraph-web-scan-cache-of-mine-",
                 "depgraph-go-build-cache-",
+                // The name of a cache, but no scan marked it.
+                "depgraph-web-scan-cache-",
             ]
-            .map(|prefix| tempfile::Builder::new().prefix(prefix).tempdir_in(base));
+            .map(|prefix| {
+                tempfile::Builder::new()
+                    .prefix(prefix)
+                    .rand_bytes(SCAN_CACHE_RANDOM_CHARS)
+                    .tempdir_in(base)
+            });
 
             for unrelated in &unrelated {
                 make_old(unrelated.as_ref().expect("a directory").path())?;
