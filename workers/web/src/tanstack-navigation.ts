@@ -398,8 +398,8 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
       .map(({ property }) => property);
   };
 
-  /** An option that `linkOptions` or a "possible" option can be. Such options lead somewhere, but nothing says that they have a mask. */
-  const unseenOption = (name: string): OptionReading => (name === "mask" ? "open" : "hidden");
+  /** An option that `linkOptions` or a "possible" option can be. Such options lead somewhere, but nothing says that they have a mask or the rare `unsafeRelative`. */
+  const unseenOption = (name: string): OptionReading => (name === "to" || name === "from" ? "hidden" : "open");
   const declaredOption = (relativePath: string, identifier: Identifier, value: Located, name: string): OptionReading => {
     const written = writtenOptions(relativePath, identifier);
     if (written.includes(name)) return "hidden";
