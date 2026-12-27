@@ -143,8 +143,8 @@ test("a root file that the names leave out is no route in code", async (context)
   for (const file of ["src/routes/preview.tsx", "src/routes/__root.tsx"]) {
     assert.deepEqual(entriesOf(await scanFiles(context, { ...files, [file]: preview })), [file, "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
   }
-  for (const tree of ["createRootRoute().addChildren([page])", "Router.createRouter({ routeTree: root })", "(make as any)({ routeTree: root })", `root["addChildren"]([page])`]) {
-    const chained = `import * as Router from "@tanstack/react-router"; import { createRootRoute, createRouter as make } from "@tanstack/react-router"; import { page } from "../page"; export const root = createRootRoute(); export const tree = ${tree};`;
+  for (const tree of ["createRootRoute().addChildren([page])", "Router.createRouter({ routeTree: root })", "(make as any)({ routeTree: root })", "createAppRouter(root)", `root["addChildren"]([page])`, "root[`addChildren`]([page])"]) {
+    const chained = `import * as Router from "@tanstack/react-router"; import { createRootRoute, createRouter as make } from "@tanstack/react-router"; import { page } from "../page"; import { createRouter as createAppRouter } from "../router"; export const root = createRootRoute(); export const tree = ${tree};`;
     assert.ok(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": chained })).includes("src/routes/__root.tsx"), tree);
   }
   const code = `import { createRootRoute, createRoute } from "@tanstack/react-router"; export const Route = createRootRoute();

@@ -9,6 +9,7 @@ import {
   isFunctionExpression,
   isIdentifier,
   isImportDeclaration,
+  isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -363,13 +364,14 @@ function calledMethod(call: CallExpression): string | null {
 function usedNames(sourceFile: SourceFile): Set<string> {
   const names = new Set<string>();
   for (const statement of sourceFile.statements.filter((node) => !isImportDeclaration(node))) visit(statement, (node) => {
-    if (isIdentifier(node) || isStringLiteral(node)) names.add(node.text);
+    if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) names.add(node.text);
   });
   return names;
 }
 
 /** Whether a file can make a tree in code, because it uses `addChildren` or `createRouter` in any way. An import alone is no use. */
-function canBuildTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>): boolean {
+function canBuildTree(sourceFile: SourceFile): boolean {
+  const bindings = namedImports(sourceFile);
   return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(bindings.get(name) ?? name));
 }
 
@@ -736,7 +738,7 @@ export function collectTanStackRouterSemanticDelta(
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
     .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
-    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!)));
+    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!)));
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
