@@ -518,6 +518,8 @@ function spelledVersions(ranges: readonly string[]): string[] {
   return [...ranges.join(" ").matchAll(/\d+(?:\.\d+){0,2}/gu)].map(([spelled]) => fullVersion(spelled));
 }
 
+const MAX_COMPARED_VERSIONS = 32;
+
 /**
  * Whether certainly no version fits both ranges. What they share starts at 0 or
  * at a version spelled in one of them, except after `>` and for prereleases.
@@ -526,8 +528,10 @@ function areDisjoint(left: string, right: string): boolean {
   const ranges = [left, right].map(withoutAlias);
   if (/>(?!=)|<=\s*v?\d+(?:\.\d+)?(?![\d.])|\d-/u.test(ranges.join(" "))) return false;
   const expanded = ranges.map(expandPartialCaretsAndTildes);
-  return ["0.0.0", ...spelledVersions(expanded)]
-    .every((version) => expanded.some((range) => semverSatisfies(version, range) === false));
+  const starts = ["0.0.0", ...spelledVersions(expanded)];
+  // Each one is compared with the whole of both ranges.
+  return starts.length <= MAX_COMPARED_VERSIONS
+    && starts.every((version) => expanded.some((range) => semverSatisfies(version, range) === false));
 }
 
 function wildcardMatches(pattern: string, name: string): boolean {
@@ -1144,7 +1148,8 @@ function npmLinkedPackages(entries: readonly [string, unknown][], importers: Loc
 
 /** The same keys as `npmInstallKeys`, one at a time, because the lockfile sets the depth. */
 function nearestNpmInstall(packages: ReadonlyMap<string, unknown>, importer: string, name: string): string | undefined {
-  for (let directory = importer; directory !== "."; directory = path.posix.dirname(directory)) {
+  // Ends at `.`, or at `/` for a key that no lockfile should have.
+  for (let directory = importer; directory !== path.posix.dirname(directory); directory = path.posix.dirname(directory)) {
     const key = `${directory}/node_modules/${name}`;
     if (packages.has(key)) return key;
   }
