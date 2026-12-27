@@ -4,8 +4,6 @@
 
 use serde_json::Value;
 
-use super::MAX_PLAN_PATH_CHARS;
-
 /// The patterns of `packages`, or `None` when the file has a form that is not
 /// read. Aliases, tags, and scalars on several lines must not widen the
 /// workspace, so they are not read either.
@@ -193,10 +191,10 @@ fn read_scalar(text: &str, is_flow: bool) -> Option<(String, &str)> {
     Some((valid_pattern(&value)?, &text[end..]))
 }
 
+/// Of any length, because `workspace_globs` ignores a pattern that is too long
+/// and keeps the others.
 fn valid_pattern(value: &str) -> Option<String> {
-    let is_valid = !value.is_empty()
-        && value.len() <= MAX_PLAN_PATH_CHARS
-        && !value.chars().any(char::is_control);
+    let is_valid = !value.is_empty() && !value.chars().any(char::is_control);
     is_valid.then(|| value.to_owned())
 }
 

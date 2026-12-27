@@ -48,10 +48,9 @@ function decodePnpmPattern(trimmed: string): string | null {
   return parsePnpmPlainPattern(trimmed);
 }
 
-export function hasPnpmPatternBounds(value: string): boolean {
-  return value.length > 0
-    && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES
-    && !hasPnpmControlCharacter(value);
+/** Of any length, because `workspaceGlobs` reports a pattern that is too long and keeps the others. */
+export function isPnpmPatternText(value: string): boolean {
+  return value.length > 0 && !hasPnpmControlCharacter(value);
 }
 
 function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
@@ -62,9 +61,14 @@ function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
  * Decode one plain or quoted scalar of a pnpm file, which a comment may
  * follow. Aliases and collections are `null`.
  */
-export function parsePnpmPattern(text: string): string | null {
+export function parsePnpmScalar(text: string): string | null {
   const trimmed = text.trim();
   const value = decodePnpmPattern(trimmed);
-  if (value === null || !hasPnpmPatternBounds(value)) return null;
+  if (value === null || !isPnpmPatternText(value)) return null;
   return isPnpmPatternPrefixAllowed(value, trimmed) ? value : null;
+}
+
+export function parsePnpmPattern(text: string): string | null {
+  const value = parsePnpmScalar(text);
+  return value !== null && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES ? value : null;
 }

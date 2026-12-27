@@ -4051,6 +4051,8 @@ mod tests {
     fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
         for (pattern, reads_declaration) in [
             ("a' *alias '", true),
+            (&*"a".repeat(4_097), true),
+            ("!!packages/*", true),
             ("packages/@(a|b)", true),
             ("!packages/@(a|b)", false),
             ("apps/*", false),

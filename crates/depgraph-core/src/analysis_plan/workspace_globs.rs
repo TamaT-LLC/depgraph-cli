@@ -9,6 +9,23 @@ const MAX_BRACKETS: usize = 32;
 const MAX_PATTERN_LENGTH: usize = 4_096;
 /// The UTF-16 length that expanding the braces of one workspace may write.
 const MAX_EXPANDED_LENGTH: usize = 16_384;
+/// The same with the patterns that turn out not to fit, which leave
+/// `MAX_EXPANDED_LENGTH` to the others.
+const MAX_ATTEMPTED_LENGTH: usize = 16 * MAX_EXPANDED_LENGTH;
+
+struct ExpansionBudget {
+    remaining: usize,
+    attempts: usize,
+}
+
+impl Default for ExpansionBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_EXPANDED_LENGTH,
+            attempts: MAX_ATTEMPTED_LENGTH,
+        }
+    }
+}
 
 /// Stands for the patterns of a declaration that was not read. It is never
 /// applied, so any package below the workspace may be a member.
@@ -29,7 +46,7 @@ pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
         excluded: Vec::new(),
         has_unsupported_inclusion: false,
     };
-    let mut budget = MAX_EXPANDED_LENGTH;
+    let mut budget = ExpansionBudget::default();
     for pattern in patterns {
         let exclusion = excluded_pattern(pattern);
         let is_exclusion = exclusion.is_some();
@@ -45,11 +62,12 @@ pub(super) fn workspace_globs(patterns: &[String]) -> WorkspaceGlobs {
     globs
 }
 
-/// The pattern after the `!` of an exclusion. `!(a)` is an extglob.
+/// The pattern after the `!` of an exclusion. `!(a)` is an extglob, and `!!a`
+/// can include.
 fn excluded_pattern(pattern: &str) -> Option<&str> {
     pattern
         .strip_prefix('!')
-        .filter(|pattern| !pattern.starts_with('('))
+        .filter(|pattern| !pattern.starts_with(['(', '!']))
 }
 
 /// Exclusions are absolute for ownership: a later positive pattern does not
@@ -72,7 +90,7 @@ fn any_path_matches(patterns: &[Vec<String>], path: &str) -> bool {
 
 /// The paths of one pattern without its `!`, with `None` for each part that is
 /// not supported.
-fn expanded_paths(pattern: &str, budget: &mut usize) -> Vec<Option<Vec<String>>> {
+fn expanded_paths(pattern: &str, budget: &mut ExpansionBudget) -> Vec<Option<Vec<String>>> {
     let expanded = (!is_unsupported(pattern))
         .then(|| expand_braces(pattern, budget))
         .flatten();
@@ -131,8 +149,9 @@ fn brace_group_at(pattern: &str, start: usize) -> Option<BraceGroup<'_>> {
     None
 }
 
-/// `None` when the budget is spent.
-fn expand_braces(pattern: &str, budget: &mut usize) -> Option<Vec<String>> {
+/// `None` when the pattern does not fit into the budget.
+fn expand_braces(pattern: &str, budget: &mut ExpansionBudget) -> Option<Vec<String>> {
+    let mut remaining = budget.remaining;
     let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
     while let Some(current) = pending.pop() {
@@ -140,7 +159,12 @@ fn expand_braces(pattern: &str, budget: &mut usize) -> Option<Vec<String>> {
             .match_indices('{')
             .find_map(|(start, _)| brace_group_at(&current, start));
         if let Some((start, end, choices)) = group {
-            *budget = budget.checked_sub(choices.len() * current.encode_utf16().count())?;
+            let length = choices.len() * current.encode_utf16().count();
+            if length > remaining.min(budget.attempts) {
+                return None;
+            }
+            remaining -= length;
+            budget.attempts -= length;
             let (before, after) = (&current[..start], &current[end + 1..]);
             pending.extend(
                 choices
@@ -151,6 +175,7 @@ fn expand_braces(pattern: &str, budget: &mut usize) -> Option<Vec<String>> {
             expanded.push(current);
         }
     }
+    budget.remaining = remaining;
     Some(expanded)
 }
 
@@ -289,7 +314,8 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        MAX_EXPANDED_LENGTH, excluded_pattern, expanded_paths, workspace_globs, workspace_includes,
+        ExpansionBudget, excluded_pattern, expanded_paths, workspace_globs, workspace_includes,
+        workspace_may_include,
     };
 
     #[derive(Deserialize)]
@@ -304,6 +330,8 @@ mod tests {
         members: Vec<String>,
         #[serde(default)]
         unsupported: Vec<String>,
+        /// Directories that are no members, although an unsupported pattern may select them.
+        undecided: Option<Vec<String>>,
     }
 
     #[test]
@@ -312,10 +340,12 @@ mod tests {
             "../../../../fixtures/web-workspace-globs-v1.json"
         ))?;
         assert!(!table.cases.is_empty());
+        let (mut undecided_cases, mut fully_decided_cases) = (0, 0);
         for Case {
             patterns,
             members,
             unsupported,
+            undecided,
         } in &table.cases
         {
             let globs = workspace_globs(patterns);
@@ -328,14 +358,33 @@ mod tests {
             let ignored = patterns
                 .iter()
                 .filter(|pattern| {
-                    expanded_paths(excluded_pattern(pattern).unwrap_or(pattern), &mut {
-                        MAX_EXPANDED_LENGTH
-                    })
-                    .contains(&None)
+                    let pattern = excluded_pattern(pattern).unwrap_or(pattern);
+                    expanded_paths(pattern, &mut ExpansionBudget::default()).contains(&None)
                 })
                 .collect::<Vec<_>>();
             assert_eq!(ignored, unsupported.iter().collect::<Vec<_>>());
+            if let Some(undecided) = undecided {
+                let possible = table
+                    .directories
+                    .iter()
+                    .filter(|directory| {
+                        !selected.contains(directory) && workspace_may_include(&globs, directory)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    possible,
+                    undecided.iter().collect::<Vec<_>>(),
+                    "{patterns:?}"
+                );
+                if undecided.is_empty() {
+                    fully_decided_cases += 1;
+                } else {
+                    undecided_cases += 1;
+                }
+            }
         }
+        assert!(undecided_cases > 0);
+        assert!(fully_decided_cases > 0);
         Ok(())
     }
 
@@ -355,7 +404,7 @@ mod tests {
             ("a".repeat(4_097), false),
         ] {
             assert_eq!(
-                !expanded_paths(&pattern, &mut { MAX_EXPANDED_LENGTH }).contains(&None),
+                !expanded_paths(&pattern, &mut ExpansionBudget::default()).contains(&None),
                 is_supported
             );
             let globs = workspace_globs(&[pattern]);
@@ -367,8 +416,22 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(workspace_globs(&many).has_unsupported_inclusion);
         // A pattern that does not fit leaves the limit to the others.
-        let oversized = format!("{{{}}}{}", ",".repeat(3_000), "a".repeat(1_000));
-        let globs = workspace_globs(&[oversized, "{packages,apps}/a".to_owned()]);
-        assert!(workspace_includes(&globs, "apps/a"));
+        let two_groups = format!("{{a,b,c,d}}{{x,y}}{}", "*".repeat(4_082));
+        for oversized in [
+            format!("{{{}}}{}", ",".repeat(3_000), "a".repeat(1_000)),
+            two_groups.clone(),
+        ] {
+            let globs = workspace_globs(&[
+                "**".to_owned(),
+                oversized.clone(),
+                "!{packages,apps}/**".to_owned(),
+            ]);
+            assert!(workspace_includes(&globs, "libs/a"));
+            assert!(!workspace_includes(&globs, "apps/a"));
+        }
+        // Unless too many of them were expanded in part.
+        let mut many = vec![two_groups; 20];
+        many.push("{packages,apps}/a".to_owned());
+        assert!(!workspace_includes(&workspace_globs(&many), "apps/a"));
     }
 }

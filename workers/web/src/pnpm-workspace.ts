@@ -3,7 +3,7 @@
  * same rules in `pnpm_workspace.rs`, and both are tested with
  * `fixtures/pnpm-workspace-packages-v1.json`.
  */
-import { hasPnpmPatternBounds, parsePnpmPattern } from "./pnpm-scalar";
+import { isPnpmPatternText, parsePnpmScalar } from "./pnpm-scalar";
 
 /**
  * Spaces, line ends, and comments. Wide spaces are ordinary characters in YAML,
@@ -40,8 +40,8 @@ const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=[ \t\n])${GAP})?
 const NULL_VALUE = new RegExp(String.raw`^(?:null|~)${GAP}$`, "u");
 
 function decodeScalar(scalar: string): string | null {
-  if (/^['"]/u.test(scalar)) return parsePnpmPattern(scalar);
-  return hasPnpmPatternBounds(scalar) ? scalar : null;
+  if (/^['"]/u.test(scalar)) return parsePnpmScalar(scalar);
+  return isPnpmPatternText(scalar) ? scalar : null;
 }
 
 /** The indents of the lines that start with an item. */
@@ -74,7 +74,7 @@ function readValue(value: string): string[] | null {
 }
 
 function isPatternList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((pattern) => typeof pattern === "string" && hasPnpmPatternBounds(pattern));
+  return Array.isArray(value) && value.every((pattern) => typeof pattern === "string" && isPnpmPatternText(pattern));
 }
 
 function readJson(source: string): string[] | null {
