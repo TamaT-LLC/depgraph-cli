@@ -520,13 +520,18 @@ function spelledVersions(ranges: readonly string[]): string[] {
 
 const MAX_COMPARED_VERSIONS = 32;
 
+/** Whether a range can start at a version that it does not spell: after `>`, at a prerelease, or in an empty part, which is `*`. */
+function startsElsewhere(range: string): boolean {
+  return />(?!=)|\d-/u.test(range) || range.split("||").some((part) => part.trim() === "");
+}
+
 /**
  * Whether certainly no version fits both ranges. What they share starts at 0 or
- * at a version spelled in one of them, except after `>` and for prereleases.
+ * at a version spelled in one of them.
  */
 function areDisjoint(left: string, right: string): boolean {
   const ranges = [left, right].map(withoutAlias);
-  if (/>(?!=)|<=\s*v?\d+(?:\.\d+)?(?![\d.])|\d-/u.test(ranges.join(" "))) return false;
+  if (ranges.some((range) => hasPartialBound(range) || startsElsewhere(range))) return false;
   const expanded = ranges.map(expandPartialCaretsAndTildes);
   const starts = ["0.0.0", ...spelledVersions(expanded)];
   // Each one is compared with the whole of both ranges.
@@ -1146,24 +1151,13 @@ function npmLinkedPackages(entries: readonly [string, unknown][], importers: Loc
   return linkedPackagesOf(installs, importers);
 }
 
-/** The same keys as `npmInstallKeys`, one at a time, because the lockfile sets the depth. */
-function nearestNpmInstall(packages: ReadonlyMap<string, unknown>, importer: string, name: string): string | undefined {
-  // Ends at `.`, or at `/` for a key that no lockfile should have.
-  for (let directory = importer; directory !== path.posix.dirname(directory); directory = path.posix.dirname(directory)) {
-    const key = `${directory}/node_modules/${name}`;
-    if (packages.has(key)) return key;
-  }
-  const key = `node_modules/${name}`;
-  return packages.has(key) ? key : undefined;
-}
-
 function npmPlacedInstall(
   packages: ReadonlyMap<string, unknown>,
   importer: string,
   name: string,
   { installRange }: DeclaredDependency,
 ): [string, PlacedInstall][] {
-  const location = nearestNpmInstall(packages, importer, name);
+  const location = npmInstallKeys(importer, name).find((key) => packages.has(key));
   // A link to a workspace package has no version here.
   const version = npmInstallVersion(packages.get(location ?? ""));
   if (location === undefined || version === null) return [];
@@ -1190,16 +1184,17 @@ interface NpmOverride {
 }
 
 /** Reads `$name`, which stands for the range that the root manifest declares. */
-function dereferenced(range: string, manifest: Record<string, unknown>): string | null {
-  return range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange ?? null : range;
+function dereferenced(range: string, declared: PackageRecord["dependencies"]): string | null {
+  return range.startsWith("$") ? declared.get(range.slice(1))?.installRange ?? null : range;
 }
 
 /** Every range that npm's `overrides` give a package, whichever importer it is for. */
 function npmOverrides(manifest: Record<string, unknown>): NpmOverride[] {
+  const declared = dependenciesOf(manifest);
   return nestedEntries(manifest.overrides).flatMap(([selector, value]) => {
     // One without `.` only changes what the package itself depends on.
     const range = isJsonObject(value) ? value["."] : value;
-    return typeof range === "string" ? [{ target: parsePnpmOverrideSelector(selector), range: dereferenced(range, manifest) }] : [];
+    return typeof range === "string" ? [{ target: parsePnpmOverrideSelector(selector), range: dereferenced(range, declared) }] : [];
   });
 }
 
@@ -1210,10 +1205,22 @@ function npmOverrides(manifest: Record<string, unknown>): NpmOverride[] {
  */
 function explainedInstalls(installs: PlacedInstalls = new Map(), manifest: Record<string, unknown> | null): PlacedInstalls {
   const overrides = Map.groupBy(npmOverrides(manifest ?? {}), ({ target }) => target.name);
+  // Many importers declare the same range.
+  const byRange = new Map<string, NpmOverride[]>();
+  const applicableTo = ({ name, range }: PlacedInstall): NpmOverride[] => {
+    const key = pnpmImporterKey(range, name);
+    const applicable = byRange.get(key) ?? (overrides.get(name) ?? []).filter(({ target }) => !isForOtherRange(target, range));
+    byRange.set(key, applicable);
+    return applicable;
+  };
   return new Map([...installs].filter(([, install]) => {
-    const applicable = (overrides.get(install.name) ?? []).filter(({ target }) => !areDisjoint(target.range ?? "*", install.range));
+    const applicable = applicableTo(install);
     return applicable.length === 0 ? !install.isOverridden : applicable.some(({ range }) => admits(range, install.instance.version));
   }));
+}
+
+function isForOtherRange(target: PnpmOverrideSelector, declared: string): boolean {
+  return target.range !== null && areDisjoint(target.range, declared);
 }
 
 function admits(range: string | null, version: string): boolean {
@@ -1232,7 +1239,7 @@ function isOutside(declared: string, version: string): boolean {
   const expanded = expandPartialCaretsAndTildes(range);
   if (!isUnadmittedPrerelease(range, version)) return semverSatisfies(version, expanded) === false;
   // Outside of any range that can be read.
-  return semverSatisfies(version.replace(/-.*$/u, ""), expanded) !== null;
+  return semverSatisfies(version.split("-", 1)[0]!, expanded) !== null;
 }
 
 /** Whether the version is a prerelease and the range spells none. npm installs one for `*` when no release exists. */
@@ -1635,7 +1642,10 @@ function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: 
   return (hasApplication ? applicationLines : sourceLines).some((line) => /^lockfileVersion\s*:/u.test(line));
 }
 
-/** `isPackage` tells for which directories of the lockfile's importers there is a manifest. */
+/**
+ * `isPackage` tells for which directories of the lockfile's importers there is a
+ * manifest. It compares the text, so the lockfile cannot spell a deep path to one.
+ */
 async function loadLockInstances(
   root: string,
   manager: string,
@@ -1914,7 +1924,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
         reason: "binary bun.lockb cannot be interpreted by the safe static scanner; use Bun's text bun.lock format for exact package versions",
       });
     }
-    const isPackage = (directory: string): boolean => manifestLoads.has(normalizeRelative(path.join(workspaceRoot, directory)));
+    const isPackage = (directory: string): boolean => manifestLoads.has(directory === "." ? workspaceRoot : `${workspaceRoot}/${directory}`);
     const loaded = await loadLockInstances(path.join(root, workspaceRoot), detected.manager, detected.lockfile, isPackage);
     if (detected.lockfile !== null && loaded.invalidReason !== null) {
       issues.push({ code: "web.lockfile_invalid", path: scopeIssuesPath(detected.lockfile), reason: loaded.invalidReason });

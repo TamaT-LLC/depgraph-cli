@@ -239,7 +239,7 @@ test("an npm override for another range does not hide the nearest install", asyn
     assert.deepEqual(await selectPublished(context, { lock, root }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`), selector);
   }
   // These share a version with the declared range, or cannot be read.
-  for (const selector of ["^1.2.0", "<2.0.0", ">1.9.0", "1.x", "*", "0.x || 1.8.0", "^2.0.0-rc.1", "latest", Array.from({ length: 5_000 }, (_, major) => `^${major + 2}.0.0`).join(" || ")]) {
+  for (const selector of ["^1.2.0", "<2.0.0", ">1.9.0", "1.x", "*", "0.x || 1.8.0", "^2.0.0-rc.1", "latest", "^2.0.0 ||", Array.from({ length: 5_000 }, (_, major) => `^${major + 2}.0.0`).join(" || ")]) {
     const root = { overrides: { [`@fx/lib@${selector}`]: "2.0.0" } };
     assert.notEqual((await selectPublished(context, { lock, root })).precision, "exact", selector);
   }
@@ -256,9 +256,13 @@ test("an absolute directory in package-lock.json does not stop the discovery", a
 test("a deep directory in package-lock.json that the repository does not have costs nothing", async (context) => {
   const deep = `${"a/".repeat(20_000)}a`;
   const app = { dependencies: { "@fx/lib": "^1.0.0" } };
-  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, [deep]: app });
+  // This one leads to a package of the repository.
+  const winding = `${"a/../".repeat(20_000)}packages/app`;
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, [deep]: app, [winding]: app });
   const start = performance.now();
-  assert.deepEqual(await selectPublished(context, { lock }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  for (const directory of [".", "apps/frontend"]) {
+    assert.deepEqual(await selectPublished(context, { lock, directory }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  }
   // Looking for an install in each of its parents takes seconds.
   assert.ok(performance.now() - start < 1_000);
 });
