@@ -475,10 +475,8 @@ fn apply_conftests<'a>(
             insert_candidate(&mut conftests, directory, candidate.clone());
         }
     }
-    let mut deleted = BTreeSet::new();
     for node in deleted_nodes {
         check_impact_cancellation(cancellation)?;
-        deleted.insert(node.id.as_str());
         if let Some(directory) = path_of(node).and_then(conftest_directory) {
             insert_candidate(&mut conftests, directory, changed_candidate(node));
         }
@@ -489,9 +487,6 @@ fn apply_conftests<'a>(
     for (&path, &node) in &files.tests {
         check_impact_cancellation(cancellation)?;
         let id = node.id.as_str();
-        if deleted.contains(id) {
-            continue;
-        }
         let applied: Vec<_> = ancestor_directories(path)
             .filter_map(|directory| conftests.get(directory))
             .collect();
@@ -743,6 +738,8 @@ pub fn select_affected_tests(
         TestImpact::ChangedSet(result) => (result.complete, result.mappings.as_slice(), &[][..]),
         TestImpact::Deleted(result) => (true, &[][..], result.deleted_nodes.as_slice()),
     };
+    let deleted: BTreeSet<_> = deleted_nodes.iter().map(|node| &node.id).collect();
+    pytest.tests.retain(|_, node| !deleted.contains(&node.id));
     let without_path = apply_conftests(&mut candidates, deleted_nodes, &pytest, cancellation)?;
     // コミットしていない編集はスキャンのあとかもしれない。テストを足した場合に備えて残す。
     for mapping in mappings {
@@ -846,7 +843,11 @@ pub fn select_affected_tests(
     }
     let mut unmapped = BTreeSet::new();
     // グラフにない conftest.py の変更は候補にならないため、適用範囲のテストをここで足す。
-    let directories = changed_conftest_directories(mappings, cancellation)?;
+    let mut directories = changed_conftest_directories(mappings, cancellation)?;
+    if let TestImpact::Deleted(result) = impact {
+        let paths = result.unmapped_paths.iter();
+        directories.extend(paths.filter_map(|path| conftest_directory(path)));
+    }
     for (&path, &node) in &pytest.tests {
         check_impact_cancellation(cancellation)?;
         if (without_path.contains(path) || is_below_any(path, &directories))
@@ -923,7 +924,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ImpactFilters, deleted_code_impact_between, impact,
+        ImpactFilters, deleted_code_impact, deleted_code_impact_between, impact,
         impact::tests::{edge, graph, lock_impact_counters, node},
         impact_paths_set,
     };
@@ -1810,6 +1811,30 @@ mod tests {
             assert_eq!(test.depth, 1);
             assert_eq!(test.reached_from, ["tests/conftest.py"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_conftest_outside_the_graph_selects_surviving_tests() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.nodes.retain(|node| node.id != "tests/conftest.py");
+        graph.edges.remove(0);
+        let token = CancellationToken::new();
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let paths = ["tests/conftest.py", "tests/test_db.py"];
+        let result = deleted_code_impact(&graph, paths, &filters, &token)?;
+        assert_eq!(result.unmapped_paths, ["tests/conftest.py"]);
+        let selected = select_affected_tests(&graph, TestImpact::Deleted(&result), &token)?;
+        let expected = [
+            "tests/api/client_test.py",
+            "tests/apis/test_other.py",
+            "tests/checks.py",
+        ];
+        assert_eq!(selected.file_paths, expected);
+        assert_eq!(selected.unmapped_test_files, expected);
+        assert_eq!(selected.run_hints, pytest_hints(&expected));
+        assert!(selected.tests.is_empty());
         Ok(())
     }
 
