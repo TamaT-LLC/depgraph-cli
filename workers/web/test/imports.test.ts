@@ -1788,7 +1788,7 @@ test("JavaScript files are read with the JSX lexical rules", () => {
   assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
 
   // A comparison is not an element, even when text later looks like its closing tag.
-  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n", "'a'\n<n", "'a'\u2028<n", "a.type\nb = 'a' <n", "of <n", "typeof of <n", "0 || of <n", "(of <n)", "list.of <n"]) {
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n", "'a'\n<n", "'a'\u2028<n", "a.type\nb = 'a'\n<n", "of <n", "typeof of <n", "0 || of <n", "(of <n)", "list.of <n"]) {
     const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
     assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
   }

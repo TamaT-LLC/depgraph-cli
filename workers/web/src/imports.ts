@@ -423,8 +423,8 @@ const LITERAL_TYPE_ALIAS_STEPS: Record<LiteralTypeAlias, { kinds: ReadonlySet<Sy
 };
 
 /** Follows `type Name = "a" | "b"` token by token. */
-function advanceLiteralTypeAlias(alias: LiteralTypeAlias, kind: SyntaxKind): LiteralTypeAlias {
-  if (kind === SyntaxKind.TypeKeyword) return "keyword";
+function advanceLiteralTypeAlias(alias: LiteralTypeAlias, kind: SyntaxKind, previous: Token | undefined): LiteralTypeAlias {
+  if (kind === SyntaxKind.TypeKeyword) return followsPropertyAccess(previous) ? "none" : "keyword";
   const { kinds, next } = LITERAL_TYPE_ALIAS_STEPS[alias];
   return kinds.has(kind) ? next : "none";
 }
@@ -617,7 +617,7 @@ function scanTokens(
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokensOut?.push(token);
-      literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, kind);
+      literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, kind, previousSignificantToken);
       previousSignificantTokenIsOperand = isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
       previousSignificantToken = token;
     }
