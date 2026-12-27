@@ -654,7 +654,8 @@ test("a scan and an analysis unit take workspace types from the custom condition
     "packages/lib/package.json": JSON.stringify({
       name: "@w/lib", version: "1.0.0", exports: { development: "./src/index.ts", types: "./types/index.d.ts", default: "./lib/index.js" },
     }),
-    "tool.config.ts": 'export default { exclude: ["@w/lib"] };\n',
+    "tool.config.ts": '// import("@w/lib")\n/** import("@w/lib") */\nexport default { exclude: ["@w/lib"], example: \'import("@w/lib")\' };\n',
+    "tool.js": '// @import { run } from "@w/lib"\nexport const example = \'import("@w/lib")\';\n',
     "packages/lib/src/index.ts": "export function run(): number { return 1; }\n",
     "packages/lib/types/index.d.ts": "export declare function run(): number;\n",
     "packages/lib/lib/index.js": "export function run() { return 1; }\n",
@@ -686,6 +687,12 @@ test("a scan and an analysis unit take workspace types from the custom condition
   const library = model.nodes.find(({ locator }) => locator === "file://packages/lib/src/index.ts")!;
   const declared = new Set(model.edges.filter((edge) => edge.kind === "declares" && edge.source === library.id).map(({ target }) => target));
   assert.equal(model.edges.filter((edge) => edge.kind === "calls" && declared.has(edge.target)).length, 1, "a file that only names the package does not change its types");
+
+  await write("tool.js", '/** @type {typeof import("@w/lib").run} */\nexport let example;\n');
+  const shared = await scan(root, await walkFiles(root), [], undefined);
+  const sourceFile = shared.nodes.find(({ locator }) => locator === "file://packages/lib/src/index.ts")!;
+  const declaredBySource = new Set(shared.edges.filter((edge) => edge.kind === "declares" && edge.source === sourceFile.id).map(({ target }) => target));
+  assert.equal(shared.edges.filter((edge) => edge.kind === "calls" && declaredBySource.has(edge.target)).length, 0, "the JSDoc of JavaScript names the module without the condition");
 
   await write("packages/app/tsconfig.json", JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }));
   await write("packages/app/tsconfig.test.json", JSON.stringify({ ...customConditions, files: ["main.ts"] }));
