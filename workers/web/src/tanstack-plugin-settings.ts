@@ -31,8 +31,18 @@ const STATEMENT_ENDS: Kinds = new Set([
 const VALUE_ENDS: Kinds = new Set([...STATEMENT_ENDS, SyntaxKind.CommaToken]);
 const VALUE_LASTS: Kinds = new Set([
   SyntaxKind.Identifier, SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
-  SyntaxKind.RegularExpressionLiteral, SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword, SyntaxKind.ThisKeyword,
-  SyntaxKind.ConstKeyword,
+  SyntaxKind.RegularExpressionLiteral, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
+]);
+/** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
+const PREFIX_WORDS: Kinds = new Set([
+  SyntaxKind.NewKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.AwaitKeyword, SyntaxKind.VoidKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.YieldKeyword,
+  SyntaxKind.AsyncKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ClassKeyword, SyntaxKind.KeyOfKeyword, SyntaxKind.ReadonlyKeyword, SyntaxKind.UniqueKeyword,
+  SyntaxKind.InferKeyword, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword, SyntaxKind.InKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.IsKeyword, SyntaxKind.ExtendsKeyword,
+]);
+/** The keywords that no expression has. */
+const STATEMENT_WORDS: Kinds = new Set([
+  SyntaxKind.ReturnKeyword, SyntaxKind.IfKeyword, SyntaxKind.ForKeyword, SyntaxKind.WhileKeyword, SyntaxKind.DoKeyword, SyntaxKind.SwitchKeyword,
+  SyntaxKind.TryKeyword, SyntaxKind.ThrowKeyword,
 ]);
 const WORD_OPERATORS: Kinds = new Set([
   SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword, SyntaxKind.InKeyword, SyntaxKind.InstanceOfKeyword, SyntaxKind.IsKeyword, SyntaxKind.ExtendsKeyword,
@@ -67,6 +77,7 @@ const PROPERTY_NAME_ENDS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.Com
 const DEFAULT_IMPORT_ENDS: Kinds = new Set([SyntaxKind.FromKeyword, SyntaxKind.CommaToken]);
 /** The objects in the options that hold more settings. */
 const NESTED_OPTIONS = ["router", "tsr"];
+const ROUTER_SETTINGS: ReadonlySet<string> = new Set(["routesDirectory", "generatedRouteTree", "virtualRouteConfig"]);
 const isStartCall = ({ name }: PluginCall): boolean => /start/iu.test(name);
 
 /** The tokens between the parentheses of a call. */
@@ -198,17 +209,25 @@ function functionResult(argument: Tokens): Tokens {
   return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
 }
 
-/** Whether a token is a name, a string or a bracket that can end a value. */
-const canEndValue = (kind: SyntaxKind | undefined): boolean => VALUE_LASTS.has(kind) || CLOSERS.has(kind);
+const isKeyword = (kind: SyntaxKind): boolean => kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword;
+
+/** Whether a token is a name, a literal, a bracket or a word that can end a value. */
+const canEndValue = (kind: SyntaxKind): boolean => VALUE_LASTS.has(kind) || CLOSERS.has(kind) || (isKeyword(kind) && !PREFIX_WORDS.has(kind));
+
+/** Whether the tokens before an index can be a value. A `!` can be behind it. */
+function endsValue(tokens: Tokens, index: number): boolean {
+  const last = tokens[index - 1]?.kind === SyntaxKind.ExclamationToken ? tokens[index - 2] : tokens[index - 1];
+  return last !== undefined && canEndValue(last.kind);
+}
 
 /** Whether a token is a name or a keyword that is no operator. */
-const isWord = (kind: SyntaxKind): boolean => (
-  kind === SyntaxKind.Identifier || (kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword && !WORD_OPERATORS.has(kind))
-);
+const isWord = (kind: SyntaxKind): boolean => kind === SyntaxKind.Identifier || (isKeyword(kind) && !WORD_OPERATORS.has(kind));
 
 /** Whether a token starts a statement without a semicolon before it: no operator is between it and the value. */
 function startsStatement(tokens: Tokens, index: number): boolean {
-  return isWord(kindAt(tokens, index)!) && canEndValue(kindAt(tokens, index - 1));
+  const { kind } = tokens[index]!;
+  if (STATEMENT_WORDS.has(kind)) return !MEMBER_ACCESS.has(kindAt(tokens, index - 1));
+  return isWord(kind) && endsValue(tokens, index);
 }
 
 /** The index behind the value at the start of some tokens. */
@@ -394,8 +413,10 @@ function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) || namesFunction(tokens, argument) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
   const options = functionResult(value);
+  // Start takes the settings of its router only from the nested objects.
+  const holdersOf = (name: string): Array<string | null> => (facts.isStart && ROUTER_SETTINGS.has(name) ? NESTED_OPTIONS : [null, ...NESTED_OPTIONS]);
   const read = (name: string): SettingReading[] => (
-    options.length === 0 ? [] : [null, ...NESTED_OPTIONS].map((holder) => readSetting(lookup, options, name, holder))
+    options.length === 0 ? [] : holdersOf(name).map((holder) => readSetting(lookup, options, name, holder))
   );
   return {
     ...facts,

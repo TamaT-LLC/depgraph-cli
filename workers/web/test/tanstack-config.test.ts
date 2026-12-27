@@ -90,6 +90,8 @@ test("the paths of Start are relative to its source directory", async (context) 
     ["{ tsr }", "web/pages"],
     ["options", "web/pages"],
     ["shorthand", "web/pages"],
+    ['{ ...{ routesDirectory: "other" }, router: { routesDirectory: "pages" } }', "src/pages"],
+    ['{ routesDirectory: "pages" }', "src/routes"],
     ["reference", "web/pages"],
   ] as const) {
     const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${named[options] ?? ""} ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
@@ -201,6 +203,8 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   for (const config of [`const unused = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`, `${routerPlugin()} tanstackRouter({ virtualRouteConfig: "./plugin.ts" });`]) {
     assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": config })), ["/", "/json"], config);
   }
+  const wrapped = 'import { routerPlugins } from "./plugins"; export default { plugins: [routerPlugins({ virtualRouteConfig: "./plugin.ts" })] };';
+  assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": wrapped })), ["/", "/plugin"]);
   const named = `const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`;
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
   // The plugin takes the result of a function as all of its settings.
