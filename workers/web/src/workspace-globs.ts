@@ -9,9 +9,12 @@ const MAX_BRACKETS = 32;
 const MAX_PATTERN_LENGTH = 4_096;
 /** The characters that expanding the braces of one workspace may write. */
 const MAX_EXPANDED_LENGTH = 16_384;
+/** The same with the patterns that turn out not to fit, which leave `MAX_EXPANDED_LENGTH` to the others. */
+const MAX_ATTEMPTED_LENGTH = 16 * MAX_EXPANDED_LENGTH;
 
 interface ExpansionBudget {
   remaining: number;
+  attempts: number;
 }
 
 /**
@@ -70,20 +73,23 @@ function chosenPatterns(pattern: string, { start, end, choices }: BraceGroup): s
   return choices.map((choice) => `${pattern.slice(0, start)}${choice}${pattern.slice(end + 1)}`);
 }
 
-/** `null` when the budget is spent. */
+/** `null` when the pattern does not fit into the budget. */
 function expandBraces(pattern: string, budget: ExpansionBudget): string[] | null {
   const pending = [pattern];
   const expanded: string[] = [];
+  let { remaining } = budget;
   for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
     const group = firstBraceGroup(current);
     if (group === null) expanded.push(current);
     else {
       const length = group.choices.length * current.length;
-      if (length > budget.remaining) return null;
-      budget.remaining -= length;
+      if (length > Math.min(remaining, budget.attempts)) return null;
+      remaining -= length;
+      budget.attempts -= length;
       pending.push(...chosenPatterns(current, group));
     }
   }
+  budget.remaining = remaining;
   return expanded;
 }
 
@@ -173,9 +179,10 @@ export interface WorkspaceGlobs {
  * re-admit a package that the workspace declaration excludes.
  */
 export function workspaceGlobs(patterns: readonly string[]): WorkspaceGlobs {
-  const budget = { remaining: MAX_EXPANDED_LENGTH };
+  const budget = { remaining: MAX_EXPANDED_LENGTH, attempts: MAX_ATTEMPTED_LENGTH };
   const rules = patterns.map((pattern) => {
-    const isExclusion = pattern.startsWith("!") && !pattern.startsWith("!(");
+    // `!(a)` is an extglob, and `!!a` can include.
+    const isExclusion = /^!(?![!(])/u.test(pattern);
     return { pattern, isExclusion, paths: patternPaths(isExclusion ? pattern.slice(1) : pattern, budget) };
   });
   const matchersOf = (exclusion: boolean) => rules

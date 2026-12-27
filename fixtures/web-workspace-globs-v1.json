@@ -60,6 +60,8 @@
     {"patterns": ["/packages/*"], "members": [], "unsupported": ["/packages/*"]},
     {"patterns": ["[a]/*"], "members": ["[a]/x"]},
     {"patterns": ["packages/a", "!!packages/*"], "members": ["packages/a"], "unsupported": ["!!packages/*"]},
+    {"patterns": ["packages/a", "!!packages/*", "!{apps,comp,lib,libs}/**", "!ext-*", "!packages/{b,deep}{,/**}"], "members": ["packages/a"], "unsupported": ["!!packages/*"], "undecided": ["[a]/x", ".dot/d", "packages", "packages/.hid", "packages/.hid/x", "packages/a/test", "packages/b1", "test/y"]},
+    {"patterns": ["packages/a", "!packages/@(b)"], "members": ["packages/a"], "unsupported": ["!packages/@(b)"], "undecided": []},
     {"patterns": ["packages/[^[:alpha:]]"], "members": [], "unsupported": ["packages/[^[:alpha:]]"]}
   ]
 }

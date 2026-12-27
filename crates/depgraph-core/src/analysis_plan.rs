@@ -1973,8 +1973,8 @@ fn pnpm_pattern(text: &str) -> Result<String> {
             bail!("pnpm pattern must be a plain or quoted path");
         }
     }
-    if value.is_empty() || value.len() > MAX_PLAN_PATH_CHARS || value.chars().any(char::is_control)
-    {
+    // `workspace_globs` ignores a pattern that is too long and keeps the others.
+    if value.is_empty() || value.chars().any(char::is_control) {
         bail!("invalid pnpm pattern");
     }
     Ok(value)
@@ -4226,6 +4226,8 @@ mod tests {
     #[test]
     fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
         for (pattern, reads_declaration) in [
+            (&*"a".repeat(4_097), true),
+            ("!!packages/*", true),
             ("packages/@(a|b)", true),
             ("!packages/@(a|b)", false),
             ("apps/*", false),

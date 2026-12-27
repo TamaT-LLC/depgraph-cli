@@ -514,21 +514,25 @@ function decodePnpmPattern(trimmed: string): string | null {
   return parsePnpmPlainPattern(trimmed);
 }
 
-function hasPnpmPatternBounds(value: string): boolean {
-  return value.length > 0
-    && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES
-    && !hasPnpmControlCharacter(value);
+function isPnpmPatternText(value: string): boolean {
+  return value.length > 0 && !hasPnpmControlCharacter(value);
 }
 
 function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
   return !/^[&*[{]/u.test(value) || /^['"]/u.test(trimmed);
 }
 
-function parsePnpmPattern(text: string): string | null {
+/** Of any length, because `workspaceGlobs` reports a pattern that is too long and keeps the others. */
+function parsePnpmWorkspacePattern(text: string): string | null {
   const trimmed = text.trim();
   const value = decodePnpmPattern(trimmed);
-  if (value === null || !hasPnpmPatternBounds(value)) return null;
+  if (value === null || !isPnpmPatternText(value)) return null;
   return isPnpmPatternPrefixAllowed(value, trimmed) ? value : null;
+}
+
+function parsePnpmPattern(text: string): string | null {
+  const value = parsePnpmWorkspacePattern(text);
+  return value !== null && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES ? value : null;
 }
 
 interface PnpmFlowScan {
@@ -601,7 +605,7 @@ function scanPnpmFlow(text: string): PnpmFlowScan | null {
 }
 
 function appendPnpmFlowPattern(patterns: string[], text: string, start: number, end: number): boolean {
-  const pattern = parsePnpmPattern(text.slice(start, end).trim());
+  const pattern = parsePnpmWorkspacePattern(text.slice(start, end));
   if (pattern === null) return false;
   patterns.push(pattern);
   return true;
@@ -683,7 +687,7 @@ function parsePnpmWorkspaceDeclaration(rest: string): string[] | null {
 }
 
 function parsePnpmWorkspaceItemPattern(line: PnpmWorkspaceLine): string | null {
-  return line.kind === "item" ? parsePnpmPattern(line.value) : null;
+  return line.kind === "item" ? parsePnpmWorkspacePattern(line.value) : null;
 }
 
 function parsePnpmWorkspaceItems(lines: string[]): string[] | null {
