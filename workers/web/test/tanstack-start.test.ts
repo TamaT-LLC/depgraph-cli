@@ -325,6 +325,15 @@ function middlewareScopes(model: ScanModel): string[] {
   }).sort();
 }
 
+/** The server route handlers: `/posts GET -> list`, with `?` for a handler that is no symbol. */
+function handledMethods(model: ScanModel): string[] {
+  const nodes = new Map(model.nodes.map((node) => [node.id, node]));
+  return model.edges.filter(({ kind }) => kind === "handled_by").flatMap(({ source, target, condition }) => {
+    const method = /"tanstack\.start\.http_method","value":"([^"]+)"/u.exec(JSON.stringify(condition))?.[1];
+    return method ? [`${nodes.get(source)?.properties.route_pattern} ${method} -> ${nodes.get(target)?.kind === "symbol" ? nodes.get(target)?.display_name : "?"}`] : [];
+  }).sort();
+}
+
 test("a server route has the handlers and the middleware of each method", async (context) => {
   const imports = 'import { auth, log } from "../fn/auth"; import { list as listUsers } from "../fn/users";';
   const model = await scanApp(context, {
@@ -348,10 +357,7 @@ test("a server route has the handlers and the middleware of each method", async 
     ...route("same", "", "server: { handlers: { GET: { handler }, POST: { handler() { return 1; } } } }", "async function handler() { const text = \"a function that is longer than the method\"; return text; }"),
   });
   const nodes = new Map(model.nodes.map((node) => [node.id, node]));
-  const handled = model.edges.filter(({ kind }) => kind === "handled_by").flatMap(({ source, target, condition }) => {
-    const method = /"tanstack\.start\.http_method","value":"([^"]+)"/u.exec(JSON.stringify(condition))?.[1];
-    return method ? [`${nodes.get(source)?.properties.route_pattern} ${method} -> ${nodes.get(target)?.kind === "symbol" ? nodes.get(target)?.display_name : "?"}`] : [];
-  });
+  const handled = handledMethods(model);
   assert.deepEqual(handled.filter((relation) => !relation.startsWith("/inline")).sort(), [
     "/beside GET -> list", "/created ANY -> list", "/created GET -> list", "/default PUT -> save", "/method GET -> list", "/object GET -> list", "/object POST -> list", "/same GET -> handler", "/same POST -> handler", "/spread GET -> list", "/stated GET -> ?", "/wrapped GET -> ?",
   ]);
@@ -547,6 +553,81 @@ test("a handler is the top-level function, not one inside it with the same name"
   const span = model.nodes.find(({ id }) => id === targets[0])?.properties.source_span as { start_column: number } | undefined;
   assert.equal(targets.length, 1);
   assert.equal(span?.start_column, 1);
+});
+
+test("a factory in several lists is read once", async (context) => {
+  const lists = Array.from({ length: 40 }, (_, index) => `const list${index + 1} = createServerFn().middleware([list${index}, list${index}]);`).join("\n");
+  const model = await scanApp(context, {
+    "src/fn/lists.ts": `import { createServerFn } from "@tanstack/react-start"; import { auth, log } from "./auth"; const list0 = createServerFn().middleware([auth]);
+      ${lists}
+      const other = createServerFn().middleware([list0, log]);
+      export const shared = createServerFn().middleware([list40, other]).handler(async () => 1);`,
+  });
+  assert.deepEqual(middlewareScopes(model), ["shared -> auth (handler-inherited)", "shared -> log (handler-inherited)"]);
+  assert.deepEqual(startWarnings(model), []);
+});
+
+test("options that a later item can replace are not taken as stated", async (context) => {
+  const start = (options: string): Record<string, string> => ({
+    "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth, log } from "./fn/auth"; const overrides = {}; const key = String();
+      export const startInstance = createStart(() => (${options}));`,
+  });
+  for (const [options, uses, warnings] of [
+    ["{ requestMiddleware: [auth], ...overrides }", [], 1],
+    ["{ requestMiddleware: [auth], [key]: [] }", [], 1],
+    ["{ requestMiddleware: [auth], requestMiddleware: [log] }", ["log"], 0],
+    ["{ ...overrides, requestMiddleware: [log], functionMiddleware: [] }", ["log"], 0],
+    ["{ requestMiddleware: [log], ...(key ? { defaultSsr: false } : {}), ...(key && { other: 1 }), ...(key ? { third: 1 } : undefined) }", ["log"], 0],
+    ["{ requestMiddleware: [log], ...(key ? { requestMiddleware: [] } : {}) }", [], 1],
+  ] as const) {
+    const model = await scanApp(context, start(options));
+    assert.deepEqual(middlewareScopes(model), uses.flatMap((name) => [`/ -> ${name} (global-request)`, `getPosts -> ${name} (global-request)`]), options);
+    assert.equal(startWarnings(model).length, warnings, options);
+  }
+
+  const imports = 'import { auth } from "../fn/auth"; import { list } from "../fn/list"; const overrides = {}; const key = String();';
+  const routes = await scanApp(context, {
+    "src/fn/list.ts": "export async function list() { return new Response(); }",
+    ...route("spread", imports, "server: { handlers: { GET: list, ...overrides, PUT: list } }"),
+    ...route("key", imports, "server: { handlers: { GET: list, [key]: list } }"),
+    ...route("inner", imports, "server: { handlers: { GET: { handler: list, middleware: [auth], ...overrides } } }"),
+    ...route("getter", imports, "server: { handlers: { GET: { get handler() { return list; } } } }"),
+    ...route("beside", imports, "server: { handlers: { POST: list, [\"PATCH\" as const]: list } }, ...(key ? { ssr: false } : {})"),
+    ...route("list", imports, "server: { middleware: [auth], ...overrides }"),
+    ...route("server", imports, "server: { middleware: [auth], handlers: { GET: list } }, ...overrides"),
+  });
+  assert.deepEqual(handledMethods(routes), ["/beside PATCH -> list", "/beside POST -> list", "/inner GET -> ?", "/spread PUT -> list"]);
+  assert.deepEqual(middlewareScopes(routes), []);
+  assert.deepEqual(startWarnings(routes).map(([, file]) => file).sort(), ["inner", "key", "list", "server", "spread"].map((name) => `src/routes/${name}.tsx`));
+});
+
+test("only a constant result of createStart is the start instance", async (context) => {
+  for (const instance of [
+    "export let startInstance = createStart(() => ({ requestMiddleware: [auth] })); startInstance = createStart(() => ({}));",
+    "export const startInstance = () => createStart(() => ({ requestMiddleware: [auth] }));",
+    "export const startInstance = createStart(() => ({ requestMiddleware: [auth] })).extend();",
+  ]) {
+    const model = await scanApp(context, { "src/start.ts": `import { createStart } from "@tanstack/react-start"; import { auth } from "./fn/auth"; ${instance}` });
+    assert.deepEqual(middlewareScopes(model), [], instance);
+    assert.deepEqual(startWarnings(model).map(([code]) => code), ["web.tanstack_start_instance_unresolved"], instance);
+  }
+});
+
+test("only the createHandlers that the router gives makes handlers", async (context) => {
+  const imports = 'import { list } from "../fn/list"; import { createHandlers, custom } from "../fn/custom";';
+  const model = await scanApp(context, {
+    "src/fn/list.ts": "export async function list() { return new Response(); }",
+    "src/fn/custom.ts": "export const createHandlers = (value: unknown) => value; export const custom = { createHandlers };",
+    ...route("member", imports, "server: { handlers: () => custom.createHandlers({ GET: list }) }"),
+    ...route("imported", imports, "server: { handlers: () => createHandlers({ GET: list }) }"),
+    ...route("other", imports, "server: { handlers: ({ create: createHandlers }) => createHandlers({ GET: list }) }"),
+    ...route("renamed", imports, "server: { handlers: ({ createHandlers: make }) => make({ GET: list }) }"),
+    ...route("body", imports, "server: { handlers: (tools) => { const { createHandlers } = tools; return createHandlers({ GET: list }); } }"),
+    ...route("elsewhere", imports, "server: { handlers: (tools) => { const { createHandlers } = custom; return createHandlers({ GET: list }); } }"),
+    ...route("context", imports, "server: { handlers: (tools) => tools.createHandlers({ GET: list }) }"),
+  });
+  assert.deepEqual(handledMethods(model), ["/body GET -> list", "/context GET -> list", "/renamed GET -> list"]);
+  assert.deepEqual(startWarnings(model).map(([, file]) => file).sort(), ["elsewhere", "imported", "member", "other"].map((name) => `src/routes/${name}.tsx`));
 });
 
 test("a long line of builders is followed, also when it does not start with a server function", async (context) => {

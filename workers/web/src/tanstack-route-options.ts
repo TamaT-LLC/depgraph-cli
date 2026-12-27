@@ -1,6 +1,7 @@
 import {
   SyntaxKind,
   isIdentifier,
+  isMethodDeclaration,
   isObjectLiteralExpression,
   isPropertyAccessExpression,
   type Expression,
@@ -8,9 +9,8 @@ import {
   type Node,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
-import { visit } from "./tanstack-ast";
+import { propertyExpression, propertyName, visit, withoutTypes } from "./tanstack-ast";
 import { isIntrinsic, isJsxOpening } from "./tanstack-navigation";
-import { member } from "./tanstack-start-syntax";
 
 /** The options of a route that name a component. Only a root route has `shellComponent`. */
 export const COMPONENT_OPTIONS = ["component", "errorComponent", "pendingComponent", "notFoundComponent", "shellComponent"] as const;
@@ -22,6 +22,13 @@ export const HOOK_OPTIONS = [["loader", "loads"], ["context", "loads"], ["before
 const isTurnedOff = (value: Node): boolean => (
   value.kind === SyntaxKind.FalseKeyword || value.kind === SyntaxKind.NullKeyword || (isIdentifier(value) && value.text === "undefined")
 );
+
+/** The value of `{ name: value }`, or the method of `{ name() {} }`. A spread after it can hold another one, but no diagnostic says so. */
+function member(object: ObjectLiteralExpression, name: string): Node | null {
+  const value = propertyExpression(object, name);
+  if (value) return withoutTypes(value);
+  return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
+}
 
 /** An object that does not state its `handler` stands for itself, because a spread can hold the handler. */
 const handlerOf = (loader: Node | null): Node | null => (

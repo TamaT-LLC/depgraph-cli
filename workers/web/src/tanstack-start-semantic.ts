@@ -2,16 +2,13 @@ import path from "node:path";
 import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isCallExpression,
-  isComputedPropertyName,
   isIdentifier,
   isObjectLiteralExpression,
   isPropertyAssignment,
-  isSpreadAssignment,
   type CallExpression,
   type Expression,
   type Identifier,
   type Node,
-  type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
 import {
@@ -26,7 +23,7 @@ import {
 } from "./framework-semantic";
 import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
-import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, literal, namedImports, propertyExpression, replacementsOf, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
 import { definitionLookup } from "./tanstack-definitions";
@@ -60,6 +57,8 @@ const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<st
   ["createMiddleware", { factory: "createMiddleware", defaultType: "function", steps: [] }],
   ["createCsrfMiddleware", { factory: "createMiddleware", defaultType: "request", steps: [] }],
 ]);
+/** The options of `createStart` that hold middleware. */
+const GLOBAL_MIDDLEWARE = ["requestMiddleware", "functionMiddleware"];
 const START_MODULES = new Set(START_PACKAGES);
 
 type Span = {
@@ -114,6 +113,12 @@ const VERSION_REPORTS = {
     message: `TanStack Start version ${declared} ${versions.length > 0 ? `has several locked versions (${versions.join(", ")})` : "has no locked version"}, so the code was read as v1`,
   }),
 };
+
+interface ItemMeaning {
+  chain: ChainDeclaration | undefined;
+  declaration: MiddlewareDeclaration | undefined;
+  added: MiddlewareItem[] | null;
+}
 
 /** A route and the file that states it. */
 interface RouteRecord {
@@ -239,23 +244,10 @@ function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null 
   return options && isObjectLiteralExpression(options) ? options : null;
 }
 
-/** The spreads that can replace a member of an object, or add it where there is none. */
-function spreadsAfter({ properties }: ObjectLiteralExpression, name: string): Node[] {
-  const index = properties.findIndex((item) => !isSpreadAssignment(item) && propertyName(item.name) === name);
-  return properties.slice(index + 1).filter(isSpreadAssignment);
-}
-
-/** Whether an item is the method, or a spread or a computed name that can replace one before it. */
-function canSetMethod(item: ObjectLiteralElementLike): boolean {
-  if (isSpreadAssignment(item)) return true;
-  const name = propertyName(item.name);
-  return name === "method" || (name === null && isComputedPropertyName(item.name));
-}
-
 /** The method of an object: undefined without one, null where only running the code tells it. */
-function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
-  const method = properties.findLast(canSetMethod);
-  return method && (isPropertyAssignment(method) && propertyName(method.name) ? literal(withoutTypes(method.initializer)) : null);
+function methodOf(object: ObjectLiteralExpression): string | null | undefined {
+  const method = effectiveItem(object, "method");
+  return method && (isPropertyAssignment(method) ? literal(withoutTypes(method.initializer)) : null);
 }
 
 function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
@@ -654,19 +646,33 @@ export function collectTanStackStartSemanticDelta(
     const started = isExtensible(chain) ? startedChain(chain) : null;
     return started?.factory === "createServerFn" ? middlewareItems(started).map((item) => ({ ...item, isInherited: true })) : null;
   };
+  const chainIn = (item: MiddlewareItem): ChainDeclaration | undefined => {
+    const { name } = usedName(item);
+    return isLocalName(item.expression, name) ? undefined : declared(chainByName, { relativePath: item.relativePath, name });
+  };
+  /** The declaration that an item names, and the items that a factory adds in its place. */
+  const itemMeaning = (item: MiddlewareItem): ItemMeaning => {
+    const chain = chainIn(item);
+    const declaration = chain && middlewareIn(chain, usedName(item).isCalled);
+    return { chain, declaration, added: chain && !declaration ? factoryItems(chain) : null };
+  };
   /** The declarations of a list. Reports the items for which the code does not state one. */
-  const usesIn = (items: readonly MiddlewareItem[], place: MiddlewarePlace, visited: readonly ChainDeclaration[] = []): MiddlewareUse[] => (
-    items.flatMap((item) => {
-      const { name, isCalled } = usedName(item);
-      const chain = isLocalName(item.expression, name) ? undefined : declared(chainByName, { relativePath: item.relativePath, name });
-      const declaration = chain && middlewareIn(chain, isCalled);
-      if (declaration) return [{ ...item, declaration }];
-      const added = chain && !visited.includes(chain) && factoryItems(chain);
-      if (added) return usesIn(added, place, [...visited, chain]);
-      warnUndeclared(item, name || "<dynamic>", place);
-      return [];
-    })
-  );
+  const usesIn = (items: readonly MiddlewareItem[], place: MiddlewarePlace): MiddlewareUse[] => {
+    const uses: MiddlewareUse[] = [];
+    const queue = [...items];
+    // Several lists can hold one factory, and its middleware is the same in each.
+    const expanded = new Set<ChainDeclaration>();
+    for (const item of queue) {
+      const { chain, declaration, added } = itemMeaning(item);
+      if (declaration) uses.push({ ...item, declaration });
+      else if (!chain || !added) warnUndeclared(item, usedName(item).name || "<dynamic>", place);
+      else if (!expanded.has(chain)) {
+        expanded.add(chain);
+        queue.push(...added);
+      }
+    }
+    return uses;
+  };
   const warnUndeclared = ({ relativePath, expression }: MiddlewareItem, name: string, { label }: MiddlewarePlace): void => warnAt(
     relativePath, expression, "web.tanstack_start_middleware_unresolved",
     `TanStack Start ${label} middleware ${name} could not be correlated to an immutable createMiddleware declaration`,
@@ -794,11 +800,11 @@ export function collectTanStackStartSemanticDelta(
 
   const addRouteHandlers = (route: GraphNode, relativePath: string, server: Expression | null): void => {
     const { handlers, unread } = routeHandlers(server);
-    for (const { method, handler, middleware: list, node, spreads } of handlers) {
+    for (const { method, handler, middleware: list, node, unclear } of handlers) {
       const target = handler && functionNode(relativePath, handler);
       const methodCondition = { "tanstack.start.http_method": method };
       // A method can state only middleware.
-      if (handler || spreads.length > 0) addRelation(
+      if (handler || unclear.length > 0) addRelation(
         route,
         [target ?? input.unknownTarget()],
         "handled_by",
@@ -829,12 +835,12 @@ export function collectTanStackStartSemanticDelta(
     for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
     const route = routeAt(relativePath, declaration);
     if (!route) continue;
-    const server = propertyExpression(options, "server");
-    const uses = usesIn(itemsIn(relativePath, propertyExpression(asObject(server), "middleware")), ROUTE_PLACE);
+    const server = effectiveExpression(options, "server");
+    const uses = usesIn(itemsIn(relativePath, effectiveExpression(asObject(server), "middleware")), ROUTE_PLACE);
     addMiddlewareUses(route, uses, ROUTE_PLACE);
     for (const use of uses) appendGroupedItem(directMiddleware, route.id, use);
     addRouteHandlers(route, relativePath, server);
-    if (options) warnUnread(relativePath, spreadsAfter(options, "server"));
+    if (options) warnUnread(relativePath, replacementsOf(options, "server"));
     // The URL has the path of a code route, also when its ID differs.
     if (propertyExpression(options, "path")) routesWithPath.add(route.id);
   }
@@ -925,6 +931,10 @@ export function collectTanStackStartSemanticDelta(
     for (const breakout of brokenOutLayouts(treeRouteIds.get(record.node.id))) addBreakout(record, sourceFile, breakout);
   }
 
+  /** Whether a variable keeps the result of `createStart`. A changed one and a function can stand for other options. */
+  const isStartInstance = (chain: ChainDeclaration): boolean => (
+    chain.isConstant && !chain.isFunction && chain.steps.length === 1 && startFactory(chain) === "createStart"
+  );
   // Start loads `startInstance` of `src/start.ts` and runs its middleware around every request of the package.
   for (const [relativePath, sourceFile] of supportedSourceFiles) {
     const { manifestPath, locator } = input.ownerForPath(relativePath);
@@ -932,13 +942,13 @@ export function collectTanStackStartSemanticDelta(
     const instance = new Map(sourceFile.statements.flatMap(exportedNames)).get("startInstance");
     if (instance === undefined) continue;
     const chain = typeof instance === "string" ? chainByName.get(fileNameKey({ relativePath, name: instance })) : undefined;
-    const call = chain && startFactory(chain) === "createStart" ? chain.steps[0]!.call : undefined;
+    const call = chain && isStartInstance(chain) ? chain.steps[0]!.call : undefined;
     const options = returnedObject(call?.arguments[0]);
-    if (!options || options.properties.some(isSpreadAssignment)) warnAt(relativePath, call ?? sourceFile, "web.tanstack_start_instance_unresolved",
+    if (!options || GLOBAL_MIDDLEWARE.some((name) => effectiveItem(options, name) === null)) warnAt(relativePath, call ?? sourceFile, "web.tanstack_start_instance_unresolved",
       "TanStack Start options of startInstance are not all stated as an object in createStart, so global middleware can be missing",
       "tanstack_start_instance_unresolved");
     const usesOf = (name: string, place: MiddlewarePlace): MiddlewareUse[] => (
-      usesIn(itemsIn(relativePath, propertyExpression(options, name)), place)
+      usesIn(itemsIn(relativePath, effectiveExpression(options, name)), place)
     );
     const [requestUses, functionUses] = [usesOf("requestMiddleware", REQUEST_PLACE), usesOf("functionMiddleware", FUNCTION_PLACE)];
     const isInPackage = (sourcePath: string): boolean => input.ownerForPath(sourcePath).locator === locator;
