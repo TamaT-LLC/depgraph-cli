@@ -50,6 +50,7 @@ test("only the config that Vite loads counts", () => {
   const files = ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.mts", "a/vite.config.ts"];
   assert.deepEqual(loadedConfigs(files), ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.ts"]);
   assert.deepEqual(loadedConfigs(["a/vite.config.ts", "a/vite.config.js"]), ["a/vite.config.js"]);
+  assert.deepEqual(loadedConfigs(["a/vite.config.tsx", "a/vite.config.jsx", "a/vite.config.ts"]), ["a/vite.config.ts"]);
 });
 
 test("knows the config modules of each tool with every extension", () => {
@@ -73,7 +74,8 @@ test("reads the routes directory from every config that can state it", async (co
 });
 
 test("the paths of Start are relative to its source directory", async (context) => {
-  const named: Files = { "{ tsr }": 'const tsr = { routesDirectory: "web/pages" };', options: 'const options = { tsr: { routesDirectory: "web/pages" } };' };
+  const named: Files = { "{ tsr }": 'const tsr = { routesDirectory: "web/pages" };', options: 'const options = { tsr: { routesDirectory: "web/pages" } };',
+    shorthand: 'const tsr = { routesDirectory: "web/pages" }; const shorthand = { tsr };', reference: 'const places = { routesDirectory: "web/pages" }; const reference = { tsr: places };' };
   for (const [options, directory] of [
     ['{ srcDirectory: "web" }', "web/routes"],
     ['{ router: { routesDirectory: "pages" } }', "src/pages"],
@@ -87,6 +89,8 @@ test("the paths of Start are relative to its source directory", async (context) 
     ['{ tsr: { srcDirectory: "web", routesDirectory: "app/pages" } }', "app/pages"],
     ["{ tsr }", "web/pages"],
     ["options", "web/pages"],
+    ["shorthand", "web/pages"],
+    ["reference", "web/pages"],
   ] as const) {
     const model = await scanFiles(context, { ...start, ...routes(directory), "vite.config.ts": `const alias = { tsr: "./tsr" }; ${named[options] ?? ""} ${startPlugin(options)}`, "tsr.config.json": '{"routesDirectory":"ignored"}' });
     assert.deepEqual(routeFiles(model), inDirectory(directory), options);
@@ -134,6 +138,23 @@ test("a setting that only running the config can tell is reported with the route
   assert.deepEqual(configDiagnostics(await scanFiles(context, { ...router, ...routes("src/pages"), "src/routes/helper.ts": "export {};" })), [hidden]);
 });
 
+test("only a file route among the routes hides those outside of them", async (context) => {
+  const outside = { ...router, "src/pages/about.tsx": routes("src/pages")["src/pages/page.tsx"]! };
+  const isReported = async (files: Files): Promise<boolean> => (
+    (await scanFiles(context, { ...outside, ...files })).diagnostics.some(({ code }) => code === "web.tanstack_routes_outside_directory")
+  );
+  assert.equal(await isReported({ "src/routes/helper.ts": 'import { createRoute } from "@tanstack/react-router"; export const Route = createRoute({ getParentRoute: () => root, path: "/a" });' }), true);
+  assert.equal(await isReported({ "src/routes/posts.component.tsx": "export const component = () => null;" }), false);
+});
+
+test("a condition around the options leaves the places to tsr.config.json", async (context) => {
+  for (const options of ['preview ? { routesDirectory: "./preview" } : {}', 'merge({ routesDirectory: "./preview" })']) {
+    const model = await scanFiles(context, { ...router, ...routes("src/pages"), "tsr.config.json": '{"routesDirectory":"./src/pages"}', "vite.config.ts": routerPlugin(options) });
+    assert.deepEqual(routeFiles(model), inDirectory("src/pages"), options);
+    assert.ok(configDiagnostics(model).includes("vite.config.ts: Some options of the TanStack plugin could not be read from this file"), options);
+  }
+});
+
 test("the router of another config does not replace the places of Start", async (context) => {
   const files = { ...start, ...routes("web/routes"), "rsbuild.config.ts": routerPlugin('{ routesDirectory: "./src/pages" }'), "vite.config.ts": startPlugin('{ srcDirectory: "web" }') };
   assert.deepEqual(routeFiles(await scanFiles(context, files)), inDirectory("web/routes"));
@@ -177,6 +198,11 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   const virtualUrls = (model: ScanModel): unknown[] => model.nodes.filter(({ properties }) => properties.virtual_config === true).map(({ properties }) => properties.route_pattern).sort();
   assert.deepEqual(virtualUrls(await scanFiles(context, files)), ["/", "/json"]);
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.mts": routerPlugin('{ virtualRouteConfig: "./plugin.ts" }') })), ["/", "/plugin"]);
+  for (const config of [`const unused = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`, `${routerPlugin()} tanstackRouter({ virtualRouteConfig: "./plugin.ts" });`]) {
+    assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": config })), ["/", "/json"], config);
+  }
+  const named = `const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`;
+  assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
   const inline = await scanFiles(context, { ...files, "tsr.config.json": '{"virtualRouteConfig":{"type":"root","file":"__root.tsx"}}' });
   assert.deepEqual(configDiagnostics(inline), ["tsr.config.json: TanStack virtualRouteConfig does not name a file of this package"]);
 });
