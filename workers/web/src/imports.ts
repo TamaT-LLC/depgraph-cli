@@ -407,10 +407,27 @@ function isOperandInContext(token: Token, previous: Token | undefined, previousI
 
 const LITERAL_TYPE_TOKENS = new Set([
   SyntaxKind.AmpersandToken,
+  SyntaxKind.AnyKeyword,
   SyntaxKind.BarToken,
+  SyntaxKind.BigIntKeyword,
+  SyntaxKind.BigIntLiteral,
+  SyntaxKind.BooleanKeyword,
   SyntaxKind.DotToken,
+  SyntaxKind.FalseKeyword,
   SyntaxKind.Identifier,
+  SyntaxKind.MinusToken,
+  SyntaxKind.NeverKeyword,
+  SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.NumberKeyword,
+  SyntaxKind.NumericLiteral,
+  SyntaxKind.ObjectKeyword,
+  SyntaxKind.StringKeyword,
   SyntaxKind.StringLiteral,
+  SyntaxKind.SymbolKeyword,
+  SyntaxKind.TrueKeyword,
+  SyntaxKind.UndefinedKeyword,
+  SyntaxKind.UnknownKeyword,
 ]);
 
 type LiteralTypeAlias = "none" | "keyword" | "name" | "value";
@@ -422,16 +439,25 @@ const LITERAL_TYPE_ALIAS_STEPS: Record<LiteralTypeAlias, { kinds: ReadonlySet<Sy
   value: { kinds: LITERAL_TYPE_TOKENS, next: "value" },
 };
 
+function hasLineBreakBefore(source: string, previous: Token | undefined, start: number): boolean {
+  return /[\r\n\u2028\u2029]/u.test(source.slice(previous?.end, start));
+}
+
+/** The name is on the line of `type`, which is a variable otherwise. */
+function continuesLiteralTypeAlias(alias: LiteralTypeAlias, token: Token, previous: Token | undefined, source: string): boolean {
+  if (!LITERAL_TYPE_ALIAS_STEPS[alias].kinds.has(token.kind)) return false;
+  return alias !== "keyword" || !hasLineBreakBefore(source, previous, token.start);
+}
+
 /** Follows `type Name = "a" | "b"` token by token. */
-function advanceLiteralTypeAlias(alias: LiteralTypeAlias, kind: SyntaxKind, previous: Token | undefined): LiteralTypeAlias {
-  if (kind === SyntaxKind.TypeKeyword) return followsPropertyAccess(previous) ? "none" : "keyword";
-  const { kinds, next } = LITERAL_TYPE_ALIAS_STEPS[alias];
-  return kinds.has(kind) ? next : "none";
+function advanceLiteralTypeAlias(alias: LiteralTypeAlias, token: Token, previous: Token | undefined, source: string): LiteralTypeAlias {
+  if (token.kind === SyntaxKind.TypeKeyword) return followsPropertyAccess(previous) ? "none" : "keyword";
+  return continuesLiteralTypeAlias(alias, token, previous, source) ? LITERAL_TYPE_ALIAS_STEPS[alias].next : "none";
 }
 
 /** Whether a line break ends the type alias at the previous token. No comparison continues a type, so `<` there opens an element. */
 function endsLiteralTypeAlias(alias: LiteralTypeAlias, source: string, previous: Token | undefined, start: number): boolean {
-  return alias === "value" && /[\r\n\u2028\u2029]/u.test(source.slice(previous?.end, start));
+  return alias === "value" && hasLineBreakBefore(source, previous, start);
 }
 
 function isContextualGenericCallee(kind: SyntaxKind): boolean {
@@ -617,7 +643,7 @@ function scanTokens(
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokensOut?.push(token);
-      literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, kind, previousSignificantToken);
+      literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, token, previousSignificantToken, source);
       previousSignificantTokenIsOperand = isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
       previousSignificantToken = token;
     }
