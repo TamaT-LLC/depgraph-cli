@@ -1439,10 +1439,11 @@ export function extractDependencies(
   };
 }
 
-/** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
+const INVALID_MANIFEST_REASON = "external_package_manifest_invalid";
 /** For an import that leads to a file only with `baseUrl`. */
 export const BASE_URL_REASON = "tsconfig_base_url_not_applied";
 const BASE_URL_MESSAGE = "compilerOptions.baseUrl is not applied, because TypeScript 7 removed it; use paths relative to the config";
+/** The specifier has no name that npm accepts, so it is more likely an alias that the scan did not read. */
 const INVALID_PACKAGE_NAME_REASON = "package_name_invalid";
 
 /** Whether a manifest, a lockfile or an installation shows the package that the import leads to. */
@@ -1457,13 +1458,13 @@ function unresolvedReasons(missedAlias: ProjectAliasLookup | null, reasons: Read
   return [...new Set([...aliasReason, ...known])].sort(compareUtf8).join(",");
 }
 
-/** For an import that leads to `unlocated` only with `baseUrl`. */
-function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, unlocated: UnlocatedTargets): Resolution {
+/** For an import that leads to `unlocated` only with `baseUrl`, unless its installation is repaired. */
+function unresolvedWithoutBaseUrl(missedAlias: ProjectAliasLookup | null, installationProblem: string | null, unlocated: UnlocatedTargets): Resolution {
   return {
     status: "unresolved",
     precision: "heuristic",
     targets: [],
-    reason: unresolvedReasons(missedAlias, [BASE_URL_REASON]),
+    reason: unresolvedReasons(missedAlias, [installationProblem, BASE_URL_REASON]),
     unlocated,
   };
 }
@@ -3477,6 +3478,12 @@ export class ModuleResolver {
     return lookup !== null && (await this.#loadExternalPackages(packageName, lookup)).length > 0;
   }
 
+  /** Why a package that `#isInstalled` did not find cannot be read, or `null` when `node_modules` has none. */
+  #installationProblem(owner: PackageRecord, packageName: string, lookupDirectory: string): string | null {
+    const lookup = this.#externalPackageLookup(owner, packageName, lookupDirectory);
+    return lookup !== null && this.#externalPackageBoundaries.has(lookup.key) ? INVALID_MANIFEST_REASON : null;
+  }
+
   /** The files that an import would lead to if `baseUrl` were applied, also ones that TypeScript does not load. */
   #targetsFromBaseUrl(specifier: string, sourceFile: string, typeOnly: boolean): UnlocatedTargets {
     const projects = this.#projectsOf(path.resolve(sourceFile));
@@ -3893,7 +3900,7 @@ export class ModuleResolver {
         status: "unresolved",
         precision: "heuristic",
         targets: [],
-        reason: "external_package_manifest_invalid",
+        reason: INVALID_MANIFEST_REASON,
       };
     }
 
@@ -4265,7 +4272,7 @@ export class ModuleResolver {
     const selectionReason = isInstalledOnly ? "package_declaration_not_found" : selection.reason;
     const isUnlisted = selectionReason === UNLISTED_PACKAGE_REASON;
     const fromBaseUrl = isUnlisted ? this.#targetsFromBaseUrl(specifier, sourceFile, useTypesCondition) : NO_UNLOCATED_TARGETS;
-    if (fromBaseUrl.files.length > 0) return unresolvedWithoutBaseUrl(missedAlias, fromBaseUrl);
+    if (fromBaseUrl.files.length > 0) return unresolvedWithoutBaseUrl(missedAlias, this.#installationProblem(owner, packageName, bareLookupDirectory), fromBaseUrl);
     if (isUnlisted && !canNamePackage(packageName) && !hasScheme(specifier)) {
       return {
         status: "unresolved",
