@@ -115,7 +115,7 @@ function fileNames({ statements }: SourceFile): FileNames {
   return {
     imports: new Map(statements.flatMap(importedNames)),
     exports: new Map(statements.flatMap(exportedNames)),
-    starExports: statements.filter(isStarExport).map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
+    starExports: statements.filter(isStarExport).filter(({ isTypeOnly }) => !isTypeOnly).map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
   };
 }
 

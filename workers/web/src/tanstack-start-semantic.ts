@@ -32,16 +32,19 @@ import { stableId } from "./ids";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { appendGroupedItem } from "./semantic-validation-utils";
 import { isLocalName } from "./tanstack-scope";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
   compareUtf8,
+  conditionStates,
   preferredWebEnvironment,
   PROFILE_ID,
   type Condition,
   type Diagnostic,
   type Evidence,
+  type GraphEdge,
   type GraphNode,
   type JsonValue,
   type ResolutionStatus,
@@ -127,6 +130,15 @@ function identifierText(expression: Expression | null | undefined): string | nul
   const value = unwrap(expression);
   return isIdentifier(value) ? value.text : null;
 }
+
+interface RouteRecord {
+  relativePath: string;
+  node: GraphNode;
+}
+
+const ROOT_ROUTE_KINDS: ReadonlySet<unknown> = new Set(["tanstack-file-root-route", "tanstack-code-root-route"]);
+
+const isRootRoute = ({ properties }: GraphNode): boolean => ROOT_ROUTE_KINDS.has(properties.route_kind);
 
 /** The name of an expression, unless the code around it declares the name for something else. */
 function topLevelName(expression: Expression | undefined): string | null {
@@ -744,16 +756,38 @@ export function collectTanStackStartSemanticDelta(
   }
 
   const routeRecords = [...routeNodesByPath].flatMap(([relativePath, routeNodes]) => routeNodes.map((node) => ({ relativePath, node })));
-  const rootRoutes = routeRecords.filter((record) => (
-    ["tanstack-file-root-route", "tanstack-code-root-route"].includes(String(record.node.properties.route_kind))
-  ));
+  const rootRoutes = routeRecords.filter(({ node }) => isRootRoute(node));
   const codeRootInstances = new Set(rootRoutes
     .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
     .map(({ node }) => node.properties.router_instance));
-  /** Whether two routes belong to different trees. The code routes below a file root have an instance of their own. */
+  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
   const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
     const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
     return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
+  };
+  const parentsOf = new Map<string, GraphNode[]>();
+  const parentEdges = [...edges.values()].filter(({ kind, resolution_status: status }) => kind === "parent_route" && status === "resolved");
+  const isDeclaredParent = (edge: GraphEdge): boolean => conditionStates(edge.condition, "tanstack.parent_basis", ["declared"]);
+  const withDeclaredParent = new Set(parentEdges.filter(isDeclaredParent).map(({ source }) => source));
+  for (const edge of parentEdges) {
+    const parent = nodes.get(edge.target);
+    // The router runs the middleware of `getParentRoute`, also when another route registers the child.
+    if (parent && (isDeclaredParent(edge) || !withDeclaredParent.has(edge.source))) appendGroupedItem(parentsOf, edge.source, parent);
+  }
+  const routesAbove = (route: GraphNode): GraphNode[] => {
+    const above = new Set<GraphNode>(parentsOf.get(route.id));
+    for (const parent of above) for (const next of parentsOf.get(parent.id) ?? []) above.add(next);
+    above.delete(route);
+    return [...above];
+  };
+  /** The roots of the package, for a route whose parents do not lead to one. */
+  const likelyRoots = (record: RouteRecord): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
+    .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
+    .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
+    .map(({ node }) => node);
+  const rootsOf = (record: RouteRecord): GraphNode[] => {
+    const roots = routesAbove(record.node).filter(isRootRoute);
+    return roots.length > 0 ? roots : likelyRoots(record);
   };
   // A layout file can hold other routes. Only the route of the file is the layout.
   const layoutMiddleware = routeRecords
@@ -766,10 +800,8 @@ export function collectTanStackStartSemanticDelta(
     if (!anchor) continue;
     const recordOwner = input.ownerForPath(record.relativePath).locator;
     const recordDirectory = path.posix.dirname(record.relativePath);
-    for (const root of rootRoutes) {
-      if (isOtherTree(root.node, record.node)) continue;
-      if (rootRoutes.includes(record) || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
-      for (const inherited of directMiddleware.get(root.node.id) ?? []) addRelation(
+    for (const root of rootsOf(record)) {
+      for (const inherited of directMiddleware.get(root.id) ?? []) addRelation(
         record.node,
         [inherited.declaration.node],
         "uses_middleware",

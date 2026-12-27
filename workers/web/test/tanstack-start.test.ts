@@ -72,6 +72,16 @@ test("a server function is found however a route takes it", async (context) => {
   assert.deepEqual(startWarnings(model), []);
 });
 
+test("a file route takes the middleware of the root in another file that its getParentRoute names", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/__root.tsx": "export {};",
+    "src/root.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { log } from "./fn/auth"; export const appRoot = createRootRoute({ server: { middleware: [log] } });',
+    "src/routes/posts.tsx": 'import { createRoute } from "@tanstack/react-router"; import { appRoot } from "../root"; export const Route = createRoute({ getParentRoute: () => appRoot, path: "posts" });',
+    "src/router.ts": 'import { appRoot } from "./root"; import { Route as postsRoute } from "./routes/posts"; appRoot.addChildren([postsRoute]);',
+  });
+  assert.ok(relations(model, "uses_middleware").includes("/posts -> log"));
+});
+
 test("a name that the code around a call declares is not the imported one", async (context) => {
   const hidden = {
     parameter: "function Page({ getPosts }) { const load = useServerFn(getPosts); getPosts(); return null; }",
@@ -212,9 +222,11 @@ test("a server function is found through the files that export it again", async 
     ...barrel("ambiguous", 'export * from "./renamed"; export * from "./local";'),
     ...barrel("ambiguous-below", 'export * from "./ambiguous";'),
     ...barrel("same", 'export * from "./renamed"; export * from "./imported"; export * from "./star";'),
+    // A module with only types adds no value of that name. The other line makes the file known to the scan.
+    ...barrel("types", 'export * from "./renamed"; export type * from "./local"; export { list as other } from "./local";'),
     ...barrel("private", 'import { getPosts } from "../fn/posts"; const list = getPosts; export const other = list;'),
   });
-  assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/same -> getPosts", "/star -> getPosts"]);
+  assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/same -> getPosts", "/star -> getPosts", "/types -> getPosts"]);
   assert.deepEqual(startWarnings(model), []);
 });
 
