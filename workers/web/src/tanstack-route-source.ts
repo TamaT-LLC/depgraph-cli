@@ -186,14 +186,14 @@ const UNSTARRED_LINE = /\n(?![ \t]*\*)/u;
 /**
  * Whether a block comment can be the scanner's misreading of a regular
  * expression such as `/\/*$/`. Such a comment has no end, or ends with the next
- * real one. It then follows the expression on its line and holds the start of
- * that comment, unlike a comment that only quotes a glob. In a template it can
- * start a line, but then holds the code after that.
+ * real one, whose start it then holds. It follows the start of the expression or
+ * of a string on its line, or it holds code on a later line. A comment that only
+ * quotes a glob seldom does either.
  */
 function canBeMisread({ start, text, unterminated }: TypeScriptSyntaxToken, source: string): boolean {
   if (unterminated || !text.includes("/*", 2)) return unterminated;
   const before = source.slice(source.lastIndexOf("\n", start) + 1, start);
-  return before.trim() !== "" || UNSTARRED_LINE.test(text);
+  return /["'/`]/u.test(before) || UNSTARRED_LINE.test(text);
 }
 
 /** The comments of a file, except those that can be misread code. */
