@@ -35,6 +35,8 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
+/** What ends a line in JavaScript. */
+const LINE_BREAK = /[\n\r\u2028\u2029]/u;
 const TYPE_JOINERS: Kinds = new Set([
   SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken, SyntaxKind.EqualsGreaterThanToken, SyntaxKind.LessThanToken,
 ]);
@@ -191,11 +193,11 @@ function enclosingIndexes(tokens: Tokens, index: number): number[] {
 }
 
 /** The index of the keyword in `const name: Type = { ... }`, from that of the brace. Null when the brace opens anything else, or a later variable of the declaration. */
-function declarationOf(tokens: Tokens, opener: number): number | null {
+function declarationOf(source: string, tokens: Tokens, opener: number): number | null {
   if (kindAt(tokens, opener - 1) !== SyntaxKind.EqualsToken) return null;
   const keyword = tokens.slice(0, opener).findLastIndex(({ kind }) => DECLARATION_KEYWORDS.has(kind));
   const type = tokens.slice(keyword + 2, opener - 1);
-  return type.length === 0 || isOneType(type) ? keyword : null;
+  return type.length === 0 || isOneType(source, type) ? keyword : null;
 }
 
 /** Whether a type has to go on behind a token. The `readonly` of `flags.readonly` is only a name. */
@@ -205,9 +207,9 @@ function awaitsType(type: Tokens, index: number): boolean {
 }
 
 /** Whether a token without brackets around it continues a type such as `Partial<Options>["router"] & base.Config[]`. A statement without a semicolon before it can start with any other one, also with a bracket on a new line. */
-function continuesType(type: Tokens, index: number): boolean {
+function continuesType(source: string, type: Tokens, index: number): boolean {
   const { kind, start } = type[index]!;
-  const isTypeSuffix = kind === SyntaxKind.OpenBracketToken && start === type[index - 1]!.end;
+  const isTypeSuffix = kind === SyntaxKind.OpenBracketToken && !LINE_BREAK.test(source.slice(type[index - 1]!.end, start));
   return isTypeSuffix || TYPE_JOINERS.has(kind) || awaitsType(type, index - 1);
 }
 
@@ -221,15 +223,15 @@ function typeDepths(type: Tokens): number[] {
 }
 
 /** Whether the tokens between the name of a variable and its `=` are one type. */
-function isOneType(type: Tokens): boolean {
+function isOneType(source: string, type: Tokens): boolean {
   const depths = typeDepths(type);
-  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(type, index)));
+  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(source, type, index)));
   return isType && depths.at(-1) === 0 && kindAt(type, 0) === SyntaxKind.ColonToken;
 }
 
 /** Whether a brace opens the object of a variable, and nothing else in the file has its name. */
-function isUnusedObject(tokens: Tokens, opener: number): boolean {
-  const keyword = declarationOf(tokens, opener);
+function isUnusedObject(source: string, tokens: Tokens, opener: number): boolean {
+  const keyword = declarationOf(source, tokens, opener);
   if (keyword === null || kindAt(tokens, keyword - 1) === SyntaxKind.ExportKeyword) return false;
   return tokens.filter(({ text }) => text === tokens[keyword + 1]!.text).length === 1;
 }
@@ -240,10 +242,10 @@ const isMisread = (tokens: Tokens): boolean => (
 );
 
 /** Whether a property is in an object that nothing uses. One inside of a call or a list can still reach the plugin. */
-function isInUnusedObject(tokens: Tokens, property: number): boolean {
+function isInUnusedObject(source: string, tokens: Tokens, property: number): boolean {
   const openers = enclosingIndexes(tokens, property);
   const other = openers.findIndex((opener) => kindAt(tokens, opener) !== SyntaxKind.OpenBraceToken);
-  return openers.slice(0, other < 0 ? openers.length : other).some((opener) => isUnusedObject(tokens, opener));
+  return openers.slice(0, other < 0 ? openers.length : other).some((opener) => isUnusedObject(source, tokens, opener));
 }
 
 /** Whether the innermost brackets around a token are braces. */
@@ -293,7 +295,7 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => canNameProperty(tokens, property))
-    .filter((property) => isMisread(tokens) || !isInUnusedObject(tokens, property))
+    .filter((property) => isMisread(tokens) || !isInUnusedObject(source, tokens, property))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.
