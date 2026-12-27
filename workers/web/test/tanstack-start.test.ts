@@ -113,8 +113,10 @@ test("a name that the code around a call declares is not the imported one", asyn
   const model = await scanApp(context, {
     ...Object.assign({}, ...Object.entries(hidden).map(([name, page]) => route(name, imports, "component: Page", page))),
     ...route("beside", imports, "component: Page", "function Page() { const inner = () => { var getPosts = 1; return getPosts; }; return getPosts(); } function other() { var getPosts = 1; return getPosts; }"),
+    ...route("around", imports, "component: Around", "function Around(posts = getPosts()) { class Cache { static { var getPosts = 1; } } { var other = getPosts; } return getPosts(); }"),
+    ...route("default", imports, "component: Default", "function Default(posts = getPosts()) { var getPosts = 1; return posts; }"),
   });
-  assert.deepEqual(relations(model, "rpc_call"), ["Page -> getPosts"]);
+  assert.deepEqual(relations(model, "rpc_call"), ["Around -> getPosts", "Around -> getPosts", "Default -> getPosts", "Page -> getPosts"]);
 });
 
 test("each route of a file has its own server functions", async (context) => {
