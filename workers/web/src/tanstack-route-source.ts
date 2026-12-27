@@ -36,13 +36,10 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
 const TYPE_JOINERS: Kinds = new Set([
-  SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken, SyntaxKind.EqualsGreaterThanToken,
+  SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken, SyntaxKind.EqualsGreaterThanToken, SyntaxKind.LessThanToken,
 ]);
 /** The words in front of a type. They can also start a statement, such as `import.meta.options = ...`. */
 const TYPE_OPERATORS: Kinds = new Set([SyntaxKind.TypeOfKeyword, SyntaxKind.KeyOfKeyword, SyntaxKind.ReadonlyKeyword, SyntaxKind.ImportKeyword]);
-const TYPE_PARTS: Kinds = new Set([
-  ...TYPE_JOINERS, SyntaxKind.LessThanToken, SyntaxKind.GreaterThanToken, SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken,
-]);
 const ANGLE_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
@@ -211,7 +208,7 @@ function awaitsType(type: Tokens, index: number): boolean {
 function continuesType(type: Tokens, index: number): boolean {
   const { kind, start } = type[index]!;
   const isTypeSuffix = kind === SyntaxKind.OpenBracketToken && start === type[index - 1]!.end;
-  return isTypeSuffix || TYPE_PARTS.has(kind) || awaitsType(type, index - 1);
+  return isTypeSuffix || TYPE_JOINERS.has(kind) || awaitsType(type, index - 1);
 }
 
 /** How many brackets are open behind each token of a type. */
