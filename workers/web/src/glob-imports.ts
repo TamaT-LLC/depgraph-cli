@@ -133,8 +133,24 @@ interface GlobDirectories {
 /** `matchesGlob` expands braces for each file, so a pattern that has more alternatives is not read. */
 const MAX_ALTERNATIVES = 32;
 
+/** What a group such as `{a,b}` can become, up to the character that was read last. */
+interface BraceGroup {
+  readonly finishedBranches: number;
+  readonly currentBranch: number;
+  readonly outer: BraceGroup | null;
+}
+
+const BRACE_STEPS: ReadonlyMap<string, (group: BraceGroup) => BraceGroup> = new Map([
+  ["{", (group) => ({ finishedBranches: 0, currentBranch: 1, outer: group })],
+  [",", (group) => group.outer === null ? group : { ...group, finishedBranches: group.finishedBranches + group.currentBranch, currentBranch: 1 }],
+  ["}", (group) => group.outer === null ? { ...group, currentBranch: Infinity } : { ...group.outer, currentBranch: group.outer.currentBranch * (group.finishedBranches + group.currentBranch) }],
+]);
+
+/** Branches of one group add up, and groups next to each other multiply. A brace without its pair has no limit, as `{a},b}` also expands. */
 function alternativesOf(pattern: string): number {
-  return pattern.split("{").slice(1).reduce((count, group) => count * group.split(",").length, 1);
+  const whole: BraceGroup = { finishedBranches: 0, currentBranch: 1, outer: null };
+  const last = Array.from(pattern).reduce((group, character) => BRACE_STEPS.get(character)?.(group) ?? group, whole);
+  return last.outer === null ? last.currentBranch : Infinity;
 }
 
 /**
