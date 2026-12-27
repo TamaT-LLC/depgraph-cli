@@ -35,7 +35,7 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
-const TYPE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken]);
+const TYPE_JOINERS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken]);
 const ANGLE_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
@@ -194,14 +194,21 @@ function declarationOf(tokens: Tokens, opener: number): number | null {
   return isOneType(type) ? keyword : null;
 }
 
+/** Whether a token without brackets around it continues a type such as `Partial<Options> & base.Config[]`, and starts nothing else. */
+function continuesType(type: Tokens, index: number): boolean {
+  const kind = kindAt(type, index);
+  return TYPE_JOINERS.has(kind) || BRACKET_DEPTH.has(kind) || ANGLE_DEPTH.has(kind) || (index > 0 && TYPE_JOINERS.has(kindAt(type, index - 1)));
+}
+
 /** Whether the tokens between the name of a variable and its `=` are at most one type. */
 function isOneType(type: Tokens): boolean {
   let depth = 0;
-  const hasEnd = type.some(({ kind }) => {
+  const isType = type.every(({ kind }, index) => {
+    const isInside = depth > 0;
     depth += BRACKET_DEPTH.get(kind) ?? ANGLE_DEPTH.get(kind) ?? 0;
-    return depth === 0 && TYPE_ENDS.has(kind);
+    return depth >= 0 && (isInside || continuesType(type, index));
   });
-  return !hasEnd && (type.length === 0 || kindAt(type, 0) === SyntaxKind.ColonToken);
+  return isType && depth === 0 && (type.length === 0 || kindAt(type, 0) === SyntaxKind.ColonToken);
 }
 
 /** Whether a brace opens the object of a variable, and nothing else in the file has its name. */
