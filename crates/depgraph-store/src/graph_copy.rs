@@ -2,16 +2,15 @@
 //!
 //! Most scans find most of the graph as it was. Copying the rows of the current
 //! snapshot costs less than writing the same rows from the results of the
-//! units, and it can go on while the units run. The rows belong to one
-//! transaction of a connection of their own: no reader sees the graph of
-//! another scan in a staging one, and a scan that needs all rows of its own
-//! after all only drops the copy.
+//! units, and it can go on while the units run. The copy is committed as soon as
+//! it is whole, so that the log reaches the database while units still run. In
+//! the end the scan replaces what differs, in one transaction. A scan that needs
+//! all rows of its own after all removes the copy.
 
 use anyhow::{Context, Result};
 use depgraph_protocol::GraphEventKind;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{
-    cell::RefCell,
     fs::File,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -19,9 +18,13 @@ use std::{
 };
 
 use super::{
-    STORE_CACHE_SIZE_KIB, SealCheck, Store, background_work::BackgroundWork,
-    cache::clone_graph_rows, ensure_scan_staging, incremental::delete_ids,
-    repeated_scan::copyable_source, schema::configure_writing_connection,
+    STORE_CACHE_SIZE_KIB, SealCheck, Store,
+    background_work::BackgroundWork,
+    cache::{clone_graph_rows, delete_graph_rows},
+    ensure_scan_staging,
+    incremental::delete_ids,
+    repeated_scan::{copyable_source, data_version},
+    schema::configure_writing_connection,
 };
 
 /// The secondary indexes of the edges take keys at random places. They have to
@@ -30,17 +33,25 @@ const CACHE_SIZE_KIB: i64 = 256 * 1024;
 /// How long the log may grow before it is written to the disk.
 const LOG_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The rows of a copied graph, which only [`Self::commit`] keeps.
+/// The rows of the graph of a snapshot, on their way into a staging scan. The
+/// Store that they are copied from cannot write until all of them are stored.
 ///
-/// The Store that it was made from cannot write until then.
+/// Dropping it stops the copy, but only [`Store::remove_graph_copy`] removes
+/// rows that are already stored.
 pub struct GraphCopy {
-    store: Store,
+    storing: BackgroundWork<()>,
     scan_id: String,
     snapshot_id: String,
+    /// The state of the database whose rows it has.
+    source_version: i64,
 }
 
-/// A copy that is being made. Dropping it stops that and leaves nothing.
-pub struct GraphCopying(BackgroundWork<GraphCopy>);
+/// One transaction that makes a copied graph the graph of its scan. Dropping it
+/// leaves the copy as it was.
+pub struct GraphUpdate<'a> {
+    store: &'a mut Store,
+    copy: &'a GraphCopy,
+}
 
 impl Store {
     /// The current snapshot, if its graph can be copied for the staging scan:
@@ -53,58 +64,81 @@ impl Store {
     /// [`Self::copyable_snapshot`], and the evidence of the last two, into the
     /// staging scan. From now on this Store cannot write. `None` when there can
     /// be no second connection to it.
-    pub fn start_graph_copy(
-        &self,
-        scan_id: &str,
-        snapshot_id: &str,
-    ) -> Result<Option<GraphCopying>> {
+    pub fn start_graph_copy(&self, scan_id: &str, snapshot_id: &str) -> Result<Option<GraphCopy>> {
         let (snapshot_id, source_scan_id) = copyable_source(&self.connection, scan_id)?
             .filter(|(copyable, _)| copyable == snapshot_id)
             .context("the snapshot cannot be copied")?;
-        let scan_id = scan_id.to_owned();
-        let snapshot_roots_json = self.snapshot_roots_json.clone();
-        let copy = move |connection: Connection| {
-            ensure_scan_staging(&connection, &scan_id)?;
-            writing_log_out(&connection, || {
-                clone_graph_rows(&connection, &source_scan_id, &scan_id)?;
-                // The rows need not wait in memory for the commit.
-                Ok(connection.cache_flush()?)
-            })?;
-            connection.pragma_update(None, "cache_size", -STORE_CACHE_SIZE_KIB)?;
-            connection.execute_batch("PRAGMA shrink_memory")?;
-            Ok(GraphCopy {
-                store: Store {
-                    connection,
-                    snapshot_roots_json,
-                    prospective_identity_cache: RefCell::new(None),
-                    health_node_facts: RefCell::new(None),
-                    background_checkpoints: None,
-                },
-                scan_id,
-                snapshot_id,
-            })
+        let mut source_version = None;
+        let begin_copying = |path: &str| {
+            let connection = begin_writing(path)?;
+            // Nothing else can write until the copy is stored.
+            source_version = Some(data_version(&self.connection)?);
+            Ok(connection)
         };
-        let copying = BackgroundWork::start("graph-copy", &self.connection, begin_writing, copy);
-        Ok(copying.map(GraphCopying))
+        let copy_log = self.log_copy_request();
+        let staging = scan_id.to_owned();
+        let store_copy = move |connection: Connection| {
+            ensure_scan_staging(&connection, &staging)?;
+            writing_log_out(&connection, || {
+                clone_graph_rows(&connection, &source_scan_id, &staging)?;
+                Ok(connection.execute_batch("COMMIT")?)
+            })?;
+            copy_log();
+            Ok(())
+        };
+        let storing =
+            BackgroundWork::start("graph-copy", &self.connection, begin_copying, store_copy);
+        Ok(storing
+            .zip(source_version)
+            .map(|(storing, source_version)| GraphCopy {
+                storing,
+                scan_id: scan_id.to_owned(),
+                snapshot_id,
+                source_version,
+            }))
     }
-}
 
-impl GraphCopying {
-    /// Whether [`Self::finish`] would not have to wait.
-    pub fn is_finished(&self) -> bool {
-        self.0.is_finished()
+    /// Starts to change what was copied, once all of it is stored.
+    pub fn update_graph_copy<'a>(&'a mut self, copy: &'a GraphCopy) -> Result<GraphUpdate<'a>> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON")?;
+        Ok(GraphUpdate { store: self, copy })
     }
 
-    /// Waits until all rows are copied.
-    pub fn finish(self) -> Result<GraphCopy> {
-        self.0.finish()
+    /// Stops the copy, and removes from the staging scan what it has stored. The
+    /// scan has no other nodes, sites and edges.
+    pub fn remove_graph_copy(&mut self, copy: &mut GraphCopy) -> Result<()> {
+        copy.storing.stop();
+        self.connection
+            .pragma_update(None, "cache_size", -CACHE_SIZE_KIB)?;
+        // The scan does not count this as a change of its own.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_scan_staging(&tx, &copy.scan_id)?;
+        delete_graph_rows(&tx, &copy.scan_id)?;
+        tx.commit()?;
+        Ok(self
+            .connection
+            .pragma_update(None, "cache_size", -STORE_CACHE_SIZE_KIB)?)
     }
 }
 
 impl GraphCopy {
-    /// The Store as the transaction of the copy sees and changes it.
+    /// Whether [`Self::finish`] would not have to wait.
+    pub fn is_finished(&self) -> bool {
+        self.storing.is_finished()
+    }
+
+    /// Waits until all rows are stored.
+    pub fn finish(&mut self) -> Result<()> {
+        self.storing.finish()
+    }
+}
+
+impl GraphUpdate<'_> {
     pub fn store(&mut self) -> &mut Store {
-        &mut self.store
+        self.store
     }
 
     /// Removes copied nodes, sites and edges, each with its evidence. An edge
@@ -113,8 +147,8 @@ impl GraphCopy {
         &self,
         records: impl IntoIterator<Item = (GraphEventKind, &'a str)>,
     ) -> Result<()> {
-        let connection = &self.store.connection;
-        connection.pragma_update(None, "defer_foreign_keys", true)?;
+        let scan_id = &self.copy.scan_id;
+        let tx = &self.store.connection;
         for (kind, id) in records {
             let (table, evidence_owner) = match kind {
                 GraphEventKind::Node => ("nodes", None),
@@ -123,26 +157,37 @@ impl GraphCopy {
                 // Diagnostics are not copied.
                 GraphEventKind::Diagnostic => continue,
             };
-            delete_ids(connection, table, &self.scan_id, [id])?;
+            delete_ids(tx, table, scan_id, [id])?;
             if let Some(owner) = evidence_owner {
-                connection
-                    .prepare_cached(
-                        "DELETE FROM evidence WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3",
-                    )?
-                    .execute(params![self.scan_id, owner, id])?;
+                tx.prepare_cached(
+                    "DELETE FROM evidence WHERE scan_id=?1 AND owner_type=?2 AND owner_id=?3",
+                )?
+                .execute(params![scan_id, owner, id])?;
             }
         }
         Ok(())
     }
 
-    /// Keeps the rows, which `store` can read from now on. Fails when an edge
-    /// has lost its site for good, or when the stored graph that was copied is
-    /// not intact, of which `check` may tell.
-    pub fn commit(self, store: &Store, check: Option<SealCheck>) -> Result<()> {
-        store.verify_stored_graph(&self.snapshot_id, check)?;
+    /// Stores the changes. Fails when an edge has lost its site for good, or
+    /// when the stored graph that was copied is not intact, of which `check` may
+    /// tell.
+    pub fn commit(self, check: Option<SealCheck>) -> Result<()> {
+        // What the check saw is what was copied, whatever has changed since.
+        let version = self.copy.source_version;
+        self.store
+            .verify_stored_graph(&self.copy.snapshot_id, check, version)?;
         self.store.connection.execute_batch("COMMIT")?;
-        store.copy_log_in_background();
+        self.store.request_background_checkpoint();
         Ok(())
+    }
+}
+
+impl Drop for GraphUpdate<'_> {
+    fn drop(&mut self) {
+        if !self.store.connection.is_autocommit() {
+            // The connection rolls back by itself after some errors.
+            let _ = self.store.connection.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -175,7 +220,7 @@ fn begin_writing(path: &str) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
     configure_writing_connection(&connection, CACHE_SIZE_KIB)?;
-    // The commit only appends to the log, and the Store copies the log later.
+    // The commit only appends to the log, and another connection of the Store copies the log.
     connection.pragma_update(None, "wal_autocheckpoint", 0)?;
     connection.execute_batch("BEGIN IMMEDIATE")?;
     Ok(connection)
@@ -190,15 +235,28 @@ mod tests {
 
     const TABLES: [&str; 4] = ["nodes", "sites", "edges", "evidence"];
 
-    /// A store in a file with a current snapshot, and a scan `again` that gets a
-    /// copy of its graph.
-    fn copied(directory: &std::path::Path) -> Result<(Store, GraphCopy)> {
+    /// A store in a file with a current snapshot, and a scan `again` that begins to
+    /// get a copy of its graph.
+    fn copying(directory: &std::path::Path) -> Result<(Store, GraphCopy)> {
         let (mut store, snapshot) = scan_into(Store::open(directory.join("store.db"))?)?;
         start(&mut store, "again", &FIRST)?;
         assert_eq!(store.copyable_snapshot("again")?, Some(snapshot.clone()));
-        let copying = store.start_graph_copy("again", &snapshot)?;
-        let copy = copying.context("the graph cannot be copied")?.finish()?;
+        let copy = store.start_graph_copy("again", &snapshot)?;
+        Ok((store, copy.context("the graph cannot be copied")?))
+    }
+
+    fn copied(directory: &std::path::Path) -> Result<(Store, GraphCopy)> {
+        let (store, mut copy) = copying(directory)?;
+        copy.finish()?;
         Ok((store, copy))
+    }
+
+    fn forge(store: &Store) -> Result<()> {
+        store.connection.execute(
+            "UPDATE nodes SET display_name='forged' WHERE scan_id='first'",
+            [],
+        )?;
+        Ok(())
     }
 
     /// The rows of a scan, without its ID.
@@ -217,13 +275,10 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_seen_once_it_is_committed() -> Result<()> {
+    fn a_copy_has_the_rows_of_the_graph() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (store, copy) = copied(directory.path())?;
-        for table in TABLES {
-            assert_eq!(count(&store, table, "again")?, 0, "{table}");
-        }
-        copy.commit(&store, None)?;
+        let (mut store, copy) = copied(directory.path())?;
+        store.update_graph_copy(&copy)?.commit(None)?;
         for table in TABLES {
             let copied = rows(&store, table, "again")?;
             assert!(!copied.is_empty(), "{table}");
@@ -234,34 +289,45 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_copy_leaves_nothing() -> Result<()> {
+    fn a_dropped_update_leaves_the_copy_and_nothing_else() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (mut store, mut copy) = copied(directory.path())?;
-        copy.store()
+        let mut update = store.update_graph_copy(&copy)?;
+        update
+            .store()
             .save_adapter_log("again", "web", "lost", false)?;
-        drop(copy);
-        for table in TABLES.into_iter().chain(["adapter_logs"]) {
+        update.remove([(GraphEventKind::Node, "no such node")])?;
+        drop(update);
+        assert_eq!(count(&store, "adapter_logs", "again")?, 0);
+        assert_eq!(
+            rows(&store, "nodes", "again")?,
+            rows(&store, "nodes", "first")?
+        );
+
+        store.remove_graph_copy(&mut copy)?;
+        for table in TABLES {
             assert_eq!(count(&store, table, "again")?, 0, "{table}");
+            assert_ne!(count(&store, table, "first")?, 0, "{table}");
         }
-        // The Store can write again.
+        // The scan can store rows of its own.
         store.save_adapter_log("again", "web", "kept", false)
     }
 
     #[test]
     fn a_copy_that_nobody_waits_for_leaves_the_store_free() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (mut store, snapshot) = scan_into(Store::open(directory.path().join("store.db"))?)?;
-        start(&mut store, "again", &FIRST)?;
-        drop(store.start_graph_copy("again", &snapshot)?);
-        store.save_adapter_log("again", "web", "kept", false)?;
-        assert_eq!(count(&store, "nodes", "again")?, 0);
-        Ok(())
+        let (mut store, mut copy) = copying(directory.path())?;
+        store.remove_graph_copy(&mut copy)?;
+        for table in TABLES {
+            assert_eq!(count(&store, table, "again")?, 0, "{table}");
+        }
+        store.save_adapter_log("again", "web", "kept", false)
     }
 
     #[test]
     fn a_removed_record_goes_with_its_evidence_and_can_come_back() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (store, mut copy) = copied(directory.path())?;
+        let (mut store, copy) = copied(directory.path())?;
         let edge = store.connection.query_row(
             "SELECT id, site_id FROM edges WHERE scan_id='first' AND site_id IS NOT NULL",
             [],
@@ -269,25 +335,27 @@ mod tests {
         )?;
         let (edge, site) = (edge.0.as_str(), edge.1.as_str());
         let removed = [(GraphEventKind::Site, site), (GraphEventKind::Edge, edge)];
-        copy.remove(removed)?;
-        let left = |copy: &mut GraphCopy, owner: &str| -> Result<i64> {
-            Ok(copy.store().connection.query_row(
+        let mut update = store.update_graph_copy(&copy)?;
+        update.remove(removed)?;
+        let left = |update: &mut GraphUpdate, owner: &str| -> Result<i64> {
+            Ok(update.store().connection.query_row(
                 "SELECT count(*) FROM evidence WHERE scan_id='again' AND owner_id=?1",
                 [owner],
                 |row| row.get(0),
             )?)
         };
-        assert_eq!(left(&mut copy, edge)?, 0);
-        assert_eq!(left(&mut copy, site)?, 0);
+        assert_eq!(left(&mut update, edge)?, 0);
+        assert_eq!(left(&mut update, site)?, 0);
 
         let events = golden_events("again")?;
         let of = |key: &str, id: &str| {
             let event = events.iter().find(|event| event[key]["id"] == json!(id));
             event.cloned().context("no such event")
         };
-        copy.store()
+        update
+            .store()
             .ingest_events(&[&of("site", site)?, &of("edge", edge)?])?;
-        copy.commit(&store, None)?;
+        update.commit(None)?;
         for table in TABLES {
             assert_eq!(
                 rows(&store, table, "again")?,
@@ -301,14 +369,16 @@ mod tests {
     #[test]
     fn an_edge_that_lost_its_site_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (store, copy) = copied(directory.path())?;
+        let (mut store, mut copy) = copied(directory.path())?;
         let site: String = store.connection.query_row(
             "SELECT site_id FROM edges WHERE scan_id='first' AND site_id IS NOT NULL",
             [],
             |row| row.get(0),
         )?;
-        copy.remove([(GraphEventKind::Site, site.as_str())])?;
-        assert!(copy.commit(&store, None).is_err());
+        let update = store.update_graph_copy(&copy)?;
+        update.remove([(GraphEventKind::Site, site.as_str())])?;
+        assert!(update.commit(None).is_err());
+        store.remove_graph_copy(&mut copy)?;
         assert_eq!(count(&store, "edges", "again")?, 0);
         Ok(())
     }
@@ -316,17 +386,25 @@ mod tests {
     #[test]
     fn a_copy_of_a_damaged_graph_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        let (mut store, copy) = copied(directory.path())?;
+        forge(&store)?;
+        assert!(store.update_graph_copy(&copy)?.commit(None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_of_what_was_copied_is_used() -> Result<()> {
+        let directory = tempfile::tempdir()?;
         let (mut store, snapshot) = scan_into(Store::open(directory.path().join("store.db"))?)?;
         start(&mut store, "again", &FIRST)?;
-        store.connection.execute(
-            "UPDATE nodes SET display_name='forged' WHERE scan_id='first'",
-            [],
-        )?;
-        let copying = store.start_graph_copy("again", &snapshot)?;
-        let copy = copying.context("the graph cannot be copied")?.finish()?;
-        assert!(copy.commit(&store, None).is_err());
-        assert_eq!(count(&store, "nodes", "again")?, 0);
-        Ok(())
+        let check = store.start_seal_check(&snapshot);
+        assert!(check.is_some());
+        let copy = store.start_graph_copy("again", &snapshot)?;
+        let mut copy = copy.context("the graph cannot be copied")?;
+        copy.finish()?;
+        // Another check would fail now.
+        forge(&store)?;
+        store.update_graph_copy(&copy)?.commit(check)
     }
 
     #[test]

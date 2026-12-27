@@ -1369,8 +1369,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             None => Some(output),
         };
         if cancellation.is_cancelled() {
-            // It does not take the time to store what is held back.
-            repeated.iter_mut().for_each(RepeatedScan::drop_copy);
+            // What is held back is not stored any more.
+            if let Some(scan) = &mut repeated {
+                scan.drop_copy_of_cancelled(store);
+            }
         } else if to_ingest.is_some()
             || repeated
                 .as_mut()
@@ -1800,7 +1802,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                     digest: results.get(&record.unit_id),
                 },
             );
-            // If the copy is given up, the Store has seen none of the results.
+            // If the copy is given up, the Store keeps none of the results.
             let mut taken = IngestedResults::default();
             let ingest = |store: &mut Store, output| {
                 let output = bind_worker_output_to_profile_plan(output, &profile_plan)
@@ -1810,12 +1812,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             let finished = scan
                 .finish_copy(store, &scan_id, &cancellation, python, ingest)
                 .await;
-            let is_updated = finished.unwrap_or_else(|error| {
-                let error = format!("{error:#}");
-                tracing::warn!(scan_id, error, "the scan stores its graph anew");
-                false
-            });
-            if is_updated {
+            if finished? {
                 updated = Some(taken);
                 repeated = None;
             }
@@ -1832,7 +1829,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let is_updated = updated.is_some();
     let mut ingested = updated.unwrap_or(ingested);
     // A cancelled scan stores none of what is still held back.
-    if let Some(dropped) = repeated.take().map(RepeatedScan::into_unit_ids) {
+    if let Some(mut scan) = repeated.take() {
+        scan.drop_copy_of_cancelled(store);
+        let dropped = scan.into_unit_ids();
         for unit in &mut analysis.units {
             if dropped.contains(&unit.unit_id) {
                 unit.status = "cancelled".into();
@@ -2398,7 +2397,9 @@ fn ingest_held_results(
     repeated: &mut Option<RepeatedScan>,
     ingest: &mut impl FnMut(&mut Store, &str, WorkerOutput) -> Result<bool>,
 ) -> Result<()> {
-    repeated.iter_mut().for_each(RepeatedScan::drop_copy);
+    if let Some(scan) = repeated {
+        scan.drop_copy(store)?;
+    }
     while !context.cancellation.is_cancelled() {
         let Some((unit_id, output)) = repeated.as_mut().and_then(RepeatedScan::release_first)
         else {

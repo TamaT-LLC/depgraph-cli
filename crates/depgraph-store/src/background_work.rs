@@ -49,18 +49,24 @@ impl<T: Send + 'static> BackgroundWork<T> {
     }
 
     /// Waits for the outcome.
-    pub(crate) fn finish(mut self) -> Result<T> {
+    pub(crate) fn finish(&mut self) -> Result<T> {
         let working = self.working.take().context("the work ends only once")?;
         working.join().unwrap_or_else(|panic| resume_unwind(panic))
     }
 }
 
-impl<T> Drop for BackgroundWork<T> {
-    fn drop(&mut self) {
+impl<T> BackgroundWork<T> {
+    pub(crate) fn stop(&mut self) {
         // The connection may outlive its work.
         if let Some(working) = self.working.take() {
             self.must_stop.store(true, Ordering::Relaxed);
             let _ = working.join();
         }
+    }
+}
+
+impl<T> Drop for BackgroundWork<T> {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

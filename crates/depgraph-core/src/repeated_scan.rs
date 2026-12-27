@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use depgraph_protocol::parallel::{both, map_ahead, map_few};
-use depgraph_store::{GraphCopying, SealCheck, Store};
+use depgraph_store::{GraphCopy, SealCheck, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -281,7 +281,7 @@ pub(crate) struct RepeatedScan {
     /// Runs while the scan does, and stops when the stored graph is of no use.
     seal_check: Option<SealCheck>,
     /// The stored graph with the ID of this scan, once this scan needs its own.
-    copying: Option<GraphCopying>,
+    copy: Option<GraphCopy>,
     /// In the order in which they came.
     held: VecDeque<HeldUnit>,
     held_bytes: usize,
@@ -294,7 +294,7 @@ impl RepeatedScan {
             checkpoints: before.checkpoints,
             is_repeat,
             seal_check,
-            copying: None,
+            copy: None,
             held: VecDeque::new(),
             held_bytes: 0,
         }
@@ -335,26 +335,38 @@ impl RepeatedScan {
     /// Answers `false` when it needs one and there can be no copy, so that
     /// nothing is gained by holding results back.
     ///
-    /// While there is a copy, `store` cannot write.
+    /// While the copy is being made, `store` cannot write.
     pub(crate) fn has_copy_if_needed(&mut self, store: &Store, scan_id: &str) -> bool {
         let is_changed = |unit: &HeldUnit| unit.is_changed;
-        if self.copying.is_some() || (self.is_repeat && !self.held.iter().any(is_changed)) {
+        if self.copy.is_some() || (self.is_repeat && !self.held.iter().any(is_changed)) {
             return true;
         }
-        self.copying = store
+        self.copy = store
             .start_graph_copy(scan_id, &self.record.snapshot_id)
             .unwrap_or_else(|error| {
                 tracing::warn!(scan_id, %error, "the stored graph cannot be copied");
                 None
             });
-        self.copying.is_some()
+        self.copy.is_some()
     }
 
     /// Gives up the copy of the stored graph and the check of its seal. The Store
-    /// can write again.
-    pub(crate) fn drop_copy(&mut self) {
-        self.copying = None;
+    /// can write again, and the scan has no rows of the copy.
+    pub(crate) fn drop_copy(&mut self, store: &mut Store) -> Result<()> {
         self.seal_check = None;
+        if let Some(copy) = &mut self.copy {
+            store.remove_graph_copy(copy)?;
+        }
+        self.copy = None;
+        Ok(())
+    }
+
+    /// Like [`Self::drop_copy`], for a scan that stores nothing more. It ends as
+    /// cancelled also when rows of the copy are left.
+    pub(crate) fn drop_copy_of_cancelled(&mut self, store: &mut Store) {
+        if let Err(error) = self.drop_copy(store) {
+            tracing::warn!(%error, "a cancelled scan keeps rows of a copied graph");
+        }
     }
 
     /// Holds a result back. Returns it when there is no room for it, or when the
@@ -403,14 +415,40 @@ impl RepeatedScan {
         None
     }
 
-    /// Gives the copied graph what is new in this scan, and lets `store` read
-    /// it. All results are held back but that of the Python worker, which runs
-    /// last. `ingest` takes one result into the Store that it is given, and
-    /// fails if that does not accept it.
+    /// Gives the copied graph what is new in this scan. All results are held
+    /// back but that of the Python worker, which runs last. `ingest` takes one
+    /// result into the Store that it is given, and fails if that does not accept
+    /// it.
     ///
-    /// Answers whether the copy is the graph of the scan now. If not, as when
-    /// the scan is cancelled, nothing is left of it.
+    /// Answers whether the scan has its graph now. If not, as when it is
+    /// cancelled, nothing is left of the copy.
     pub(crate) async fn finish_copy(
+        &mut self,
+        store: &mut Store,
+        scan_id: &str,
+        cancellation: &CancellationToken,
+        python: Option<PythonResult<'_>>,
+        ingest: impl FnMut(&mut Store, WorkerOutput<repository::AdapterKind>) -> Result<()>,
+    ) -> Result<bool> {
+        let is_updated = self
+            .update_copy(store, scan_id, cancellation, python, ingest)
+            .await
+            .unwrap_or_else(|error| {
+                let error = format!("{error:#}");
+                tracing::warn!(scan_id, error, "the scan stores its graph anew");
+                false
+            });
+        if is_updated {
+            self.copy = None;
+        } else if cancellation.is_cancelled() {
+            self.drop_copy_of_cancelled(store);
+        } else {
+            self.drop_copy(store)?;
+        }
+        Ok(is_updated)
+    }
+
+    async fn update_copy(
         &mut self,
         store: &mut Store,
         scan_id: &str,
@@ -418,10 +456,8 @@ impl RepeatedScan {
         python: Option<PythonResult<'_>>,
         mut ingest: impl FnMut(&mut Store, WorkerOutput<repository::AdapterKind>) -> Result<()>,
     ) -> Result<bool> {
-        let Some(copying) = self.copying.take() else {
-            return Ok(false);
-        };
-        if matches!(python, Some(PythonResult { digest: None, .. })) {
+        let has_python_result = !matches!(python, Some(PythonResult { digest: None, .. }));
+        if self.copy.is_none() || !has_python_result {
             return Ok(false);
         }
         let events = (self.record.results.keys())
@@ -444,22 +480,24 @@ impl RepeatedScan {
             return Ok(false);
         };
         yield_now().await;
-        while !copying.is_finished() && !cancellation.is_cancelled() {
+        let copy = self.copy.as_mut().context("there is no copy")?;
+        while !copy.is_finished() && !cancellation.is_cancelled() {
             sleep(COPY_CHECK_INTERVAL).await;
         }
         if cancellation.is_cancelled() {
             return Ok(false);
         }
-        let mut copy = copying.finish()?;
-        copy.remove(changed.sorted())?;
+        copy.finish()?;
+        let mut update = store.update_graph_copy(copy)?;
+        update.remove(changed.sorted())?;
         for result in selected {
-            ingest(copy.store(), result)?;
+            ingest(update.store(), result)?;
             yield_now().await;
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
         }
-        copy.commit(store, self.seal_check.take())?;
+        update.commit(self.seal_check.take())?;
         tracing::info!(
             scan_id,
             changed = changed.len(),
@@ -593,10 +631,8 @@ impl RepeatedScan {
         self.held.into_iter().map(|unit| unit.unit_id).collect()
     }
 
-    /// Gives up the copy of the stored graph and the first of the results held
-    /// back, in the order in which they came. The Store can write again.
+    /// The first of the results held back, in the order in which they came.
     pub(crate) fn release_first(&mut self) -> Option<(String, UnitOutput)> {
-        self.drop_copy();
         let unit = self.held.pop_front()?;
         Some((unit.unit_id, unit.result.restore(&self.checkpoints)))
     }

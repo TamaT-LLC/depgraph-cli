@@ -9,9 +9,10 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -32,6 +33,9 @@ const MAX_LOG_BYTES: u64 = if cfg!(test) { 1 << 22 } else { 1 << 30 };
 /// for it.
 const MAX_ROWS_DURING_COPY: u64 = if cfg!(test) { 1 << 13 } else { 1 << 19 };
 
+/// How long the copier waits when something kept it from copying all of the log.
+const RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 /// SQLite's own limit, in pages of the log.
 const DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1_000;
 
@@ -44,8 +48,8 @@ pub(crate) struct BackgroundCheckpoints {
 }
 
 struct CopyRequest {
-    /// The writer's count of changed rows at the commit.
-    changes: u64,
+    /// The writer's count of changed rows at the commit, if it asks itself.
+    changes: Option<u64>,
     /// Hears when the log has been copied.
     waiting: Option<Sender<()>>,
 }
@@ -104,7 +108,10 @@ impl BackgroundCheckpoints {
         let (waiting, copied) = must_wait.then(channel).unzip();
         if let Some((requests, _)) = &self.copier {
             // Without the copier, closing the store copies the log.
-            let _ = requests.send(CopyRequest { changes, waiting });
+            let _ = requests.send(CopyRequest {
+                changes: Some(changes),
+                waiting,
+            });
         }
         if let Some(copied) = copied {
             let _ = copied.recv();
@@ -127,20 +134,38 @@ fn copy_on_request(
     requests: &Receiver<CopyRequest>,
     progress: &CopyProgress,
 ) {
-    while let Ok(first) = requests.recv() {
-        // One copy serves every request made so far. Only the last one can
-        // wait, since a writer that waits makes no other.
-        let request = requests.try_iter().last().unwrap_or(first);
-        progress.changes.store(request.changes, Ordering::Relaxed);
+    let mut is_complete = true;
+    loop {
+        let next = if is_complete {
+            requests.recv().map_err(RecvTimeoutError::from)
+        } else {
+            requests.recv_timeout(RETRY_INTERVAL)
+        };
+        let (mut changes, mut waiting) = match next {
+            Ok(request) => (request.changes, request.waiting),
+            Err(RecvTimeoutError::Timeout) => (None, None),
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        // One copy serves every request made so far. Only the last one of the
+        // writer can wait, since a writer that waits makes no other.
+        for request in requests.try_iter() {
+            changes = request.changes.or(changes);
+            waiting = request.waiting.or(waiting);
+        }
+        if let Some(changes) = changes {
+            progress.changes.store(changes, Ordering::Relaxed);
+        }
+        let copied = copy_log(connection);
+        is_complete = copied.is_some_and(|(log_pages, copied_pages)| log_pages == copied_pages);
         // After a failure, the length of the log is still at least the last one.
-        if let Some((log_pages, copied_pages)) = copy_log(connection) {
+        if let Some((log_pages, _)) = copied {
             // A writer that waits added nothing since: after a full copy, its
             // next transaction writes the log from the start.
-            let is_reset = log_pages == copied_pages && request.waiting.is_some();
+            let is_reset = is_complete && waiting.is_some();
             let log_bytes = if is_reset { 0 } else { log_pages * page_bytes };
             progress.log_bytes.store(log_bytes, Ordering::Relaxed);
         }
-        if let Some(waiting) = request.waiting {
+        if let Some(waiting) = waiting {
             let _ = waiting.send(());
         }
     }
@@ -186,23 +211,27 @@ impl Store {
             .pragma_update(None, "wal_autocheckpoint", pages)?)
     }
 
-    /// Has the log copied that another connection made longer.
-    pub(crate) fn copy_log_in_background(&self) {
-        if let Some(BackgroundCheckpoints {
-            copier: Some((requests, _)),
-            changes_at_last_request: changes,
-            ..
-        }) = &self.background_checkpoints
-        {
-            let _ = requests.send(CopyRequest {
-                changes: *changes,
-                waiting: None,
-            });
+    /// Another connection calls the answer once it has made the log longer, to
+    /// have that copied.
+    pub(crate) fn log_copy_request(&self) -> impl Fn() + Send + use<> {
+        let copier = (self.background_checkpoints.as_ref())
+            .and_then(|checkpoints| checkpoints.copier.as_ref())
+            .map(|(requests, _)| requests.clone());
+        move || {
+            if let Some(requests) = &copier {
+                let _ = requests.send(CopyRequest {
+                    changes: None,
+                    waiting: None,
+                });
+            }
         }
     }
 
+    /// To be called after changes. Does nothing while they are not committed.
     pub(crate) fn request_background_checkpoint(&mut self) {
-        if let Some(checkpoints) = &mut self.background_checkpoints {
+        if let Some(checkpoints) = &mut self.background_checkpoints
+            && self.connection.is_autocommit()
+        {
             checkpoints.note_commit(&self.connection);
         }
     }

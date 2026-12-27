@@ -315,13 +315,15 @@ The result of a unit without a reusable checkpoint, such as the Python unit, is
 kept for this comparison in `returned-<sha256>.json`. It never takes the place
 of a run.
 
-The copy belongs to one transaction, which the scan commits after the last
-unit. Until then, no reader sees a copied row, and a scan that is killed leaves
-none. A cancelled scan, or one that runs out of `total_budget_seconds`, drops the
-copy and the results that it had not stored yet. The checkpoints of the units
-that had finished stay, and the next scan uses them.
+The copied rows belong to the staging scan. They are stored in one transaction
+as soon as all of them are there, and what differs is replaced in another one
+after the last unit. A scan that is cancelled before that, or runs out of
+`total_budget_seconds`, removes the copy and drops the results that it had not
+stored yet. The checkpoints of the units that had finished stay, and the next
+scan uses them. A scan that is killed leaves the rows that it had stored, copied
+ones included.
 
-The scan drops the copy and stores every result when:
+The scan removes the copy and stores every result when:
 
 - a unit fails or returns an incomplete stream;
 - what a changed or removed unit returned before is no longer stored, for one

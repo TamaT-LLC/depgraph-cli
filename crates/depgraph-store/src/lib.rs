@@ -63,7 +63,7 @@ pub use diff::{
     ChangedRecord, GraphSnapshotDiff, NodeRename, NodeRenameEvidence, RecordDiff, RenameConfidence,
     SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots, diff_graphs, is_declaration,
 };
-pub use graph_copy::{GraphCopy, GraphCopying};
+pub use graph_copy::{GraphCopy, GraphUpdate};
 pub use graph_rows::GraphRecordIdentity;
 pub use health_dependency::{
     DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, RUST_MACRO_SITE_KINDS, WEB_IMPORT_SITE_KINDS,
@@ -1567,8 +1567,8 @@ impl Store {
         scan_id: &str,
         change: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        // Outside of a transaction, a savepoint is one. A copy of a graph is
-        // changed in the transaction that it is.
+        // Outside of a transaction, a savepoint is one. All changes to a copied
+        // graph are parts of one transaction.
         let changes = self.connection.savepoint()?;
         ensure_scan_staging(&changes, scan_id)?;
         change(&changes)?;

@@ -90,7 +90,8 @@ impl Store {
     ) -> Result<RepeatedSnapshot> {
         let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
             .context("the snapshot that the scan repeats is not the current one")?;
-        let data_version = self.verify_stored_graph(snapshot_id, check)?;
+        let data_version = data_version(&self.connection)?;
+        self.verify_stored_graph(snapshot_id, check, data_version)?;
         Ok(RepeatedSnapshot {
             snapshot_id: snapshot_id.to_owned(),
             data_version,
@@ -104,21 +105,20 @@ impl Store {
     }
 
     /// Checks that the stored graph of the snapshot is intact, or takes the
-    /// outcome of `check`. Answers with the state of the database that it saw.
+    /// outcome of `check` if that saw the state `data_version` of the database.
     pub(super) fn verify_stored_graph(
         &self,
         snapshot_id: &str,
         check: Option<SealCheck>,
-    ) -> Result<i64> {
-        let data_version = data_version(&self.connection)?;
-        // A check of what another connection has changed since stops here.
+        data_version: i64,
+    ) -> Result<()> {
+        // A check of another state stops here.
         let check = check.filter(|check| check.data_version == data_version);
-        let is_intact = check.is_some_and(|check| check.checking.finish().is_ok());
-        if !is_intact {
-            // The check may have failed for a reason of its own connection.
-            verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        if check.is_some_and(|mut check| check.checking.finish().is_ok()) {
+            return Ok(());
         }
-        Ok(data_version)
+        // The check may have failed for a reason of its own connection.
+        verify_completed_snapshot_seal(&self.connection, snapshot_id)
     }
 
     /// Completes the staging scan with the snapshot that it repeats, which
@@ -263,7 +263,7 @@ fn source_if_still_current(
         .map(|(_, source_scan_id)| source_scan_id))
 }
 
-fn data_version(connection: &Connection) -> Result<i64> {
+pub(super) fn data_version(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("PRAGMA data_version", [], |row| row.get(0))?)
 }
 
