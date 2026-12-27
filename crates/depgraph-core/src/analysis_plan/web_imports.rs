@@ -291,8 +291,12 @@ pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> 
     module_references_in([text])
 }
 
-/// Text between JSX tags can have a quote, as Astro markup can.
+/// Text between JSX tags can have a quote, as Astro markup can. The search that
+/// makes up for it also finds calls in comments, so it is only for such text.
 pub(super) fn extract_jsx_module_references(text: &str) -> Result<ModuleReferences> {
+    if !text.contains("</") {
+        return extract_module_references(text);
+    }
     let calls = REFERENCE_CALLEES
         .iter()
         .flat_map(|callee| calls(text, callee));
@@ -326,7 +330,7 @@ fn collect_module_references(text: &str, references: &mut ModuleReferences) -> R
     code_tokens(text, &mut 0, false, 0, &mut tokens, &mut Found::default())?;
     let starts = || {
         (0..tokens.len())
-            .filter(|&index| !is_member(&tokens[..index]))
+            .filter(|&index| !ends_with_member_dot(&tokens[..index]))
             .map(|index| &tokens[index..])
     };
     references
@@ -525,12 +529,6 @@ fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
         modules.extend(module_after_from(&tokens));
     }
     Ok(modules)
-}
-
-/// Whether the name after the tokens is one of a member, unlike what `...` spreads.
-fn is_member(before: &[Token<'_>]) -> bool {
-    let dots = before.iter().rev().take_while(|token| token.punct(b'.'));
-    dots.count() == 1
 }
 
 /// The module that `require.resolve` or `import.meta.resolve` names.
@@ -1114,6 +1112,22 @@ mod tests {
                 "{prefix:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_named_in_a_file_without_jsx_text_is_no_reference() -> Result<()> {
+        for text in [
+            r#"// require.resolve("unused-package")"#,
+            r#"const example = 'require.resolve("unused-package")';"#,
+        ] {
+            let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
+            assert_eq!(modules, BTreeSet::new(), "{text}");
+        }
+        // The text around the call hides it from the first reading.
+        let text = r#"const a = <p>https://example.com {require.resolve("lib/after-text")}</p>;"#;
+        let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
+        assert_eq!(modules, BTreeSet::from(["lib/after-text".to_owned()]));
         Ok(())
     }
 
