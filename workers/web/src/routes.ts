@@ -868,22 +868,22 @@ function repositoryModule(fileIndex: RouteFileIndex, target: string): string | n
   return candidates.find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 
-/** The file that holds the tree of a config, with the exports that can hold it. */
+/** The file that holds the tree of a config, with the place of the tree in it. */
 function virtualRouteModule(
   reference: VirtualRouteConfigReference,
   config: string,
   record: PackageRecord,
   fileIndex: RouteFileIndex,
-): { file: string | null; exportNames: string[] } {
-  if (reference.kind === "inline") return { file: config, exportNames: [] };
+): { file: string | null; tree: VirtualRouteSource["tree"] } {
+  if (reference.kind === "inline") return { file: config, tree: { valueStart: reference.valueStart } };
   if (reference.kind === "path") {
     // The generator prefers the export `routes`.
-    return { file: repositoryModule(fileIndex, path.resolve(record.absolutePath, reference.path)), exportNames: ["routes", "default"] };
+    return { file: repositoryModule(fileIndex, path.resolve(record.absolutePath, reference.path)), tree: { exportNames: ["routes", "default"] } };
   }
   const file = reference.specifier.startsWith(".")
     ? repositoryModule(fileIndex, path.resolve(path.dirname(config), reference.specifier))
     : null;
-  return { file, exportNames: [reference.exportName] };
+  return { file, tree: { exportNames: [reference.exportName] } };
 }
 
 interface VirtualRouteDiscovery {
@@ -906,8 +906,8 @@ function configuredVirtualRoutes(
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
   const modules = references.map((reference) => virtualRouteModule(reference, configFile, record, fileIndex));
   const routesDirectories = config.tanstackRouteRoots.map(relative);
-  const sources = modules.flatMap(({ file, exportNames }) => (isPackageFile(file, record, workspace)
-    ? [{ relativePath: relative(file), exportNames, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
+  const sources = modules.flatMap(({ file, tree }) => (isPackageFile(file, record, workspace)
+    ? [{ relativePath: relative(file), tree, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
     : []));
   const diagnostics: RouteConfigDiagnostic[] = sources.length === modules.length ? [] : [{
     severity: "warning",
