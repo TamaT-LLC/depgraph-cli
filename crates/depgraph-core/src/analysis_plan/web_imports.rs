@@ -122,9 +122,9 @@ fn may_be_in_comment(text: &str) -> bool {
 
 fn ends_with_quoted_scheme(text: &str) -> bool {
     text.strip_suffix(':').is_some_and(|scheme| {
-        scheme
-            .trim_end_matches(|part: char| part.is_ascii_alphanumeric())
-            .ends_with(['"', '\'', '`'])
+        let before = scheme.trim_end_matches(|part: char| part.is_ascii_alphanumeric());
+        // In `"a"://`, the quote closes a string and no scheme follows it.
+        before.len() < scheme.len() && before.ends_with(['"', '\'', '`'])
     })
 }
 
@@ -795,6 +795,7 @@ import Card from "./Card.astro";
             "<p>{name}, it's</p>{ready && (\n  // Don't block the page.\n  import(\"./a\")\n)}",
             "<p>it's</p>{ready ? cached :// Load lazily.\n  import.defer(\"./a\")}",
             "<p>it's</p>{ready ? cached://Load lazily.\n  import.defer(\"./a\")}",
+            "<p>it's</p>{ready ? \"cached\":// Load lazily.\n  import(\"./a\")}",
             "{[...\n  import(\"./a\")]}",
             r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
         ] {
