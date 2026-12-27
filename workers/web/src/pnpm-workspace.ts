@@ -54,8 +54,8 @@ const OTHER_TYPE = new RegExp(`^(?:${[
 ].join("|")})$`, "u");
 
 function isOtherType(scalar: string): boolean {
-  // pnpm keeps a number that is too large as a string.
-  return OTHER_TYPE.test(scalar) && Math.abs(Number(scalar)) !== Infinity;
+  // pnpm keeps a number that is too large as a string. `Number` reads no sign before `0x`.
+  return OTHER_TYPE.test(scalar) && Number(scalar.replace(/^[-+]/u, "")) !== Infinity;
 }
 
 function decodeScalar(scalar: string): string | null {

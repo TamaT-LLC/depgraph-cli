@@ -246,10 +246,19 @@ fn is_radix_integer(text: &str) -> bool {
     [("0b", 2), ("0o", 8), ("0x", 16)]
         .iter()
         .filter_map(|(prefix, radix)| Some((text.strip_prefix(prefix)?, *radix)))
-        .any(|(digits, radix)| !digits.is_empty() && digits.chars().all(|ch| ch.is_digit(radix)))
+        .any(|(digits, radix)| !digits.is_empty() && is_finite_integer(digits, radix))
 }
 
 /// pnpm keeps a number that is too large as a string.
+fn is_finite_integer(digits: &str, radix: u32) -> bool {
+    digits
+        .chars()
+        .try_fold(0.0, |value, ch| {
+            Some(value * f64::from(radix) + f64::from(ch.to_digit(radix)?))
+        })
+        .is_some_and(f64::is_finite)
+}
+
 fn is_decimal(text: &str) -> bool {
     text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
         && text.parse().is_ok_and(f64::is_finite)
