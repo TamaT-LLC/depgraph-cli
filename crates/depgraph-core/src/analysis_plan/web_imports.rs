@@ -22,21 +22,14 @@ impl Token<'_> {
     }
 }
 
-#[derive(Default)]
-struct Found {
-    imports: Vec<String>,
-    /// The modules of the JSDoc `@import` tags, which count only in JavaScript.
-    tag_imports: Vec<String>,
-}
-
 pub(super) fn extract(text: &str, is_javascript: bool) -> Result<Vec<String>> {
-    let mut found = Found::default();
-    collect_code(without_prologue(text), &mut found)?;
+    let mut imports = Vec::new();
+    collect_code(without_prologue(text), &mut imports)?;
     // In TypeScript files the `@import` tag is only prose.
     if is_javascript {
-        found.imports.append(&mut found.tag_imports);
+        imports.extend(jsdoc_tag_modules(text)?);
     }
-    finish(found.imports)
+    finish(imports)
 }
 
 /// The text after a byte order mark and a shebang, which can precede a reference.
@@ -52,24 +45,22 @@ fn without_prologue(text: &str) -> &str {
 /// follows from a scan of the whole file, so the scripts and the loader calls of
 /// the template are also read on their own.
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
-    let mut found = Found::default();
-    collect_code(text, &mut found)?;
+    let mut imports = Vec::new();
+    collect_code(text, &mut imports)?;
     for part in template_of(text).split("</script") {
         let (markup, scripts) = part.split_once("<script").unwrap_or((part, ""));
-        collect_loader_calls(markup, &mut found)?;
+        collect_loader_calls(markup, &mut imports)?;
         for script in scripts.split("<script") {
             let (tag, body) = script.split_once('>').unwrap_or((script, ""));
-            found
-                .imports
-                .extend(bundled_script_source(&attributes(tag)));
+            imports.extend(bundled_script_source(&attributes(tag)));
             if tag.ends_with('/') {
-                collect_loader_calls(body, &mut found)?;
+                collect_loader_calls(body, &mut imports)?;
             } else {
-                collect_code(body, &mut found)?;
+                collect_code(body, &mut imports)?;
             }
         }
     }
-    finish(found.imports)
+    finish(imports)
 }
 
 /// The text after the frontmatter.
@@ -81,13 +72,13 @@ fn template_of(text: &str) -> &str {
 }
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
-fn collect_loader_calls(markup: &str, found: &mut Found) -> Result<()> {
+fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
     for loader in ["import", "import.defer", "import.source", "require"] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
             if arguments.starts_with('(') && !continues_name(&markup[..start]) {
-                collect_code(&markup[start..end], found)?;
+                collect_code(&markup[start..end], imports)?;
                 end = start;
             }
         }
@@ -205,10 +196,10 @@ fn bundled_script_source(attributes: &[(&str, &str)]) -> Option<String> {
     is_bundled.then(|| source.replace("&amp;", "&"))
 }
 
-fn collect_code(text: &str, found: &mut Found) -> Result<()> {
+fn collect_code(text: &str, imports: &mut Vec<String>) -> Result<()> {
     let mut tokens = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, found)?;
-    collect(&tokens, false, &mut found.imports);
+    code_tokens(text, &mut 0, false, 0, &mut tokens, imports)?;
+    collect(&tokens, false, imports);
     Ok(())
 }
 
@@ -299,32 +290,56 @@ fn module_after_from(clause: &[Token<'_>]) -> Option<String> {
     None
 }
 
-/// The modules of the `@import` tags in a JSDoc comment. Each tag is read on its
-/// own, because an apostrophe in the prose before it would open a string.
-fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
+/// The modules of the JSDoc `@import` tags. The comments are found in the raw text,
+/// because an apostrophe in JSX text hides what follows from the tokens.
+fn jsdoc_tag_modules(text: &str) -> Result<Vec<String>> {
     let mut modules = Vec::new();
+    let mut at = 0;
+    while let Some(start) = text[at..].find("/**").map(|offset| at + offset) {
+        let body = start + "/**".len();
+        if starts_in_quote_or_comment(&text[..start]) {
+            at = body;
+            continue;
+        }
+        let end = text[body..]
+            .find("*/")
+            .map_or(text.len(), |length| body + length);
+        for clause in import_tag_clauses(&text[body..end]) {
+            let mut tokens = Vec::new();
+            code_tokens(clause, &mut 0, false, 1, &mut tokens, &mut Vec::new())?;
+            modules.extend(module_after_from(&tokens));
+        }
+        at = end;
+    }
+    Ok(modules)
+}
+
+/// Whether the last line of `before` ends inside a quoted text or a line comment.
+fn starts_in_quote_or_comment(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    line.contains("//")
+        || ['"', '\'', '`']
+            .iter()
+            .any(|quote| line.matches(*quote).count() % 2 == 1)
+}
+
+/// What follows each `@import` tag, up to the next one. Each is read on its own,
+/// because an apostrophe in the prose before a tag would open a string.
+fn import_tag_clauses(comment: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
     let mut end = comment.len();
     for (start, tag) in comment.rmatch_indices("@import") {
         let clause = &comment[start + tag.len()..end];
         // A specifier such as "@import-tools/shared" holds the text but no tag.
-        if !comment[..start].ends_with(|ch: char| ch.is_whitespace() || ch == '*')
+        if comment[..start].ends_with(|ch: char| !ch.is_whitespace() && ch != '*')
             || !clause.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '*'))
         {
             continue;
         }
+        clauses.push(clause);
         end = start;
-        let mut tokens = Vec::new();
-        code_tokens(
-            clause,
-            &mut 0,
-            false,
-            depth,
-            &mut tokens,
-            &mut Found::default(),
-        )?;
-        modules.extend(module_after_from(&tokens));
     }
-    Ok(modules)
+    clauses
 }
 
 fn code_tokens<'a>(
@@ -333,7 +348,7 @@ fn code_tokens<'a>(
     stop_at_brace: bool,
     depth: usize,
     tokens: &mut Vec<Token<'a>>,
-    found: &mut Found,
+    imports: &mut Vec<String>,
 ) -> Result<()> {
     if depth > 128 {
         bail!("template nesting exceeds the analysis planning limit");
@@ -352,7 +367,7 @@ fn code_tokens<'a>(
                 }
                 // TypeScript reads a reference only before the first statement.
                 if depth == 0 && tokens.is_empty() {
-                    found.imports.extend(referenced_path(&text[start..*at]));
+                    imports.extend(referenced_path(&text[start..*at]));
                 }
             }
             b'/' if bytes.get(*at) == Some(&b'*') => {
@@ -367,11 +382,9 @@ fn code_tokens<'a>(
                         false,
                         depth + 1,
                         &mut comment_tokens,
-                        found,
+                        imports,
                     )?;
-                    collect(&comment_tokens, true, &mut found.imports);
-                    let tag_imports = jsdoc_tag_modules(comment, depth + 1)?;
-                    found.tag_imports.extend(tag_imports);
+                    collect(&comment_tokens, true, imports);
                 }
                 *at = (end + 2).min(bytes.len());
             }
@@ -392,7 +405,7 @@ fn code_tokens<'a>(
                         interpolated = true;
                         tokens.push(Token::Punct(b'`'));
                         *at += 2;
-                        code_tokens(text, at, true, depth + 1, tokens, found)?;
+                        code_tokens(text, at, true, depth + 1, tokens, imports)?;
                     } else if bytes[*at] == b'\\' {
                         *at += 1;
                         if let Some(ch) = escaped(text, at) {
@@ -732,6 +745,15 @@ mod tests {
                 "/**\n * It's one.\n * @import A from './a'\n * It's two.\n * @import * as B from './b'\n */",
                 &["./a", "./b"],
             ),
+            (
+                "const a = <p>Don't</p>;\n/** @import { T } from './a' */",
+                &["./a"],
+            ),
+            (
+                "if (ok) /[\"]/.test(value);\n/** @import { T } from \"./a\" */",
+                &["./a"],
+            ),
+            ("const a = 'b'; /** @import { T } from './a' */", &["./a"]),
         ] {
             assert_eq!(extract(tags, true)?, modules, "{tags}");
         }
