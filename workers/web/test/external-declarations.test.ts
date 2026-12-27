@@ -238,6 +238,28 @@ test("relative source imports and duplicate package probes do not exhaust the de
   assert.deepEqual(Object.keys(loaded.paths), ["library"]);
 });
 
+test("the compiler reads only the modules that the JSDoc of JavaScript uses as types", () => {
+  const modulesOf = (text: string): string[] => compilerModuleRequests("/repo", new Map([["a.js", `${text}\nexport function run() {}\n`]])).map(({ specifier }) => specifier);
+  for (const jsdoc of [
+    '/** @type {typeof import("library").run} */',
+    '/** @type import("library").Run */',
+    '/** @param {{ of: string, run: import("library").Run }} options */',
+    '/**\n * @param options {\n *   import("library").Run\n * } */',
+    '/** @typedef {import("library").Run} Run */',
+    '/** Runs. @import { Run } from "library" */',
+    '/**\n * @import {\n *   Run\n * } from "library"\n */',
+  ]) assert.deepEqual(modulesOf(jsdoc), ["library"], jsdoc);
+  for (const text of [
+    '/** @example import("library") */',
+    '/** @example {import("library")} */',
+    '/** import("library") */',
+    '/** @param {string} name as in import("library") */',
+    '/* @type {import("library").Run} */',
+    '// @import { Run } from "library"',
+    `const text = '/** @type {import("library").Run} */';`,
+  ]) assert.deepEqual(modulesOf(text), [], text);
+});
+
 test("the compiler reads the modules of JSDoc in JavaScript of any extension case", () => {
   const text = '/** @type {typeof import("library").run} */\nexport let run;\n';
   const requests = compilerModuleRequests("/repo", new Map(["a.js", "b.JS", "c.mjs", "d.ts"].map((name) => [name, text])));
