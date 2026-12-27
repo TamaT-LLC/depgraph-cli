@@ -143,10 +143,10 @@ interface BraceGroup {
 const BRACE_STEPS: ReadonlyMap<string, (group: BraceGroup) => BraceGroup> = new Map([
   ["{", (group) => ({ finishedBranches: 0, currentBranch: 1, outer: group })],
   [",", (group) => group.outer === null ? group : { ...group, finishedBranches: group.finishedBranches + group.currentBranch, currentBranch: 1 }],
-  ["}", (group) => group.outer === null ? group : { ...group.outer, currentBranch: group.outer.currentBranch * (group.finishedBranches + group.currentBranch) }],
+  ["}", (group) => group.outer === null ? { ...group, currentBranch: Infinity } : { ...group.outer, currentBranch: group.outer.currentBranch * (group.finishedBranches + group.currentBranch) }],
 ]);
 
-/** Branches of one group add up, and groups next to each other multiply. A group without an end is not counted. */
+/** Branches of one group add up, and groups next to each other multiply. A brace without its pair has no limit, as `{a},b}` also expands. */
 function alternativesOf(pattern: string): number {
   const whole: BraceGroup = { finishedBranches: 0, currentBranch: 1, outer: null };
   const last = Array.from(pattern).reduce((group, character) => BRACE_STEPS.get(character)?.(group) ?? group, whole);
