@@ -211,15 +211,6 @@ struct StoredCompilerPreciseCacheEntry {
     payload_digest: String,
 }
 
-/// Deletes what [`clone_graph_rows`] gave to a scan.
-pub(super) fn delete_graph_rows(connection: &Connection, scan_id: &str) -> Result<()> {
-    // An edge refers to its site.
-    for table in ["evidence", "edges", "sites", "nodes"] {
-        connection.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
-    }
-    Ok(())
-}
-
 /// Copies the nodes, sites and edges of a scan to another one, with their
 /// evidence, in the order of their keys.
 pub(super) fn clone_graph_rows(

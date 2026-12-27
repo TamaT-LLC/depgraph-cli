@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use depgraph_protocol::GraphEventKind;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs::File,
     sync::mpsc::{self, RecvTimeoutError},
@@ -20,7 +20,7 @@ use std::{
 use super::{
     STORE_CACHE_SIZE_KIB, SealCheck, Store,
     background_work::BackgroundWork,
-    cache::{clone_graph_rows, delete_graph_rows},
+    cache::clone_graph_rows,
     ensure_scan_staging,
     incremental::delete_ids,
     repeated_scan::{copyable_source, data_version},
@@ -32,6 +32,9 @@ use super::{
 const CACHE_SIZE_KIB: i64 = 256 * 1024;
 /// How long the log may grow before it is written to the disk.
 const LOG_SYNC_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The tables of a graph. An edge refers to its site, so it is deleted first.
+pub(crate) const GRAPH_TABLES: [&str; 4] = ["edges", "sites", "evidence", "nodes"];
 
 /// The rows of the graph of a snapshot, on their way into a staging scan. The
 /// Store that they are copied from cannot write until all of them are stored.
@@ -109,18 +112,32 @@ impl Store {
     /// scan has no other nodes, sites and edges.
     pub fn remove_graph_copy(&mut self, copy: &mut GraphCopy) -> Result<()> {
         copy.storing.stop();
-        self.connection
-            .pragma_update(None, "cache_size", -CACHE_SIZE_KIB)?;
+        ensure_scan_staging(&self.connection, &copy.scan_id)?;
         // The scan does not count this as a change of its own.
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_scan_staging(&tx, &copy.scan_id)?;
-        delete_graph_rows(&tx, &copy.scan_id)?;
-        tx.commit()?;
-        Ok(self
-            .connection
-            .pragma_update(None, "cache_size", -STORE_CACHE_SIZE_KIB)?)
+        self.delete_graphs_in_steps(std::slice::from_ref(&copy.scan_id))
+    }
+
+    /// Deletes the nodes, sites, edges and evidence of scans that nobody reads,
+    /// one table at a time. A single transaction would keep all that it touches
+    /// in the log until its end. This way, the log is copied meanwhile. Smaller
+    /// steps would write the same pages of the secondary indexes in each of them.
+    pub(crate) fn delete_graphs_in_steps(&mut self, scan_ids: &[String]) -> Result<()> {
+        self.set_cache_size(CACHE_SIZE_KIB)?;
+        let deleted = scan_ids.iter().try_for_each(|scan_id| {
+            GRAPH_TABLES.iter().try_for_each(|table| {
+                self.connection
+                    .prepare_cached(&delete_rows_of_scan(table))?
+                    .execute([scan_id])?;
+                self.request_background_checkpoint();
+                Ok(())
+            })
+        });
+        self.set_cache_size(STORE_CACHE_SIZE_KIB)?;
+        deleted
+    }
+
+    fn set_cache_size(&self, kib: i64) -> Result<()> {
+        Ok(self.connection.pragma_update(None, "cache_size", -kib)?)
     }
 }
 
@@ -189,6 +206,10 @@ impl Drop for GraphUpdate<'_> {
             let _ = self.store.connection.execute_batch("ROLLBACK");
         }
     }
+}
+
+pub(crate) fn delete_rows_of_scan(table: &str) -> String {
+    format!("DELETE FROM {table} WHERE scan_id=?1")
 }
 
 /// Runs `write` while another thread has the write-ahead log written to the disk
