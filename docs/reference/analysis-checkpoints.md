@@ -187,20 +187,23 @@ the unit is loaded with. When the repository doesn't hold everything the unit
 needs (as local replacements, workspace members or vendored files), Core reads
 the module cache that the worker will use:
 
-- It hashes every module that the `go.sum` files of the unit, of its local
-  dependencies and of its Go workspace list (`go.work.sum` included), as `go
-  mod verify` does, together with the hash that Go recorded for it and with its
-  `go.mod`.
+- It hashes every module that the `go.sum` files of the unit and of its local
+  dependencies list, as `go mod verify` does, together with the hash that Go
+  recorded for it and with its `go.mod`.
 - The unit has a key only when each module that a `go.mod` requires is there
   and matches `go.sum`. A module that `go.sum` lists only with its `go.mod`
   needs no source, because Go refuses to load it.
 - The unit has no key, and runs on every scan, when a required module is
   missing, was changed, or is only partly downloaded, when the files of a
-  listed module cannot be read, when `go.sum` files contradict each other, and
-  when the modules that one scan reads would hold
-  more than 400,000 files or 4 GiB together.
-- A new result is stored only if its modules still are what they were before
-  the first unit ran.
+  listed module cannot be read, when `go.sum` files contradict each other, when
+  a `go.mod` in the module cache is larger than 8 MiB, and when the modules that
+  one scan reads would hold more than 400,000 files or 4 GiB together.
+- A unit that needs the module cache has no key when the repository has a
+  `go.work`. In a Go workspace, Go also loads modules that no checksum file
+  lists.
+- A result is stored, or used again, only if its modules still are what they
+  were before the first unit ran. Results that are used again one after another
+  share one check.
 
 The key of a syntax unit doesn't depend on the module cache.
 
@@ -329,7 +332,7 @@ execution unit:
 | `go-modules` | The external Go modules that a typed or semantic unit is loaded with: what `go.sum` lists, or what the module cache holds for it. |
 | `shared-metadata` | What this unit reports for other units: which lockfiles and TypeScript configs outside its root it owns, or the configs of a unit that reads a TypeScript config it owns. |
 | `context` | Only the input digest, for a reason no other part names. |
-| `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
+| `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored, or a Go module changed after the scan had started. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
 
 When a re-run Web unit's output is not stored because its read witness

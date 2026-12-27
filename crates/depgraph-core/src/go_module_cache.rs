@@ -10,12 +10,14 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use depgraph_protocol::parallel::{available_threads, joined};
@@ -33,6 +35,12 @@ const MAX_READ: ModuleSize = ModuleSize {
     bytes: 4 * 1024 * 1024 * 1024,
 };
 const MAX_READERS: usize = 4;
+/// A larger `go.mod`, or recorded hash, is not read.
+const MAX_SMALL_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Results that are used again within this time, or within that many times the
+/// longest check, share one check of their modules. It looks at every file.
+const SHARED_CHECK_AGE: Duration = Duration::from_secs(1);
+const SHARED_CHECKS: u32 = 20;
 
 /// The hashes that `go.sum` lists for one module version. Go refuses to load a
 /// module whose `source` is empty.
@@ -114,6 +122,11 @@ pub(crate) struct GoModuleCache {
     /// The root whose worker finds the directory by itself.
     root: Option<PathBuf>,
     modules: BTreeMap<ModuleKey, KnownModule>,
+    /// What Go recorded for the modules, and the size of all that was read of
+    /// that.
+    recorded: BTreeMap<ModuleKey, CachedModule>,
+    recorded_size: ModuleSize,
+    longest_check: Mutex<Duration>,
     /// The modules that each witness was computed from.
     witnessed: BTreeMap<String, Vec<ModuleKey>>,
 }
@@ -131,7 +144,14 @@ struct KnownModule {
     size: ModuleSize,
     /// Absent until a unit whose modules are within the limits needs it.
     state: Option<CachedModule>,
-    freshness: Mutex<Freshness>,
+    checked: Mutex<Checked>,
+}
+
+#[derive(Debug)]
+struct Checked {
+    freshness: Freshness,
+    /// When it was last seen to be unchanged since it was hashed.
+    at: Option<Instant>,
 }
 
 /// How to tell whether a module still is what its state says.
@@ -146,10 +166,29 @@ enum Freshness {
     Changed,
 }
 
+impl Checked {
+    fn is_unchanged_within(&self, max_age: Duration) -> bool {
+        self.freshness != Freshness::Changed && self.at.is_some_and(|at| at.elapsed() < max_age)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ModuleSize {
     files: u64,
     bytes: u64,
+}
+
+impl ModuleSize {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            files: self.files.saturating_add(other.files),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    fn exceeds(self, limit: Self) -> bool {
+        self.files > limit.files || self.bytes > limit.bytes
+    }
 }
 
 impl GoModuleCache {
@@ -174,9 +213,31 @@ impl GoModuleCache {
     /// The states as Go recorded them when it downloaded the modules. What
     /// they don't prove, [`states`](Self::states) doesn't prove either, and
     /// they cost next to nothing.
-    pub(crate) fn recorded_states(&self, listed: &ListedModules) -> CachedModules {
+    pub(crate) fn recorded_states(&mut self, listed: &ListedModules) -> CachedModules {
+        self.recorded_states_within(listed, MAX_READ)
+    }
+
+    fn recorded_states_within(
+        &mut self,
+        listed: &ListedModules,
+        limit: ModuleSize,
+    ) -> CachedModules {
         let keys = module_keys(listed);
-        let states = in_parallel(&keys, |key| self.read(key, recorded_source));
+        let unknown = keys
+            .iter()
+            .filter(|key| !self.recorded.contains_key(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let size = in_parallel(&unknown, |key| self.recorded_size_of(key))
+            .into_iter()
+            .fold(self.recorded_size, ModuleSize::plus);
+        if size.exceeds(limit) {
+            return unreadable(&keys);
+        }
+        let states = in_parallel(&unknown, |key| self.read(key, recorded_source));
+        self.recorded.extend(unknown.into_iter().zip(states));
+        self.recorded_size = size;
+        let states = keys.iter().map(|key| self.recorded[key].clone()).collect();
         by_version(&keys, states)
     }
 
@@ -196,7 +257,10 @@ impl GoModuleCache {
             KnownModule {
                 size,
                 state: None,
-                freshness: Mutex::new(freshness),
+                checked: Mutex::new(Checked {
+                    freshness,
+                    at: None,
+                }),
             }
         });
         self.modules.extend(unknown.into_iter().zip(known));
@@ -207,15 +271,10 @@ impl GoModuleCache {
             .collect::<Vec<_>>();
         let read = (self.modules.iter())
             .filter(|(key, module)| module.state.is_some() || unread.binary_search(key).is_ok())
-            .map(|(_, module)| module.size);
-        let files = read.clone().map(|size| size.files).sum::<u64>();
-        let bytes = read.map(|size| size.bytes).sum::<u64>();
-        if files > limit.files || bytes > limit.bytes {
-            let unreadable = CachedModule {
-                source: CachedPart::Unreadable,
-                manifest: CachedPart::Unreadable,
-            };
-            return by_version(&keys, vec![unreadable; keys.len()]);
+            .map(|(_, module)| module.size)
+            .fold(ModuleSize::default(), ModuleSize::plus);
+        if read.exceeds(limit) {
+            return unreadable(&keys);
         }
 
         // The largest first, so that none is left to one reader at the end.
@@ -242,43 +301,91 @@ impl GoModuleCache {
     /// Whether the modules of a noted witness still are what they were when it
     /// was computed. A result computed meanwhile belongs to it only then.
     pub(crate) fn still_holds(&self, fingerprint: &str) -> bool {
+        self.held_within(fingerprint, Duration::ZERO)
+    }
+
+    /// Whether they were so a moment ago, for a result that is used again.
+    /// Many are, one after another.
+    pub(crate) fn held_lately(&self, fingerprint: &str) -> bool {
+        let max_age = *lock(&self.longest_check) * SHARED_CHECKS;
+        self.held_within(fingerprint, max_age.max(SHARED_CHECK_AGE))
+    }
+
+    fn held_within(&self, fingerprint: &str, max_age: Duration) -> bool {
+        let started = Instant::now();
         let is_same_directory = self
             .root
             .as_deref()
             .is_none_or(|root| worker_module_cache(root) == self.directory);
-        is_same_directory
-            && self.witnessed.get(fingerprint).is_some_and(|keys| {
-                in_parallel(keys, |key| self.is_unchanged(key))
-                    .into_iter()
-                    .all(|is_unchanged| is_unchanged)
+        let Some(keys) = self
+            .witnessed
+            .get(fingerprint)
+            .filter(|_| is_same_directory)
+        else {
+            return false;
+        };
+        let to_check = keys
+            .iter()
+            .filter(|key| {
+                let module = self.modules.get(key);
+                !module.is_some_and(|module| lock(&module.checked).is_unchanged_within(max_age))
             })
+            .collect::<Vec<_>>();
+        if to_check.is_empty() {
+            return true;
+        }
+        let is_unchanged = in_parallel(&to_check, |key| self.is_unchanged(key, max_age))
+            .into_iter()
+            .all(|is_unchanged| is_unchanged);
+        let mut longest = lock(&self.longest_check);
+        *longest = started.elapsed().max(*longest);
+        is_unchanged
     }
 
-    fn is_unchanged(&self, key: &ModuleKey) -> bool {
+    fn is_unchanged(&self, key: &ModuleKey, max_age: Duration) -> bool {
         let Some(module) = self.modules.get(key) else {
             return false;
         };
-        let mut known = module
-            .freshness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *known == Freshness::Changed {
+        let mut checked = lock(&module.checked);
+        if checked.freshness == Freshness::Changed {
             return false;
         }
+        if checked.is_unchanged_within(max_age) {
+            return true;
+        }
+        let started = Instant::now();
         let (_, now) = self.look_at(key);
-        if now == Freshness::Unstamped || now != *known {
+        if now == Freshness::Unstamped || now != checked.freshness {
             let is_unchanged = module.state.as_ref() == Some(&self.read(key, hash_source));
-            *known = if is_unchanged {
+            checked.freshness = if is_unchanged {
                 now
             } else {
                 Freshness::Changed
             };
         }
-        *known != Freshness::Changed
+        checked.at = Some(started);
+        checked.freshness != Freshness::Changed
     }
 
     fn paths(&self, key: &ModuleKey) -> Option<ModulePaths> {
         ModulePaths::of(self.directory.as_deref()?, &key.version)
+    }
+
+    /// The size of the files that [`recorded_states`](Self::recorded_states)
+    /// reads.
+    fn recorded_size_of(&self, key: &ModuleKey) -> ModuleSize {
+        let Some(paths) = self.paths(key) else {
+            return ModuleSize::default();
+        };
+        [(key.reads_source, "ziphash"), (key.reads_manifest, "mod")]
+            .into_iter()
+            .filter(|(is_read, _)| *is_read)
+            .filter_map(|(_, extension)| fs::metadata(paths.beside_download(extension)).ok())
+            .map(|metadata| ModuleSize {
+                files: 1,
+                bytes: metadata.len(),
+            })
+            .fold(ModuleSize::default(), ModuleSize::plus)
     }
 
     fn look_at(&self, key: &ModuleKey) -> (ModuleSize, Freshness) {
@@ -363,6 +470,18 @@ fn by_version(keys: &[ModuleKey], states: Vec<CachedModule>) -> CachedModules {
         .map(|key| key.version.clone())
         .zip(states)
         .collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unreadable(keys: &[ModuleKey]) -> CachedModules {
+    let module = CachedModule {
+        source: CachedPart::Unreadable,
+        manifest: CachedPart::Unreadable,
+    };
+    by_version(keys, vec![module; keys.len()])
 }
 
 #[cfg(unix)]
@@ -515,7 +634,7 @@ fn escape(name: &str) -> Option<String> {
 
 /// The hash `go mod verify` computes for an extracted module.
 fn hash_source(paths: &ModulePaths) -> io::Result<String> {
-    let recorded = fs::read(paths.beside_download("ziphash"))?;
+    let recorded = read_small_file(&paths.beside_download("ziphash"))?;
     let hash = hash_files(&paths.source_files()?)?;
     if recorded.trim_ascii() != hash.as_bytes() {
         // Go compares the recorded hash with `go.sum` and never looks at the
@@ -529,22 +648,50 @@ fn hash_source(paths: &ModulePaths) -> io::Result<String> {
 fn recorded_source(paths: &ModulePaths) -> io::Result<String> {
     paths.expect_finished_download()?;
     fs::metadata(&paths.source)?;
-    let recorded = fs::read_to_string(paths.beside_download("ziphash"))?;
+    let recorded = read_small_file(&paths.beside_download("ziphash"))?;
+    let recorded = str::from_utf8(&recorded).map_err(io::Error::other)?;
     Ok(recorded.trim().to_owned())
 }
 
 fn hash_manifest(paths: &ModulePaths) -> io::Result<String> {
-    let manifest = ("go.mod".to_owned(), paths.beside_download("mod"));
-    hash_files(&BTreeMap::from([manifest]))
+    let manifest = read_small_file(&paths.beside_download("mod"))?;
+    hash_list([Ok(("go.mod", Sha256::digest(manifest).into()))])
+}
+
+/// Reads a file of which Go reads all at once. Anything else in its place, and
+/// a file beyond the limit, is an error before it is read.
+fn read_small_file(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::other("not a file within the limits"));
+    }
+    let mut contents = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_SMALL_FILE_BYTES + 1)
+        .read_to_end(&mut contents)?;
+    if contents.len() as u64 > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::other("a file grew beyond the limits"));
+    }
+    Ok(contents)
+}
+
+fn hash_files(files: &BTreeMap<String, PathBuf>) -> io::Result<String> {
+    hash_list(
+        files
+            .iter()
+            .map(|(name, path)| Ok((name.as_str(), hash_file_streaming(path)?))),
+    )
 }
 
 /// `h1:`, the only hash of `go.sum`: the SHA-256 of a list of the files with
 /// the SHA-256 of each.
-fn hash_files(files: &BTreeMap<String, PathBuf>) -> io::Result<String> {
+fn hash_list<'a>(
+    files: impl IntoIterator<Item = io::Result<(&'a str, [u8; 32])>>,
+) -> io::Result<String> {
     let mut list = String::new();
-    for (name, path) in files {
-        let digest = hex::encode(hash_file_streaming(path)?);
-        writeln!(list, "{digest}  {name}").expect("writing to a string");
+    for file in files {
+        let (name, digest) = file?;
+        writeln!(list, "{}  {name}", hex::encode(digest)).expect("writing to a string");
     }
     Ok(format!("h1:{}", base64(&Sha256::digest(list))))
 }
@@ -580,6 +727,11 @@ pub(crate) mod tests {
         format!(
             "example.test/Dep v1.0.0 {SOURCE_SUM}\nexample.test/Dep v1.0.0/go.mod {MANIFEST_SUM}\n"
         )
+    }
+
+    /// What [`go_sum`] lists.
+    pub(crate) fn listed() -> ListedModules {
+        BTreeMap::from([(version("example.test/Dep"), checksums())])
     }
 
     fn download_directory(cache: &Path) -> PathBuf {
@@ -705,7 +857,7 @@ pub(crate) mod tests {
     fn modules_beyond_the_limits_are_not_read_whatever_was_read_before() {
         let cache = tempfile::tempdir().unwrap();
         install_module(cache.path());
-        let one = BTreeMap::from([(version("example.test/Dep"), checksums())]);
+        let one = listed();
         let two = BTreeMap::from([
             (version("example.test/Dep"), checksums()),
             (version("example.test/absent"), checksums()),
@@ -739,10 +891,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_go_recorded_is_read_only_within_the_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        install_module(directory.path());
+        let is_proved =
+            |states: CachedModules| states[&version("example.test/Dep")].is_proved(&checksums());
+        let size = {
+            let mut cache = GoModuleCache::at(directory.path());
+            assert!(is_proved(cache.recorded_states(&listed())));
+            // Every module counts once, however many units use it.
+            assert!(is_proved(cache.recorded_states(&listed())));
+            cache.recorded_size
+        };
+        assert_eq!(size.files, 2);
+        let too_few_bytes = ModuleSize {
+            bytes: size.bytes - 1,
+            ..size
+        };
+        let mut cache = GoModuleCache::at(directory.path());
+        let states = cache.recorded_states_within(&listed(), too_few_bytes);
+        assert!(states.values().all(CachedModule::is_unreadable));
+        assert!(cache.recorded.is_empty());
+        assert!(is_proved(cache.recorded_states_within(&listed(), size)));
+
+        for extension in ["mod", "ziphash"] {
+            let path = download_directory(directory.path()).join(format!("v1.0.0.{extension}"));
+            let contents = fs::read(&path).unwrap();
+            // It takes no space on the disk.
+            let file = fs::File::create(&path).unwrap();
+            file.set_len(MAX_SMALL_FILE_BYTES + 1).unwrap();
+            let mut cache = GoModuleCache::at(directory.path());
+            for states in [cache.recorded_states(&listed()), cache.states(&listed())] {
+                assert!(
+                    states.values().all(CachedModule::is_unreadable),
+                    "{extension}"
+                );
+            }
+            fs::write(&path, contents).unwrap();
+        }
+    }
+
+    #[test]
     fn a_change_after_the_modules_were_read_is_noticed() {
         let directory = tempfile::tempdir().unwrap();
-        let module = version("example.test/Dep");
-        let listed = BTreeMap::from([(module, checksums())]);
+        let listed = listed();
         let read = || {
             let mut cache = GoModuleCache::at(directory.path());
             cache.states(&listed);
@@ -751,8 +943,12 @@ pub(crate) mod tests {
         };
         let is_unchanged = |cache: &GoModuleCache| cache.still_holds("witness");
         let has_stamps = |cache: &GoModuleCache| {
-            (cache.modules.values())
-                .all(|module| matches!(*module.freshness.lock().unwrap(), Freshness::Stamped(_)))
+            (cache.modules.values()).all(|module| {
+                matches!(
+                    module.checked.lock().unwrap().freshness,
+                    Freshness::Stamped(_)
+                )
+            })
         };
         let absent = read();
         assert!(is_unchanged(&absent));
