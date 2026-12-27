@@ -3042,7 +3042,7 @@ export class ModuleResolver {
             }];
         for (const instance of instances) {
           byLocator.set(instance.locator, {
-            target: { kind: "external_package", name: packageName, version: instance.version, locator: instance.locator },
+            target: { kind: "external_package", name: instance.name ?? packageName, version: instance.version, locator: instance.locator },
             condition: entry.files.condition ?? WEB_CONDITION,
             reason: entry.files.reason ?? (entry.record.version === null ? "external_package_version_unproven" : null),
             conditionNames: entry.files.conditionNames,
@@ -3101,7 +3101,7 @@ export class ModuleResolver {
       precision: instances.length === 1 ? "heuristic" : "overapprox",
       targets: instances.map((instance) => ({
         kind: "external_package" as const,
-        name: packageName,
+        name: instance.name ?? packageName,
         version: instance.version,
         locator: instance.locator,
       })),

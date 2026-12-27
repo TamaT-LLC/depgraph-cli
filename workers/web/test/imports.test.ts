@@ -2169,6 +2169,14 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["2.1.0 - 2.9.0", "2.1.3"],
     ["work:^2.1.0", "work:2.1.3"],
     ["^3.0.0-beta.1", "3.0.0-canary.1"],
+    // pnpm 11 reads a range after `npm:` as a version of the alias itself.
+    ["npm:^2.1.0", "2.1.3"],
+    ["npm:2.x", "2.1.3"],
+    ["npm:2||3", "2.1.3"],
+    ["npm:x", "2.1.3"],
+    ["npm:2.1.x-0", "2.1.3"],
+    ["npm:", "2.1.3"],
+    ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
@@ -2182,6 +2190,80 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
       precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     }, specifier);
+  }
+});
+
+test("pnpm importers name the package behind an alias", async (context) => {
+  for (const [specifier, version, name, installed, alias = "ms"] of [
+    ["npm:semver@^6.3.0", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@latest", "semver@7.8.6", "semver", "7.8.6"],
+    ["npm:semver", "/semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@<=6", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
+    ["npm:2.js@^1.0.0", "2.js@1.0.0", "2.js", "1.0.0"],
+    ["npm:2.4-lib@^1", "2.4-lib@1.0.0", "2.4-lib", "1.0.0"],
+    ["npm:x", "x@1.0.0", "x", "1.0.0"],
+    ["1.2.3-other.tgz", "other@file:1.2.3-other.tgz", "other", "file:1.2.3-other.tgz"],
+    ["~/pkgs/other.tgz", "other@file:../pkgs/other.tgz", "other", "file:../pkgs/other.tgz"],
+    ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],
+    ["catalog:", "@scope/other-core@8.4.0(@scope/peer@1.0.0)", "@scope/other-core", "8.4.0"],
+    ["work:semver@^6", "semver@work:6.3.2", "semver", "work:6.3.2"],
+    ["https://example.test/other.tgz", "other@https://example.test/other.tgz", "other", "https://example.test/other.tgz"],
+  ] as const) {
+    const lockKey = version.replace(/^\//u, "");
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { [alias]: specifier } },
+      app: pnpmLockedImport("dependencies", `'${alias}'`, `'${specifier}'`, `'${version}'`),
+      packages: ["ms@2.1.3", "semver@5.7.2", `'${lockKey}'`],
+      name: alias,
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: installed, locator: `pnpm:${lockKey}`, name }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, `${specifier} ${version}`);
+  }
+  // An override of a catalog entry replaces the declared range in the lockfile.
+  const overridden = await pnpmAppSelection(context, {
+    manifest: { dependencies: { ms: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "ms", "npm:@scope/other-core@8.4.0", "'@scope/other-core@8.4.0'"),
+    packages: ["ms@2.1.3", "'@scope/other-core@8.4.0'"],
+    overrides: "overrides:\n  ms: npm:@scope/other-core@8.4.0\n",
+  });
+  assert.deepEqual(overridden.externalInstances, [{ version: "8.4.0", locator: "pnpm:@scope/other-core@8.4.0", name: "@scope/other-core" }]);
+  assert.equal(overridden.reason, "package_instance_from_lockfile_override");
+});
+
+test("pnpm importers reject an alias that the lockfile contradicts", async (context) => {
+  for (const [specifier, version, packages] of [
+    ["npm:semver@^6.3.0", "semver@7.8.6", ["semver@7.8.6"]],
+    ["npm:semver@^6.3.0", "semver@6.3.2", ["semver@7.8.6"]],
+    ["npm:kleur@^4", "3.0.3", ["kleur@3.0.3"]],
+    // The version fits the range, but it belongs to another package.
+    ["npm:semver@^6", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:semver", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:@scope/semver@^6", "@other/semver@6.3.2", ["'@other/semver@6.3.2'"]],
+    ["npm:semver@^6", "6.3.2", ["kleur@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__fs@1.1.6", ["'@jsr/std__fs@1.1.6'"]],
+    ["^6", "other@6.3.2", ["other@6.3.2"]],
+    ["6||7", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:^6", "other@6.3.2", ["other@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@0.9.0", ["'@jsr/std__path@0.9.0'"]],
+    // pnpm 8 writes this for a private repository. It has no package named `git`.
+    ["git@example.test:org/kleur.git", "git@example.test+org/kleur/0a1b2c3", ["git@example.test+org/kleur/0a1b2c3"]],
+    ["git@192.0.2.1:org/kleur.git", "git@192.0.2.1+org/kleur/0a1b2c3", ["git@192.0.2.1+org/kleur/0a1b2c3"]],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { kleur: specifier } },
+      app: pnpmLockedImport("dependencies", "kleur", `'${specifier}'`, `'${version}'`),
+      packages: [...packages],
+      name: "kleur",
+    });
+    assert.notEqual(selection.precision, "exact", `${specifier} ${version}`);
+    assert.ok(selection.externalInstances.every((instance) => instance.name === undefined), `${specifier} ${version}`);
   }
 });
 
@@ -2266,10 +2348,19 @@ test("pnpm importers reject a version that contradicts its specifier", async (co
     ["^0", "0.5.0", false],
     ["^0.0", "0.0.5", false],
     ["^0.3", "0.4.0", true],
+    ["<=2", "2.5.0", false],
+    ["<=2", "3.0.0", true],
+    [">2", "2.5.0", true],
+    [">2 <=4.1", "4.1.7", false],
+    [">2 <=4.1", "4.2.0", true],
+    [">=2", "2.5.0", false],
+    ["<=2.5.0", "2.5.0", false],
+    ["npm:ms@<=2", "2.5.0", false],
+    ["npm:ms@^2", "3.0.0", true],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
-      app: pnpmLockedImport("dependencies", "ms", specifier, locked),
+      app: pnpmLockedImport("dependencies", "ms", `'${specifier}'`, locked),
       packages: [`ms@${locked}`, "ms@2.1.3"],
     });
     assert.equal(selection.reason === "package_instance_from_lockfile_importer", !contradicts, `${specifier} ${locked}`);

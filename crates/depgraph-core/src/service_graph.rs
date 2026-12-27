@@ -2,20 +2,29 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use depgraph_store::{
     EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, PhaseCoverageRecord,
-    ProfileCorrelationRecord, ProfileMatrixEntryRecord, SiteRecord,
+    ProfileCorrelationRecord, ProfileMatrixEntryRecord, ScanRecord, SiteRecord,
 };
 
 use crate::{
     AffectedTestsResult, CancellationToken, DeletedImpactResult, TestImpact,
+    deleted_impact::{
+        changes_of_deleted_paths, compare_snapshots, impact_of_deleted_changes,
+        impact_of_deleted_mappings,
+    },
     edge_kind_selection::{EdgeKindFilter, StructuralEdgeSelection},
     impact::{
         ChangedSetImpactResult, GitChangedSet, ImpactFilters, ImpactResult, impact_cancellable,
-        impact_changed_set_cancellable, paths_changed_set, read_git_changed_set_cancellable,
+        impact_changed_set_cancellable, impact_of_mappings_cancellable, paths_changed_set,
+        read_git_changed_set_cancellable,
+    },
+    partial_snapshot::{
+        cycles_from_part, load_changed_set_graph, load_compared_graphs, load_deleted_paths_graph,
+        load_dependency_graph, load_impact_graph, load_path_graph, unresolved_from_part,
     },
     query::{
         BoundedTraversalResult, CycleLevel, CycleResult, GraphQueryFilter, PathStep,
         QueryPageDiagnostic, TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult,
-        evidence_without_unlocated_targets, is_cancelled as is_query_cancelled,
+        evidence_without_unlocated_targets, filter_allows, is_cancelled as is_query_cancelled,
         is_integrity as is_query_integrity, is_resource_exhausted as is_query_resource_exhausted,
         materialize_path_steps_bounded_cancellable, preprocessing_work_limit,
         resolve_selector_bounded_cancellable, tag_selector_argument, traversal_page_items,
@@ -692,7 +701,7 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DependenciesResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        let snapshot = load_dependency_graph(snapshot_request, request, cancellation)?;
         let scan_id = snapshot.scan.id.clone();
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
@@ -762,7 +771,7 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ExplainPathResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        let snapshot = load_path_graph(snapshot_request, request, cancellation)?;
         let scan_id = snapshot.scan.id.clone();
         let (path, traversed_edges) = explain_path_bounded(&snapshot, request, cancellation)?;
         let items = path_page_items(&snapshot, &path, cancellation)?;
@@ -781,38 +790,51 @@ impl DepgraphService {
         request: &ImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ImpactServiceResult> {
-        let (snapshot, impact) = self.selector_impact(snapshot_request, request, cancellation)?;
-        Ok(ImpactServiceResult {
-            snapshot_id: snapshot_request.snapshot_id().clone(),
-            scan_id: snapshot.scan.id.clone(),
-            impact,
-        })
+        let (_, result) = self.selector_impact(snapshot_request, request, false, cancellation)?;
+        Ok(result)
     }
 
+    /// The impact and the graph it was found in, which with `with_tests` also
+    /// has what selecting tests reads.
     fn selector_impact(
         &self,
         snapshot_request: &mut SnapshotReadRequest,
         request: &ImpactRequest,
+        with_tests: bool,
         cancellation: &CancellationToken,
-    ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ImpactResult)> {
-        if request.changed_since().is_some() && !snapshot_request.is_current() {
-            return Err(DepgraphServiceError::InvalidInput);
-        }
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
-        preflight_impact_snapshot(&snapshot, cancellation)?;
-        let changed_set = request
-            .changed_since()
-            .map(|git_ref| self.read_snapshot_changed_set(&snapshot, git_ref, cancellation))
-            .transpose()?;
-        let result = impact_on_snapshot(
-            &snapshot,
+    ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ImpactServiceResult)> {
+        let part = load_impact_graph(snapshot_request, request, with_tests, cancellation)?;
+        let (graph, changed_set) = match part {
+            Some(part) => (part.into(), None),
+            None => {
+                if request.changed_since().is_some() && !snapshot_request.is_current() {
+                    return Err(DepgraphServiceError::InvalidInput);
+                }
+                let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+                preflight_impact_snapshot(&snapshot, cancellation)?;
+                let changed_set = request
+                    .changed_since()
+                    .map(|git_ref| {
+                        self.read_snapshot_changed_set(&snapshot.scan, git_ref, cancellation)
+                    })
+                    .transpose()?;
+                (snapshot, changed_set)
+            }
+        };
+        let impact = impact_on_snapshot(
+            &graph,
             request.selector(),
             changed_set.as_ref(),
             request.filters(),
             request.allow_partial,
             cancellation,
         )?;
-        Ok((snapshot, result))
+        let result = ImpactServiceResult {
+            snapshot_id: snapshot_request.snapshot_id().clone(),
+            scan_id: graph.scan.id.clone(),
+            impact,
+        };
+        Ok((graph, result))
     }
 
     /// Reverse impact of the whole changed set with one snapshot read and one
@@ -824,7 +846,7 @@ impl DepgraphService {
         request: &ChangedSetImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
-        let (_, result) = self.git_impact(snapshot_request, request, cancellation)?;
+        let (_, result) = self.git_impact(snapshot_request, request, false, cancellation)?;
         Ok(result)
     }
 
@@ -832,24 +854,20 @@ impl DepgraphService {
         &self,
         snapshot_request: &mut SnapshotReadRequest,
         request: &ChangedSetImpactRequest,
+        with_tests: bool,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
         if !snapshot_request.is_current() && !snapshot_request.snapshot_id().is_attempt() {
             return Err(DepgraphServiceError::InvalidInput);
         }
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
-        preflight_impact_snapshot(&snapshot, cancellation)?;
-        let changed_set =
-            self.read_snapshot_changed_set(&snapshot, request.changed_since(), cancellation)?;
-        let result = changed_set_service_result(
+        changed_set_impact(
             snapshot_request,
-            &snapshot,
-            &changed_set,
+            &|scan| self.read_snapshot_changed_set(scan, request.changed_since(), cancellation),
             request.filters(),
             request.allow_partial,
+            with_tests,
             cancellation,
-        )?;
-        Ok((snapshot, result))
+        )
     }
 
     /// 指定スナップショットに対して相対パス集合を照会する。Git や HEAD は参照しない。
@@ -877,6 +895,7 @@ impl DepgraphService {
             paths,
             filters,
             allow_partial,
+            false,
             cancellation,
         )?;
         Ok(result)
@@ -888,21 +907,19 @@ impl DepgraphService {
         paths: impl IntoIterator<Item = impl AsRef<str>>,
         filters: &ImpactFilters,
         allow_partial: bool,
+        with_tests: bool,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
         validate_impact_ref_and_filters(None, filters)?;
         let changed_set = paths_changed_set(paths, || cancellation.is_cancelled())?;
-        let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
-        preflight_impact_snapshot(&snapshot, cancellation)?;
-        let result = changed_set_service_result(
+        changed_set_impact(
             snapshot_request,
-            &snapshot,
-            &changed_set,
+            &|_| Ok(changed_set.clone()),
             filters,
             allow_partial,
+            with_tests,
             cancellation,
-        )?;
-        Ok((snapshot, result))
+        )
     }
 
     /// 基準側で削除パスを探索する。Git 差分には crate::deleted_paths を使う。
@@ -913,8 +930,16 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DeletedImpactResult> {
+        let changes = changes_of_deleted_paths(paths, filters, cancellation);
+        if let Ok(changes) = &changes
+            && let Some((graph, mappings)) =
+                load_deleted_paths_graph(base, changes, filters, cancellation)?
+        {
+            return impact_of_deleted_mappings(&graph, mappings, filters, cancellation);
+        }
         let base = load_pinned_snapshot(base, cancellation)?;
-        crate::deleted_code_impact(&base, paths, filters, cancellation)
+        // An error of the snapshot comes before one of the request.
+        impact_of_deleted_changes(&base, &changes?, filters, cancellation)
     }
 
     /// 固定済みの 2 つのスナップショットから削除対象と依存元の生存を調べる。
@@ -925,9 +950,14 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<DeletedImpactResult> {
-        let base = load_pinned_snapshot(base, cancellation)?;
-        let after = load_pinned_snapshot(target, cancellation)?;
-        crate::deleted_impact::compare_snapshots(&base, &after, filters, cancellation, || {
+        let (base, after) = match load_compared_graphs(base, target, filters, cancellation)? {
+            Some((base, after)) => (base.into(), after.into()),
+            None => (
+                load_pinned_snapshot(base, cancellation)?,
+                load_pinned_snapshot(target, cancellation)?,
+            ),
+        };
+        compare_snapshots(&base, &after, filters, cancellation, || {
             self.deletion_comparison_changes(&base, &after, target, cancellation)
         })
     }
@@ -987,8 +1017,9 @@ impl DepgraphService {
         request: &ImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<AffectedTestsResult> {
-        let (snapshot, impact) = self.selector_impact(snapshot_request, request, cancellation)?;
-        select_affected_tests(&snapshot, TestImpact::Selector(&impact), cancellation)
+        let (graph, result) =
+            self.selector_impact(snapshot_request, request, true, cancellation)?;
+        select_affected_tests(&graph, TestImpact::Selector(&result.impact), cancellation)
     }
 
     pub fn affected_tests_changed_set(
@@ -997,10 +1028,10 @@ impl DepgraphService {
         request: &ChangedSetImpactRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<AffectedTestsResult> {
-        let (snapshot, impact) = self.git_impact(snapshot_request, request, cancellation)?;
+        let (graph, result) = self.git_impact(snapshot_request, request, true, cancellation)?;
         select_affected_tests(
-            &snapshot,
-            TestImpact::ChangedSet(impact.impact()),
+            &graph,
+            TestImpact::ChangedSet(result.impact()),
             cancellation,
         )
     }
@@ -1012,18 +1043,18 @@ impl DepgraphService {
         filters: &ImpactFilters,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<AffectedTestsResult> {
-        let (snapshot, impact) =
-            self.paths_impact(snapshot_request, paths, filters, false, cancellation)?;
+        let (graph, result) =
+            self.paths_impact(snapshot_request, paths, filters, false, true, cancellation)?;
         select_affected_tests(
-            &snapshot,
-            TestImpact::ChangedSet(impact.impact()),
+            &graph,
+            TestImpact::ChangedSet(result.impact()),
             cancellation,
         )
     }
 
     fn read_snapshot_changed_set(
         &self,
-        snapshot: &GraphSnapshot,
+        scan: &ScanRecord,
         git_ref: &str,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<GitChangedSet> {
@@ -1032,7 +1063,7 @@ impl DepgraphService {
                 cancellation.is_cancelled()
             })
             .map_err(|source| impact_changed_set_service_error(source, cancellation))?;
-        if snapshot.scan.source_revision.as_deref() != Some(changed_set.head.as_str()) {
+        if scan.source_revision.as_deref() != Some(changed_set.head.as_str()) {
             return Err(DepgraphServiceError::SnapshotWorktreeMismatch);
         }
         Ok(changed_set)
@@ -1045,6 +1076,14 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<CyclesResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some(found) = cycles_from_part(snapshot_request, request, cancellation)? {
+            return Ok(CyclesResult {
+                snapshot_id,
+                scan_id: found.scan_id,
+                cycles: found.cycles,
+                nodes: found.nodes,
+            });
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         let cycles = cycles_bounded_cancellable(&snapshot, request, cancellation)?;
         if cancellation.is_cancelled() {
@@ -1076,6 +1115,15 @@ impl DepgraphService {
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<UnresolvedServiceResult> {
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some((scan_id, items)) =
+            unresolved_from_part(snapshot_request, request, cancellation)?
+        {
+            return Ok(UnresolvedServiceResult {
+                snapshot_id,
+                scan_id,
+                items,
+            });
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
         let items = unresolved_bounded_cancellable(&snapshot, request, cancellation)?;
         if cancellation.is_cancelled() {
@@ -1112,25 +1160,47 @@ fn impact_on_snapshot(
     Ok(result)
 }
 
-fn changed_set_service_result(
-    request: &SnapshotReadRequest,
-    snapshot: &GraphSnapshot,
-    changed_set: &GitChangedSet,
+/// The impact of the changed set that `read_changes` finds for the scan, and
+/// the graph it was found in, which with `with_tests` also has what selecting
+/// tests reads.
+pub(crate) fn changed_set_impact(
+    request: &mut SnapshotReadRequest,
+    read_changes: &dyn Fn(&ScanRecord) -> DepgraphServiceResult<GitChangedSet>,
     filters: &ImpactFilters,
     allow_partial: bool,
+    with_tests: bool,
     cancellation: &CancellationToken,
-) -> DepgraphServiceResult<ChangedSetImpactServiceResult> {
-    Ok(ChangedSetImpactServiceResult {
-        snapshot_id: request.snapshot_id().clone(),
-        scan_id: snapshot.scan.id.clone(),
-        impact: changed_set_impact_on_snapshot(
-            snapshot,
-            changed_set,
+) -> DepgraphServiceResult<(std::sync::Arc<GraphSnapshot>, ChangedSetImpactServiceResult)> {
+    let part = load_changed_set_graph(request, read_changes, filters, with_tests, cancellation)?;
+    let (graph, impact) = if let Some(part) = part {
+        let impact = impact_of_mappings_cancellable(
+            &part.graph,
+            &part.changed_set,
+            part.mappings,
+            filters.clone(),
+            || cancellation.is_cancelled(),
+        );
+        let impact = checked_changed_set_impact(impact, filters, allow_partial, cancellation)?;
+        (part.graph.into(), impact)
+    } else {
+        let snapshot = load_pinned_snapshot(request, cancellation)?;
+        preflight_impact_snapshot(&snapshot, cancellation)?;
+        let changed_set = read_changes(&snapshot.scan)?;
+        let impact = changed_set_impact_on_snapshot(
+            &snapshot,
+            &changed_set,
             filters,
             allow_partial,
             cancellation,
-        )?,
-    })
+        )?;
+        (snapshot, impact)
+    };
+    let result = ChangedSetImpactServiceResult {
+        snapshot_id: request.snapshot_id().clone(),
+        scan_id: graph.scan.id.clone(),
+        impact,
+    };
+    Ok((graph, result))
 }
 
 /// Impact of a whole changed set on a snapshot that passed
@@ -1143,10 +1213,19 @@ fn changed_set_impact_on_snapshot(
     allow_partial: bool,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<ChangedSetImpactResult> {
-    let result = impact_changed_set_cancellable(snapshot, changed_set, filters.clone(), || {
+    let impact = impact_changed_set_cancellable(snapshot, changed_set, filters.clone(), || {
         cancellation.is_cancelled()
-    })
-    .map_err(|source| impact_service_error(source, cancellation))?;
+    });
+    checked_changed_set_impact(impact, filters, allow_partial, cancellation)
+}
+
+fn checked_changed_set_impact(
+    impact: anyhow::Result<ChangedSetImpactResult>,
+    filters: &ImpactFilters,
+    allow_partial: bool,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<ChangedSetImpactResult> {
+    let result = impact.map_err(|source| impact_service_error(source, cancellation))?;
     check_impact_cancellation(cancellation)?;
     if !result.complete {
         check_incomplete_impact(&result.diagnostics, filters, allow_partial)?;
@@ -1407,13 +1486,37 @@ fn cycles_bounded_with_budget(
     scan_maximum: usize,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> DepgraphServiceResult<Vec<CycleResult>> {
+    cycles_of_topology(
+        snapshot
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.kind.as_str())),
+        snapshot
+            .edges
+            .iter()
+            .map(|edge| (edge.source.as_str(), edge.target.as_str())),
+        request,
+        scan_maximum,
+        is_cancelled,
+    )
+}
+
+/// [`cycles_bounded_with_budget`] of the graph with these node IDs and kinds
+/// and these edge sources and targets.
+pub(crate) fn cycles_of_topology<'a>(
+    nodes: impl Iterator<Item = (&'a str, &'a str)>,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+    request: &CyclesRequest,
+    scan_maximum: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> DepgraphServiceResult<Vec<CycleResult>> {
     let mut work = CycleWork::new(scan_maximum, request.max_traversal(), is_cancelled);
     let target_kind = request.level().node_kind();
     let mut id_list = Vec::<&str>::new();
-    for node in &snapshot.nodes {
+    for (id, kind) in nodes {
         work.scan(CycleWorkPhase::Preprocessing)?;
-        if node.kind == target_kind {
-            id_list.push(node.id.as_str());
+        if kind == target_kind {
+            id_list.push(id);
         }
     }
     id_list.sort_unstable();
@@ -1429,12 +1532,9 @@ fn cycles_bounded_with_budget(
 
     let mut adjacency = vec![Vec::<u32>::new(); vertex_count];
     let mut reverse = vec![Vec::<u32>::new(); vertex_count];
-    for edge in &snapshot.edges {
+    for (source, target) in edges {
         work.scan(CycleWorkPhase::Preprocessing)?;
-        if let (Some(&src), Some(&dst)) = (
-            id_to_index.get(edge.source.as_str()),
-            id_to_index.get(edge.target.as_str()),
-        ) {
+        if let (Some(&src), Some(&dst)) = (id_to_index.get(source), id_to_index.get(target)) {
             work.scan(CycleWorkPhase::Preprocessing)?;
             adjacency[src as usize].push(dst);
             #[cfg(test)]
@@ -1783,7 +1883,7 @@ fn unresolved_bounded_with_cancellation(
 /// unresolved sites the caller returns: one page of a paged listing, or every
 /// match of an unpaged one (Issue #617). It is checked before any
 /// site is materialized, so its error reports that number.
-fn unresolved_bounded_with_budget(
+pub(crate) fn unresolved_bounded_with_budget(
     snapshot: &GraphSnapshot,
     request: &UnresolvedRequest,
     scan_maximum: usize,
@@ -1799,9 +1899,7 @@ fn unresolved_bounded_with_budget(
     let mut selected_ids = HashSet::<&str>::new();
     for site in &snapshot.sites {
         phase_step(&mut work, maximum, is_cancelled)?;
-        if site.resolution_status != "unresolved"
-            || (!request.kinds().is_empty() && request.kinds().binary_search(&site.kind).is_err())
-        {
+        if site.resolution_status != "unresolved" || !filter_allows(request.kinds(), &site.kind) {
             continue;
         }
         selected_ids.insert(site.id.as_str());
@@ -2134,7 +2232,7 @@ pub(crate) fn load_pinned_snapshot(
     loaded.map_err(DepgraphServiceError::store_operation)
 }
 
-fn explain_path_bounded(
+pub(crate) fn explain_path_bounded(
     snapshot: &GraphSnapshot,
     request: &ExplainPathRequest,
     cancellation: &CancellationToken,

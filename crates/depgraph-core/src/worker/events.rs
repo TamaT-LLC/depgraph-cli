@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
-use depgraph_protocol::ProtocolEvent;
+use depgraph_protocol::{CommonFields, GraphEventKind, GraphObject, GraphObjects, ProtocolEvent};
 use serde_json::Value;
 
 /// Every protocol 1.0 event name, so an encoded event can carry its name
@@ -49,13 +49,29 @@ impl EncodedEvent {
         }
     }
 
-    fn from_protocol(event: &ProtocolEvent) -> Self {
+    /// Writes the event through `buffer`. The text is then allocated once, at
+    /// its size: threads that each grow many texts wait for the allocator.
+    fn write(
+        buffer: &mut Vec<u8>,
+        name: &'static str,
+        write_json: impl FnOnce(&mut Vec<u8>),
+    ) -> Self {
+        buffer.clear();
+        write_json(buffer);
         Self {
-            name: Some(event.event_name()),
-            json: serde_json::to_string(event)
-                .expect("typed protocol events always serialize")
-                .into_boxed_str(),
+            name: Some(name),
+            json: str::from_utf8(buffer).expect("JSON is valid UTF-8").into(),
         }
+    }
+
+    fn from_protocol(event: &ProtocolEvent) -> Self {
+        Self::from_protocol_through(&mut Vec::new(), event)
+    }
+
+    fn from_protocol_through(buffer: &mut Vec<u8>, event: &ProtocolEvent) -> Self {
+        Self::write(buffer, event.event_name(), |json| {
+            serde_json::to_writer(json, event).expect("typed protocol events always serialize");
+        })
     }
 
     /// The protocol event name, or `None` when the event has no known name.
@@ -66,6 +82,15 @@ impl EncodedEvent {
     /// The compact JSON text of this event.
     pub(crate) fn as_json(&self) -> &str {
         &self.json
+    }
+
+    /// Replaces the text of this event with one of the same name.
+    pub(crate) fn replace_json(&mut self, json: String) {
+        self.json = json.into_boxed_str();
+    }
+
+    pub(crate) fn into_json(self) -> Box<str> {
+        self.json
     }
 
     /// Parses the event into a JSON value.
@@ -150,8 +175,20 @@ impl WorkerEvents {
         self.events.push(EncodedEvent::from_value(event));
     }
 
+    #[cfg(test)]
     pub(crate) fn push_protocol(&mut self, event: &ProtocolEvent) {
         self.events.push(EncodedEvent::from_protocol(event));
+    }
+
+    /// Encodes typed events, on several threads when there are many.
+    pub(crate) fn from_protocol(events: &[ProtocolEvent]) -> Self {
+        Self {
+            events: depgraph_protocol::parallel::map_all(
+                events,
+                Vec::new,
+                EncodedEvent::from_protocol_through,
+            ),
+        }
     }
 
     pub(crate) fn as_encoded(&self) -> &[EncodedEvent] {
@@ -200,6 +237,75 @@ impl WorkerEvents {
     }
 }
 
+/// The accepted events of a stream whose graph objects the validator keeps.
+///
+/// Encoding an object takes longer than checking it. So only its place in the
+/// stream is noted while the stream is checked, and the objects are encoded
+/// together at the end.
+#[derive(Default)]
+pub(crate) struct AcceptedEvents {
+    /// The fields that all events of the stream share, and one `seq`.
+    common: Option<CommonFields>,
+    events: Vec<AcceptedEvent>,
+}
+
+enum AcceptedEvent {
+    Encoded(EncodedEvent),
+    /// The event of the kept graph object with this ID.
+    Graph {
+        kind: GraphEventKind,
+        id: Box<str>,
+        seq: u64,
+    },
+}
+
+impl AcceptedEvents {
+    /// Notes an event that the validator accepted.
+    pub(crate) fn push(&mut self, event: &ProtocolEvent) {
+        let (kind, id) = match event {
+            ProtocolEvent::NodeUpsert(event) => (GraphEventKind::Node, &event.node.id),
+            ProtocolEvent::DependencySite(event) => (GraphEventKind::Site, &event.site.id),
+            ProtocolEvent::EdgeUpsert(event) => (GraphEventKind::Edge, &event.edge.id),
+            ProtocolEvent::Diagnostic(event) => (GraphEventKind::Diagnostic, &event.diagnostic.id),
+            _ => {
+                let encoded = EncodedEvent::from_protocol(event);
+                return self.events.push(AcceptedEvent::Encoded(encoded));
+            }
+        };
+        let common = event.common();
+        self.common.get_or_insert_with(|| common.clone());
+        self.events.push(AcceptedEvent::Graph {
+            kind,
+            id: id.as_str().into(),
+            seq: common.seq,
+        });
+    }
+
+    /// Encodes the events, whose graph objects are among `objects`.
+    pub(crate) fn encode(self, objects: GraphObjects<'_>) -> WorkerEvents {
+        let Self { common, events } = self;
+        let object = |kind: GraphEventKind, id: &str| match kind {
+            GraphEventKind::Node => objects.nodes.get(id).map(GraphObject::Node),
+            GraphEventKind::Site => objects.sites.get(id).map(GraphObject::Site),
+            GraphEventKind::Edge => objects.edges.get(id).map(GraphObject::Edge),
+            GraphEventKind::Diagnostic => objects.diagnostics.get(id).map(GraphObject::Diagnostic),
+        };
+        let encode = |buffer: &mut Vec<u8>, event: &AcceptedEvent| match event {
+            AcceptedEvent::Encoded(event) => event.clone(),
+            AcceptedEvent::Graph { kind, id, seq } => {
+                let object = object(*kind, id).expect("the validator keeps accepted objects");
+                let common = common.as_ref().expect("a graph event noted these fields");
+                EncodedEvent::write(buffer, kind.event_name(), |json| {
+                    object.write_event_json(json, common, *seq);
+                })
+            }
+        };
+        WorkerEvents {
+            events: depgraph_protocol::parallel::map_all(&events, Vec::new, encode),
+        }
+    }
+}
+
 impl From<Vec<Value>> for WorkerEvents {
     fn from(events: Vec<Value>) -> Self {
         events.into_iter().collect()
@@ -220,6 +326,7 @@ impl FromIterator<Value> for WorkerEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use depgraph_protocol::ProtocolValidator;
     use serde_json::json;
 
     fn stream() -> Vec<Value> {
@@ -274,6 +381,45 @@ mod tests {
                 serde_json::to_string(expected).expect("value")
             );
         }
+    }
+
+    #[test]
+    fn deferred_encoding_matches_encoding_each_event() {
+        let fixture =
+            include_str!("../../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson");
+        let mut validator = ProtocolValidator::for_safe_scan().without_graph_event_retention();
+        let mut accepted = AcceptedEvents::default();
+        let mut typed = Vec::new();
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let mut event: Value = serde_json::from_str(line).expect("fixture event");
+            // An object may be repeated under a new sequence number.
+            for _ in 0..=usize::from(event["event"] == "node_upsert") {
+                event["seq"] = json!(typed.len() + 1);
+                let event = serde_json::from_value(event.clone()).expect("fixture event");
+                validator
+                    .push_observed(event, |event| {
+                        accepted.push(event);
+                        typed.push(event.clone());
+                    })
+                    .expect("valid fixture stream");
+            }
+        }
+        for name in [
+            "node_upsert",
+            "dependency_site",
+            "edge_upsert",
+            "diagnostic",
+        ] {
+            assert!(
+                typed.iter().any(|event| event.event_name() == name),
+                "{name}"
+            );
+        }
+        let expected = WorkerEvents {
+            events: typed.iter().map(EncodedEvent::from_protocol).collect(),
+        };
+        assert_eq!(accepted.encode(validator.graph_objects()), expected);
+        assert_eq!(WorkerEvents::from_protocol(&typed), expected);
     }
 
     #[test]

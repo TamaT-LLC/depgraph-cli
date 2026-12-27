@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail};
 use depgraph_protocol::canonical_json;
 use depgraph_protocol::{Condition, stable_id_from_value};
 use depgraph_store::{
-    DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphTopology, NodeRecord,
-    PhaseCoverageRecord, ProfileCorrelationRecord, ProfileMatrixRecord, SiteRecord,
-    phase_coverage_for_effective_profile, runtime_context_for_edge,
+    DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphTopology, NodeCandidates,
+    NodeColumns, NodeRecord, PhaseCoverageRecord, ProfileCorrelationRecord, ProfileMatrixRecord,
+    QueryGraphSource, SiteRecord, phase_coverage_for_effective_profile, runtime_context_for_edge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -835,14 +835,21 @@ impl GraphQueryFilter {
             && self.environments.is_empty()
     }
 
+    /// Whether an edge of this phase and profile can match the filter.
+    pub(crate) fn allows_phase_and_profile(&self, phase: &str, profile_id: &str) -> bool {
+        filter_allows(&self.phases, phase) && filter_allows(&self.profiles, profile_id)
+    }
+
+    /// Whether the filter reads the runtime evidence of an edge.
+    pub(crate) fn needs_runtime_context(&self) -> bool {
+        !self.sessions.is_empty() || !self.environments.is_empty()
+    }
+
     pub fn matches_edge(&self, snapshot: &GraphSnapshot, edge: &EdgeRecord) -> bool {
-        if !self.phases.is_empty() && self.phases.binary_search(&edge.phase).is_err() {
+        if !self.allows_phase_and_profile(&edge.phase, &edge.profile_id) {
             return false;
         }
-        if !self.profiles.is_empty() && self.profiles.binary_search(&edge.profile_id).is_err() {
-            return false;
-        }
-        if self.sessions.is_empty() && self.environments.is_empty() {
+        if !self.needs_runtime_context() {
             return true;
         }
         if edge.phase != "runtime" {
@@ -1002,13 +1009,21 @@ pub(crate) fn file_selector_path(
     }
 }
 
-pub(crate) fn resolve_selector_bounded_cancellable(
-    snapshot: &GraphSnapshot,
-    selector: &str,
-    maximum_work: usize,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<NodeRecord> {
-    let (kind, query) = selector
+/// Whether the sorted `values` of a filter name `value`.
+pub(crate) fn filter_names(values: &[String], value: &str) -> bool {
+    values
+        .binary_search_by(|item| item.as_str().cmp(value))
+        .is_ok()
+}
+
+/// Like [`filter_names`], for a filter that allows everything when it is empty.
+pub(crate) fn filter_allows(values: &[String], value: &str) -> bool {
+    values.is_empty() || filter_names(values, value)
+}
+
+/// The kind of a selector (`bare` without a prefix) and what follows it.
+fn split_selector(selector: &str) -> (&str, &str) {
+    selector
         .split_once(':')
         .filter(|(prefix, _)| {
             matches!(
@@ -1016,7 +1031,75 @@ pub(crate) fn resolve_selector_bounded_cancellable(
                 "id" | "path" | "file" | "package" | "route" | "symbol" | "type"
             )
         })
-        .unwrap_or(("bare", selector));
+        .unwrap_or(("bare", selector))
+}
+
+/// The kinds of the nodes that a selector of this kind names, or `None` for
+/// every kind.
+fn selector_node_kinds(selector_kind: &str) -> Option<&'static [&'static str]> {
+    match selector_kind {
+        "package" => Some(&["package_instance", "external_system"]),
+        "route" => Some(&["route"]),
+        "path" | "file" => Some(&["file"]),
+        "symbol" => Some(&["symbol"]),
+        "type" => Some(&["type"]),
+        _ => None,
+    }
+}
+
+/// Every node that [`resolve_selector_among`] can choose or name for `selector`,
+/// and possibly others. So what matches there has to be kept here.
+pub(crate) fn load_selector_candidates(
+    source: &QueryGraphSource<'_>,
+    selector: &str,
+) -> Result<Vec<NodeRecord>> {
+    let (kind, query) = split_selector(selector);
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind == "id" {
+        return source.nodes_by_id([query]);
+    }
+    let is_named = |node: &NodeColumns<'_>| {
+        [node.id, node.locator, node.display_name]
+            .iter()
+            .any(|name| name.contains(query))
+    };
+    let Some(kinds) = selector_node_kinds(kind) else {
+        return source.nodes(NodeCandidates::Any, is_named);
+    };
+    let locator = selector.trim();
+    let property = match kind {
+        "package" => query.rsplit_once('@').map_or(query, |(name, _)| name),
+        _ => query,
+    };
+    source.nodes(NodeCandidates::OfKinds { kinds, locator }, |node| {
+        kind == "file"
+            || node.locator == locator
+            || is_named(node)
+            // An equal property is stored either literally or with escapes.
+            || node.properties_json.contains(property)
+            || node.properties_json.contains('\\')
+    })
+}
+
+pub(crate) fn resolve_selector_bounded_cancellable(
+    snapshot: &GraphSnapshot,
+    selector: &str,
+    maximum_work: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<NodeRecord> {
+    resolve_selector_among(&snapshot.nodes, selector, maximum_work, is_cancelled)
+}
+
+pub(crate) fn resolve_selector_among(
+    nodes: &[NodeRecord],
+    selector: &str,
+    maximum_work: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<NodeRecord> {
+    let (kind, query) = split_selector(selector);
     let file_path = if kind == "file" {
         file_selector_path(query)?
     } else {
@@ -1034,11 +1117,12 @@ pub(crate) fn resolve_selector_bounded_cancellable(
     let locator_selector = (!matches!(kind, "bare" | "id" | "file") && query.starts_with("//"))
         .then(|| selector.trim());
 
+    let node_kinds = selector_node_kinds(kind);
     let mut work = SelectorWork::new(maximum_work);
     let mut exact = SelectorCandidates::default();
     let mut partial = SelectorCandidates::default();
     let mut identity_exact = SelectorCandidates::default();
-    for (ordinal, node) in snapshot.nodes.iter().enumerate() {
+    for (ordinal, node) in nodes.iter().enumerate() {
         work.step(is_cancelled)?;
         #[cfg(test)]
         SELECTOR_NODE_SCAN_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1053,14 +1137,10 @@ pub(crate) fn resolve_selector_bounded_cancellable(
                 continue;
             }
         }
-        let kind_matches = match kind {
-            "package" => node.kind == "package_instance" || is_external_package_node(node),
-            "route" => node.kind == "route",
-            "path" | "file" => node.kind == "file",
-            "symbol" => node.kind == "symbol",
-            "type" => node.kind == "type",
-            _ => true,
-        };
+        let kind_matches = node_kinds.is_none_or(|kinds| kinds.contains(&node.kind.as_str()))
+            && (kind != "package"
+                || node.kind != "external_system"
+                || is_external_package_node(node));
         if !kind_matches {
             continue;
         }
@@ -2009,6 +2089,19 @@ impl QueryPostprocessingWork {
     fn stage_count(&self, stage: QueryPostprocessingStage) -> usize {
         self.stage_counts[stage as usize]
     }
+}
+
+/// What looking up the details of every edge counts as snapshot scans.
+#[cfg(test)]
+pub(crate) fn path_step_scan_work(snapshot: &GraphSnapshot) -> Result<usize> {
+    let materializer = PathStepMaterializer::new(
+        snapshot,
+        &GraphQueryFilter::default(),
+        &snapshot.edges,
+        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+        &mut || false,
+    )?;
+    Ok(materializer.work.scanned())
 }
 
 #[derive(Debug)]

@@ -35,6 +35,7 @@ pub mod http_operation_correlation;
 pub mod impact;
 pub mod import_evidence;
 pub mod incremental;
+mod partial_snapshot;
 pub mod policy;
 mod policy_engine;
 pub mod profile_selection;
@@ -48,6 +49,8 @@ pub mod profile_selection_web;
 #[cfg(test)]
 mod property_testing;
 pub mod query;
+#[cfg(test)]
+mod random_graph;
 mod release_compatibility;
 mod release_health;
 pub mod report;

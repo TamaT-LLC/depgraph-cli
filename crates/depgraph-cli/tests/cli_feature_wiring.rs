@@ -568,8 +568,60 @@ fn direct_indirect_and_unmapped_tests_have_origins_and_hints() {
         .code(0)
         .stdout(contains("go indirect_test.go"))
         .stdout(contains("depth=2 reached_from=lib.go"))
-        .stdout(contains("unmapped test: new_test.go"))
+        .stdout(contains("unmapped file: new_test.go"))
         .stdout(contains(r#""runner":"go""#));
+}
+
+#[test]
+fn python_changes_reach_tests_through_conftest() {
+    let f = Fixture::empty();
+    for (path, source) in [
+        ("app/db.py", "def connect(): return 'db'\n"),
+        (
+            "tests/conftest.py",
+            "import pytest\nfrom app.db import connect\n@pytest.fixture\ndef db(): return connect()\n",
+        ),
+        ("tests/test_db.py", "def test_db(db): assert db == 'db'\n"),
+        ("tests/unit/view_test.py", "def test_view(db): assert db\n"),
+        ("tests/unit/helper.py", "def build(): return 1\n"),
+        ("tests/unit/unreadable.py", "def test_view(:\n"),
+        ("test_other.py", "def test_other(): pass\n"),
+    ] {
+        let path = f.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    f.cli(&["scan", "--json"])
+        .env_remove("DEPGRAPH_PYTHON_WORKER")
+        .assert()
+        .code(0);
+    for (selector, depth) in [("path:app/db.py", 2), ("path:tests/conftest.py", 1)] {
+        let result = f.json(&["affected-tests", selector]);
+        let data = &result["data"];
+        assert_eq!(data["complete"], true);
+        assert_eq!(
+            data["file_paths"],
+            json!([
+                "tests/test_db.py",
+                "tests/unit/unreadable.py",
+                "tests/unit/view_test.py"
+            ])
+        );
+        assert_eq!(
+            data["run_hints"],
+            json!([
+                {"runner":"pytest","file_path":"tests/test_db.py"},
+                {"runner":"pytest","file_path":"tests/unit/unreadable.py"},
+                {"runner":"pytest","file_path":"tests/unit/view_test.py"}
+            ])
+        );
+        let tests = data["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 3);
+        for test in tests {
+            assert_eq!(test["match_reason"], "conftest");
+            assert_eq!(test["depth"], depth);
+        }
+    }
 }
 
 #[test]

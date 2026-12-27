@@ -6,7 +6,7 @@ use std::{
 
 use depgraph_store::{
     CoverageRecord, GraphSnapshot, HealthInputIdentity, HealthInputSelector, HealthRangeLimits,
-    ScanRecord, Store,
+    NodeRecord, ScanRecord, Store,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -32,8 +32,8 @@ use crate::{
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
         finding_fingerprint,
-        hotspot::score_hotspots_filtered_cancellable,
-        is_hotspot_subject_kind,
+        hotspot::{HotspotEdges, score_hotspots_filtered_cancellable},
+        is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
             HealthRangeDiagnostics, RangeOrder, RangedHealthError, RangedUnusedOptions,
@@ -44,6 +44,7 @@ use crate::{
         GitChangedSet, is_resource_exhausted, map_changed_set_cancellable,
         read_git_changed_set_cancellable, read_git_churn_cancellable,
     },
+    partial_snapshot::load_hotspot_records,
     service::{
         DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryRelativePath,
         ResolvedSnapshotId, SnapshotLocator, SnapshotReadRequest,
@@ -770,9 +771,9 @@ impl DepgraphService {
                     },
                     cancellation,
                 );
-                // The projection is connection-scoped scratch space; a failure
-                // to drop it only costs memory until the connection closes.
-                let _ = store.release_health_range_projection();
+                // What planning and loading kept for this request; a failure to
+                // drop it only costs memory until the store closes.
+                let _ = store.release_health_facts();
                 Ok(Ok(collected))
             },
         );
@@ -1001,14 +1002,44 @@ impl DepgraphService {
             .validate()
             .map_err(|_| DepgraphServiceError::InvalidInput)?;
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some(records) = load_hotspot_records(snapshot_request, cancellation)? {
+            return self.hotspots_of(
+                (snapshot_id, records.scan_id),
+                &records.subjects,
+                &records.edges,
+                // Every node counts, also those that were not read.
+                MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS.saturating_sub(records.other_nodes),
+                request,
+                cancellation,
+            );
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        self.hotspots_of(
+            (snapshot_id, snapshot.scan.id.clone()),
+            &snapshot.nodes,
+            &*snapshot,
+            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            request,
+            cancellation,
+        )
+    }
+
+    fn hotspots_of(
+        &self,
+        (snapshot_id, scan_id): (ResolvedSnapshotId, String),
+        nodes: &[NodeRecord],
+        edges: &impl HotspotEdges,
+        maximum_work: usize,
+        request: &HealthHotspotsRequest,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<HealthHotspotsResult> {
         let (churn, churn_oid, churn_ok) = collect_churn(
             self.config().canonical_root(),
             request.churn_commit_limit,
             &request.churn_path_filter,
             cancellation,
         )?;
-        let runtime = collect_runtime_observations(&snapshot, cancellation)?;
+        let runtime = collect_runtime_observations(edges, cancellation)?;
         let availability = HotspotLayerAvailability {
             churn: churn_ok,
             runtime: !runtime.is_empty(),
@@ -1016,13 +1047,14 @@ impl DepgraphService {
         // Filter only after the complete ranking is scored so normalized
         // layers, IDs, and fingerprints do not depend on the filter.
         let findings = score_hotspots_filtered_cancellable(
-            &snapshot,
+            nodes,
+            edges,
             request.weights,
             &churn,
             &runtime,
             availability,
             MAX_HOTSPOT_SUBJECTS,
-            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            maximum_work,
             |subject_kind, path| request.keeps_subject(subject_kind, path),
             || cancellation.is_cancelled(),
         )
@@ -1050,7 +1082,7 @@ impl DepgraphService {
             .collect::<Vec<_>>();
         Ok(HealthHotspotsResult {
             snapshot_id: snapshot_id.clone(),
-            scan_id: snapshot.scan.id.clone(),
+            scan_id,
             collection_digest: collection_digest(
                 &CollectionIdentity {
                     snapshot_ids: vec![snapshot_id.as_str().to_owned()],
@@ -1266,8 +1298,8 @@ fn collect_ranged(
     .map_err(map_ranged_error)?;
     let mut diagnostics = unused.diagnostics;
 
-    // Dependency findings read the trimmed projection (no evidence or
-    // diagnostics) under two more budgets: one for loading, one for matching.
+    // Dependency findings read the trimmed projection (no diagnostics, and only
+    // the evidence that names a manifest) under two more budgets: one for loading, one for matching.
     let projection = load_dependency_projection(store, identity, &limits, &diagnostics, || {
         cancellation.is_cancelled()
     })
@@ -1441,7 +1473,7 @@ fn load_manifests(
         || cancellation.is_cancelled(),
     )
     .map_err(map_health_analysis_error)?;
-    for default in ["Cargo.toml", "go.mod", "package.json"] {
+    for default in depgraph_store::DEFAULT_MANIFEST_PATHS {
         if fs::symlink_metadata(root.join(default)).is_ok() {
             paths.insert(default.to_owned());
         }
@@ -1571,12 +1603,18 @@ fn read_confined_manifest(
     ))
 }
 
+/// Names in the sections that the language workers record sites for. The other
+/// sections have nothing in the graph to compare with: `devDependencies`, and
+/// `[workspace.dependencies]`, which only a member that inherits from it declares.
 fn parse_declared_dependencies(path: &str, bytes: &[u8]) -> Option<BTreeSet<String>> {
     let text = std::str::from_utf8(bytes).ok()?;
     match Path::new(path).file_name().and_then(|name| name.to_str()) {
         Some("Cargo.toml") => parse_cargo_dependencies(text),
         Some("go.mod") => parse_go_mod(text),
         Some("package.json") => parse_package_json(text),
+        _ if python_manifest::is_python_manifest(path) => {
+            python_manifest::parse_declared_dependencies(path, text)
+        }
         _ if text.trim_start().starts_with('{') => parse_package_json(text),
         _ if text.lines().any(|line| {
             let line = line.trim();
@@ -1594,9 +1632,6 @@ fn parse_cargo_dependencies(text: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         extend_cargo_dependency_table(&mut names, value.get(table));
-    }
-    if let Some(workspace) = value.get("workspace") {
-        extend_cargo_dependency_table(&mut names, workspace.get("dependencies"));
     }
     if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
@@ -1655,12 +1690,7 @@ fn parse_package_json(text: &str) -> Option<BTreeSet<String>> {
     let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     value.as_object()?;
     let mut names = BTreeSet::new();
-    for key in [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ] {
+    for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
         if let Some(section) = value.get(key) {
             let deps = section.as_object()?;
             names.extend(deps.keys().cloned());
@@ -1860,20 +1890,21 @@ fn collect_churn(
 }
 
 fn collect_runtime_observations(
-    snapshot: &GraphSnapshot,
+    edges: &impl HotspotEdges,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<BTreeMap<String, u64>> {
     let mut counts = BTreeMap::<String, u64>::new();
     let mut work = 0_usize;
-    for edge in &snapshot.edges {
+    for (source, target, is_runtime) in edges.endpoints() {
         health_service_step(
             &mut work,
             MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
             cancellation,
         )?;
-        if edge.phase == "runtime" {
-            *counts.entry(edge.source.clone()).or_insert(0) += 1;
-            *counts.entry(edge.target.clone()).or_insert(0) += 1;
+        if is_runtime {
+            for id in [source, target] {
+                *counts.entry(id.to_owned()).or_insert(0) += 1;
+            }
         }
     }
     Ok(counts)
@@ -2130,7 +2161,9 @@ exclude example.test/excluded v1.2.3
 [workspace]
 members = []
 [workspace.dependencies]
-serde = "1"
+inheritable = "1"
+[dependencies]
+serde.workspace = true
 [target."cfg(unix)".dependencies]
 libc = "1"
 "#,
@@ -2142,11 +2175,13 @@ libc = "1"
         );
 
         let package =
-            parse_package_json(r#"{"dependencies":{"prod":"1"},"devDependencies":{"test":"1"}}"#)
-                .expect("valid package.json");
+            parse_package_json(
+                r#"{"dependencies":{"prod":"1"},"peerDependencies":{"host":"1"},"devDependencies":{"host":"1","test":"1"}}"#,
+            )
+            .expect("valid package.json");
         assert_eq!(
             package,
-            BTreeSet::from(["prod".to_owned(), "test".to_owned()])
+            BTreeSet::from(["host".to_owned(), "prod".to_owned()])
         );
 
         assert!(parse_cargo_dependencies("[dependencies\nserde = 1").is_none());
