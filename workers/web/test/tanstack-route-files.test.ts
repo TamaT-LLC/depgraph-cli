@@ -131,12 +131,22 @@ test("a root file that the names leave out is no route in code", async (context)
   const model = await scanFiles(context, { ...files, "src/routes/__root.tsx": oldRoot });
   assert.deepEqual(entriesOf(model), ["src/routes/~__root.tsx", "src/routes/~about.tsx"]);
   assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
+  // A comment or an import does not make a tree in code.
+  for (const unused of ["// createRouter and addChildren moved to another file.\n", 'import { createRouter } from "@tanstack/react-router";\n']) {
+    assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": unused + oldRoot })), ["src/routes/~__root.tsx", "src/routes/~about.tsx"], unused);
+  }
   // The config can name the file as the root of a virtual tree.
   const virtual = 'import { rootRoute, route } from "@tanstack/virtual-file-routes"; export default { plugins: [tanstackRouter({ virtualRouteConfig: rootRoute("__root.tsx", [route("/about", "~about.tsx")]) })] };';
   assert.ok(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": oldRoot, "vite.config.ts": virtual })).includes("src/routes/__root.tsx"));
   // Any other file and a root with children can be a tree in code.
   const preview = 'import { createRootRoute, createRouter } from "@tanstack/react-router"; const Route = createRootRoute(); export const router = createRouter({ routeTree: Route });';
-  assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/preview.tsx": preview })), ["src/routes/preview.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
+  for (const file of ["src/routes/preview.tsx", "src/routes/__root.tsx"]) {
+    assert.deepEqual(entriesOf(await scanFiles(context, { ...files, [file]: preview })), [file, "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
+  }
+  for (const tree of ["createRootRoute().addChildren([page])", "Router.createRouter({ routeTree: root })", "(make as any)({ routeTree: root })", `root["addChildren"]([page])`]) {
+    const chained = `import * as Router from "@tanstack/react-router"; import { createRootRoute, createRouter as make } from "@tanstack/react-router"; import { page } from "../page"; export const root = createRootRoute(); export const tree = ${tree};`;
+    assert.ok(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": chained })).includes("src/routes/__root.tsx"), tree);
+  }
   const code = `import { createRootRoute, createRoute } from "@tanstack/react-router"; export const Route = createRootRoute();
     const page = createRoute({ getParentRoute: () => Route, path: "/page" }); export const tree = Route.addChildren([page]);`;
   assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": code })), ["src/routes/__root.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
