@@ -228,6 +228,10 @@ test("npm takes a version outside the range only when an override explains it", 
   const unexplained: Manifest[] = [
     {}, { overrides: { other: "2.0.0" } }, { overrides: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": { ".": "3.0.0" } } },
     { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "npm:@other/lib@3.0.0" } },
+    // npm rejects a reference to a dependency that the root does not declare.
+    { overrides: { "@fx/lib": "$@fx/lib" } },
+    // These are for ranges that the importer does not declare.
+    { overrides: { "@fx/lib@^2.0.0": "2.0.0" } }, { overrides: { "@fx/lib@<1": "2.0.0" } },
     // This one is for a dependency of the package.
     { overrides: { "@fx/lib": { other: "2.0.0" } } },
   ];
@@ -235,6 +239,41 @@ test("npm takes a version outside the range only when an override explains it", 
     const selection = await selectPublished(context, { lock, root });
     assert.notEqual(selection.precision, "exact", JSON.stringify(root));
   }
+});
+
+test("an npm override for another range does not hide the nearest install", async (context) => {
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.4.0" } });
+  for (const selector of ["^2.0.0", "2", "<1.0.0", "~2.1", ">=2.0.0 <3.0.0", "0.x || ^3.0.0"]) {
+    const root = { overrides: { [`@fx/lib@${selector}`]: "2.0.0" } };
+    assert.deepEqual(await selectPublished(context, { lock, root }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`), selector);
+  }
+  // These share a version with the declared range, or cannot be read.
+  for (const selector of ["^1.2.0", "<2.0.0", ">1.9.0", "1.x", "*", "0.x || 1.8.0", "^2.0.0-rc.1", "latest", "^2.0.0 ||", Array.from({ length: 5_000 }, (_, major) => `^${major + 2}.0.0`).join(" || ")]) {
+    const root = { overrides: { [`@fx/lib@${selector}`]: "2.0.0" } };
+    assert.notEqual((await selectPublished(context, { lock, root })).precision, "exact", selector);
+  }
+});
+
+test("an absolute directory in package-lock.json does not stop the discovery", async (context) => {
+  const app = { dependencies: { "@fx/lib": "^1.0.0" } };
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "/packages/app": app });
+  for (const directory of [".", "apps/frontend"]) {
+    assert.deepEqual(await selectPublished(context, { lock, directory }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  }
+});
+
+test("a deep directory in package-lock.json that the repository does not have costs nothing", async (context) => {
+  const deep = `${"a/".repeat(20_000)}a`;
+  const app = { dependencies: { "@fx/lib": "^1.0.0" } };
+  // This one leads to a package of the repository.
+  const winding = `${"a/../".repeat(20_000)}packages/app`;
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, [deep]: app, [winding]: app });
+  const start = performance.now();
+  for (const directory of [".", "apps/frontend"]) {
+    assert.deepEqual(await selectPublished(context, { lock, directory }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  }
+  // Looking for an install in each of its parents takes seconds.
+  assert.ok(performance.now() - start < 1_000);
 });
 
 test("npm takes a prerelease that the range does not admit only when an override explains it", async (context) => {
@@ -260,6 +299,13 @@ test("npm takes the nearest install beside overrides for other dependencies", as
   const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
   for (const overrides of [{ other: { "@fx/lib": "3.0.0" } }, { "@fx/lib@^3.0.0": "3.0.0" }, { "@fx/app": { "@fx/lib": "1.5.0" }, "@fx/lib": "3.0.0" }]) {
     assert.deepEqual(await selectPublished(context, { lock, root: { overrides } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`), JSON.stringify(overrides));
+  }
+});
+
+test("npm does not take an install that an override for the importer rules out", async (context) => {
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
+  for (const overrides of [{ "@fx/lib": "3.0.0" }, { "@fx/app": { "@fx/lib": "3.0.0" } }, { "@fx/app@1": { "@fx/lib": "3.0.0" } }, { "@fx/lib": "$@fx/lib" }]) {
+    assert.notEqual((await selectPublished(context, { lock, root: { overrides } })).precision, "exact", JSON.stringify(overrides));
   }
 });
 
@@ -346,6 +392,24 @@ test("Bun does not take an install from before a change of the root manifest", a
   ] as const;
   for (const [name, root] of changes) {
     assert.notEqual((await selectBun(context, root, "@fx/app", name)).precision, "exact", `${name} ${JSON.stringify(root)}`);
+  }
+});
+
+test("Bun keeps an install inside the range unless an override for the importer rules it out", async (context) => {
+  const { workspaces } = BUN_ROOT;
+  for (const root of [
+    { overrides: { "is-odd": "3.0.0" } }, { overrides: { "is-odd@^3": "3.0.0" } }, { overrides: { "@fx/app": { "is-odd": "3.0.0" } } },
+    { overrides: { "@fx/app@1>is-odd": "3.0.0" } }, { resolutions: { "@fx/app/is-odd": "3.0.0" } }, { resolutions: { "**/is-odd": "3.0.0" } },
+  ]) {
+    assert.doesNotMatch((await selectBun(context, { workspaces, ...root }, "@fx/app", "is-odd")).reason ?? "", /from_lockfile/u, JSON.stringify(root));
+  }
+  for (const root of [
+    { overrides: { "is-odd@^2": "2.0.0" } }, { overrides: { "@fx/lib": { "is-odd": "3.0.0" } } }, { overrides: { "@fx/lib>is-odd": "3.0.0" } },
+    { resolutions: { "@fx/lib/is-odd": "3.0.0" } },
+    // Bun warns about a reference to a dependency that the root does not declare, and ignores it.
+    { overrides: { "is-odd": "$is-odd" } },
+  ]) {
+    assert.deepEqual(await selectBun(context, { workspaces, ...root }, "@fx/app", "is-odd"), placed("bun:is-odd@3.0.1"), JSON.stringify(root));
   }
 });
 
