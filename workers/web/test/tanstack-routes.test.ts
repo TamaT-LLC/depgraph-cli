@@ -213,6 +213,9 @@ test("a file whose exported route cannot be read is still a route", async (conte
     const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
   }
+  // The backquote of the expression ends at that of the glob, whose rest then looks like the start of a comment.
+  const misreadGlob = `function f(x) { if (x) /\`/.test(x) }\nconst glob = \`src/*\`;\n${fileRoute("/posts")}\n/** The page. */`;
+  assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misreadGlob }))], false), parents);
 
   const otherVariable = `${fileRoute("/posts").replace("export const Route", "const route")} export const Route = route;`;
   const model = await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": otherVariable }));
