@@ -254,7 +254,8 @@ test("a parent that no workspace package has is reported", async (context) => {
     const { resolver } = await resolverFor(context, {
       "package.json": { name: "root", private: true, workspaces: ["packages/*"] },
       "tsconfig.json": { extends: parent },
-      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json", "./none.json": "./none.json", "./by-condition.json": { default: "./tsconfig.json" } } },
+      "packages/config/package.json": { name: "@repo/config", version: "1.0.0", exports: { "./out": "../../../outside.json", "./sibling": "../other/app.json", "./inside": "./x/../tsconfig.json", "./bare": "tsconfig.json", "./none.json": "./none.json", "./by-condition.json": { default: "./tsconfig.json" } } },
+      "packages/other/app.json": {},
       "packages/config/tsconfig.json": {},
       "packages/config/by-condition.json": {},
       "main.ts": "export {};",
@@ -262,8 +263,7 @@ test("a parent that no workspace package has is reported", async (context) => {
     return [...resolver.configIssues()].map(({ path: file, reason }) => `${file}: ${reason}`);
   };
   assert.deepEqual(await reasonFor("@repo/config/none.json"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/none.json"]);
-  assert.deepEqual(await reasonFor("@repo/config/out"), ["tsconfig.json: extended config is missing or a symlink: @repo/config/out"]);
-  for (const parent of ["@repo/config", "@repo/config/by-condition.json"]) {
+  for (const parent of ["@repo/config", "@repo/config/out", "@repo/config/sibling", "@repo/config/inside", "@repo/config/bare", "@repo/config/by-condition.json"]) {
     assert.deepEqual(await reasonFor(parent), [`tsconfig.json: extended config is not a static path in the package exports: ${parent}`]);
   }
   assert.deepEqual(await reasonFor("root/tsconfig.json"), ["tsconfig.json: package-based config extends was not loaded in safe mode: root/tsconfig.json"]);
