@@ -87,17 +87,8 @@ test("the range for development selects the version, not the open peer range bes
   });
   assert.deepEqual(await scanVersion(context, "", files("workspace:*")), [0, [UNSUPPORTED]]);
   assert.deepEqual(await scanVersion(context, "", files("^1.0.0 || ^3.0.0")), [1, []]);
-});
-
-test("only the lockfile tells the version of an archive", async (context) => {
-  const archive = { "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/@tanstack/react-start": { version: "2.0.0", resolved: "file:start.tgz" } } }) };
-  const manifest = {
-    name: "app", private: true, type: "module", dependencies: { "@tanstack/react-router": "1.172.1" },
-    peerDependencies: { "@tanstack/react-start": "*" }, devDependencies: { "@tanstack/react-start": "file:./start.tgz" },
-  };
-  assert.deepEqual(await scanVersion(context, "", { "package.json": JSON.stringify(manifest), ...archive }), [0, [UNSUPPORTED]]);
-  assert.deepEqual(await scanVersion(context, "file:./start.tgz", archive), [0, [UNSUPPORTED]]);
-  assert.deepEqual(await scanVersion(context, "file:./start.tgz"), [1, [UNRESOLVED]]);
+  // The archive can have another version than the packages of the same name.
+  assert.deepEqual(await scanVersion(context, "", files("file:./start.tgz")), [1, [UNRESOLVED]]);
 });
 
 test("the range decides, and the locked versions where it is open", () => {

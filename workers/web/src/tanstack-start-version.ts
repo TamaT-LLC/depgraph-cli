@@ -1,5 +1,5 @@
 import { compareUtf8 } from "./types";
-import { declaredLocalPath, selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
+import { selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
 
 /** The versions of a declared dependency that the workspace or the lockfile has. */
 export type PackageVersions = (owner: PackageRecord, name: string) => string[];
@@ -60,21 +60,14 @@ function rangeSupport(declared: string): StartVersion["support"] {
   return alternatives.some(([first, last]) => first <= 1 && last >= 1) ? "assumed" : "unsupported";
 }
 
-function installCandidates(workspace: Workspace, owner: PackageRecord, name: string, range: string | null): string[] {
-  const { workspacePackages, externalInstances } = selectPackageInstallCandidates(workspace, owner, name, range);
-  const versioned = workspacePackages.filter(({ manifest }) => typeof manifest.version === "string");
-  // Without a lock entry, the selection has the range in place of a version.
-  return [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== range);
-}
-
 /** The versions of a dependency that the workspace or the lockfile has, where its range does not name one. */
 export function installedVersions(workspace: Workspace, owner: PackageRecord, name: string): string[] {
   // As in `startVersion`, a library can accept more versions than the one that it installs for itself.
   const { installRange } = owner.dependencies.get(name)!;
-  const installed = installCandidates(workspace, owner, name, installRange);
-  // No package of the workspace is at `file:./start.tgz`, and that path does not select a lock entry. Any entry of the name can be the archive.
-  const isArchive = installed.length === 0 && declaredLocalPath(owner, installRange) !== undefined;
-  const versions = isArchive ? installCandidates(workspace, owner, name, null) : installed;
+  const { workspacePackages, externalInstances } = selectPackageInstallCandidates(workspace, owner, name, installRange);
+  const versioned = workspacePackages.filter(({ manifest }) => typeof manifest.version === "string");
+  // Without a lock entry, the selection has the range in place of a version.
+  const versions = [...versioned, ...externalInstances].map(({ version }) => version).filter((version) => version !== installRange);
   return [...new Set(versions)].sort(compareUtf8);
 }
 
