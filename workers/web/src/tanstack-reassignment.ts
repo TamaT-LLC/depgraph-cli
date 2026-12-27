@@ -8,6 +8,7 @@ import {
   isShorthandPropertyAssignment,
   SyntaxKind,
   type ElementAccessExpression,
+  type Identifier,
   type Node,
   type PropertyAccessExpression,
 } from "typescript/unstable/ast";
@@ -46,7 +47,7 @@ function isAssigned(node: Node): boolean {
   return (TARGET_WRAPPERS.has(parent.kind) || itemTarget(parent) === node) && isAssigned(parent);
 }
 
-const isMember = (node: Node): node is PropertyAccessExpression | ElementAccessExpression => (
+export const isMember = (node: Node): node is PropertyAccessExpression | ElementAccessExpression => (
   isPropertyAccessExpression(node) || isElementAccessExpression(node)
 );
 
@@ -56,6 +57,23 @@ function changedVariable(node: Node): Node | null {
   // `tools[key] = make` can set each property.
   const property = accessedProperty(node) ?? "createHandlers";
   return property === "createHandlers" ? withoutTypes(node.expression) : null;
+}
+
+/** A place in the code that sets a property of a variable, such as `options.to = "/posts"`. */
+export interface PropertyWrite {
+  variable: Identifier;
+  /** Null for `options[key]`, which can be each property. */
+  property: string | null;
+}
+
+export function propertyWrites(container: Node): PropertyWrite[] {
+  const writes: PropertyWrite[] = [];
+  visit(container, (node) => {
+    if (!isMember(node) || !isAssigned(node)) return;
+    const variable = withoutTypes(node.expression);
+    if (isIdentifier(variable)) writes.push({ variable, property: accessedProperty(node) });
+  });
+  return writes;
 }
 
 /** Whether a node is a use of this variable. */
