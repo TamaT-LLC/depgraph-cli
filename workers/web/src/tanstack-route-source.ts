@@ -30,7 +30,7 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
-const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
+export const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
 const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],

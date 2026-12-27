@@ -1,6 +1,6 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
-import { declarationIndexOf, importClauses, indexAfter, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { declarationIndexOf, importClauses, indexAfter, kindAt, literalOf, PROPERTY_SEPARATORS, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
@@ -18,6 +18,7 @@ export interface PluginSettings {
 }
 
 const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
+const COMMA: Kinds = new Set([SyntaxKind.CommaToken]);
 const CLOSER_OF: ReadonlyMap<SyntaxKind | undefined, SyntaxKind> = new Map([
   [SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken],
   [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken],
@@ -31,7 +32,6 @@ const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBrace
 const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:generator)?(?:vite|rspack|webpack|esbuild)?)$/iu;
 /** The modules whose default export is the plugin. */
 const PLUGIN_MODULE = /^@tanstack\/router-plugin\//u;
-const PROPERTY_STARTS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
 const PROPERTY_NAME_ENDS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 /** The tokens after the name of a default import. */
 const DEFAULT_IMPORT_ENDS: Kinds = new Set([SyntaxKind.FromKeyword, SyntaxKind.CommaToken]);
@@ -90,39 +90,31 @@ function pluginCalls(tokens: Tokens): PluginCall[] {
 
 const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
 
-/** The index of the bracket that opens around a token. */
-function enclosingIndex(tokens: Tokens, index: number): number {
-  let depth = 0;
-  return tokens.slice(0, index).findLastIndex(({ kind }) => {
-    if (CLOSERS.has(kind)) depth += 1;
-    else if (OPENERS.has(kind)) depth -= 1;
-    return depth < 0;
-  });
-}
-
 /** The indexes of the names in `{ name: value }` and `{ name }`. `name: string` in a type states no value. */
 function propertyIndexes(tokens: Tokens, name: string): number[] {
   return tokens
-    .flatMap((_, index) => (isNamed(tokens, index, name) && PROPERTY_STARTS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
+    .flatMap((_, index) => (isNamed(tokens, index, name) && PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
     .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword);
 }
-
-const isShorthand = (tokens: Tokens, property: number): boolean => kindAt(tokens, property + 1) !== SyntaxKind.ColonToken;
 
 /** The string that a property states. That of `{ name }` is null. */
 function stringOfProperty(tokens: Tokens, property: number): string | null {
   const string = literalOf(tokens[property + 2]);
-  return !isShorthand(tokens, property) && string && STRING_ENDS.has(kindAt(tokens, property + 3)) ? string.value : null;
+  return kindAt(tokens, property + 1) === SyntaxKind.ColonToken && string && STRING_ENDS.has(kindAt(tokens, property + 3)) ? string.value : null;
+}
+
+/** The indexes of the tokens of some kinds that have no brackets around them. */
+function outerIndexes(tokens: Tokens, kinds: Kinds): number[] {
+  let depth = 0;
+  return tokens.flatMap(({ kind }, index) => {
+    depth += Number(OPENERS.has(kind)) - Number(CLOSERS.has(kind));
+    return depth === 0 && kinds.has(kind) ? [index] : [];
+  });
 }
 
 /** The parts between the commas of an argument list or of the inside of an object. */
 function commaParts(tokens: Tokens): Tokens[] {
-  let depth = 0;
-  const depths = tokens.map(({ kind }) => {
-    depth += Number(OPENERS.has(kind)) - Number(CLOSERS.has(kind));
-    return depth;
-  });
-  const commas = tokens.flatMap(({ kind }, index) => (depths[index] === 0 && kind === SyntaxKind.CommaToken ? [index] : []));
+  const commas = outerIndexes(tokens, COMMA);
   return [-1, ...commas].map((comma, position) => tokens.slice(comma + 1, commas[position])).filter(({ length }) => length > 0);
 }
 
@@ -131,8 +123,7 @@ const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0
 
 /** An expression without the casts and the `!` behind it. */
 function withoutCasts(expression: Tokens): Tokens {
-  const cast = expression.findIndex(({ kind }, index) => CASTS.has(kind) && enclosingIndex(expression, index) < 0);
-  const uncast = cast < 0 ? expression : expression.slice(0, cast);
+  const uncast = expression.slice(0, outerIndexes(expression, CASTS)[0]);
   return kindAt(uncast, uncast.length - 1) === SyntaxKind.ExclamationToken ? uncast.slice(0, -1) : uncast;
 }
 
@@ -160,16 +151,28 @@ function declaredObject(tokens: Tokens, name: string): Tokens | null {
   return kindAt(tokens, start) === SyntaxKind.OpenBraceToken ? tokens.slice(start, start + 2 + argumentTokens(tokens, start).length) : null;
 }
 
+type ObjectLookup = (name: string) => Tokens | null;
+
+/** Finds the objects that a file declares, and searches the file only once for each name. */
+function objectLookup(tokens: Tokens): ObjectLookup {
+  const objects = new Map<string, Tokens | null>();
+  return (name) => {
+    const object = objects.get(name) ?? (objects.has(name) ? null : declaredObject(tokens, name));
+    objects.set(name, object);
+    return object;
+  };
+}
+
 /** The object that an expression names. Null when the scanner misread it. */
-function namedObject(tokens: Tokens, name: string): Tokens | null {
-  const object = declaredObject(tokens, name);
+function namedObject(lookup: ObjectLookup, name: string): Tokens | null {
+  const object = lookup(name);
   return object && hasMatchingBrackets(object) ? object : null;
 }
 
 /** The object that an expression states or names. Null for any other one, such as an import, a call or a condition. */
-function objectOf(tokens: Tokens, expression: Tokens): Tokens | null {
+function objectOf(lookup: ObjectLookup, expression: Tokens): Tokens | null {
   if (kindAt(expression, 0) === SyntaxKind.OpenBraceToken) return isEnclosed(expression) ? expression : null;
-  return expression.length === 1 ? namedObject(tokens, expression[0]!.text) : null;
+  return expression.length === 1 ? namedObject(lookup, expression[0]!.text) : null;
 }
 
 /** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
@@ -210,14 +213,14 @@ function bothReadings(earlier: SettingReading, later: SettingReading): SettingRe
 }
 
 /** Whether an expression or an object that it leads to shows a setting. */
-function showsSetting(tokens: Tokens, expression: Tokens, name: string): boolean {
-  const names = new Set<string>();
+function showsSetting(lookup: ObjectLookup, expression: Tokens, name: string): boolean {
+  const names = new Set(expression.map(({ text }) => text));
   const shown = [expression];
-  // The loop also visits the objects that it adds.
-  for (const part of shown) {
-    const added = [...new Set(part.map(({ text }) => text))].filter((text) => !names.has(text));
-    for (const text of added) names.add(text);
-    shown.push(...added.flatMap((text) => [declaredObject(tokens, text) ?? []]));
+  // The loop also visits the names that it adds.
+  for (const text of names) {
+    const object = lookup(text) ?? [];
+    shown.push(object);
+    for (const token of object) names.add(token.text);
   }
   return shown.some((part) => propertyIndexes(part, name).length > 0);
 }
@@ -227,21 +230,21 @@ function stringOf(expression: Tokens): string | null {
 }
 
 /** Reads one setting from the options of a call, as running them would do. */
-function readSetting(tokens: Tokens, options: Tokens, name: string): SettingReading {
+function readSetting(lookup: ObjectLookup, options: Tokens, name: string): SettingReading {
   const readings = new Map<number, SettingReading>();
   const readObject = (object: Tokens, depth: number): SettingReading => {
     const { start } = object[0]!;
+    const known = readings.get(start);
+    if (known) return known;
     // An object that names itself adds nothing.
-    const reading = readings.get(start) ?? NO_READING;
-    if (readings.has(start)) return reading;
-    readings.set(start, reading);
+    readings.set(start, NO_READING);
     const read = commaParts(argumentTokens(object, 0)).map((member) => readMember(member, depth)).reduce(bothReadings, NO_READING);
     readings.set(start, read);
     return read;
   };
   const readExpression = (source: Tokens, depth: number): SettingReading => {
-    const object = depth < MAX_OBJECT_DEPTH ? objectOf(tokens, plainExpression(source)) : null;
-    return object ? readObject(object, depth + 1) : { value: undefined, hasUnread: true, isPossible: showsSetting(tokens, source, name) };
+    const object = depth < MAX_OBJECT_DEPTH ? objectOf(lookup, plainExpression(source)) : null;
+    return object ? readObject(object, depth + 1) : { value: undefined, hasUnread: true, isPossible: showsSetting(lookup, source, name) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === name) return { ...NO_READING, value: stringOf(plainExpression(value)) };
@@ -282,7 +285,8 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 }
 
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
-  const read = (name: string): SettingReading => readSetting(tokens, call.options, name);
+  const lookup = objectLookup(tokens);
+  const read = (name: string): SettingReading => readSetting(lookup, call.options, name);
   const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(call.options) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts };
   return {

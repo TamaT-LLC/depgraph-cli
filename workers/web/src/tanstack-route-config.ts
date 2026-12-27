@@ -35,7 +35,7 @@ export interface TanStackPlaces {
 const START_SOURCE_DIRECTORY = "src";
 const START_ROUTES_DIRECTORY = "routes";
 
-export function readPlaceConfig(relativeFile: string, { isCalled, isStart, stringOf, has }: PluginSettings): PlaceConfig {
+export function readPlaceConfig(relativeFile: string, { isCalled, isStart, stringOf, has }: Pick<PluginSettings, "isCalled" | "isStart" | "stringOf" | "has">): PlaceConfig {
   const names: PlaceSetting[] = [...(isStart ? ["srcDirectory" as const] : []), "routesDirectory", "generatedRouteTree"];
   const settings = names.flatMap((name) => {
     const value = stringOf(name);

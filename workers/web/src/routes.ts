@@ -442,7 +442,7 @@ async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: R
     const value = settings[name];
     return value === undefined || typeof value === "string" ? value : null;
   };
-  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, isFunction: false, hasUnread: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
 }
 
 function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
