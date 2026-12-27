@@ -1491,7 +1491,7 @@ fn load_manifests(
         }
         let relative =
             RepositoryRelativePath::parse(&path).map_err(|_| DepgraphServiceError::InvalidInput)?;
-        match read_confined_manifest(root, relative.as_str()) {
+        match read_confined_manifest(root, relative.as_str(), MAX_HEALTH_MANIFEST_BYTES) {
             Ok((digest, bytes)) => {
                 total_bytes = total_bytes
                     .checked_add(bytes.len())
@@ -1550,6 +1550,7 @@ fn load_manifests(
         root,
         &undeclaring_paths,
         &snapshot_hashes_by_path,
+        MAX_HEALTH_TOTAL_MANIFEST_BYTES,
         cancellation,
     )?;
     Ok(manifests)
@@ -1563,9 +1564,10 @@ fn extend_with_first_declarations(
     root: &Path,
     undeclaring_paths: &BTreeSet<&str>,
     snapshot_hashes_by_path: &BTreeMap<String, BTreeSet<String>>,
+    maximum_total_bytes: usize,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<()> {
-    let mut remaining_bytes = MAX_HEALTH_TOTAL_MANIFEST_BYTES;
+    let mut remaining_bytes = maximum_total_bytes;
     for path in undeclaring_paths
         .iter()
         .copied()
@@ -1574,16 +1576,18 @@ fn extend_with_first_declarations(
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
+        if remaining_bytes == 0 {
+            break;
+        }
         let Ok(relative) = RepositoryRelativePath::parse(path) else {
             continue;
         };
-        let Ok((digest, bytes)) = read_confined_manifest(root, relative.as_str()) else {
+        let maximum_bytes = remaining_bytes.min(MAX_HEALTH_MANIFEST_BYTES);
+        let Ok((digest, bytes)) = read_confined_manifest(root, relative.as_str(), maximum_bytes)
+        else {
             continue;
         };
-        let Some(remaining) = remaining_bytes.checked_sub(bytes.len()) else {
-            break;
-        };
-        remaining_bytes = remaining;
+        remaining_bytes -= bytes.len();
         // The worker found no declaration in these bytes, or rejected them.
         if snapshot_hashes_by_path
             .get(path)
@@ -1626,8 +1630,9 @@ fn health_service_step(
 fn read_confined_manifest(
     root: &Path,
     relative: &str,
+    maximum_bytes: usize,
 ) -> Result<(String, Vec<u8>), crate::QueryDiagnostic> {
-    let bytes = read_bounded_repository_file(root, Path::new(relative), MAX_HEALTH_MANIFEST_BYTES)?;
+    let bytes = read_bounded_repository_file(root, Path::new(relative), maximum_bytes)?;
     Ok((
         format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
         bytes,
@@ -2366,8 +2371,42 @@ libc = "1"
         )
         .expect("outside manifest");
         symlink(outside.path(), repository.path().join("linked")).expect("symlink");
-        let error = read_confined_manifest(repository.path(), "linked/Cargo.toml")
-            .expect_err("symlinked manifest must fail closed");
+        let error = read_confined_manifest(
+            repository.path(),
+            "linked/Cargo.toml",
+            MAX_HEALTH_MANIFEST_BYTES,
+        )
+        .expect_err("symlinked manifest must fail closed");
         assert_eq!(error.class, QueryFailureClass::Security);
+    }
+
+    #[test]
+    fn issue_829_manifests_without_declarations_are_read_within_the_total() {
+        let repository = tempfile::tempdir().unwrap();
+        let paths = ["a", "b", "c"].map(|name| format!("requirements-{name}.txt"));
+        for (path, text) in paths.iter().zip(["first\n", "too-long\n", "x\n"]) {
+            fs::write(repository.path().join(path), text).unwrap();
+        }
+        let compared = |maximum_total_bytes| {
+            let mut manifests = Vec::new();
+            extend_with_first_declarations(
+                &mut manifests,
+                repository.path(),
+                &paths.iter().map(String::as_str).collect(),
+                &BTreeMap::new(),
+                maximum_total_bytes,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            manifests
+                .into_iter()
+                .map(|manifest| manifest.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(compared(17), paths);
+        // The second one is larger than what is left for it, and the third one is not.
+        assert_eq!(compared(8), [paths[0].clone(), paths[2].clone()]);
+        assert_eq!(compared(6), [paths[0].clone()]);
+        assert_eq!(compared(0), Vec::<String>::new());
     }
 }

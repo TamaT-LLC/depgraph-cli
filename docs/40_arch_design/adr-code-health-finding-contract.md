@@ -441,7 +441,7 @@ Python directory can hold `pyproject.toml`, `setup.cfg`, and several
 the site names the manifest. A Python manifest that declared nothing at scan time has
 no such site, so its file node names it. It is compared only when its content has
 changed since the scan: the worker has read or rejected the recorded content. These
-manifests have their own bounds of 1,024 files and 16 MiB, and the ones past a bound
+manifests have their own bounds of 1,024 files and 16 MiB, and the ones that do not fit
 are not compared, so configuration files of tools do not fail the request.
 
 `manifest-mismatch` compares both directions: a site whose name the manifest no
