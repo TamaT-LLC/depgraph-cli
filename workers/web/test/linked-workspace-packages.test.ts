@@ -586,16 +586,18 @@ test("Yarn ignores a resolution that it cannot parse", async (context) => {
 });
 
 test("Yarn applies a resolution for the directory of the importer", async (context) => {
-  const select = async (pattern: string, name = "@fx/app") => {
+  const select = async (pattern: string, name: string | null | undefined = "@fx/app") => {
     const root = { workspaces: ["app"], resolutions: { [pattern]: "3.0.0" } };
-    const settings = ["app/package.json", JSON.stringify({ name: name || undefined, version: "1.0.0", dependencies: { "is-odd": "^3.0.1" } })] as const;
+    const settings = ["app/package.json", JSON.stringify({ name, version: "1.0.0", dependencies: { "is-odd": "^3.0.1" } })] as const;
     const workspace = await discoverFixture(context, { lock: ["yarn.lock", YARN_4_LOCK], root, settings });
     return selectPackageInstallCandidates(workspace, workspace.packages.find((record) => record.relativePath === "app")!, "is-odd").reason;
   };
   for (const pattern of ["@fx/app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd@^3.0.1"]) assert.equal(await select(pattern), OVERRIDDEN, pattern);
   // Yarn names a package without a name after its directory and a hash.
-  for (const pattern of ["app-f43f79@workspace:app/is-odd", "app-f43f79/is-odd"]) assert.equal(await select(pattern, ""), OVERRIDDEN, pattern);
-  for (const pattern of ["app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd", "app/is-odd"]) assert.notEqual(await select(pattern, ""), OVERRIDDEN, pattern);
+  for (const pattern of ["app-f43f79@workspace:app/is-odd", "app-f43f79/is-odd"]) {
+    for (const name of ["", null]) assert.equal(await select(pattern, name), OVERRIDDEN, `${pattern} ${name}`);
+  }
+  for (const pattern of ["app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd", "app/is-odd"]) assert.notEqual(await select(pattern, null), OVERRIDDEN, pattern);
   for (const pattern of ["app-f43f79@workspace:app/is-odd", "@fx/app@workspace:other/is-odd", "@fx/app@1.0.0/is-odd", "@fx/app@workspace:^/is-odd"]) {
     assert.notEqual(await select(pattern), OVERRIDDEN, pattern);
   }

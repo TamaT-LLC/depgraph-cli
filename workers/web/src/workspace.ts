@@ -2003,8 +2003,8 @@ function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests):
  */
 function yarnManifests(manifests: ScopeManifests): [string, Record<string, unknown>][] {
   return [...manifests].flatMap(([local, manifest]) => (manifest === null ? [] : [[local, {
-    name: yarnWorkspaceName(local),
     ...manifest,
+    name: manifest.name || yarnWorkspaceName(local),
     optionalDependencies: Object.fromEntries([manifest.optionalDependencies, manifest.devDependencies].flatMap(objectEntries)),
   }]]));
 }
