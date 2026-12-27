@@ -7,6 +7,7 @@ import {
   isCallExpression,
   isConditionalExpression,
   isFunctionExpression,
+  isFunctionLikeDeclaration,
   isIdentifier,
   isObjectLiteralExpression,
   isParenthesizedExpression,
@@ -40,7 +41,7 @@ import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, memberRootName, routeOption } from "./tanstack-route-options";
-import { isFunctionNode, isLocalName } from "./tanstack-scope";
+import { isLocalName } from "./tanstack-scope";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   isGeneratedParent,
@@ -680,7 +681,7 @@ export function collectTanStackRouterSemanticDelta(
   };
   /** The definition of a function that is stated in place. Of `wrap(run)` only the definition around it is known. */
   const statedDefinition = (relativePath: string, node: Node): GraphNode | null => {
-    const definition = isFunctionNode(node) ? containingDefinitions(relativePath, node)[0] : undefined;
+    const definition = isFunctionLikeDeclaration(node) ? containingDefinitions(relativePath, node)[0] : undefined;
     return definition?.endOffset === node.getEnd() ? definitionNodeOf(definition) : null;
   };
   /** The function or the class that a value names, or the function that it states. */
@@ -1143,7 +1144,7 @@ export function collectTanStackRouterSemanticDelta(
       return (symbol && componentOf(symbol, componentKind)) ?? "tanstack_route_component_definition_unresolved";
     };
     const component = componentFor(value);
-    if (typeof component !== "string" || !isFunctionNode(value)) {
+    if (typeof component !== "string" || !isFunctionLikeDeclaration(value)) {
       addRendered(route, declaration, option, value, component);
       return;
     }
