@@ -350,10 +350,16 @@ fn split_scheme(specifier: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Whether the specifier itself is a URL such as `https://host/x`. A virtual
-/// module can carry a URL in its query, as in `virtual:x?base=https://host/`.
-pub(super) fn url(specifier: &str) -> bool {
-    split_scheme(specifier).is_some_and(|(_, rest)| rest.starts_with("//"))
+/// Whether the specifier names what a host or Deno loads, as `https://host/x`
+/// and `npm:x` do. A virtual module can carry a URL in its query, as in
+/// `virtual:x?base=https://host/`. The Web worker does the same in `isAddress`.
+pub(super) fn address(specifier: &str) -> bool {
+    split_scheme(specifier).is_some_and(|(scheme, rest)| {
+        rest.starts_with("//")
+            || ["blob", "data", "file", "jsr", "npm"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
 }
 
 /// Drops a bundler query such as `?raw`, or a fragment, which names no package.

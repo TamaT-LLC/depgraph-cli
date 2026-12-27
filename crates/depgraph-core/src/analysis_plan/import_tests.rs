@@ -521,7 +521,7 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
     write(
         temp.path(),
         "index.ts",
-        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\nimport \"virtual:config?base=https://example.com/\";\nimport \"https://example.com/x.js\";\nimport \"git+ssh://example.com/x\";\n",
+        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\nimport \"virtual:config?base=https://example.com/\";\nimport \"https://example.com/x.js\";\nimport \"git+ssh://example.com/x\";\nimport \"blob:https://example.com/id\";\nimport \"Data:text/javascript,1\";\nimport \"npm:chalk\";\n",
     )?;
     let plan = plan(temp.path())?;
     let unit = executable(&plan, ".");
@@ -533,6 +533,9 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
         "virtual:config?base=https://example.com/",
         "https://example.com/x.js",
         "git+ssh://example.com/x",
+        "blob:https://example.com/id",
+        "Data:text/javascript,1",
+        "npm:chalk",
     ];
     let resolutions = specifiers.map(|specifier| {
         let references = references(unit, specifier);
@@ -543,7 +546,8 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
     assert_eq!(
         resolutions,
         [
-            External, External, Unknown, Unknown, Unknown, External, External
+            External, External, Unknown, Unknown, Unknown, External, External, External, External,
+            External
         ]
     );
     Ok(())
