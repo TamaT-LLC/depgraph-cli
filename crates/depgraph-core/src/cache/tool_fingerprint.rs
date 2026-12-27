@@ -15,7 +15,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Read},
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -218,7 +218,7 @@ impl ToolFingerprintMemo {
                 stamp: Some(stamp),
             });
         }
-        let digest = hash_file_streaming(artifact).map_err(|_| ())?;
+        let digest = hash_file_streaming(artifact)?;
         self.full_reads.fetch_add(1, Ordering::Relaxed);
         // A stamp observed on both sides of the read binds it to the content.
         let stamp = before.filter(|stamp| self.trusted_stamp(artifact) == Some(*stamp));
@@ -265,12 +265,12 @@ impl ToolFingerprintMemo {
     }
 }
 
-pub(crate) fn hash_file_streaming(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = fs::File::open(path)?;
+fn hash_file_streaming(path: &Path) -> Result<[u8; 32], ()> {
+    let mut file = fs::File::open(path).map_err(|_| ())?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = file.read(&mut buffer).map_err(|_| ())?;
         if count == 0 {
             break;
         }

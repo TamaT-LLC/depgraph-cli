@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    io::{self, Read as _},
+    io::{self, BufReader, Read as _},
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, PoisonError,
@@ -23,10 +23,7 @@ use std::{
 use depgraph_protocol::parallel::{available_threads, joined};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    cache::{RACY_STAMP_WINDOW, hash_file_streaming},
-    worker::path_outside_root,
-};
+use crate::{cache::RACY_STAMP_WINDOW, worker::path_outside_root};
 
 /// What one planning pass may read. A unit whose modules would go beyond it
 /// runs again, as it does without a proof.
@@ -127,6 +124,8 @@ pub(crate) struct GoModuleCache {
     recorded: BTreeMap<ModuleKey, CachedModule>,
     recorded_size: ModuleSize,
     longest_check: Mutex<Duration>,
+    /// The size of all that was read to see whether it had changed.
+    read_again: Mutex<ModuleSize>,
     /// The modules of all results that may be used again.
     reused: Mutex<BTreeSet<ModuleKey>>,
     /// The modules that each witness was computed from.
@@ -174,7 +173,7 @@ impl Checked {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ModuleSize {
     files: u64,
     bytes: u64,
@@ -281,7 +280,10 @@ impl GoModuleCache {
 
         // The largest first, so that none is left to one reader at the end.
         unread.sort_by_key(|key| Reverse(self.modules[key].size.bytes));
-        let states = in_parallel(&unread, |key| self.read(key, hash_source));
+        let states = in_parallel(&unread, |key| {
+            let size = self.modules[key].size;
+            self.read(key, |paths| hash_source(paths, size.bytes))
+        });
         for (key, state) in unread.into_iter().zip(states) {
             if let Some(module) = self.modules.get_mut(key) {
                 module.state = Some(state);
@@ -335,22 +337,26 @@ impl GoModuleCache {
     }
 
     fn still_has_what_was_found(&self, key: &ModuleKey) -> bool {
-        let Some((state, checked)) = (self.modules.get(key))
-            .and_then(|module| Some((module.state.as_ref()?, &module.checked)))
+        let Some((module, state)) =
+            (self.modules.get(key)).and_then(|module| Some((module, module.state.as_ref()?)))
         else {
             return false;
         };
-        let (_, now) = self.look_at(key);
-        if now != Freshness::Unstamped && now == lock(checked).freshness {
-            return true;
-        }
         let is_found = |part: &CachedPart| matches!(part, CachedPart::Found(_));
         let found = ModuleKey {
             version: key.version.clone(),
             reads_source: is_found(&state.source),
             reads_manifest: is_found(&state.manifest),
         };
-        let now = self.read(&found, hash_source);
+        let (size, now) = self.look_at(&found);
+        // What wasn't found may have a size, too.
+        if size.exceeds(module.size) {
+            return false;
+        }
+        if now != Freshness::Unstamped && now == lock(&module.checked).freshness {
+            return true;
+        }
+        let now = self.read(&found, |paths| hash_source(paths, size.bytes));
         (!found.reads_source || now.source == state.source)
             && (!found.reads_manifest || now.manifest == state.manifest)
     }
@@ -400,9 +406,16 @@ impl GoModuleCache {
             return true;
         }
         let started = Instant::now();
-        let (_, now) = self.look_at(key);
+        let (size, now) = self.look_at(key);
         if now == Freshness::Unstamped || now != checked.freshness {
-            let is_unchanged = module.state.as_ref() == Some(&self.read(key, hash_source));
+            // The same bytes have the same size, so no more is read than before.
+            let has_same_size = size == module.size;
+            if has_same_size && !self.may_read_again(size) {
+                return false;
+            }
+            let hash = |paths: &ModulePaths| hash_source(paths, size.bytes);
+            let is_unchanged =
+                has_same_size && module.state.as_ref() == Some(&self.read(key, hash));
             checked.freshness = if is_unchanged {
                 now
             } else {
@@ -411,6 +424,18 @@ impl GoModuleCache {
         }
         checked.at = Some(started);
         checked.freshness != Freshness::Changed
+    }
+
+    /// A module without trusted stamps is read for every result that is stored.
+    /// That ends when all together would exceed what one scan may read.
+    fn may_read_again(&self, size: ModuleSize) -> bool {
+        let mut read_again = lock(&self.read_again);
+        let all = read_again.plus(size);
+        if all.exceeds(MAX_READ) {
+            return false;
+        }
+        *read_again = all;
+        true
     }
 
     fn paths(&self, key: &ModuleKey) -> Option<ModulePaths> {
@@ -440,17 +465,27 @@ impl GoModuleCache {
             return (size, Freshness::Unstamped);
         };
         let source = key.reads_source.then(|| paths.source_files());
-        let mut is_stamped = !matches!(source, Some(Err(_)));
         let mut stamps = String::new();
+        let mut is_stamped = true;
+        if let Some(Err(error)) = &source {
+            is_stamped = error.kind() == io::ErrorKind::NotFound;
+            writeln!(stamps, "no source, download: {}", paths.has_download())
+                .expect("writing to a string");
+        }
         let source = source.and_then(Result::ok);
         let recorded = source.as_ref().map(|_| paths.beside_download("ziphash"));
+        let manifest = key.reads_manifest.then(|| paths.beside_download("mod"));
         for path in (source.iter().flat_map(BTreeMap::values))
             .chain(&recorded)
-            .chain([&paths.beside_download("mod")])
+            .chain(&manifest)
         {
-            let Ok(metadata) = fs::symlink_metadata(path) else {
-                is_stamped = false;
-                continue;
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    writeln!(stamps, "{path:?} {:?}", error.kind()).expect("writing to a string");
+                    is_stamped &= error.kind() == io::ErrorKind::NotFound;
+                    continue;
+                }
             };
             size.files += 1;
             size.bytes += metadata.len();
@@ -472,10 +507,10 @@ impl GoModuleCache {
     fn read(
         &self,
         key: &ModuleKey,
-        source: fn(&ModulePaths) -> io::Result<String>,
+        source: impl Fn(&ModulePaths) -> io::Result<String>,
     ) -> CachedModule {
         let paths = self.paths(key);
-        let part = |is_listed: bool, hash: fn(&ModulePaths) -> io::Result<String>| {
+        let part = |is_listed: bool, hash: &dyn Fn(&ModulePaths) -> io::Result<String>| {
             if !is_listed {
                 return CachedPart::Unlisted;
             }
@@ -487,14 +522,14 @@ impl GoModuleCache {
                 Some(Err(_)) | None => CachedPart::Absent,
             }
         };
-        let has_download =
-            || (paths.as_ref()).is_some_and(|paths| paths.beside_download("zip").exists());
         CachedModule {
-            source: match part(key.reads_source, source) {
-                CachedPart::Absent if has_download() => CachedPart::NotExtracted,
+            source: match part(key.reads_source, &source) {
+                CachedPart::Absent if paths.as_ref().is_some_and(ModulePaths::has_download) => {
+                    CachedPart::NotExtracted
+                }
                 source => source,
             },
-            manifest: part(key.reads_manifest, hash_manifest),
+            manifest: part(key.reads_manifest, &hash_manifest),
         }
     }
 }
@@ -623,7 +658,10 @@ impl ModulePaths {
     fn source_files(&self) -> io::Result<BTreeMap<String, PathBuf>> {
         self.expect_finished_download()?;
         let mut files = BTreeMap::new();
-        for entry in walkdir::WalkDir::new(&self.source) {
+        for (index, entry) in walkdir::WalkDir::new(&self.source).into_iter().enumerate() {
+            if index as u64 > MAX_READ.files {
+                return Err(io::Error::other("a module holds too many files"));
+            }
             let entry = entry?;
             if entry.file_type().is_dir() {
                 continue;
@@ -632,9 +670,6 @@ impl ModulePaths {
                 return Err(io::Error::other(
                     "a module holds something other than files",
                 ));
-            }
-            if files.len() as u64 >= MAX_READ.files {
-                return Err(io::Error::other("a module holds too many files"));
             }
             let relative = entry
                 .path()
@@ -659,6 +694,10 @@ impl ModulePaths {
         Ok(())
     }
 
+    fn has_download(&self) -> bool {
+        self.beside_download("zip").exists()
+    }
+
     fn beside_download(&self, extension: &str) -> PathBuf {
         let mut path = self.download.clone().into_os_string();
         path.push(".");
@@ -679,9 +718,9 @@ fn escape(name: &str) -> Option<String> {
 }
 
 /// The hash `go mod verify` computes for an extracted module.
-fn hash_source(paths: &ModulePaths) -> io::Result<String> {
+fn hash_source(paths: &ModulePaths, max_bytes: u64) -> io::Result<String> {
     let recorded = read_small_file(&paths.beside_download("ziphash"))?;
-    let hash = hash_files(&paths.source_files()?)?;
+    let hash = hash_files(&paths.source_files()?, max_bytes)?;
     if recorded.trim_ascii() != hash.as_bytes() {
         // Go compares the recorded hash with `go.sum` and never looks at the
         // files again, so both are part of what it will do.
@@ -721,12 +760,18 @@ fn read_small_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn hash_files(files: &BTreeMap<String, PathBuf>) -> io::Result<String> {
-    hash_list(
-        files
-            .iter()
-            .map(|(name, path)| Ok((name.as_str(), hash_file_streaming(path)?))),
-    )
+/// It is an error if the files hold more, because they grow meanwhile.
+fn hash_files(files: &BTreeMap<String, PathBuf>, max_bytes: u64) -> io::Result<String> {
+    let mut bytes_left = max_bytes;
+    hash_list(files.iter().map(|(name, path)| {
+        let mut hasher = Sha256::new();
+        let file = fs::File::open(path)?.take(bytes_left.saturating_add(1));
+        let read = io::copy(&mut BufReader::with_capacity(64 * 1024, file), &mut hasher)?;
+        bytes_left = bytes_left
+            .checked_sub(read)
+            .ok_or_else(|| io::Error::other("a module grew beyond the limits"))?;
+        Ok((name.as_str(), hasher.finalize().into()))
+    }))
 }
 
 /// `h1:`, the only hash of `go.sum`: the SHA-256 of a list of the files with
@@ -897,6 +942,16 @@ pub(crate) mod tests {
         let state = state(cache.path(), &checksums());
         assert_eq!(state.source, CachedPart::NotExtracted);
         assert!(!state.is_proved(&checksums()));
+
+        // Once its stamps are trusted, it isn't read again to see a change.
+        std::thread::sleep(RACY_STAMP_WINDOW + Duration::from_millis(50));
+        let mut cache = GoModuleCache::at(cache.path());
+        cache.states(&listed());
+        cache.note_witness("witness", &listed());
+        assert!(cache.still_holds("witness"));
+        assert_eq!(*lock(&cache.read_again), ModuleSize::default());
+        fs::remove_file(download.join("v1.0.0.zip")).unwrap();
+        assert!(!cache.still_holds("witness"));
     }
 
     #[test]
@@ -1062,6 +1117,59 @@ pub(crate) mod tests {
         assert_eq!(hold(), [true, true, false]);
         fs::write(manifest, "module example.test/other\n").unwrap();
         assert_eq!(hold(), [false, true, false]);
+    }
+
+    /// Nothing proves such a module, but nothing has to if nothing requires it.
+    #[test]
+    fn a_module_without_a_recorded_hash_takes_back_no_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = install_module(directory.path());
+        let recorded = download_directory(directory.path()).join("v1.0.0.ziphash");
+        fs::remove_file(&recorded).unwrap();
+        let mut cache = GoModuleCache::at(directory.path());
+        cache.states(&listed());
+        cache.note_witness("witness", &listed());
+        assert!(cache.held_lately("witness"));
+        assert!(cache.reused_still_hold());
+        fs::remove_dir_all(source).unwrap();
+        assert!(cache.reused_still_hold());
+        install_module(directory.path());
+        assert!(cache.reused_still_hold());
+    }
+
+    #[test]
+    fn modules_without_trusted_stamps_are_not_read_forever() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = install_module(directory.path());
+        let future = std::time::SystemTime::now() + Duration::from_secs(3_600);
+        let file = fs::File::options().write(true).open(source.join("dep.go"));
+        file.unwrap().set_modified(future).unwrap();
+        let mut cache = GoModuleCache::at(directory.path());
+        cache.states(&listed());
+        cache.note_witness("witness", &listed());
+        assert!(cache.still_holds("witness"));
+        assert!(cache.held_lately("witness"));
+        *lock(&cache.read_again) = MAX_READ;
+        assert!(!cache.still_holds("witness"));
+        // The last check of a scan reads every module once.
+        assert!(cache.reused_still_hold());
+    }
+
+    #[test]
+    fn a_module_of_another_size_is_not_read_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = install_module(directory.path());
+        let mut cache = GoModuleCache::at(directory.path());
+        cache.states(&listed());
+        cache.note_witness("witness", &listed());
+        assert!(cache.held_lately("witness"));
+        // It takes no space on the disk, but minutes to read.
+        let file = fs::File::create(source.join("dep.go")).unwrap();
+        if file.set_len(1 << 42).is_err() {
+            return;
+        }
+        assert!(!cache.reused_still_hold());
+        assert!(!cache.still_holds("witness"));
     }
 
     /// Go makes the directory in the first scan that needs a module.

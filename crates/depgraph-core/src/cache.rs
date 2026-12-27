@@ -42,7 +42,7 @@ mod tool_fingerprint;
 
 pub(crate) use tool_fingerprint::{
     FileStamp, RACY_STAMP_WINDOW, RuntimeVersionCache, ToolFingerprintMemo, ToolOutputCheck,
-    file_stamp_from_metadata, hash_file_streaming,
+    file_stamp_from_metadata,
 };
 use tool_fingerprint::{ToolKey, ToolProbe};
 
