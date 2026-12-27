@@ -265,6 +265,7 @@ test("the compiler reads only the modules that the JSDoc of JavaScript uses as t
     '/** @example import("library") */',
     '/** @example {import("library")} */',
     '/**\n * @example\n * ```js\n * /** @type {import("library").Run} *\u200b/\n * ```\n */',
+    '/**\n * @param {string} name\n * ```js\n * const lib = await import("library");\n * lib.run(`${name}`);\n * ```\n */',
     '/** Write `@type {import("library").Run}` here. */',
     '/** import @\u017f */',
     '/** import("library") */',

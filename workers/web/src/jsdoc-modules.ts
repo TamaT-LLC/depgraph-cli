@@ -11,7 +11,8 @@ const TYPE_TAGS: ReadonlySet<string> = new Set([
   "return", "returns", "satisfies", "template", "this", "throws", "type", "typedef",
 ]);
 
-const CODE_SAMPLES = /```[\s\S]*?```|`[^`\r\n]*`/gu;
+const CODE_BLOCKS = /```[\s\S]*?```/gu;
+const BACKTICK_SPANS = /`[^`\r\n]*`/gu;
 
 /** The modules that the JSDoc of a JavaScript file imports for types. */
 export function jsdocModules(file: string, text: string): string[] {
@@ -23,10 +24,11 @@ export function jsdocModules(file: string, text: string): string[] {
 
 const TAG_START = /(?<=[\s*}])@(?=[A-Za-z])/gu;
 
-/** Each tag of a comment without its `@`. Backticks with a placeholder are a template literal type, not a code sample. */
+/** Each tag of a comment without its `@`. A span with a placeholder is a template literal type, not a code sample. */
 function tagsOf(comment: string): string[] {
   return comment
-    .replace(CODE_SAMPLES, (sample) => sample.includes("${") ? sample.replace(TAG_START, "") : "")
+    .replace(CODE_BLOCKS, "")
+    .replace(BACKTICK_SPANS, (span) => span.includes("${") ? span.replace(TAG_START, "") : "")
     .split(TAG_START)
     .slice(1);
 }
