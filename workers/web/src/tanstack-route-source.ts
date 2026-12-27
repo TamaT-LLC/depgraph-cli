@@ -116,15 +116,23 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
 }
 
+/** A later line of a block comment that does not start with `*`, such as code. */
+const UNSTARRED_LINE = /\n(?![ \t]*\*)/u;
+
 /**
- * The comments of a file, except those that can be the scanner's misreading of
- * a regular expression such as `/\/*$/`. Such a block comment has no end, or
- * ends with the next real one and so holds the start of that.
+ * Whether a block comment can be the scanner's misreading of a regular
+ * expression such as `/\/*$/`. Such a comment has no end, or ends with the next
+ * real one. It then holds the start of that and the code between them, unlike
+ * a comment that only quotes a glob.
  */
+function canBeMisread({ text, unterminated }: TypeScriptSyntaxToken): boolean {
+  return unterminated || (text.includes("/*", 2) && UNSTARRED_LINE.test(text));
+}
+
+/** The comments of a file, except those that can be misread code. */
 export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
-  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
-    .filter(({ kind, text, unterminated }) => (
-      kind === SyntaxKind.SingleLineCommentTrivia
-      || (kind === SyntaxKind.MultiLineCommentTrivia && !unterminated && !text.includes("/*", 2))
-    ));
+  return scanTypeScriptSyntaxTokensWithTrivia(source, jsx).filter((token) => (
+    token.kind === SyntaxKind.SingleLineCommentTrivia
+    || (token.kind === SyntaxKind.MultiLineCommentTrivia && !canBeMisread(token))
+  ));
 }
