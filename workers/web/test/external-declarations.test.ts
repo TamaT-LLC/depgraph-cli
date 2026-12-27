@@ -7,7 +7,7 @@ import { scan } from "../src/scanner";
 import { walkFiles } from "../src/fs";
 import { ModuleResolver } from "../src/imports";
 import { discoverWorkspace } from "../src/workspace";
-import { loadExternalDeclarations } from "../src/external-declarations";
+import { compilerModuleRequests, loadExternalDeclarations } from "../src/external-declarations";
 
 async function fixture(root: string, declarations: boolean): Promise<void> {
   const sources: Record<string, string> = {
@@ -236,4 +236,13 @@ test("relative source imports and duplicate package probes do not exhaust the de
   assert.equal(loaded.files.size, 2);
   assert.deepEqual(loaded.issues, []);
   assert.deepEqual(Object.keys(loaded.paths), ["library"]);
+});
+
+test("the compiler reads the modules of JSDoc in JavaScript of any extension case", () => {
+  const text = '/** @type {typeof import("library").run} */\nexport let run;\n';
+  const requests = compilerModuleRequests("/repo", new Map(["a.js", "b.JS", "c.mjs", "d.ts"].map((name) => [name, text])));
+  assert.deepEqual(requests.map(({ sourceFile }) => path.basename(sourceFile)), ["a.js", "b.JS", "c.mjs"]);
+
+  const unclosed = compilerModuleRequests("/repo", new Map([["a.js", `${text}export const text = "${"/** ".repeat(200_000)}";\n`]]));
+  assert.deepEqual(unclosed.map(({ specifier }) => specifier), ["library"], "an unclosed comment is not JSDoc");
 });
