@@ -1387,7 +1387,8 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         "packages/app/main.ts",
         r#"
         import.meta.glob("../*/index.ts");
-        import.meta.glob("../a/pages/*.ts");
+        const pages = { ...import.meta.glob("../a/pages/*.ts") };
+        import.meta.glob("./pages/*/../../../b/*.ts");
         import.meta.glob("/pages/*.ts");
         "#,
     )?;
@@ -1423,6 +1424,7 @@ fn a_glob_depends_on_every_package_that_can_hold_its_files() -> Result<()> {
         "{every:?}"
     );
     assert_eq!(targets(app, "../a/pages/*"), ["packages/a"]);
+    assert_eq!(targets(app, "../b/*"), ["packages/b"]);
     assert_eq!(targets(app, "/pages/*"), ["packages/app"]);
     let esm = executable(&plan, "packages/app/esm");
     assert_eq!(
