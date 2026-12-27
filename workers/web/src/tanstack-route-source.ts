@@ -123,7 +123,7 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
   return exported.declarationIndex === null ? undefined : declaredRoute(tokens, exported.declarationIndex);
 }
 
-/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself. */
+/** Where the value of `virtualRouteConfig` is. An inline value is in the config itself, when its AST has a property there. */
 export type VirtualRouteConfigReference =
   | { kind: "inline"; valueStart: number }
   /** A path that the config states, relative to the package. */
@@ -175,13 +175,6 @@ function depthChange({ kind }: TypeScriptSyntaxToken): number {
   return Number(OPENING_BRACKETS.has(kind)) - Number(CLOSING_BRACKETS.has(kind));
 }
 
-function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], start: number): VirtualRouteConfigReference | undefined {
-  const index = onlyToken(tokens, start);
-  if (index === null) return undefined;
-  const path = literalOf(tokens[index]);
-  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[index]!.text);
-}
-
 /** Whether the innermost brackets around a token are braces. */
 function isInBraces(tokens: Tokens, index: number): boolean {
   let depth = 0;
@@ -192,9 +185,29 @@ function isInBraces(tokens: Tokens, index: number): boolean {
   return opening?.kind === SyntaxKind.OpenBraceToken;
 }
 
-/** Whether a name is that of a property, and not an argument, an element or a branch of a condition. */
+/** Whether a name can be that of a property. It can also be an argument or an element, but no branch of a condition. */
 function isPropertyName(tokens: Tokens, index: number): boolean {
-  return PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1)) && isInBraces(tokens, index);
+  return PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, index + 1));
+}
+
+/** The file that a value names. Undefined when the AST has to tell what the value is. */
+function configuredFile(tokens: Tokens, clauses: readonly ImportClause[], start: number): VirtualRouteConfigReference | undefined {
+  const index = onlyToken(tokens, start);
+  if (index === null) return undefined;
+  const path = literalOf(tokens[index]);
+  return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[index]!.text);
+}
+
+/** The index of the value of a property. That of `{ name }` is the name itself. */
+function valueIndexOf(tokens: Tokens, property: number): number {
+  return kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property;
+}
+
+function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], property: number): VirtualRouteConfigReference {
+  const index = valueIndexOf(tokens, property);
+  const isProperty = index !== property || isInBraces(tokens, property);
+  const file = isProperty ? configuredFile(tokens, clauses, index) : undefined;
+  return file ?? { kind: "inline", valueStart: tokens[index]!.start };
 }
 
 /** The property name, which can have quotes. */
@@ -209,10 +222,9 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => isPropertyName(tokens, property))
-    .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
     // A file that is being edited can end before the value.
-    .filter((valueIndex) => valueIndex < tokens.length)
-    .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline", valueStart: tokens[valueIndex]!.start });
+    .filter((property) => valueIndexOf(tokens, property) < tokens.length)
+    .map((property) => configuredValue(tokens, clauses, property));
 }
 
 /** A later line of a block comment that does not start with `*`, such as code. */
