@@ -334,8 +334,8 @@ test("many overrides for one package cost little", async (context) => {
   assert.doesNotMatch(selection.reason ?? "", /from_lockfile/u);
   // Comparing the range with each of them takes many seconds.
   assert.ok(performance.now() - start < 2_000);
-  const few = Object.fromEntries(Object.entries(overrides).slice(0, 2));
-  assert.deepEqual(await selectPublished(context, { lock, root: { overrides: few } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  const others = Object.fromEntries(Array.from({ length: count }, (_, index) => [`other-${index}`, { "@fx/lib": "2.0.0" }]));
+  assert.deepEqual(await selectPublished(context, { lock, root: { overrides: others } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
 });
 
 test("npm does not take an install from before a change of the range", async (context) => {
