@@ -157,6 +157,7 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
     "src/shadow/index.ts": "export {};",
     "src/lib/package.json": { main: "./main.ts" },
     "src/lib/main.ts": "export {};",
+    "src/lib/main.ios.ts": "export {};",
     "src/lib/index.ios.ts": "export {};",
     "src/panel.ts": "export {};",
     "src/panel/index.ios.ts": "export {};",
@@ -187,9 +188,77 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
   // A file comes before a directory, whatever the suffix.
   assert.deepEqual(await resolve("src/main.ts", "./panel"), ["resolved", "src/panel.ts"]);
   assert.deepEqual(await resolve("src/main.ts", "./shadow"), ["candidates", "src/shadow.ios.ts", "src/shadow/index.ts"]);
-  assert.deepEqual(await resolve("src/main.ts", "./lib"), ["resolved", "src/lib/main.ts"]);
+  // TypeScript also adds the suffixes to the `main` of a directory.
+  assert.deepEqual(await resolve("src/main.ts", "./lib"), ["candidates", "src/lib/main.ios.ts", "src/lib/main.ts"]);
   // The package that was not read may replace the options.
   assert.deepEqual(await resolve("partial/src/main.ts", "./button"), ["resolved", "partial/src/button.ts"]);
+});
+
+test("a package stays a candidate when only a module suffix leads its alias to a file", async (context) => {
+  const { resolver, workspace, root, resolve } = await resolverFor(context, {
+    "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+    "packages/typed/package.json": { name: "typed", version: "1.0.0", exports: { source: "./src/index.ts", default: "./dist/index.js" } },
+    "packages/typed/src/index.ts": "export {};",
+    "packages/unbuilt/package.json": { name: "unbuilt", version: "1.0.0", main: "./dist/index.js" },
+    "packages/ui/package.json": { name: "ui", version: "1.0.0", main: "./index.ts" },
+    "packages/ui/index.ts": "export {};",
+    "packages/ios/package.json": { name: "ios", version: "1.0.0", main: "./index.ts" },
+    "packages/ios/index.ios.ts": "export {};",
+    "packages/same/package.json": { name: "same", version: "1.0.0", main: "./index.ios.ts" },
+    "packages/same/index.ios.ts": "export {};",
+    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", typed: "workspace:*", unbuilt: "workspace:*", published: "1.0.0" }, imports: { "#ui": "ui", "#unbuilt": "unbuilt", "#published": "published", "#guessed": "guessed" } },
+    "apps/web/tsconfig.json": { compilerOptions: {
+      moduleSuffixes: [".ios", ""],
+      customConditions: ["source"],
+      paths: { ui: ["./src/ui"], typed: ["./src/ui"], unbuilt: ["./src/ui"], "#*": ["./src/ui"], both: ["./src/both"], unlisted: ["./src/ui"], published: ["./src/ui"], ios: ["../../packages/ios/index"], same: ["../../packages/same/index"] },
+    } },
+    "apps/web/src/ui.ios.ts": "export {};",
+    "apps/web/src/both.ios.ts": "export {};",
+    "apps/web/src/both.ts": "export {};",
+    "apps/web/src/main.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "ui"), ["candidates", "apps/web/src/ui.ios.ts", "packages/ui/index.ts"]);
+  // The other candidate is the published package, which is no file.
+  for (const specifier of ["published", "#published"]) assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["candidates", "apps/web/src/ui.ios.ts"], specifier);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "#ui"), ["candidates", "apps/web/src/ui.ios.ts", "packages/ui/index.ts"]);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "both"), ["candidates", "apps/web/src/both.ios.ts", "apps/web/src/both.ts"]);
+  // The package has an entry that only another platform or a build would provide.
+  for (const [specifier, file] of [["ios", "packages/ios/index.ios.ts"], ["unbuilt", "apps/web/src/ui.ios.ts"], ["#unbuilt", "apps/web/src/ui.ios.ts"]] as const) {
+    assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["candidates", file], specifier);
+  }
+  // Without the alias, these imports lead nowhere or to the same file.
+  for (const specifier of ["unlisted", "#guessed", "#unlisted"]) assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["resolved", "apps/web/src/ui.ios.ts"], specifier);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "same"), ["resolved", "packages/same/index.ios.ts"]);
+  const main = path.join(root, "apps/web/src/main.ts");
+  const web = owningPackage(workspace, main);
+  for (const specifier of ["unbuilt", "#unbuilt"]) {
+    const unbuilt = await resolver.resolve(importOf(specifier), main, web);
+    assert.deepEqual(unbuilt.unlocated?.packages.map((entry) => entry.package.name), ["unbuilt"], specifier);
+  }
+  // The package is read with the conditions of the project.
+  const typed = await resolver.resolve({ ...importOf("typed"), useTypesCondition: true }, main, web);
+  assert.deepEqual(typed.targets.map((target) => target.kind === "file" && path.relative(root, target.absolutePath)), ["apps/web/src/ui.ios.ts", "packages/typed/src/index.ts"]);
+});
+
+test("a missing entry keeps an import open whichever project has the conditions that avoid it", async (context) => {
+  const options = { moduleSuffixes: [".ios", ""], paths: { lib: ["../../packages/lib/index"] } };
+  const withCondition = { include: ["src"], compilerOptions: { ...options, customConditions: ["source"] } };
+  const withoutCondition = { include: ["src"], compilerOptions: options };
+  for (const [first, second] of [[withCondition, withoutCondition], [withoutCondition, withCondition]]) {
+    const { resolver, workspace, root } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+      "packages/lib/package.json": { name: "lib", version: "1.0.0", exports: { source: "./index.ios.ts", default: "./dist/index.js" } },
+      "packages/lib/index.ios.ts": "export {};",
+      "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { lib: "workspace:*" } },
+      "apps/web/tsconfig.json": { files: [], references: [{ path: "./tsconfig.first.json" }, { path: "./tsconfig.second.json" }] },
+      "apps/web/tsconfig.first.json": first!,
+      "apps/web/tsconfig.second.json": second!,
+      "apps/web/src/main.ts": "export {};",
+    });
+    const main = path.join(root, "apps/web/src/main.ts");
+    const { status, mayHaveOtherTargets, targets } = await resolver.resolve({ ...importOf("lib"), useTypesCondition: true }, main, owningPackage(workspace, main));
+    assert.deepEqual([status, mayHaveOtherTargets, targets.length], ["candidates", true, 1]);
+  }
 });
 
 test("a relative import stays open when only one project of the file has rootDirs", async (context) => {
