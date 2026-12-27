@@ -23,3 +23,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `yarn.lock`、`bun.lock`、`lockfileVersion` 1 の `package-lock.json` と `npm-shrinkwrap.json` にあるパッケージの import は、その `package.json` が宣言していなくても、`analysis-unit-unknown-dependency` の警告を出しません（#735）。pnpm と、`packages` を持つ npm の lockfile では、これまでも出ませんでした。
 - lockfile にない名前と、`workspace:`、`file:`、`link:`、`portal:` のように場所を指す項目の名前は、これまでどおり「不明」にします。
 - `yarn.lock` と `bun.lock` は、同じ場所にも、それを含む上の場所にも、npm か pnpm の lockfile がないときだけ使います。あるときの判定は変わりません。読めないか 16 MiB を超えるものは、使わずに計画を続けます。
+
+## JSDoc のタグにハイフン入りの名前があっても意味解析を残す
+
+- `@see aria-pressed`、`@type some-shape`、`@augments some-base` のように、JSDoc のタグの名前に `-` が入っていても、TypeScript の意味解析の結果を残します（#951）。これまでは 1 か所あるだけで、同じ解析単位の呼び出しや型の辺がすべて消え、`web.typescript_semantic_delta_discarded` の診断が出ていました。
