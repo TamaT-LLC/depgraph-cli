@@ -409,12 +409,18 @@ pub fn select_affected_tests(
             if property(node, "ecosystem") == Some("cargo")
                 && let Some(manifest_path) = property(node, "manifest_path")
             {
-                // ノードの ID、locator、ディレクトリのどれからも引けるようにする。
-                for key in [&node.id, &node.locator, parent_directory(manifest_path)] {
-                    let package = CargoPackage {
-                        name: property(node, "name"),
-                        manifest_path,
-                    };
+                // ノードの ID、locator、ディレクトリのどれからも引けるようにする。消した
+                // `Cargo.toml` のディレクトリは、上のパッケージに属する。
+                let directory =
+                    (!removed.contains(manifest_path)).then(|| parent_directory(manifest_path));
+                let package = CargoPackage {
+                    name: property(node, "name"),
+                    manifest_path,
+                };
+                for key in [node.id.as_str(), &node.locator]
+                    .into_iter()
+                    .chain(directory)
+                {
                     cargo_packages.insert(key, Some(package));
                 }
             }
@@ -545,10 +551,19 @@ mod tests {
     use super::*;
     use crate::{
         ImpactFilters, deleted_code_impact_between, impact,
-        impact::tests::{edge, graph, lock_impact_counters, node},
+        impact::tests::{edge, git_change, graph, lock_impact_counters, node},
         impact_paths_set,
     };
     use serde_json::json;
+
+    fn cargo_package(name: &str, manifest_path: &str) -> NodeRecord {
+        NodeRecord {
+            properties: json!({
+                "ecosystem": "cargo", "name": name, "manifest_path": manifest_path
+            }),
+            ..node(manifest_path, "package_instance", None)
+        }
+    }
 
     fn fixture() -> GraphSnapshot {
         let mut graph = graph();
@@ -705,11 +720,7 @@ mod tests {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
         for manifest_path in ["Cargo.toml", "tools/app/Cargo.toml"] {
-            let mut package = node(manifest_path, "package_instance", None);
-            package.properties = serde_json::from_value(json!({
-                "ecosystem": "cargo", "name": "app", "manifest_path": manifest_path
-            }))?;
-            graph.nodes.push(package);
+            graph.nodes.push(cargo_package("app", manifest_path));
         }
         let path = "shared/tests/smoke.rs";
         for (id, kind) in [
@@ -771,11 +782,9 @@ mod tests {
     fn a_new_test_module_runs_the_tests_of_its_package() -> anyhow::Result<()> {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
-        let mut package = node("tools/app/Cargo.toml", "package_instance", None);
-        package.properties = serde_json::from_value(json!({
-            "ecosystem": "cargo", "name": "app", "manifest_path": "tools/app/Cargo.toml"
-        }))?;
-        graph.nodes.push(package);
+        graph
+            .nodes
+            .push(cargo_package("app", "tools/app/Cargo.toml"));
         for path in [
             "tools/app/src/tests/mod.rs",
             "tools/app/tests/common/mod.rs",
@@ -805,35 +814,26 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_without_a_package_hides_the_package_above_until_it_is_deleted()
-    -> anyhow::Result<()> {
+    fn a_new_test_belongs_to_the_closest_manifest_that_still_exists() -> anyhow::Result<()> {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
-        let mut root = node("Cargo.toml", "package_instance", None);
-        root.properties = serde_json::from_value(json!({
-            "ecosystem": "cargo", "name": "root", "manifest_path": "Cargo.toml"
-        }))?;
-        graph.nodes.push(root);
+        graph.nodes.push(cargo_package("root", "Cargo.toml"));
+        graph
+            .nodes
+            .push(cargo_package("app", "tools/app/Cargo.toml"));
         // `[workspace]` だけのファイルも、読み終えたファイルとして記録される。
         graph.file_coverage = vec![serde_json::from_value(json!({
             "adapter": "rust", "path": "tools/workspace/Cargo.toml", "discovered_sites": 0,
             "emitted_sites": 0, "skipped_sites": 0, "skipped": false, "reason": null
         }))?];
-        let select = |tests: [&str; 2], deleted: Option<&str>| -> anyhow::Result<_> {
-            let added = ["Cargo.toml", "tools/new/Cargo.toml"];
+        let hints = |directory: &str, manifest_deleted: bool| -> anyhow::Result<_> {
+            let tests = ["src/tests/mod.rs", "tests/smoke.rs"].map(|p| format!("{directory}/{p}"));
+            let added = ["Cargo.toml", "tools/new/Cargo.toml"].map(str::to_owned);
             let mut changes =
-                crate::impact::paths_changed_set(added.into_iter().chain(tests), || false)?;
-            if let Some(path) = deleted {
-                let mut change = changes
-                    .changes
-                    .iter()
-                    .find(|change| change.new_path.as_deref() == Some(path))
-                    .expect("added path")
-                    .clone();
-                change.status = "deleted".into();
-                change.old_path = change.new_path.take();
-                change.sources = vec!["worktree".into()];
-                changes.changes.push(change);
+                crate::impact::paths_changed_set(added.iter().chain(&tests), || false)?;
+            if manifest_deleted {
+                let manifest = format!("{directory}/Cargo.toml");
+                changes.changes.push(git_change("deleted", &manifest));
             }
             let result = crate::impact::impact_changed_set(
                 &graph,
@@ -848,26 +848,27 @@ mod tests {
             assert_eq!(selection.unmapped_test_files, tests);
             Ok(selection.run_hints)
         };
-        let cargo = |package: Option<&str>, target: Option<&str>| TestRunHint::Cargo {
-            package: package.map(str::to_owned),
-            manifest_path: package.map(|_| "Cargo.toml".into()),
-            integration_test: target.map(str::to_owned),
+        let of_package = |name: &str, manifest_path: &str| {
+            [None, Some("smoke".to_owned())].map(|integration_test| TestRunHint::Cargo {
+                package: Some(name.to_owned()),
+                manifest_path: Some(manifest_path.to_owned()),
+                integration_test,
+            })
         };
-        let new = ["tools/new/src/tests/mod.rs", "tools/new/tests/smoke.rs"];
-        let workspace = [
-            "tools/workspace/src/tests/mod.rs",
-            "tools/workspace/tests/smoke.rs",
-        ];
-        for tests in [new, workspace] {
-            assert_eq!(select(tests, None)?, [cargo(None, Some("smoke"))]);
-        }
+        let of_unknown_package = [TestRunHint::Cargo {
+            package: None,
+            manifest_path: None,
+            integration_test: Some("smoke".into()),
+        }];
+        assert_eq!(hints("tools/new", false)?, of_unknown_package);
+        assert_eq!(hints("tools/workspace", false)?, of_unknown_package);
         assert_eq!(
-            select(new, Some("tools/new/Cargo.toml"))?,
-            [
-                cargo(Some("root"), None),
-                cargo(Some("root"), Some("smoke"))
-            ]
+            hints("tools/app", false)?,
+            of_package("app", "tools/app/Cargo.toml")
         );
+        for directory in ["tools/new", "tools/app"] {
+            assert_eq!(hints(directory, true)?, of_package("root", "Cargo.toml"));
+        }
         Ok(())
     }
 
@@ -893,11 +894,7 @@ mod tests {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
         for manifest_path in ["Cargo.toml", "tools/app/Cargo.toml"] {
-            let mut package = node(manifest_path, "package_instance", None);
-            package.properties = serde_json::from_value(json!({
-                "ecosystem": "cargo", "name": "app", "manifest_path": manifest_path
-            }))?;
-            graph.nodes.push(package);
+            graph.nodes.push(cargo_package("app", manifest_path));
         }
         let result = impact_paths_set(
             &graph,
