@@ -57,7 +57,7 @@ function specifierOf(moduleSpecifier: Expression | undefined): string {
 }
 
 /** `[local name, imported name]` */
-export function clauseNames({ name, namedBindings }: ImportClause): Array<[string, string]> {
+function clauseNames({ name, namedBindings }: ImportClause): Array<[string, string]> {
   const named = namedBindings && isNamedImports(namedBindings) ? [...namedBindings.elements] : [];
   return [
     ...(name ? [[name.text, "default"] as [string, string]] : []),
