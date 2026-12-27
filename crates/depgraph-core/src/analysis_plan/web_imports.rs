@@ -74,11 +74,30 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
 }
 
 /// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
-/// A period at the end of the line before can end a comment, so it does not count.
 fn continues_name(before: &str) -> bool {
-    let member = before.trim_end_matches([' ', '\t']);
+    let code = before_comments(before);
     before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
-        || (member.ends_with('.') && !member.ends_with("..."))
+        || (code.ends_with('.') && !code.ends_with("..."))
+}
+
+/// The text up to the last code, without the spaces and the comments after it.
+fn before_comments(text: &str) -> &str {
+    let mut code = text;
+    loop {
+        let trimmed = code.trim_end();
+        let line = trimmed.rfind('\n').map_or(0, |index| index + 1);
+        let comment = if trimmed.ends_with("*/") {
+            trimmed.rfind("/*")
+        } else if code[trimmed.len()..].contains('\n') {
+            trimmed[line..].find("//").map(|index| line + index)
+        } else {
+            None
+        };
+        match comment {
+            Some(start) => code = &trimmed[..start],
+            None => return trimmed,
+        }
+    }
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -628,12 +647,15 @@ import Card from "./Card.astro";
     fn a_method_in_an_astro_template_loads_nothing() -> Result<()> {
         let imports = extract_astro(
             r#"{api.import.defer("./a")}{api?.import.source("./b")}{api
-  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{api. import("./h")}{ready && (
+  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{api. import("./h")}{api.
+  import("./i")}{api. /* a note. */ require("./j")}{api. // One.
+  // Two.
+  import("./k")}{ready && /* now. */ import("./block")}{ready && (
   // Load it lazily.
   import.defer("./real")
 )}"#,
         )?;
-        assert_eq!(imports, ["./real", "./spread"]);
+        assert_eq!(imports, ["./block", "./real", "./spread"]);
         Ok(())
     }
 
