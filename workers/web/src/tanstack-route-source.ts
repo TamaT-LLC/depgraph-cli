@@ -35,7 +35,12 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
-const TYPE_JOINERS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken]);
+const INDEX_LITERALS: Kinds = new Set([SyntaxKind.NumericLiteral, SyntaxKind.StringLiteral]);
+/** The tokens that a part of the same type always follows. */
+const TYPE_JOINERS: Kinds = new Set([
+  SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken, SyntaxKind.EqualsGreaterThanToken,
+  SyntaxKind.TypeOfKeyword, SyntaxKind.KeyOfKeyword, SyntaxKind.ReadonlyKeyword, SyntaxKind.ImportKeyword,
+]);
 const TYPE_PARTS: Kinds = new Set([
   ...TYPE_JOINERS, SyntaxKind.LessThanToken, SyntaxKind.GreaterThanToken, SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken,
 ]);
@@ -197,9 +202,15 @@ function declarationOf(tokens: Tokens, opener: number): number | null {
   return type.length === 0 || isOneType(type) ? keyword : null;
 }
 
+/** Whether a bracket behind a type is `[]`, `[0]` or `["router"]`. Any other one, such as `[options.router]`, can start a statement. */
+function opensTypeSuffix(type: Tokens, opener: number): boolean {
+  const closer = INDEX_LITERALS.has(kindAt(type, opener + 1)) ? opener + 2 : opener + 1;
+  return TYPE_JOINERS.has(kindAt(type, opener - 1)) || kindAt(type, closer) === SyntaxKind.CloseBracketToken;
+}
+
 /** Whether a token without brackets around it continues a type such as `Partial<Options> & base.Config[]`. A statement without a semicolon before it can start with any other one. */
 function continuesType(type: Tokens, index: number): boolean {
-  if (kindAt(type, index) === SyntaxKind.OpenBracketToken) return kindAt(type, index + 1) === SyntaxKind.CloseBracketToken;
+  if (kindAt(type, index) === SyntaxKind.OpenBracketToken) return opensTypeSuffix(type, index);
   return TYPE_PARTS.has(kindAt(type, index)) || TYPE_JOINERS.has(kindAt(type, index - 1));
 }
 

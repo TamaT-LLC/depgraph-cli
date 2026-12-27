@@ -209,7 +209,7 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
   // Without a tree in the file, an object that nothing uses still adds none.
   const { "tsr.config.json": _, ...withoutJson } = files;
-  for (const type of ["", ": Options", ": Partial<base.Options> & Other[]", ": Record<string, string>", ": { virtualRouteConfig: string; target?: string }"]) {
+  for (const type of ["", ": Options", ": Partial<base.Options> & Other[]", ": Parameters<typeof tanstackRouter>[0]", `: Config["router"]["options"]`, ": typeof defaults", `: import("./types").Options`, ": readonly [Options]", ": Record<string, string>", ": { virtualRouteConfig: string; target?: string }"]) {
     assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const unused${type} = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}` })), [], type);
   }
   for (const config of [
