@@ -65,8 +65,8 @@ export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") ||
 
 const NAME_CHARACTER = "[\\p{L}\\p{N}_.~+@-]";
 
-/** Where a path of its own starts: not in the middle of another path, or after a prefix that Vite puts before one. */
-const PATH_START = `(?:(?<!${NAME_CHARACTER}|[)\\]])|(?<=/@fs|/@id/__x00__))`;
+/** Where a path of its own starts: not in the middle of another path, with or without a prefix of Vite. */
+const PATH_START = `(?<=(?<!${NAME_CHARACTER}|[)\\]])(?:/@fs|/@id/__x00__)?)`;
 
 /** The rest of a path. An ID can hold several paths, as in `/repo/a.js|/repo/b.js` and `/repo/a.css?from=/repo/a.js`. */
 const restOfPath = (root: string): string => `((?:(?!${PATH_START}${root})[^\\0:?#&=,;|!"'\`])*)`;
@@ -78,8 +78,8 @@ const restOfPath = (root: string): string => `((?:(?!${PATH_START}${root})[^\\0:
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
-  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]");
-  return id.replace(new RegExp(`${root}(?!${NAME_CHARACTER})${restOfPath(root)}`, "gu"), "<repo>$1");
+  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]") + `(?!${NAME_CHARACTER})`;
+  return id.replace(new RegExp(`${root}${restOfPath(root)}`, "gu"), "<repo>$1");
 }
 
 /**
