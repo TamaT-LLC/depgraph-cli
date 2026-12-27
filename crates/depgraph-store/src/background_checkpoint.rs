@@ -6,6 +6,7 @@
 //! commit only appends to it.
 
 use std::{
+    ops::{Deref, DerefMut},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,6 +28,10 @@ const CHANGED_ROWS_PER_CHECKPOINT: u64 = 4_096;
 /// Once the log is this long, a commit waits until all of it is copied, and the
 /// next transaction writes the log from its start again. Without this limit, a
 /// writer that never pauses would keep in the log all that it writes.
+///
+/// A reader that stays in an old transaction keeps the log growing, as it does
+/// when SQLite copies the log itself. The commit goes on after one attempt then:
+/// a scan must not wait or fail because somebody reads the store.
 const MAX_LOG_BYTES: u64 = if cfg!(test) { 1 << 22 } else { 1 << 30 };
 
 /// The rows that commits may add to the log during one copy before they wait
@@ -185,20 +190,55 @@ fn copy_log(connection: &Connection) -> Option<(u64, u64)> {
     Some((pages.try_into().ok()?, copied.try_into().ok()?))
 }
 
+/// A store that leaves copying the write-ahead log to another connection until
+/// this is dropped.
+#[must_use = "dropping this ends the copying"]
+pub struct BackgroundCheckpointing<'a> {
+    store: &'a mut Store,
+}
+
+impl BackgroundCheckpointing<'_> {
+    /// Does what dropping this does, and reports why it failed.
+    pub fn stop(self) -> Result<()> {
+        self.store.stop_background_checkpoints()
+    }
+}
+
+impl Deref for BackgroundCheckpointing<'_> {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        self.store
+    }
+}
+
+impl DerefMut for BackgroundCheckpointing<'_> {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.store
+    }
+}
+
+impl Drop for BackgroundCheckpointing<'_> {
+    fn drop(&mut self) {
+        let _ = self.store.stop_background_checkpoints();
+    }
+}
+
 impl Store {
-    /// Leaves copying the write-ahead log to another connection until
-    /// [`Self::stop_background_checkpoints`], where that is possible.
-    pub fn start_background_checkpoints(&mut self) -> Result<()> {
-        self.stop_background_checkpoints()?;
-        self.background_checkpoints = BackgroundCheckpoints::start(&self.connection);
-        if self.background_checkpoints.is_some() {
-            self.set_autocheckpoint(0)?;
+    /// Leaves copying the write-ahead log to another connection, where that is
+    /// possible, for as long as the answer lives.
+    pub fn with_background_checkpoints(&mut self) -> Result<BackgroundCheckpointing<'_>> {
+        let checkpointing = BackgroundCheckpointing { store: self };
+        let store = &mut *checkpointing.store;
+        store.background_checkpoints = BackgroundCheckpoints::start(&store.connection);
+        if store.background_checkpoints.is_some() {
+            store.set_autocheckpoint(0)?;
         }
-        Ok(())
+        Ok(checkpointing)
     }
 
     /// Waits until the log is copied. Commits copy it again from now on.
-    pub fn stop_background_checkpoints(&mut self) -> Result<()> {
+    pub(crate) fn stop_background_checkpoints(&mut self) -> Result<()> {
         if self.background_checkpoints.take().is_some() {
             self.set_autocheckpoint(DEFAULT_AUTOCHECKPOINT_PAGES)?;
         }
@@ -270,12 +310,12 @@ mod tests {
             .execute_batch("CREATE TABLE rows_of_test(value TEXT)")?;
         let size_before = std::fs::metadata(&path)?.len();
 
-        store.start_background_checkpoints()?;
-        assert_eq!(autocheckpoint(&store)?, 0);
-        write_rows(&mut store)?;
+        let mut checkpointing = store.with_background_checkpoints()?;
+        assert_eq!(autocheckpoint(&checkpointing)?, 0);
+        write_rows(&mut checkpointing)?;
         assert_eq!(std::fs::metadata(&path)?.len(), size_before);
-        store.request_background_checkpoint();
-        store.stop_background_checkpoints()?;
+        checkpointing.request_background_checkpoint();
+        checkpointing.stop()?;
 
         assert!(std::fs::metadata(&path)?.len() > size_before);
         assert_eq!(autocheckpoint(&store)?, limit);
@@ -290,13 +330,13 @@ mod tests {
         store
             .connection
             .execute_batch("CREATE TABLE rows_of_test(value TEXT)")?;
-        store.start_background_checkpoints()?;
+        let mut checkpointing = store.with_background_checkpoints()?;
         for _ in 0..16 {
-            write_rows(&mut store)?;
-            store.request_background_checkpoint();
+            write_rows(&mut checkpointing)?;
+            checkpointing.request_background_checkpoint();
         }
         let log_bytes = std::fs::metadata(directory.path().join("store.db-wal"))?.len();
-        store.stop_background_checkpoints()?;
+        checkpointing.stop()?;
         let database_bytes = std::fs::metadata(&path)?.len();
         assert!(
             log_bytes < database_bytes / 2,
@@ -305,11 +345,23 @@ mod tests {
         Ok(())
     }
 
+    // Only Unix can tell that the path still names the file of the writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_that_is_given_up_ends_the_copying() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path().join("store.db"))?;
+        drop(store.with_background_checkpoints()?);
+        assert!(store.background_checkpoints.is_none());
+        assert_eq!(autocheckpoint(&store)?, DEFAULT_AUTOCHECKPOINT_PAGES);
+        Ok(())
+    }
+
     #[test]
     fn a_store_in_memory_keeps_its_commits_as_they_are() -> Result<()> {
         let mut store = Store::open_in_memory()?;
-        store.start_background_checkpoints()?;
-        assert!(store.background_checkpoints.is_none());
-        store.stop_background_checkpoints()
+        let checkpointing = store.with_background_checkpoints()?;
+        assert!(checkpointing.background_checkpoints.is_none());
+        checkpointing.stop()
     }
 }
