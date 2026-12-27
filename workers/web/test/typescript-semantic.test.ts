@@ -4264,7 +4264,7 @@ test("semantic asset imports distinguish file dependencies from missing type dec
 });
 
 /** The semantic outcome of every import, re-export and type use, as `kind specifier line -> target or reason`. */
-async function semanticImportOutcomes(context: TestContext, sources: Record<string, string>): Promise<{ outcomes: string[]; calls: string[] }> {
+async function semanticImportOutcomes(context: TestContext, sources: Record<string, string | Uint8Array>): Promise<{ outcomes: string[]; calls: string[] }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-files-without-definitions-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));
   const files = Object.keys(sources).map((relativePath) => path.join(root, relativePath));
@@ -4332,6 +4332,41 @@ test("an import of JSON leads to the file, with the types of its contents", asyn
   assert.deepEqual(calls, [
     "call data.list.map 10 -> external_system",
     "call name.trim 9 -> external_system",
+  ]);
+});
+
+test("JSON that only text names takes no room from the imported JSON", async (context) => {
+  const names = Array.from({ length: 8 }, (_, index) => `./a${index}.json`);
+  const examples = names.map((name) => `import("${name}")`).join(" ");
+  const { outcomes } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","target":"esnext","allowJs":true}}',
+    // Together they are as large as all JSON that the compiler gets.
+    ...Object.fromEntries(names.map((name) => [name, `"${"x".repeat(1024 * 1024 - 2)}"`])),
+    "z.json": '{"name":"z"}',
+    "documented.js": `/** @example ${examples} */\nimport z from "./z.json";\nexport const name = z;`,
+    "index.ts": [
+      'import z from "./z.json";',
+      `/** @type {${examples}} */`,
+      `export const values = [z, '${examples}'];`,
+    ].join("\n"),
+  });
+  assert.deepEqual(outcomes, [
+    "web_import ./z.json 1 -> z.json",
+    "web_import ./z.json 2 -> z.json",
+  ]);
+});
+
+test("the compiler gets no JSON that is not UTF-8 or that is too large once its numbers are written out", async (context) => {
+  const { outcomes } = await semanticImportOutcomes(context, {
+    ...PACKAGE_WITH_BUNDLER,
+    "numbers.json": `[${Array.from({ length: 200_000 }, () => "1e20").join()}]`,
+    "not-utf8.json": Buffer.from([0x22, 0xff, 0x22]),
+    "index.ts": 'import numbers from "./numbers.json";\nimport text from "./not-utf8.json";\nexport const values = [numbers, text];',
+  });
+  assert.deepEqual(outcomes, [
+    "web_import ./not-utf8.json 2 -> asset_type_declaration_unavailable",
+    "web_import ./numbers.json 1 -> asset_type_declaration_unavailable",
   ]);
 });
 

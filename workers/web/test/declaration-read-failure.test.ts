@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { ANALYSIS_UNIT_CONTRACT_VERSION, parseAnalysisUnitRequest } from "../src/analysis-unit";
-import { hadUnexpectedFailure, walkFiles } from "../src/fs";
+import { hadUnexpectedFailure, readUtf8Within, walkFiles } from "../src/fs";
 import { scan } from "../src/scanner";
 
 async function fixture(context: { after(fn: () => Promise<void>): void }): Promise<string> {
@@ -76,4 +76,19 @@ test("a declaration that exists but cannot be opened is noted as a failure", asy
   assert.equal(witness.web_lockfile_reads, undefined, JSON.stringify(witness));
   assert.equal(witness.web_lockfile_projection, undefined, JSON.stringify(witness));
   assert.ok(witness.web_node_modules_probes !== undefined, "the rest of the witness is still reported");
+});
+
+test("a file that opens but cannot be read has no text", async (context) => {
+  const root = await fixture(context);
+  const promises = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const open = promises.open;
+  let closed = 0;
+  promises.open = (async () => ({
+    stat: async () => { throw Object.assign(new Error("input/output error"), { code: "EIO" }); },
+    close: async () => { closed += 1; },
+  })) as unknown as typeof open;
+  syncBuiltinESMExports();
+  context.after(() => { promises.open = open; syncBuiltinESMExports(); });
+  assert.equal(await readUtf8Within(root, path.join(root, "package.json"), 1024), null);
+  assert.equal(closed, 1);
 });
