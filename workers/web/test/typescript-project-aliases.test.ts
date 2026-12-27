@@ -240,6 +240,27 @@ test("a package stays a candidate when only a module suffix leads its alias to a
   assert.deepEqual(typed.targets.map((target) => target.kind === "file" && path.relative(root, target.absolutePath)), ["apps/web/src/ui.ios.ts", "packages/typed/src/index.ts"]);
 });
 
+test("a missing entry keeps an import open whichever project has the conditions that avoid it", async (context) => {
+  const options = { moduleSuffixes: [".ios", ""], paths: { lib: ["../../packages/lib/index"] } };
+  const withCondition = { include: ["src"], compilerOptions: { ...options, customConditions: ["source"] } };
+  const withoutCondition = { include: ["src"], compilerOptions: options };
+  for (const [first, second] of [[withCondition, withoutCondition], [withoutCondition, withCondition]]) {
+    const { resolver, workspace, root } = await resolverFor(context, {
+      "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+      "packages/lib/package.json": { name: "lib", version: "1.0.0", exports: { source: "./index.ios.ts", default: "./dist/index.js" } },
+      "packages/lib/index.ios.ts": "export {};",
+      "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { lib: "workspace:*" } },
+      "apps/web/tsconfig.json": { files: [], references: [{ path: "./tsconfig.first.json" }, { path: "./tsconfig.second.json" }] },
+      "apps/web/tsconfig.first.json": first!,
+      "apps/web/tsconfig.second.json": second!,
+      "apps/web/src/main.ts": "export {};",
+    });
+    const main = path.join(root, "apps/web/src/main.ts");
+    const { status, mayHaveOtherTargets, targets } = await resolver.resolve({ ...importOf("lib"), useTypesCondition: true }, main, owningPackage(workspace, main));
+    assert.deepEqual([status, mayHaveOtherTargets, targets.length], ["candidates", true, 1]);
+  }
+});
+
 test("a relative import stays open when only one project of the file has rootDirs", async (context) => {
   const { resolve } = await resolverFor(context, {
     "package.json": PACKAGE,

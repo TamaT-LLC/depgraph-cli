@@ -1174,6 +1174,33 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
 }
 
 #[test]
+fn a_declaration_in_another_root_dir_leaves_a_style_import_open() -> Result<()> {
+    let resolution_with = |other: &str| {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one"]}}"#,
+            ),
+            ("apps/web/src/style.css", ""),
+            (other, ""),
+            ("apps/web/src/main.ts", "import styles from './style.css';"),
+        ])?;
+        let web = executable(&plan, "apps/web").id.clone();
+        let (target, resolution) = only_web_import(&plan);
+        anyhow::Ok((target.map(|id| id == web), resolution))
+    };
+    assert_eq!(
+        resolution_with("packages/one/style.css.d.ts")?,
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    assert_eq!(
+        resolution_with("packages/one/style.css")?,
+        (Some(true), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
 fn data_in_one_root_dir_does_not_settle_an_import_that_may_be_for_types() -> Result<()> {
     let target_with = |second: &str| {
         let plan = plan_with_web_configs(&[

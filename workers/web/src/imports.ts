@@ -4489,11 +4489,16 @@ function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTarg
   return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
 }
 
+/** Of outcomes with the same targets, one that says that there may be others. */
+function mostOpen(outcomes: readonly Resolution[]): Resolution {
+  return outcomes.find(({ mayHaveOtherTargets }) => mayHaveOtherTargets) ?? outcomes[0]!;
+}
+
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
   const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
-  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
+  if (new Set(keys).size === 1) return withUnlocated(mostOpen(outcomes), unlocated);
   const found = outcomes.filter(({ targets }) => targets.length > 0);
   const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
   const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));

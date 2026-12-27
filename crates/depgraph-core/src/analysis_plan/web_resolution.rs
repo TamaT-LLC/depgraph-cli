@@ -352,9 +352,14 @@ pub(super) fn resolve_in_root_dirs(
     if owner_of(&path, WorkerLookup::Types).is_some() {
         return None;
     }
+    // The path itself comes first, and then the same one in the other directories.
     let paths = root_dirs
         .iter()
-        .map(|roots| paths_in_other_root_dirs(&path, &roots.directories))
+        .map(|roots| {
+            let mut paths = vec![path.clone()];
+            paths.extend(paths_in_other_root_dirs(&path, &roots.directories));
+            paths
+        })
         .collect::<Vec<_>>();
     let unit_of = |path: &str| {
         most_specific_executable(path, AnalysisAdapter::Web, units).map(|unit| unit.id.as_str())
@@ -369,29 +374,26 @@ pub(super) fn resolve_in_root_dirs(
         .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension));
     // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
     let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
-        || std::iter::once(&path)
-            .chain(paths.iter().flatten())
+        || paths
+            .iter()
+            .flatten()
             .any(|directory| files.contains_key(&format!("{directory}/package.json")));
     if !is_asset && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
-    let owner_in = |paths: &[String], lookup| paths.iter().find_map(|path| owner_of(path, lookup));
-    let mut owners = paths
-        .iter()
-        .map(|paths| owner_in(paths, WorkerLookup::Runtime))
-        .collect::<BTreeSet<_>>();
+    let owners_for = |lookup| {
+        paths
+            .iter()
+            .map(|paths| paths.iter().find_map(|path| owner_of(path, lookup)))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut owners = owners_for(WorkerLookup::Runtime);
     if owners.iter().all(Option::is_none) {
         return None;
     }
-    // An import for types passes over `.json` and `.astro` files, and the plan does not tell it apart.
-    let of_types = paths
-        .iter()
-        .filter_map(|paths| owner_in(paths, WorkerLookup::Types));
-    owners.extend(
-        of_types
-            .chain(owner_of(&path, WorkerLookup::Runtime))
-            .map(Some),
-    );
+    // The plan does not tell apart an import for types, which may find another file.
+    let of_types = owners_for(WorkerLookup::Types);
+    owners.extend(of_types.into_iter().filter(Option::is_some));
     Some(shared_owner(owners))
 }
 
@@ -447,10 +449,10 @@ fn owner_of_first_file(
     })
 }
 
-/// What a relative import without an extension may load.
-#[derive(Clone, Copy)]
+/// What a relative import may load whose extension is not one of a script.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerLookup {
-    /// Also `.json` and `.astro` files.
+    /// Also `.json` and `.astro` files, and the file with the name itself.
     Runtime,
     Types,
 }
@@ -484,7 +486,8 @@ fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
                     .map(move |extension| format!("{path}{index}{extension}"))
             });
             // A file without any extension is not tried.
-            let named = (!extension.is_empty()).then(|| path.to_owned());
+            let named =
+                (lookup == WorkerLookup::Runtime && !extension.is_empty()).then(|| path.to_owned());
             return named.into_iter().chain(appended).collect();
         }
     };
