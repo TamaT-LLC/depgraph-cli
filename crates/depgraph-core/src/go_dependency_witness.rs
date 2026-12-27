@@ -7,8 +7,8 @@
 //! module requirements and replacements, workspace membership/replacements,
 //! checksum files, and vendor manifests. A vendor directory never proves a
 //! requirement, because the worker loads with `-mod=readonly` and reads the
-//! module cache instead. A missing or ambiguous input makes
-//! the witness unavailable, which deliberately disables semantic reuse. With
+//! module cache instead. A missing or ambiguous input makes the witness
+//! unavailable, which deliberately disables semantic reuse. With
 //! [`compute_go_module_witness`], the module-cache contents of the modules the
 //! checksum files list are inputs too, and can prove a requirement.
 
@@ -226,8 +226,7 @@ impl<'a> SourceReader<'a> {
     }
 
     fn run(&mut self, module_cache: Option<&mut GoModuleCache>) -> GoDependencyWitness {
-        let paths = self.paths.clone();
-        for relative in paths {
+        for relative in std::mem::take(&mut self.paths) {
             if !valid_relative_path(&relative) {
                 self.reasons.insert("invalid-relative-path".to_owned());
                 continue;
@@ -259,7 +258,8 @@ impl<'a> SourceReader<'a> {
                 continue;
             }
             if relative == "vendor/modules.txt" || relative.ends_with("/vendor/modules.txt") {
-                // The worker's dependency snapshot records its digest.
+                // Only its digest is an input: the worker's dependency
+                // snapshot, and so the Go profile ID, holds it.
                 self.read_input(&relative);
             }
         }
