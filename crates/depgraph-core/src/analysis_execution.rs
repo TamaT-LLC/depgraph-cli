@@ -41,8 +41,9 @@ use crate::{
     rust_unit_inputs::{include_targets, includes_are_unchanged},
     scan::ScanCacheMode,
     worker::{
-        AdapterKind, GO_BUILD_CACHE_ENV, WEB_SCAN_CACHE_ENV, WorkerEvents, WorkerOutput,
-        WorkerSpec, WorkerUnitInput, execute_worker_unit, replay_analysis_checkpoint_raw,
+        AdapterKind, GO_BUILD_CACHE_ENV, KeptWorkers, WEB_SCAN_CACHE_ENV, WorkerEvents,
+        WorkerOutput, WorkerSpec, WorkerUnitInput, execute_worker_unit,
+        replay_analysis_checkpoint_raw,
     },
 };
 
@@ -688,6 +689,7 @@ struct RunningUnit {
     index: usize,
     unit_id: String,
     adapter: AdapterKind,
+    takes_more_units: bool,
     /// When its worker started, once the task has told the executor.
     started: Option<Instant>,
 }
@@ -698,6 +700,7 @@ impl RunningUnit {
             index,
             unit_id: item.unit_id.clone(),
             adapter: item.spec.adapter,
+            takes_more_units: takes_more_units(item),
             started: None,
         }
     }
@@ -902,6 +905,7 @@ where
         reference_bindings,
         prerequisites,
         scan_caches,
+        kept_workers: KeptWorkers::new(&config.scan),
         progress,
         shared_inventory: None,
         go_inventory: None,
@@ -1057,6 +1061,7 @@ struct UnitSchedule<'a, V> {
     reference_bindings: Vec<Option<ReferenceBinding>>,
     prerequisites: Vec<Option<usize>>,
     scan_caches: BTreeMap<&'static str, ScanBuildCache>,
+    kept_workers: KeptWorkers,
     progress: AnalysisExecutionProgress,
     shared_inventory: Option<Arc<Vec<u8>>>,
     go_inventory: Option<Arc<Vec<u8>>>,
@@ -1092,6 +1097,7 @@ where
         let not_replayed = std::mem::take(&mut self.not_replayed).into_keys();
         self.ready
             .extend(waiting.chain(not_replayed).map(|index| (index, None)));
+        self.end_idle_workers();
     }
 
     fn has_waiting_units(&self) -> bool {
@@ -1363,14 +1369,17 @@ where
             .and_then(|env| Some((env, self.scan_caches.get(env)?.path().to_path_buf())));
         let task_unit = RunningUnit::waiting(index, &item);
         let slot = self.slots.admit(index);
+        let kept_workers = self.kept_workers.clone();
+        let more_units = takes_more_units(&item) && self.units_for_kept_workers() > 0;
         let start_notices = self.start_notices.clone();
         let task = self.running.spawn(async move {
             if !slot.start(&cancellation).await {
                 return None;
             }
             let started = Instant::now();
+            // Before the notice: a worker that no waiting unit needs is ended.
+            let kept_worker = kept_workers.take(&item.spec, slot.free_slots());
             let _ = start_notices.send((tokio::task::id(), started));
-            let mut spec = item.spec.clone();
             let inventory_file = (|| -> Result<_> {
                 let mut file = tempfile::Builder::new()
                     .prefix("depgraph-unit-inventory-")
@@ -1407,18 +1416,17 @@ where
                         serde_json::to_writer(&mut writer, request)?;
                         writer.flush()?;
                     }
-                    spec.leading_args.push("--analysis-unit".into());
-                    spec.leading_args.push(file.path().as_os_str().to_owned());
                     Ok(file)
                 })
                 .transpose();
             let files = inventory_file
                 .and_then(|inventory| request_file.map(|request| (inventory, request)));
-            let mut output = match files {
+            let (mut output, worker) = match files {
                 Ok((inventory_file, request_file)) => {
                     let inventory = inventory_file.path().to_path_buf();
-                    let mut output = execute_worker_unit(
-                        spec,
+                    let unit_request = request_file.as_ref().map(|file| file.path().to_path_buf());
+                    let (mut output, worker) = execute_worker_unit(
+                        &item.spec,
                         WorkerUnitInput {
                             root,
                             scan_id,
@@ -1426,9 +1434,12 @@ where
                             profiles,
                             cancellation,
                             inventory,
+                            unit_request,
+                            more_units,
                             scan_cache,
                             runtime_versions: Some(runtime_versions),
                         },
+                        kept_worker,
                     )
                     .await;
                     if !inventory_unchanged(inventory_file.path(), &inventory_bytes) {
@@ -1442,24 +1453,27 @@ where
                         output.events.clear();
                     }
                     drop(request_file);
-                    output
+                    (output, worker)
                 }
-                Err(error) => WorkerOutput {
-                    adapter: spec.adapter,
-                    events: WorkerEvents::default(),
-                    stderr: String::new(),
-                    stderr_truncated: false,
-                    error: Some(error.to_string()),
-                    failure_kind: Some(crate::worker::WorkerFailureKind::Other),
-                    security_violation: crate::worker::is_security_error(&error.to_string()),
-                    peak_memory_bytes: None,
-                },
+                Err(error) => {
+                    let error = error.to_string();
+                    let output = WorkerOutput {
+                        security_violation: crate::worker::is_security_error(&error),
+                        error: Some(error),
+                        failure_kind: Some(crate::worker::WorkerFailureKind::Other),
+                        ..WorkerOutput::empty(item.spec.adapter)
+                    };
+                    (output, None)
+                }
             };
             if let Err(error) = validate_unit_output(&item, &output, false) {
                 output.error = Some(format!("security policy violation: {error}"));
                 output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
                 output.security_violation = true;
                 output.events.clear();
+            }
+            if let Some(worker) = worker.filter(|_| output.error.is_none()) {
+                kept_workers.keep(worker);
             }
             slot.finish(output.memory_bytes());
             Some((
@@ -1486,6 +1500,7 @@ where
             unit_id,
             adapter,
             started,
+            ..
         } = self
             .running_units
             .remove(&task_id)
@@ -1532,7 +1547,22 @@ where
             }
         };
         self.ready.insert(index, result);
+        self.end_idle_workers();
         Ok(())
+    }
+
+    /// How many units that did not start can run in a worker of another unit.
+    fn units_for_kept_workers(&self) -> usize {
+        let items = (self.pending.iter().map(|(_, item)| item)).chain(self.not_replayed.values());
+        let admitted = self.running_units.values();
+        items.filter(|item| takes_more_units(item)).count()
+            + (admitted.filter(|unit| unit.takes_more_units && unit.started.is_none())).count()
+    }
+
+    /// Ends the kept workers that no waiting unit needs, so they do not hold
+    /// memory until the scan ends.
+    fn end_idle_workers(&self) {
+        self.kept_workers.end_all_but(self.units_for_kept_workers());
     }
 
     fn note_duration(&mut self, index: usize, started: Instant, finished: Instant) {
@@ -1744,6 +1774,11 @@ fn failed_task_output(adapter: AdapterKind, error: &JoinError) -> WorkerOutput {
     }
 }
 
+/// Whether the worker of the unit may run more units of the scan after it.
+fn takes_more_units(item: &AnalysisWorkItem) -> bool {
+    item.spec.adapter == AdapterKind::Web && item.request.is_some()
+}
+
 /// The environment variable that names the cache which the units of one scan
 /// share.
 fn scan_cache_env(
@@ -1752,7 +1787,7 @@ fn scan_cache_env(
 ) -> Option<&'static str> {
     match item.spec.adapter {
         AdapterKind::Go if binding.is_some() => Some(GO_BUILD_CACHE_ENV),
-        AdapterKind::Web if item.request.is_some() => Some(WEB_SCAN_CACHE_ENV),
+        AdapterKind::Web if takes_more_units(item) => Some(WEB_SCAN_CACHE_ENV),
         _ => None,
     }
 }
@@ -3042,6 +3077,154 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
         assert!(ids.eq(["slow:typed", "a:syntax", "b:syntax", "c:syntax"]));
         assert!(!ingested[0].1 && ingested[1].1 && ingested[2].1);
         assert!(!log.contains(&"start slow:semantic".to_owned()));
+        Ok(())
+    }
+
+    /// A worker that takes further requests runs the Web units one after
+    /// another. A unit that fails there runs again in a worker of its own, one
+    /// that violates the security policy does not, and no worker outlives the
+    /// scan.
+    #[tokio::test]
+    async fn web_units_share_a_worker_that_ends_with_the_scan() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let log = temp.path().join("log");
+        let worker = temp.path().join("worker.mjs");
+        let script = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+const arg = key => args[args.indexOf(key) + 1];
+const TYPESCRIPT = { typescript_analysis_mode:'semantic-definition-graph', typescript_project_model_status:'ready', typescript_typechecker_status:'definition-graph-emitted', typescript_definition_graph_status:'ready', typescript_semantic_graph_emission:'definition-graph-v1', typescript_semantic_node_count:'0', typescript_semantic_relation_count:'0', typescript_semantic_issue_count:'0', typescript_release_gate:'release-gate-pending' };
+// The last unit has no other after it, so its new worker is not asked to stay.
+const finished = process.env.DEPGRAPH_ANALYSIS_UNIT_REQUESTS === 'stdin' ? '{"analysis_unit_finished":true}\n' : '';
+let earlier = 0;
+const run = file => {
+  const request = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const name = request.unit_id;
+  fs.appendFileSync(LOG, `${process.pid} ${name}\n`);
+  if (name === 'fails-later' && earlier > 0) process.exit(1);
+  const common = { protocol_version:'1.0', scan_id:arg('--scan-id'), adapter:'web', adapter_version:'0.1.0' };
+  const coverage = { profiles:1, files_discovered:0, files_analyzed:0, files_skipped:0, dependency_sites:0, resolved:0, candidates:0, external:0, unresolved:0, unsupported_syntax:0, project_code_executed:false, completeness:['syntax-complete'], reasons:[] };
+  const profile = { id:'web:'+name, language:'web', features:[], environment:{}, properties:{ analysis_unit_contract:request.contract_version, analysis_unit_id:name, analysis_unit_root:request.unit_root, analysis_stage:request.stage, ...TYPESCRIPT } };
+  const events = [
+    { event:'scan_started', seq:1, root:arg('--root'), project_code_executed:name === 'violates-later' && earlier > 0, safe_mode:true },
+    { event:'profile_declared', seq:2, profile },
+    { event:'profile_completed', seq:3, profile_id:profile.id, coverage },
+    { event:'scan_completed', seq:4, coverage },
+  ];
+  process.stdout.write(events.map(event => JSON.stringify({...common, ...event}) + '\n').join('') + finished);
+  process.stderr.write(`log of ${name}\n` + finished);
+  earlier += 1;
+};
+run(arg('--analysis-unit'));
+for await (const line of readline.createInterface({ input: process.stdin })) run(JSON.parse(line).analysis_unit);
+"#;
+        std::fs::write(
+            &worker,
+            script.replace("LOG", &serde_json::to_string(&log)?),
+        )?;
+        let units = ["a", "b", "fails-later", "violates-later", "c"];
+        let work = units.map(|unit| AnalysisWorkItem {
+            read_witness: None,
+            key_parts: BTreeMap::new(),
+            unit_id: unit.to_owned(),
+            request: Some(json!({
+                "contract_version":"depgraph-analysis-unit-v1",
+                "unit_id":unit,
+                "unit_root":".",
+                "stage":"syntax",
+                "source_paths":[]
+            })),
+            checkpoint_key: None,
+            spec: WorkerSpec {
+                adapter: AdapterKind::Web,
+                program: "node".into(),
+                leading_args: vec![worker.clone().into_os_string()],
+                display: "kept worker fixture".into(),
+                artifact_path: worker.clone(),
+                runtime_requirement: None,
+                expected_version: None,
+                release_attested: false,
+                attested_rust_sysroot: None,
+            },
+        });
+        let mut config = Config::default();
+        config.scan.max_concurrent_units = 1;
+        let mut store = Store::open(temp.path().join("store.sqlite"))?;
+        let context = AnalysisExecutionContext {
+            root: &root,
+            scan_id: "kept-worker",
+            config: &config,
+            cache_mode: ScanCacheMode::Disabled,
+            cancellation: &CancellationToken::new(),
+            tool_fingerprints: &ToolFingerprintMemo::default(),
+        };
+        let mut outputs = Vec::new();
+        execute_analysis_units(
+            &mut store,
+            &context,
+            work.into(),
+            |_, unit, output| {
+                outputs.push((
+                    unit.to_owned(),
+                    output.security_violation,
+                    output.stderr.clone(),
+                ));
+                assert_eq!(
+                    output.error.is_some(),
+                    output.security_violation,
+                    "{unit}: {:?}",
+                    output.error
+                );
+                Ok(output.error.is_none())
+            },
+            |_, _| true,
+        )
+        .await?;
+        let expected = units.map(|unit| {
+            let violates = unit == "violates-later";
+            (unit.to_owned(), violates, format!("log of {unit}\n"))
+        });
+        assert_eq!(outputs, expected);
+        let recorded = std::fs::read_to_string(&log)?;
+        let runs = (recorded.lines())
+            .map(|line| {
+                line.split_once(' ')
+                    .context("a run has a process and a unit")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ran = runs.iter().map(|(_, unit)| *unit).collect::<Vec<_>>();
+        assert_eq!(
+            ran,
+            [
+                "a",
+                "b",
+                "fails-later",
+                "fails-later",
+                "violates-later",
+                "c"
+            ]
+        );
+        let processes = runs.iter().map(|(process, _)| *process).collect::<Vec<_>>();
+        assert_eq!(processes[..3], [processes[0]; 3]);
+        assert_eq!(processes[3..5], [processes[3]; 2]);
+        assert_eq!(BTreeSet::from_iter(&processes).len(), 3);
+        #[cfg(unix)]
+        for process in processes {
+            let process = process.parse::<i32>()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // The process stays known until it is reaped.
+            while unsafe { libc::kill(process, 0) } == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker {process} outlived its scan"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         Ok(())
     }
 

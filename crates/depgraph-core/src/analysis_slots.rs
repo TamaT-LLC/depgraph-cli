@@ -220,6 +220,16 @@ impl UnitSlot {
         }
     }
 
+    /// The slots of the lane that no unit uses.
+    pub(crate) fn free_slots(&self) -> usize {
+        let queue = self.slots.queue.borrow();
+        let lane = match self.work {
+            UnitWork::Worker => &queue.workers,
+            UnitWork::Replay => &queue.replays,
+        };
+        lane.concurrency.saturating_sub(lane.running.len())
+    }
+
     /// Gives the slot to the next unit, and notes the result of this one, which
     /// waits for the Store.
     pub(crate) fn finish(self, result_bytes: usize) {

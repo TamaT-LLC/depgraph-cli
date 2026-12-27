@@ -5,6 +5,7 @@ use std::{
     io::{BufWriter, Cursor, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::{
         Arc,
@@ -25,15 +26,18 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
+    process::{ChildStderr, ChildStdout, Command},
     time::timeout,
 };
 use walkdir::WalkDir;
 
 mod events;
+mod kept;
 use events::AcceptedEvents;
 pub use events::WorkerEvents;
 pub(crate) use events::{EncodedEvent, encoded_event_name};
+pub(crate) use kept::{KeptWorker, KeptWorkers};
+use kept::{UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN, UnitOutput, WorkerProcess};
 
 use crate::{
     BOUNDED_QUERY_RELEASE_SMOKE_FIXTURE_PATH, BOUNDED_QUERY_RELEASE_SMOKE_QUERY,
@@ -338,6 +342,8 @@ struct WorkerExecution {
     failure_kind: Option<WorkerFailureKind>,
     security_violation: bool,
     peak_memory_bytes: Option<u64>,
+    /// The worker, when it waits for another unit.
+    kept_worker: Option<KeptWorker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2044,6 +2050,8 @@ pub(crate) async fn execute_python_worker(
             WorkerRequestFiles {
                 delta_request: None,
                 inventory: Some(file.path()),
+                unit_request: None,
+                more_units: false,
                 scan_cache: None,
                 runtime_versions: None,
             },
@@ -2065,6 +2073,10 @@ pub(crate) struct WorkerUnitInput {
     pub profiles: ProfileConfig,
     pub cancellation: CancellationToken,
     pub inventory: PathBuf,
+    /// Names the unit to a worker that does not analyze the whole repository.
+    pub unit_request: Option<PathBuf>,
+    /// Whether the worker may run more units after this one.
+    pub more_units: bool,
     /// Scan-scoped cache directory that units of this adapter share, and the
     /// environment variable that names it to the worker.  The Go worker admits
     /// it only when it lies outside the scan root.
@@ -2073,27 +2085,80 @@ pub(crate) struct WorkerUnitInput {
     pub runtime_versions: Option<Arc<RuntimeVersionCache>>,
 }
 
-pub(crate) async fn execute_worker_unit(spec: WorkerSpec, input: WorkerUnitInput) -> WorkerOutput {
-    let adapter = spec.adapter;
-    let result = execute_worker_inner_with_request(
-        &spec,
-        &input.root,
-        &input.scan_id,
-        &input.config,
-        &input.profiles,
-        WorkerRequestFiles {
-            delta_request: None,
-            inventory: Some(&input.inventory),
-            scan_cache: input.scan_cache.as_ref(),
-            runtime_versions: input.runtime_versions.as_deref(),
-        },
-        async move {
-            input.cancellation.cancelled().await;
-            Ok(())
-        },
-    )
-    .await;
-    worker_output(adapter, result)
+/// Runs one unit, in `kept_worker` if there is one. Returns the worker too when
+/// it waits for another unit.
+pub(crate) async fn execute_worker_unit(
+    spec: &WorkerSpec,
+    input: WorkerUnitInput,
+    kept_worker: Option<KeptWorker>,
+) -> (WorkerOutput, Option<KeptWorker>) {
+    if let Some(worker) = kept_worker {
+        let (output, worker) = execute_worker_unit_in(spec, &input, Some(worker)).await;
+        let is_final = output.error.is_none()
+            || output.security_violation
+            || matches!(
+                output.failure_kind,
+                Some(WorkerFailureKind::Cancelled | WorkerFailureKind::OutputLimit)
+            );
+        if is_final {
+            return (output, worker);
+        }
+        // Whatever the earlier units left behind may be the cause.
+        tracing::warn!(
+            worker = spec.display,
+            error = output.error,
+            "a worker failed after it finished other units; the unit runs again in a new worker"
+        );
+    }
+    execute_worker_unit_in(spec, &input, None).await
+}
+
+async fn execute_worker_unit_in(
+    spec: &WorkerSpec,
+    input: &WorkerUnitInput,
+    kept_worker: Option<KeptWorker>,
+) -> (WorkerOutput, Option<KeptWorker>) {
+    let WorkerUnitInput {
+        root,
+        scan_id,
+        config,
+        profiles,
+        ..
+    } = input;
+    let files = WorkerRequestFiles {
+        delta_request: None,
+        inventory: Some(&input.inventory),
+        unit_request: input.unit_request.as_deref(),
+        more_units: input.more_units,
+        scan_cache: input.scan_cache.as_ref(),
+        runtime_versions: input.runtime_versions.as_deref(),
+    };
+    let cancellation = async {
+        input.cancellation.cancelled().await;
+        Ok(())
+    };
+    let mut result = if let Some(worker) = kept_worker {
+        match worker.request(files.unit_request, &input.inventory).await {
+            Ok(process) => {
+                let cancellation = std::pin::pin!(cancellation);
+                run_in_worker(process, spec, root, scan_id, config, &files, cancellation).await
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        execute_worker_inner_with_request(
+            spec,
+            root,
+            scan_id,
+            config,
+            profiles,
+            files,
+            cancellation,
+        )
+        .await
+    };
+    let kept_worker = (result.as_mut().ok()).and_then(|execution| execution.kept_worker.take());
+    (worker_output(spec.adapter, result), kept_worker)
 }
 
 pub(crate) async fn execute_worker_delta_with_cancellation(
@@ -2192,6 +2257,8 @@ where
         WorkerRequestFiles {
             delta_request,
             inventory: None,
+            unit_request: None,
+            more_units: false,
             scan_cache: None,
             runtime_versions: None,
         },
@@ -2203,26 +2270,29 @@ where
 struct WorkerRequestFiles<'a> {
     delta_request: Option<&'a WorkerDeltaRequest>,
     inventory: Option<&'a Path>,
+    unit_request: Option<&'a Path>,
+    more_units: bool,
     scan_cache: Option<&'a (&'static str, PathBuf)>,
     runtime_versions: Option<&'a RuntimeVersionCache>,
 }
 
-async fn execute_worker_inner_with_request<F>(
+/// Starts a worker on its first unit. The files that it was given are removed
+/// when they are dropped, so they have to outlive the unit.
+async fn launch_worker<F>(
     spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
     root: &Path,
     scan_id: &str,
     config: &ScanConfig,
     profiles: &ProfileConfig,
-    input: WorkerRequestFiles<'_>,
-    cancellation: F,
-) -> Result<WorkerExecution>
+    input: &WorkerRequestFiles<'_>,
+    cancellation: Pin<&mut F>,
+) -> Result<(WorkerProcess, Vec<tempfile::NamedTempFile>)>
 where
     F: Future<Output = std::io::Result<()>>,
 {
     let adapter = spec.adapter.into();
     let delta_request = input.delta_request;
     let program = resolve_worker_program(spec, root)?;
-    tokio::pin!(cancellation);
     if let Some(requirement) = &spec.runtime_requirement {
         let program_path = Path::new(&program);
         if let Some(cached) = input
@@ -2234,13 +2304,9 @@ where
             let before = input
                 .runtime_versions
                 .and_then(|cache| cache.trusted_stamp(program_path));
-            let output = run_probe_with_signal(
-                &program,
-                &[OsString::from("--version")],
-                root,
-                cancellation.as_mut(),
-            )
-            .await?;
+            let output =
+                run_probe_with_signal(&program, &[OsString::from("--version")], root, cancellation)
+                    .await?;
             if !output.status.success() {
                 bail!("Node.js runtime version check failed");
             }
@@ -2253,7 +2319,7 @@ where
         }
     }
 
-    let neutral_cwd = neutral_working_directory(root)?;
+    let working_directory = neutral_working_directory(root)?;
     let generated_inventory = if input.inventory.is_none() {
         Some(
             if adapter == RepositoryAdapter::Scheduled(AdapterKind::Go) {
@@ -2293,14 +2359,21 @@ where
         delta_request_file = Some(file);
     }
     let mut command = Command::new(&program);
+    command.args(&spec.leading_args);
+    if let Some(unit) = input.unit_request {
+        command.arg("--analysis-unit").arg(unit);
+    }
     command
-        .args(&spec.leading_args)
         .arg("--root")
         .arg(root)
         .arg("--scan-id")
         .arg(scan_id)
-        .current_dir(&neutral_cwd.path)
-        .stdin(Stdio::null())
+        .current_dir(&working_directory.path)
+        .stdin(if input.more_units {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -2366,6 +2439,9 @@ where
     {
         command.env("DEPGRAPH_SCAN_PROFILE", "1");
     }
+    if input.more_units {
+        command.env(UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN);
+    }
     if let Some((name, directory)) = input.scan_cache {
         command.env(name, directory);
     }
@@ -2387,7 +2463,7 @@ where
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to start {}", spec.display))?;
-    let process_guard = ProcessTreeGuard::attach(&child)
+    let guard = ProcessTreeGuard::attach(&child)
         .with_context(|| format!("failed to isolate {} process tree", spec.display))?;
     let stdout = child
         .stdout
@@ -2397,6 +2473,71 @@ where
         .stderr
         .take()
         .context("worker stderr pipe is unavailable")?;
+    let requests = child.stdin.take();
+    let process = WorkerProcess {
+        child,
+        guard,
+        requests,
+        stdout,
+        stderr,
+        _working_directory: working_directory,
+    };
+    let request_files = [generated_inventory, delta_request_file];
+    Ok((process, request_files.into_iter().flatten().collect()))
+}
+
+/// How a unit ended.
+enum UnitEnd {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    /// The worker waits for the next unit.
+    Finished(ChildStdout, ChildStderr),
+}
+
+async fn execute_worker_inner_with_request<F>(
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+    profiles: &ProfileConfig,
+    input: WorkerRequestFiles<'_>,
+    cancellation: F,
+) -> Result<WorkerExecution>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(cancellation);
+    let (process, _request_files) = launch_worker(
+        spec,
+        root,
+        scan_id,
+        config,
+        profiles,
+        &input,
+        cancellation.as_mut(),
+    )
+    .await?;
+    run_in_worker(process, spec, root, scan_id, config, &input, cancellation).await
+}
+
+/// Waits for the output of a worker that knows its unit, and checks it.
+async fn run_in_worker<F>(
+    mut process: WorkerProcess,
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+    input: &WorkerRequestFiles<'_>,
+    mut cancellation: Pin<&mut F>,
+) -> Result<WorkerExecution>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
+    let adapter = spec.adapter.into();
+    let delta_request = input.delta_request;
+    let more_units = process.requests.is_some();
+    let (stdout, stdout_back) = UnitOutput::new(process.stdout, more_units);
+    let (stderr, stderr_back) = UnitOutput::new(process.stderr, more_units);
+    let (child, process_guard) = (&mut process.child, &process.guard);
     let stdout_task = tokio::spawn(read_capped(stdout, config.max_protocol_bytes));
     let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
     let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
@@ -2413,26 +2554,43 @@ where
     let mut errors = Vec::new();
     let mut failure_kinds = Vec::new();
     enum WaitResult {
-        Process(std::result::Result<std::io::Result<std::process::ExitStatus>, ()>),
+        Unit(std::result::Result<UnitEnd, ()>),
         Cancelled(std::io::Result<()>),
         Memory(std::io::Result<u64>),
     }
     let wait_result = tokio::select! {
         result = async {
             let budget = Duration::from_secs(config.worker_timeout_seconds);
+            let given_back = async {
+                match tokio::join!(stdout_back, stderr_back) {
+                    (Ok(stdout), Ok(stderr)) => UnitEnd::Finished(stdout, stderr),
+                    // A stream that ended belongs to a process that ends.
+                    _ => std::future::pending().await,
+                }
+            };
+            let end = async {
+                tokio::select! {
+                    status = child.wait() => UnitEnd::Exited(status),
+                    finished = given_back => finished,
+                }
+            };
             if observe_progress {
-                crate::worker_progress::wait_with_progress(child.wait(), budget, progress_receiver).await
+                crate::worker_progress::wait_with_progress(end, budget, progress_receiver).await
             } else {
-                timeout(budget, child.wait()).await.map_err(|_| ())
+                timeout(budget, end).await.map_err(|_| ())
             }
         } => {
-            WaitResult::Process(result)
+            WaitResult::Unit(result)
         }
         signal = cancellation.as_mut() => WaitResult::Cancelled(signal),
         memory = process_guard.wait_for_memory_limit(config.max_worker_memory_bytes) => WaitResult::Memory(memory),
     };
+    let mut finished = None;
     match wait_result {
-        WaitResult::Process(Ok(Ok(status))) if !status.success() => {
+        WaitResult::Unit(Ok(UnitEnd::Finished(stdout, stderr))) => {
+            finished = Some((stdout, stderr));
+        }
+        WaitResult::Unit(Ok(UnitEnd::Exited(Ok(status)))) if !status.success() => {
             errors.push(format!("{} exited with {status}", spec.display));
             // Adapters use 124 when an internal operation exhausts its time
             // budget, so the scheduler can retry a smaller analysis unit.
@@ -2442,18 +2600,18 @@ where
                 WorkerFailureKind::NonzeroExit
             });
         }
-        WaitResult::Process(Ok(Ok(_))) => {}
-        WaitResult::Process(Ok(Err(error))) => {
+        WaitResult::Unit(Ok(UnitEnd::Exited(Ok(_)))) => {}
+        WaitResult::Unit(Ok(UnitEnd::Exited(Err(error)))) => {
             errors.push(format!("failed to wait for {}: {error}", spec.display));
             failure_kinds.push(WorkerFailureKind::Other);
         }
-        WaitResult::Process(Err(_)) => {
+        WaitResult::Unit(Err(())) => {
             errors.push(format!(
                 "{} timed out after {} seconds",
                 spec.display, config.worker_timeout_seconds
             ));
             failure_kinds.push(WorkerFailureKind::Timeout);
-            terminate_worker(&mut child, &process_guard).await;
+            terminate_worker(child, process_guard).await;
         }
         WaitResult::Cancelled(signal) => {
             if let Err(error) = signal {
@@ -2463,7 +2621,7 @@ where
                 errors.push(format!("{} cancelled by user", spec.display));
                 failure_kinds.push(WorkerFailureKind::Cancelled);
             }
-            terminate_worker(&mut child, &process_guard).await;
+            terminate_worker(child, process_guard).await;
         }
         WaitResult::Memory(result) => {
             match result {
@@ -2482,12 +2640,21 @@ where
                     failure_kinds.push(WorkerFailureKind::Other);
                 }
             }
-            terminate_worker(&mut child, &process_guard).await;
+            terminate_worker(child, process_guard).await;
         }
     }
-    // A well-behaved worker has no live descendants after its direct process
-    // exits. Closing the tree here also guarantees inherited pipes reach EOF.
-    process_guard.terminate();
+    let peak_memory_bytes = process_guard.peak_memory_bytes();
+    let kept_worker = if let Some((stdout, stderr)) = finished {
+        process.stdout = stdout;
+        process.stderr = stderr;
+        Some(KeptWorker::new(spec, process))
+    } else {
+        // A well-behaved worker has no live descendants after its direct
+        // process exits. Closing the tree here also guarantees inherited pipes
+        // reach EOF.
+        process_guard.terminate();
+        None
+    };
 
     let previous_error_count = errors.len();
     let (stdout_bytes, stdout_truncated) =
@@ -2584,7 +2751,8 @@ where
         error,
         failure_kind,
         security_violation,
-        peak_memory_bytes: process_guard.peak_memory_bytes(),
+        peak_memory_bytes,
+        kept_worker,
     })
 }
 
@@ -2875,6 +3043,12 @@ impl ProcessTreeGuard {
                 "worker memory accounting is unavailable",
             ))
         }
+    }
+
+    /// Starts to measure the peak of the next unit.
+    fn forget_peak_memory(&self) {
+        self.peak_memory_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self> {

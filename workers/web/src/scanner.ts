@@ -40,6 +40,7 @@ import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import {
   analyzeTypeScriptProject,
+  type KeptCompiler,
   TYPESCRIPT_COMPILER_VERSION,
   TYPESCRIPT_SOURCE_EXTENSIONS,
   missingModuleSpecifier,
@@ -2899,6 +2900,7 @@ export async function scan(
   progress: ProgressReporter = NOOP_PROGRESS,
   analysisUnit: AnalysisUnitRequest | null = null,
   scanCache: ScanCache = NO_SCAN_CACHE,
+  keptCompiler?: KeptCompiler,
 ): Promise<ScanModel> {
   // Keep direct library callers in sync with the worker entrypoint. A unit
   // scan owns its stream profile while structural and semantic definition
@@ -3294,6 +3296,7 @@ export async function scan(
       frameworkConfigPaths,
       deferDependencyValidation: true,
       scanCache,
+      keptCompiler,
       ...(analysisUnit === null ? {} : {
         sourcePaths: new Set(analysisUnit.source_paths),
         astPaths: astSelection!.paths,
