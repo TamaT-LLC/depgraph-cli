@@ -232,7 +232,7 @@ const isDeclaredFunction = (expression: Tokens): boolean => (
 /** Whether an expression is a function, and not the result of calling one. */
 function startsFunction(expression: Tokens): boolean {
   if (kindAt(expression, 1) === SyntaxKind.EqualsGreaterThanToken) return true;
-  if (isDeclaredFunction(expression)) return wholeFunction(expression).length === expression.length;
+  if (isDeclaredFunction(expression)) return kindAt(expression, wholeFunction(expression).length) !== SyntaxKind.OpenParenToken;
   if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return kindAt(expression, 0) === SyntaxKind.AsyncKeyword;
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
