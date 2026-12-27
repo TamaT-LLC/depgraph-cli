@@ -98,13 +98,21 @@ fn ends_with_member_access(before: &str) -> bool {
     })
 }
 
-/// Whether a comment is open at the end of the text. The `//` of a web address opens none.
+/// Whether a comment is open at the end of the text. The `//` of an address in quotes opens none.
 fn may_be_in_comment(text: &str) -> bool {
     let line = text.rsplit('\n').next().unwrap_or(text);
     text.rfind("/*") > text.rfind("*/")
-        || line.match_indices("//").any(|(index, _)| {
-            !line[..index].ends_with("http:") && !line[..index].ends_with("https:")
-        })
+        || line
+            .match_indices("//")
+            .any(|(index, _)| !ends_with_quoted_scheme(&line[..index]))
+}
+
+fn ends_with_quoted_scheme(text: &str) -> bool {
+    text.strip_suffix(':').is_some_and(|scheme| {
+        scheme
+            .trim_end_matches(|part: char| part.is_ascii_alphanumeric())
+            .ends_with(['"', '\'', '`'])
+    })
 }
 
 /// Whether the text holds only spaces and comments.
@@ -679,6 +687,7 @@ import Card from "./Card.astro";
             r#"{api. /* a note. */ require("./a")}"#,
             "{api. // One.\n  // Two.\n  import(\"./a\")}",
             "{client(\"https://example.com\").\n  import(\"./a\")}",
+            "{client(\"wss://example.com\").\n  import(\"./a\")}",
             r#"{client(`/api/${id}`).import("./a")}"#,
             r#"{ready ? <p>it's</p> : api.import("./a")}"#,
             r#"{/* Use api.import("./a") here. */ ready}"#,
