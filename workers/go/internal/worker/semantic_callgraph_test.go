@@ -7,6 +7,7 @@ import (
 
 	"golang.org/x/tools/go/callgraph"
 	"golang.org/x/tools/go/callgraph/cha"
+	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -161,4 +162,8 @@ func indexGoSSAGraph(input *goSSAInput, graph *callgraph.Graph) goSSAGraphIndex 
 		}
 	}
 	return index
+}
+
+func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
+	return goSSAProgramCompleteness(roots, nil)
 }

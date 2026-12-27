@@ -70,7 +70,7 @@ updated: 2026-10-16
 | Node.js / pnpm baseline | `24.18.0` / `10.33.0` |
 | Bundled TypeScript compiler | `7.0.2` |
 
-2026-07-22 時点で Milestone 0〜1 の MVP に加え、Milestone 2 の Go semantic vertical sliceを実装済みである。Go workerは制限付き`go/packages`、`go/types`、serial SSAからsymbol/type/generic instance、`declares`、`extends`、`implements`、`instantiates`、`type_uses`、value `references`、exact `calls`、RTA/CHA candidate `may_call`と明示profileのVTA refinementをprotocol semantic graphとして出力する。reflection、unsafe、go:linkname、assembly、plugin、cgo/native callbackは専用reason・source span・profileを持つcall-graph boundary siteと相関diagnosticへ保持し、exact/candidate targetを捏造しない。これらはSQLite evidence storeへ保存され、symbol/type selector、deps/dependents/why/cycles/unresolved、JSON/DOT/Mermaid exportの対象となる。
+2026-07-22 時点で Milestone 0〜1 の MVP に加え、Milestone 2 の Go semantic vertical sliceを実装済みである。Go workerは制限付き`go/packages`、`go/types`、SSAからsymbol/type/generic instance、`declares`、`extends`、`implements`、`instantiates`、`type_uses`、value `references`、exact `calls`、RTA/CHA candidate `may_call`と明示profileのVTA refinementをprotocol semantic graphとして出力する。reflection、unsafe、go:linkname、assembly、plugin、cgo/native callbackは専用reason・source span・profileを持つcall-graph boundary siteと相関diagnosticへ保持し、exact/candidate targetを捏造しない。これらはSQLite evidence storeへ保存され、symbol/type selector、deps/dependents/why/cycles/unresolved、JSON/DOT/Mermaid exportの対象となる。
 
 Milestone 2のrelease candidateは`v0.2.0-rc.1`とする。5 targetのnative package gateに加え、公開直前に全archive/checksumを再取得してmanifest、SBOM、project/third-party license、worker/runtime attestationを集約検証し、結果を`release-verification.json`としてGitHub prereleaseへ添付する。機能範囲、安全境界、完全性条件、既知制約は[release note](../releases/v0.2.0-rc.1.md)をcanonicalな配布時説明とする。
 
@@ -875,7 +875,7 @@ release compatibilityとdoctorはtarget matrixと`separate-target-specific-first
 ### 10.1 Package / Type Scan（Go vertical slice実装済み）
 
 1. worker runtimeのGo version、GOOS、GOARCH、強制された`CGO_ENABLED=0`、設定済みbuild tagsをprofileへ記録し、`go.mod` / `go.work`は静的にparseする。検証baselineはGo 1.27.5であり、差異はbest-effort diagnosticとする。
-2. offline/read-only、telemetry/cgo/external driver無効、公式`x/mod`検証、repository symlink事前拒否の制約下で`go/packages.Load`を実行する。module全体のtyped loadが不完全な場合、そのmoduleのtyped結果を破棄し、parser inventoryを維持する。独立して成功したmoduleのsemantic結果は保持できる。
+2. offline/read-only、telemetry/cgo/external driver無効、公式`x/mod`検証、repository symlink事前拒否の制約下で`go/packages.Load`によりpackageを列挙し、依存先から順に型検査する。依存先の構文木と型情報は、使い終えた時点で手放す（VTAを除く）。型とエラーは`go/packages.Load`で型検査まで行った場合と同じで、列挙だけで同じと言えない場合はその方法で読み直す。module全体のtyped loadが不完全な場合、そのmoduleのtyped結果を破棄し、parser inventoryを維持する。独立して成功したmoduleのsemantic結果は保持できる。
 3. retained ASTと`go/types.Info`からnamed/local symbol、method、closure、package initializer、named type、generic function/type instanceを生成する。
 4. semantic relationとして`declares`、`extends`、`implements`、`instantiates`、dependency siteを持つ`type_uses`を生成する。`go/types.Info.Uses` / `Selections`で解決したvalue occurrenceは`value_reference` site / `references` edgeとし、call/type-use/importとの所有規則で重複を除外する。
 5. named objectはresolver identity、local objectはenclosing symbolとrepository-relative source spanをcanonical identityへ含める。absolute checkout rootはsemantic identityへ含めない。
@@ -885,7 +885,7 @@ release compatibilityとdoctorはtarget matrixと`separate-target-specific-first
 - `go/types`で静的に解決できるfunction、method、closure、generic instanceは`calls / resolved / exact`とする。
 - builtinおよびworkspace外functionは`calls / external / exact`とする。
 - type conversionはcall siteとして計上しない。
-- interface dispatchとfunction-value dispatchは`InstantiateGenerics | BuildSerially`のSSAで解析する。
+- interface dispatchとfunction-value dispatchは`InstantiateGenerics | BuildSerially`で作ったSSAで解析する。`BuildSerially`は、programのbuildを1つずつ進める`x/tools`の指定で、profileの`go_ssa_builder_mode`はこの指定を記録する。VTA以外では、workerが複数のpackageを並列にbuildする。
 - completeなmain/test programでRTA到達可能なsiteはRTAを使用する。
 - library、dependency bodyが不完全なprogram、RTAで到達しないsiteはCHAへfallbackする。
 - RTAとCHAは、program全体のcall graphを作らず、候補が必要なsiteと、その先のsynthetic wrapperだけを解決する。whole programの候補は、`rta.Analyze`と`cha.CallGraph`が示すものと同じである。package scopeのCHAは、dependencyが宣言するmethodも候補に入れる。関数、型、interfaceの関係はmain packageの間で共有し、dependencyの関数の本体は、呼び出しを読み取ったあとに解放する。VTAを要求したときは本体を残す。
@@ -910,7 +910,7 @@ parser inventoryはtyped loadの成否にかかわらず保持する。typed pac
 
 partial/fallback時は`go-packages-parser-fallback`、loaded後のextractor失敗時は`go-semantic-incomplete`をcoverage reasonへ記録する。safe scanでは全経路で`project_code_executed=false`を維持する。
 
-stable IDはcanonical JSONから生成し、module/package、node/site/edge、diagnostic、file coverage、candidate target、conditionをcanonical sortする。SSAはserialにbuildする。同一source、Go toolchain、GOOS/GOARCH、build tags、およびoffline dependency snapshotを決定性の入力とする。Go profile ID v2は`go_dependency_snapshot_status`と`go_dependency_snapshot_fingerprint`を入力に含める。
+stable IDはcanonical JSONから生成し、module/package、node/site/edge、diagnostic、file coverage、candidate target、conditionをcanonical sortする。SSAはpackage単位で並列にbuildし（VTAはserial）、candidateはbuildの順番に依存しない。同一source、Go toolchain、GOOS/GOARCH、build tags、およびoffline dependency snapshotを決定性の入力とする。Go profile ID v2は`go_dependency_snapshot_status`と`go_dependency_snapshot_fingerprint`を入力に含める。
 
 offline dependency snapshotはADR-008に従う。canonical fingerprintへ含める入力は、module requirement / replace / workspace replaceのlocator、`go.sum` / `go.work.sum`のchecksum entry、存在する`vendor/modules.txt`のdigest、および実際にtyped loadが参照したdependency packageのactive / compiled / other / embed file contentである。dependency sourceはadmitted module-cache、repository内local replacement、またはmoduleごとの`vendor`配下だけを読む。module-cache / checkoutのabsolute prefixは、module path + version、`repo:`相対path、package import path、module root相対file pathへ正規化してからcanonical sortする。
 
@@ -1937,7 +1937,7 @@ digest、ref/tag検証、PR記録項目、patch release時も変わらないance
 
 ### Milestone 2: Semantic Graph
 
-- Go types / serial SSA vertical slice: 実装済み
+- Go types / SSA vertical slice: 実装済み
 - Go symbol / type / value reference / direct call / RTA・CHA candidate callとCLI query/export E2E: 実装済み（value referenceはIssue #58、2026-07-21）
 - Go opt-in VTA refinement: 実装済み（Issue #56、2026-07-22）
 - Go reflection / unsafe / go:linkname / assembly / plugin / cgo/native callback境界台帳: 実装済み（Issue #57、2026-07-22）

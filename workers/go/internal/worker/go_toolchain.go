@@ -35,9 +35,13 @@ func goCommandVersion(root string) string {
 	defer environment.cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), goCommandVersionTimeout)
 	defer cancel()
+	return goCommandVersionIn(ctx, environment.NeutralRoot, append(environment.Values, "GOWORK=off"))
+}
+
+func goCommandVersionIn(ctx context.Context, directory string, environment []string) string {
 	command := exec.CommandContext(ctx, "go", "env", "GOVERSION")
-	command.Dir = environment.NeutralRoot
-	command.Env = append(environment.Values, "GOWORK=off")
+	command.Dir = directory
+	command.Env = environment
 	command.WaitDelay = goCommandOutputWait
 	output, err := command.Output()
 	if err != nil {

@@ -18,6 +18,9 @@ type goCallFacts struct {
 	// callerPkgs are the packages whose call sites have to be resolved.
 	callerPkgs map[*types.Package]struct{}
 	callers    []*ssa.Function // the known functions of these packages
+	// condensed are the packages whose functions are built and scanned. The value
+	// tells whether the package was created from syntax.
+	condensed map[*ssa.Package]bool
 
 	functionIDs map[*ssa.Function]int
 	functions   []goCallFunction
@@ -104,22 +107,29 @@ type goDynamicCall struct {
 
 func newGoCallFacts(program *ssa.Program, callerPkgs map[*types.Package]struct{}) *goCallFacts {
 	return &goCallFacts{
-		program: program, callerPkgs: callerPkgs,
+		program: program, callerPkgs: callerPkgs, condensed: map[*ssa.Package]bool{},
 		functionIDs: map[*ssa.Function]int{}, interfacesByMethod: map[int][]int{},
 		invokeIDs: map[goInvokeKey]int{}, methodIDs: map[goMethodKey]int{}, methodsByFunc: map[*types.Func]int{},
 		invokedMethods: map[goInvokeOnType]int{},
 	}
 }
 
-// buildAndCondense builds the SSA program package by package. It scans the
+// buildAndCondense builds the SSA packages that are not built yet. It scans the
 // functions of a package as soon as they are built and then drops the bodies
 // that no call site has to be resolved in. The bodies of all dependencies
 // together take more memory than the rest of the analysis.
 func (facts *goCallFacts) buildAndCondense() {
-	for _, pkg := range facts.program.AllPackages() {
-		pkg.Build()
-		facts.condense(goSSADeclaredFunctions(pkg))
-	}
+	buildGoSSAPackages(slices.DeleteFunc(facts.program.AllPackages(), func(pkg *ssa.Package) bool {
+		_, isCondensed := facts.condensed[pkg]
+		return isCondensed
+	}), newGoSSABuilding(), facts.condense)
+}
+
+// isSyntactic reports whether a built package was created from syntax. Only
+// then its initialiser has a body.
+func (facts *goCallFacts) isSyntactic(pkg *ssa.Package) bool {
+	isSyntactic, isCondensed := facts.condensed[pkg]
+	return isSyntactic || !isCondensed && len(pkg.Func("init").Blocks) > 0
 }
 
 // goSSADeclaredFunctions returns the functions and methods that a package
@@ -143,13 +153,19 @@ func goSSADeclaredFunctions(pkg *ssa.Package) []*ssa.Function {
 	return functions
 }
 
-// condense scans the functions, and the built functions that they use, and
-// drops the bodies of dependencies.
-func (facts *goCallFacts) condense(functions []*ssa.Function) {
+// condense scans the functions of a built package, and the wrappers and
+// instances that they use, and drops the bodies of dependencies.
+func (facts *goCallFacts) condense(pkg *ssa.Package) {
+	facts.condensed[pkg] = facts.isSyntactic(pkg)
+	functions := goSSADeclaredFunctions(pkg)
 	for len(functions) > 0 {
 		last := len(functions) - 1
 		function := functions[last]
 		functions = functions[:last]
+		if declaring := goSSADeclaringPackage(function); declaring != nil && declaring != pkg {
+			// It may still be being built.
+			continue
+		}
 		id := facts.functionID(function)
 		if facts.functions[id].scanned || len(function.Blocks) == 0 {
 			continue
@@ -165,6 +181,18 @@ func (facts *goCallFacts) condense(functions []*ssa.Function) {
 			dropGoSSABody(function)
 		}
 	}
+}
+
+// goSSADeclaringPackage returns the package that a function is built with. It is
+// nil for wrappers and instances: the packages that use one wait for it.
+func goSSADeclaringPackage(function *ssa.Function) *ssa.Package {
+	for function.Parent() != nil {
+		function = function.Parent()
+	}
+	if goSSAFunctionIsSynthetic(function) || function.Origin() != nil {
+		return nil
+	}
+	return function.Pkg
 }
 
 // dropGoSSABody removes the body of a function. Closures and free variables

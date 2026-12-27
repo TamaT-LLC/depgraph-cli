@@ -58,6 +58,9 @@ type goSSAInput struct {
 	// package-scope hybrid loader declares package-with-declaration-deps so
 	// the SSA stage never attempts RTA/VTA over export-data dependencies.
 	ProgramScope goSSAProgramScope
+	// Dependencies are the packages whose SSA functions are built already. It is
+	// nil when all packages of Roots come with syntax.
+	Dependencies *goSSADependencies
 }
 
 func (input *goSSAInput) programScope() goSSAProgramScope {
@@ -65,6 +68,14 @@ func (input *goSSAInput) programScope() goSSAProgramScope {
 		return goSSAProgramScopeWholeProgram
 	}
 	return input.ProgramScope
+}
+
+// releaseDependencies lets go of the SSA program that was built while loading.
+func (input *goSSAInput) releaseDependencies() {
+	if input != nil {
+		input.Dependencies.abandon()
+		input.Dependencies = nil
+	}
 }
 
 type goTypedFile struct {
@@ -114,8 +125,18 @@ func loadGoPackagesInventory(root string, modules []Module, work WorkFile, tags 
 	return loadGoPackagesInventoryWith(root, modules, work, tags, packages.Load, goPackagesLoadTimeout)
 }
 
-func loadGoPackagesInventoryForModules(root string, modules, inventoryModules []Module, work WorkFile, tags []string, files *repositoryInventory, progress AnalysisProgressFunc) goPackagesInventory {
-	return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout, files, progress)
+func loadGoPackagesInventoryForModules(root string, modules, inventoryModules []Module, work WorkFile, tags []string, keeps goDependencyContents, files *repositoryInventory, progress AnalysisProgressFunc) goPackagesInventory {
+	if keeps == goDependencySyntax {
+		return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout, files, progress)
+	}
+	loader, useDependencies := goDependencyLoader(keeps == goDependencyCallFacts)
+	inventory := loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, loader, goPackagesLoadTimeout, files, progress)
+	var inputs []*goSSAInput
+	for _, typed := range inventory.TypedPackages {
+		inputs = append(inputs, typed.SSAInput)
+	}
+	useDependencies(inputs)
+	return inventory
 }
 
 func loadGoPackagesInventoryWith(root string, modules []Module, work WorkFile, tags []string, loader goPackagesLoadFunc, timeout time.Duration) (inventory goPackagesInventory) {
