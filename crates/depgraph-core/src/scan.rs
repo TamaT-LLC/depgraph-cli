@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     analysis_canonical::SourceBatchAliases,
-    analysis_checkpoint::{StoredEvents, UnitCheckpointStore},
+    analysis_checkpoint::{PruneGuard, StoredEvents, UnitCheckpointStore},
     analysis_execution::{
         AnalysisExecutionContext, AnalysisExecutionProgress, AnalysisInputValidation,
         AnalysisUnitProgress, AnalysisWorkItem, TypedReferenceFingerprint, execute_analysis_units,
@@ -1181,6 +1181,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         }
         _ => None,
     };
+    // Runs after the last result was read, however the scan ends.
+    let checkpoint_pruning = checkpoints.clone().map(PruneGuard);
     let mut checkpoint_notes = CheckpointNotes::new();
     let stored_results_before = scan_before
         .as_ref()
@@ -1801,7 +1803,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         for (adapter, (stderr, truncated)) in logs.into_iter().flatten() {
             store.save_adapter_log(&scan_id, adapter, &stderr, truncated)?;
         }
-        graph = ScanGraph::Repeated(snapshot);
+        graph = ScanGraph::Repeated(Box::new(snapshot));
     } else if !cancellation.is_cancelled() {
         let ingest_started = Instant::now();
         if let Some(scan) = &mut repeated {
@@ -1850,11 +1852,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         }
     }
     // Nothing is read from a checkpoint any more.
-    if let Some(checkpoints) = &checkpoints
-        && let Err(error) = checkpoints.prune()
-    {
-        tracing::warn!(scan_id, %error, "analysis checkpoint directory could not be pruned");
-    }
+    drop(checkpoint_pruning);
     failures.extend(
         unit_failures
             .into_inner()
@@ -2385,7 +2383,7 @@ enum ScanGraph {
     /// In the rows of the scan.
     Staged,
     /// In a stored snapshot. The scan has no rows of its own.
-    Repeated(RepeatedSnapshot),
+    Repeated(Box<RepeatedSnapshot>),
 }
 
 impl ScanGraph {
@@ -6186,7 +6184,7 @@ mod tests {
             let events = checkpoints
                 .store_result("scan", unit_id, &WorkerEvents::from(stream.to_vec()))?
                 .context("the result was not stored")?;
-            let note = serde_json::from_value(json!({"events": events}))?;
+            let note = serde_json::from_value(json!({"events": events, "is_partial": false}))?;
             Ok((unit_id.to_owned(), Arc::new(note)))
         };
         let notes = CheckpointNotes::from([store("taken")?, store("new")?, store("reused")?]);
@@ -6227,6 +6225,39 @@ mod tests {
             ["taken", "new", "reused"].map(is_kept),
             [true, false, false]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_fails_prunes_the_checkpoints_too() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = web_project(temp.path())?;
+        let config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let path = store.database_path().context("no store file")?;
+        let base = path.with_file_name(".depgraph");
+        let stores = std::fs::read_dir(base.join("analysis-checkpoints-v1"))?;
+        let directory = stores.last().context("no checkpoint directory")??.path();
+        let checkpoints = || -> Result<usize> { Ok(std::fs::read_dir(&directory)?.count()) };
+        for index in 0..5_000 {
+            std::fs::write(directory.join(format!("{index}.json")), "{}")?;
+        }
+        rusqlite::Connection::open(&path)?.execute_batch(
+            // The logs come after all units of a scan that repeats another one.
+            "CREATE TRIGGER fail_log BEFORE INSERT ON adapter_logs
+             BEGIN SELECT RAISE(ABORT, 'no log is taken'); END",
+        )?;
+        assert!(checkpoints()? > 5_000);
+        let scan = checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await;
+        let error = scan.err().context("the scan has not failed")?;
+        assert!(
+            format!("{error:#}").contains("no log is taken"),
+            "{error:#}"
+        );
+        assert!(checkpoints()? < 5_000);
         Ok(())
     }
 

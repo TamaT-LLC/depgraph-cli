@@ -339,7 +339,8 @@ It stores every result from the start when:
 - the current snapshot holds build or runtime data;
 - no second connection to the Store can be opened, as on Windows;
 - `depgraph-mcp` runs the scan, or `--no-cache` is given;
-- `completed-scan` is absent, or larger than 64 MiB.
+- `completed-scan` is absent or larger than 64 MiB, or its content does not match
+  the digest in it.
 
 ## Why a unit was not reused
 

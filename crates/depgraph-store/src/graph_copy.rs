@@ -23,7 +23,7 @@ use super::{
     cache::clone_graph_rows,
     ensure_scan_staging,
     incremental::delete_ids,
-    repeated_scan::{copyable_source, data_version},
+    repeated_scan::{SeenState, copyable_source},
     schema::configure_writing_connection,
 };
 
@@ -46,7 +46,7 @@ pub struct GraphCopy {
     scan_id: String,
     snapshot_id: String,
     /// The state of the database whose rows it has.
-    source_version: i64,
+    source_state: SeenState,
 }
 
 /// One transaction that makes a copied graph the graph of its scan. Dropping it
@@ -71,11 +71,11 @@ impl Store {
         let (snapshot_id, source_scan_id) = copyable_source(&self.connection, scan_id)?
             .filter(|(copyable, _)| copyable == snapshot_id)
             .context("the snapshot cannot be copied")?;
-        let mut source_version = None;
+        let mut source_state = None;
         let begin_copying = |path: &str| {
             let connection = begin_writing(path)?;
             // Nothing else can write until the copy is stored.
-            source_version = Some(data_version(&self.connection)?);
+            source_state = Some(SeenState::of(&self.connection_id, &self.connection)?);
             Ok(connection)
         };
         let copy_log = self.log_copy_request();
@@ -92,12 +92,12 @@ impl Store {
         let storing =
             BackgroundWork::start("graph-copy", &self.connection, begin_copying, store_copy);
         Ok(storing
-            .zip(source_version)
-            .map(|(storing, source_version)| GraphCopy {
+            .zip(source_state)
+            .map(|(storing, source_state)| GraphCopy {
                 storing,
                 scan_id: scan_id.to_owned(),
                 snapshot_id,
-                source_version,
+                source_state,
             }))
     }
 
@@ -190,9 +190,9 @@ impl GraphUpdate<'_> {
     /// tell.
     pub fn commit(self, check: Option<SealCheck>) -> Result<()> {
         // What the check saw is what was copied, whatever has changed since.
-        let version = self.copy.source_version;
+        let state = &self.copy.source_state;
         self.store
-            .verify_stored_graph(&self.copy.snapshot_id, check, version)?;
+            .verify_stored_graph(&self.copy.snapshot_id, check, state)?;
         self.store.connection.execute_batch("COMMIT")?;
         self.store.request_background_checkpoint();
         Ok(())
