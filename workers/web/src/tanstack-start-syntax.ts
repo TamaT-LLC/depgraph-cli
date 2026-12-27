@@ -33,6 +33,7 @@ import {
 import { effectiveExpression, effectiveItem, isUnclearItem, propertyName, replacementsOf, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
+import { keepsValue } from "./tanstack-reassignment";
 import { isLocalName } from "./tanstack-scope";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
@@ -167,23 +168,35 @@ function isCreateHandlers(callee: Expression, parameter: BindingName): boolean {
   return isIdentifier(callee) && parameter.elements.filter(isBindingElement).some((element) => bindsCreateHandlers(element, callee.text));
 }
 
-/** The parameter of a function, and the patterns that its body reads from it: `const { createHandlers } = tools`. */
-function parameterBindings(node: Node): BindingName[] {
-  if (!isFunctionLikeDeclaration(node) || !node.parameters[0]) return [];
-  const { name } = node.parameters[0];
-  return isIdentifier(name) ? [name, ...patternsOf(node.body, name.text)] : [name];
+/** A parameter or a pattern that binds what the router gives, with the function or the body that it belongs to. */
+interface RouterBinding {
+  name: BindingName;
+  scope: Node;
 }
 
-function patternsOf(body: Node | undefined, parameter: string): BindingName[] {
-  const statements = body && isBlock(body) ? body.statements.filter(isVariableStatement) : [];
-  return statements.flatMap(({ declarationList }) => [...declarationList.declarations])
-    .filter(({ name, initializer }) => !isIdentifier(name) && isNamed(initializer, parameter))
-    .map(({ name }) => name);
+/** The parameter of a function, and the patterns that its body reads from it: `const { createHandlers } = tools`. */
+function routerBindings(node: Node): RouterBinding[] {
+  if (!isFunctionLikeDeclaration(node) || !node.parameters[0]) return [];
+  const { name } = node.parameters[0];
+  return [{ name, scope: node }, ...(isIdentifier(name) ? patternsOf(node.body, name.text) : [])];
+}
+
+function patternsOf(body: Node | undefined, parameter: string): RouterBinding[] {
+  if (!body || !isBlock(body)) return [];
+  const statements = body.statements.filter(isVariableStatement);
+  return statements.map(({ declarationList }) => declarationList)
+    // Another `var` can give the same name a new value.
+    .filter(({ flags }) => (flags & NodeFlags.BlockScoped) !== 0)
+    .flatMap(({ declarations }) => [...declarations])
+    .filter(({ name, initializer }) => !isIdentifier(name) && initializer && isNamed(initializer, parameter) && keepsValue(initializer, body.parent))
+    .map(({ name }) => ({ name, scope: body }));
 }
 
 /** The object that a function gives to the `createHandlers` of its parameter. */
 function createdHandlers(node: Node, { expression, arguments: [object] }: CallExpression): ObjectLiteralExpression | null {
-  return parameterBindings(node).some((binding) => isCreateHandlers(expression, binding)) ? asObject(object) : null;
+  const variable = isPropertyAccessExpression(expression) ? expression.expression : expression;
+  const isGiven = routerBindings(node).some(({ name, scope }) => isCreateHandlers(expression, name) && keepsValue(variable, scope));
+  return isGiven ? asObject(object) : null;
 }
 
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
