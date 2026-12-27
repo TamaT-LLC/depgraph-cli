@@ -32,6 +32,11 @@ const VALUE_LASTS: Kinds = new Set([
   SyntaxKind.Identifier, SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
   SyntaxKind.RegularExpressionLiteral, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
 ]);
+/** The tokens that type arguments have only inside of brackets, if at all. */
+const COMPARISON_ENDS: Kinds = new Set([
+  SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken, SyntaxKind.ColonToken,
+  SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.PlusToken, SyntaxKind.DotDotDotToken,
+]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
 const PREFIX_WORDS: Kinds = new Set([
   SyntaxKind.NewKeyword, SyntaxKind.TypeOfKeyword, SyntaxKind.AwaitKeyword, SyntaxKind.VoidKeyword, SyntaxKind.DeleteKeyword, SyntaxKind.YieldKeyword,
@@ -157,13 +162,17 @@ function outerIndexes(tokens: Tokens, kinds: Kinds | null): number[] {
   });
 }
 
-/** The first and the last index of each `<...>` around type arguments. A comparison has only one of the two. */
+/** The first and the last index of each `<...>` around type arguments. A comparison is none. */
 function typeArguments(tokens: Tokens): Array<[number, number]> {
-  const openers: number[] = [];
+  let openers: Array<{ index: number; depth: number }> = [];
+  let depth = 0;
   return tokens.flatMap(({ kind }, index) => {
-    if (kind === SyntaxKind.LessThanToken) openers.push(index);
+    depth += Number(OPENERS.has(kind)) - Number(CLOSERS.has(kind));
+    // A type has no operators, and its arguments end before the brackets around them.
+    openers = openers.filter((opener) => opener.depth < depth || (opener.depth === depth && !COMPARISON_ENDS.has(kind)));
+    if (kind === SyntaxKind.LessThanToken) openers.push({ index, depth });
     const opener = kind === SyntaxKind.GreaterThanToken ? openers.pop() : undefined;
-    return opener === undefined ? [] : [[opener, index]];
+    return opener === undefined ? [] : [[opener.index, index]];
   });
 }
 
@@ -269,7 +278,9 @@ function startsStatement(tokens: Tokens, index: number): boolean {
 function valueEnd(tokens: Tokens): number | undefined {
   // The value itself can start with `function`, and a type in front of it can have commas.
   const start = indexAfterAssertion(tokens);
-  const ends = [...outerIndexes(tokens, STATEMENT_ENDS), ...outerCommas(tokens)];
+  // The scanner gives `>=` as two tokens.
+  const isComparison = (index: number): boolean => kindAt(tokens, index) === SyntaxKind.EqualsToken && tokens[index - 1]?.end === tokens[index]!.start && kindAt(tokens, index - 1) === SyntaxKind.GreaterThanToken;
+  const ends = [...outerIndexes(tokens, STATEMENT_ENDS).filter((index) => !isComparison(index)), ...outerCommas(tokens)];
   const statements = outerIndexes(tokens, null).filter((index) => startsStatement(tokens, index));
   return [...ends, ...statements].filter((index) => index > start).sort((left, right) => left - right)[0];
 }

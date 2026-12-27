@@ -118,6 +118,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     )),
     [`const base = load() as Partial<Options>\nplugins.push(tanstackRouter({ dir: "a", ...base }))`, "a"], [`const isMany = count > limit ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...isMany }')}`, null],
     [plugin('(): Partial<Record<string, unknown>> => ({ dir: "a" })'), "a"], [`const load = (): Record<string, unknown> => ({ dir: "a" }); ${plugin("load")}`, "a"], [plugin('{ router: <Record<string, unknown>>{ dir: "a" } }'), "a"],
+    [plugin('{ x: a < 1, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: () => { for (let i = 0; i < n.length; i++) {} }, dir: "a", y: b > 2 }'), "a"], [plugin('{ x: a < b, dir, y: b > 2 }'), null],
+    [`const extra = low < v && high > v ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null], [`const extra = major >= 5 ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
