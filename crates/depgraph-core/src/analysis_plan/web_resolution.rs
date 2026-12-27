@@ -357,12 +357,19 @@ pub(super) fn resolve_in_root_dirs(
     }
     let specifier = specifier.split(['?', '#']).next()?;
     let path = join_relative(parent_directory(source), specifier)?;
-    if source_owner(&path, files, units).is_some() {
+    let owner_of =
+        |path: &str, lookup| owner_of_first_file(worker_candidates(path, lookup), files, units);
+    if owner_of(&path, WorkerLookup::Types).is_some() {
         return None;
     }
+    // The path itself comes first, and then the same one in the other directories.
     let paths = root_dirs
         .iter()
-        .map(|roots| paths_in_other_root_dirs(&path, &roots.directories))
+        .map(|roots| {
+            let mut paths = vec![path.clone()];
+            paths.extend(paths_in_other_root_dirs(&path, &roots.directories));
+            paths
+        })
         .collect::<Vec<_>>();
     let unit_of = |path: &str| {
         most_specific_executable(path, AnalysisAdapter::Web, units).map(|unit| unit.id.as_str())
@@ -371,29 +378,34 @@ pub(super) fn resolve_in_root_dirs(
     if paths.iter().flatten().all(|other| unit_of(other) == own) {
         return None;
     }
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let lower_case = extension.to_ascii_lowercase();
     // `files` leaves out an image, so its path decides.
-    let is_asset = path
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension));
-    // The plan reads neither a suffixed name nor the entry in the manifest of a directory.
+    let is_asset = ASSET_EXTENSIONS.contains(&extension);
+    // The plan reads neither a suffixed name nor the entry in the manifest of a
+    // directory, and `files` leaves out a script with an upper-case extension.
     let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
-        || std::iter::once(&path)
-            .chain(paths.iter().flatten())
+        || (extension != lower_case && matches!(lower_case.as_str(), "js" | "jsx" | "mjs" | "cjs"))
+        || paths
+            .iter()
+            .flatten()
             .any(|directory| files.contains_key(&format!("{directory}/package.json")));
     if !is_asset && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
-    let owners = paths
-        .iter()
-        .map(|paths| {
-            paths
-                .iter()
-                .find_map(|path| source_owner(path, files, units))
-        })
-        .collect::<BTreeSet<_>>();
+    let owners_for = |lookup| {
+        paths
+            .iter()
+            .map(|paths| paths.iter().find_map(|path| owner_of(path, lookup)))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut owners = owners_for(WorkerLookup::Runtime);
     if owners.iter().all(Option::is_none) {
         return None;
     }
+    // The plan does not tell apart an import for types, which may find another file.
+    let of_types = owners_for(WorkerLookup::Types);
+    owners.extend(of_types.into_iter().filter(Option::is_some));
     Some(shared_owner(owners))
 }
 
@@ -430,7 +442,15 @@ pub(super) fn source_owner(
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
 ) -> Option<String> {
-    source_candidates(path).into_iter().find_map(|path| {
+    owner_of_first_file(source_candidates(path), files, units)
+}
+
+fn owner_of_first_file(
+    candidates: Vec<String>,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<String> {
+    candidates.into_iter().find_map(|path| {
         files
             .contains_key(&path)
             .then(|| {
@@ -439,6 +459,60 @@ pub(super) fn source_owner(
             })
             .flatten()
     })
+}
+
+/// What a relative import may load whose extension is not one of a script.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerLookup {
+    /// Also `.json` and `.astro` files, and the file with the name itself.
+    Runtime,
+    Types,
+}
+
+/// Exactly the files that the worker tries for a relative import of `path`, as
+/// `fileBaseCandidates` in `imports.ts` lists them. A file that only
+/// [`source_candidates`] has must not hide one in another root directory.
+fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
+    let name_start = path.rfind('/').map_or(0, |index| index + 1);
+    let (stem, extension) = match path[name_start..].rfind('.') {
+        Some(dot) if dot > 0 => path.split_at(name_start + dot),
+        _ => (path, ""),
+    };
+    let lower_case = extension.to_ascii_lowercase();
+    let substitutes: &[&str] = match lower_case.as_str() {
+        ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+        ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
+        ".mjs" => &[".mts", ".d.mts", ".mjs"],
+        ".cjs" => &[".cts", ".d.cts", ".cjs"],
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".json" | ".astro" => return vec![path.to_owned()],
+        _ => {
+            let extensions: &[&str] = match lookup {
+                WorkerLookup::Runtime => {
+                    &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".astro"]
+                }
+                WorkerLookup::Types => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+            };
+            let appended = ["", "/index"].into_iter().flat_map(|index| {
+                extensions
+                    .iter()
+                    .map(move |extension| format!("{path}{index}{extension}"))
+            });
+            // A file without any extension is not tried.
+            let named =
+                (lookup == WorkerLookup::Runtime && !extension.is_empty()).then(|| path.to_owned());
+            return named.into_iter().chain(appended).collect();
+        }
+    };
+    substitutes
+        .iter()
+        .map(|substitute| {
+            if *substitute == lower_case {
+                path.to_owned()
+            } else {
+                format!("{stem}{substitute}")
+            }
+        })
+        .collect()
 }
 
 /// The files an import of `path` may name, in TypeScript's lookup order.
