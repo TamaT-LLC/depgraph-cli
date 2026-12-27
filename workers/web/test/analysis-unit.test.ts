@@ -655,7 +655,7 @@ test("a scan and an analysis unit take workspace types from the custom condition
       name: "@w/lib", version: "1.0.0", exports: { development: "./src/index.ts", types: "./types/index.d.ts", default: "./lib/index.js" },
     }),
     "tool.config.ts": '// import("@w/lib")\n/** import("@w/lib") */\nexport default { exclude: ["@w/lib"], example: \'import("@w/lib")\' };\n',
-    "tool.js": '// @import { run } from "@w/lib"\nexport const example = \'import("@w/lib")\';\n',
+    "tool.js": '/** @example import("@w/lib") */\nexport const example = \'/** @type {import("@w/lib")} */\';\n',
     "packages/lib/src/index.ts": "export function run(): number { return 1; }\n",
     "packages/lib/types/index.d.ts": "export declare function run(): number;\n",
     "packages/lib/lib/index.js": "export function run() { return 1; }\n",
