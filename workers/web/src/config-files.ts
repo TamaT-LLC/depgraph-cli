@@ -13,7 +13,7 @@ const VITE_CONFIGS = ["js", "mjs", "ts", "cjs", "mts", "cts"].map((extension) =>
 export function loadedConfigs(files: readonly string[]): string[] {
   const names = new Set(files.map((file) => path.basename(file)));
   const loaded = VITE_CONFIGS.find((name) => names.has(name));
-  return files.filter((file) => path.basename(file) === loaded || !VITE_CONFIGS.includes(path.basename(file)));
+  return files.filter((file) => loaded === undefined || path.basename(file) === loaded || !isConfigOf(file, ["vite"]));
 }
 
 /** The tools whose config is metadata of a package, and no source. */
