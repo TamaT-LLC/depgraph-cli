@@ -195,18 +195,22 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
 });
 
 test("a package stays a candidate when only a module suffix leads its alias to a file", async (context) => {
-  const { resolve } = await resolverFor(context, {
+  const { resolver, workspace, root, resolve } = await resolverFor(context, {
     "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+    "packages/typed/package.json": { name: "typed", version: "1.0.0", exports: { source: "./src/index.ts", default: "./dist/index.js" } },
+    "packages/typed/src/index.ts": "export {};",
+    "packages/unbuilt/package.json": { name: "unbuilt", version: "1.0.0", main: "./dist/index.js" },
     "packages/ui/package.json": { name: "ui", version: "1.0.0", main: "./index.ts" },
     "packages/ui/index.ts": "export {};",
     "packages/ios/package.json": { name: "ios", version: "1.0.0", main: "./index.ts" },
     "packages/ios/index.ios.ts": "export {};",
     "packages/same/package.json": { name: "same", version: "1.0.0", main: "./index.ios.ts" },
     "packages/same/index.ios.ts": "export {};",
-    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", published: "1.0.0" } },
+    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", typed: "workspace:*", unbuilt: "workspace:*", published: "1.0.0" } },
     "apps/web/tsconfig.json": { compilerOptions: {
       moduleSuffixes: [".ios", ""],
-      paths: { ui: ["./src/ui"], both: ["./src/both"], unlisted: ["./src/ui"], published: ["./src/ui"], ios: ["../../packages/ios/index"], same: ["../../packages/same/index"] },
+      customConditions: ["source"],
+      paths: { ui: ["./src/ui"], typed: ["./src/ui"], unbuilt: ["./src/ui"], both: ["./src/both"], unlisted: ["./src/ui"], published: ["./src/ui"], ios: ["../../packages/ios/index"], same: ["../../packages/same/index"] },
     } },
     "apps/web/src/ui.ios.ts": "export {};",
     "apps/web/src/both.ios.ts": "export {};",
@@ -221,6 +225,13 @@ test("a package stays a candidate when only a module suffix leads its alias to a
   assert.deepEqual(await resolve("apps/web/src/main.ts", "unlisted"), ["resolved", "apps/web/src/ui.ios.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "ios"), ["resolved", "packages/ios/index.ios.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "same"), ["resolved", "packages/same/index.ios.ts"]);
+  const main = path.join(root, "apps/web/src/main.ts");
+  const web = owningPackage(workspace, main);
+  const unbuilt = await resolver.resolve(importOf("unbuilt"), main, web);
+  assert.deepEqual(unbuilt.unlocated?.packages.map((entry) => entry.package.name), ["unbuilt"]);
+  // The package is read with the conditions of the project.
+  const typed = await resolver.resolve({ ...importOf("typed"), useTypesCondition: true }, main, web);
+  assert.deepEqual(typed.targets.map((target) => target.kind === "file" && path.relative(root, target.absolutePath)), ["apps/web/src/ui.ios.ts", "packages/typed/src/index.ts"]);
 });
 
 test("a relative import stays open when only one project of the file has rootDirs", async (context) => {

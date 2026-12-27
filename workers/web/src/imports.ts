@@ -2704,6 +2704,10 @@ const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
 /** The platform that a bundler builds for, or the project that the import belongs to, decides between the files. */
 const SEVERAL_FILES_REASON = "tsconfig_file_lookup_not_unique";
 
+function findsFileOnEveryPlatform(lookup: AliasLookup | null): boolean {
+  return lookup !== null && lookup.files.length > 0 && !lookup.hasOnlySuffixedFiles;
+}
+
 function aliasUncertainty(projects: readonly TypeScriptProject[], lookups: readonly AliasLookup[], isAgreed: boolean): string | null {
   if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
   if (lookups.some(({ files }) => files.length > 1)) return SEVERAL_FILES_REASON;
@@ -3083,11 +3087,11 @@ export class ModuleResolver {
 
   /**
    * Every distinct set of conditions that may apply to the types of a specifier.
-   * A project whose path alias certainly finds a file reads no conditions.
+   * A project whose path alias certainly finds a file on every platform reads no conditions.
    */
   #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
     const sets = this.#projectsOf(path.resolve(sourceFile))
-      .filter(({ rules, knowsRules, fileLookup }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, fileLookup, false)?.files.length)
+      .filter(({ rules, knowsRules, fileLookup }) => !knowsRules || !findsFileOnEveryPlatform(this.#resolveAliasRules(specifier, rules, fileLookup, false)))
       .flatMap(({ customConditionSets }) => customConditionSets);
     return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
@@ -4427,13 +4431,15 @@ function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, r
 /** Adds what the import means in a build that does not find the suffixed file of the alias, if it leads somewhere there. */
 function withTargetsOfOtherPlatforms(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
   const ofAlias = resolutionOfAlias(aliases);
-  const union = unionOfTargets(isKnown ? [ofAlias, resolution] : [ofAlias]);
-  if (union.targets.length === ofAlias.targets.length) return ofAlias;
-  return {
+  if (!isKnown) return ofAlias;
+  const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
+  const union = unionOfTargets([ofAlias, resolution]);
+  if (union.targets.length === ofAlias.targets.length) return withUnlocated(ofAlias, unlocated);
+  return withUnlocated({
     ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }),
     ...union,
     mayHaveOtherTargets: [ofAlias, resolution].some(isOpen),
-  };
+  }, unlocated);
 }
 
 /** Whether the resolution may lead to more than the files that it lists. */
