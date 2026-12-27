@@ -94,9 +94,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## TanStack のルートの場所を、公式の設定から読む
 
-- `tsr.config.json` の `routesDirectory`、`generatedRouteTree`、`virtualRouteConfig` (ファイルのパス) を読みます。同じ項目が Vite などのプラグインの設定にもあるときは、上流と同じくプラグインの側を使います。
-- プラグインに渡した変数は、同じファイルの宣言をたどって読みます。別のファイルにあるもの、関数の結果、条件で選ぶものがあるときは、`web.static_config_unresolved` で報告します。そこから値が見つからなければ、`tsr.config.json` か既定の場所を使います。
-- 1 つの設定に違う値がいくつも見つかるときは、どれかを選ばずに `web.static_config_unresolved` で報告します。プラグインを 2 回呼ぶ設定では、最初の呼び出しの設定だけを使います。
+- `tsr.config.json` の `routesDirectory`、`generatedRouteTree`、`virtualRouteConfig` (ファイルのパス) を読みます。同じ項目が Vite などのプラグインの設定にもあるときは、上流と同じくプラグインの側を使います。プラグインの設定を関数 (`tanstackRouter(() => ({ ... }))`) で渡すときは、上流と同じく `tsr.config.json` を使いません。
+- プラグインに渡した変数は、同じファイルの宣言をたどって読みます。別のファイルにあるもの、関数を呼び出した結果、条件で選ぶものは、中に見える場所の値も使わず、`web.static_config_unresolved` で報告します。ほかの所に値がなければ、`tsr.config.json` か既定の場所を使います。
+- プラグインに渡したオブジェクトに同じ項目がいくつもあるときは、JavaScript と同じく後のものを使います。条件が成り立つときだけ置き換わる項目と、プラグインを呼ばない設定ファイルに違う値がいくつもある項目は、どれかを選ばずに `web.static_config_unresolved` で報告します。プラグインを 2 回呼ぶ設定では、最初の呼び出しの設定だけを使います。
 - `vite.config` が拡張子違いでいくつもあるときは、Vite が最初に読むもの (`js`、`mjs`、`ts`、`cjs`、`mts`、`cts` の順) だけを読みます。
 - `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
 - TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
