@@ -49,13 +49,16 @@ function headDeclarations(scope: Node): readonly VariableDeclaration[] {
   return isCatchClause(scope) && scope.variableDeclaration ? [scope.variableDeclaration] : [];
 }
 
+const NO_NAMES: ReadonlySet<string> = new Set();
 const namesByScope = new WeakMap<Node, ReadonlySet<string>>();
 
 function localNames(scope: Node): ReadonlySet<string> {
   const known = namesByScope.get(scope);
   if (known) return known;
   const heads = isFunctionNode(scope) ? scope.parameters : headDeclarations(scope);
-  const names = new Set([...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)]);
+  const declared = [...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)];
+  // Most nodes around a call declare nothing.
+  const names = declared.length === 0 ? NO_NAMES : new Set(declared);
   namesByScope.set(scope, names);
   return names;
 }

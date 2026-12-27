@@ -101,8 +101,9 @@ function exportedDeclarations(statement: Statement): Array<[string, string]> {
   return declaredNames(statement).map((name) => [name, name]);
 }
 
+/** Whether a statement is `export *` for values. */
 export function isStarExport(statement: Statement): statement is ExportDeclaration {
-  return isExportDeclaration(statement) && !statement.exportClause;
+  return isExportDeclaration(statement) && !statement.exportClause && !statement.isTypeOnly;
 }
 
 /** `[exported name, source]` of a statement. A string is a local name. */
@@ -116,7 +117,7 @@ function fileNames({ statements }: SourceFile): FileNames {
   return {
     imports: new Map(statements.flatMap(importedNames)),
     exports: new Map(statements.flatMap(exportedNames)),
-    starExports: statements.filter(isStarExport).filter(({ isTypeOnly }) => !isTypeOnly).map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
+    starExports: statements.filter(isStarExport).map(({ moduleSpecifier }) => specifierOf(moduleSpecifier)),
   };
 }
 

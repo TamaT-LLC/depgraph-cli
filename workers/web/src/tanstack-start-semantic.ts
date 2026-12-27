@@ -182,7 +182,8 @@ function handlerOf(steps: readonly ChainStep[]): Expression | undefined {
 /** Whether an item is the method, or a spread or a computed name that can replace one before it. */
 function canSetMethod(item: ObjectLiteralElementLike): boolean {
   if (isSpreadAssignment(item)) return true;
-  return (propertyName(item.name) ?? (isComputedPropertyName(item.name) ? "method" : null)) === "method";
+  const name = propertyName(item.name);
+  return name === "method" || (name === null && isComputedPropertyName(item.name));
 }
 
 /** The method of an object: undefined without one, null where only running the code tells it. */
@@ -779,10 +780,9 @@ export function collectTanStackStartSemanticDelta(
     return [...lineage].filter(isRootRoute);
   };
   const routesByName = new Map(declaredRoutes.map((route) => [fileNameKey(route), route]));
-  const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => {
-    const parent = parentName === null ? null : declarationOf({ relativePath, name: parentName });
-    return parent ? routesByName.get(fileNameKey(parent)) : undefined;
-  };
+  const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => (
+    parentName === null ? undefined : declared(routesByName, { relativePath, name: parentName })
+  );
   /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. */
   const topRoute = (route: DeclaredRoute): GraphNode | null => {
     const lineage = new Set([route]);
