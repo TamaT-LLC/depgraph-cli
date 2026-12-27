@@ -1,4 +1,4 @@
-import { commentModuleRequests, compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
@@ -22,6 +22,7 @@ import {
   type UnlocatedTargets,
   UNTYPED_ASSET,
 } from "./imports";
+import { jsdocModules } from "./jsdoc-modules";
 import { createModuleReferenceResolver, extractModuleReferences, isModuleReference } from "./module-references";
 import { nodeBuiltinCliFlag } from "./node-builtins";
 import { analysisContentHash } from "./source-fingerprint";
@@ -4171,8 +4172,8 @@ function isJsonFile(target: ResolvedTarget): target is Extract<ResolvedTarget, {
 }
 
 /** The modules that a source names, in JSDoc too. An import with a `resolution-mode` attribute can lead to another file. */
-function moduleRequestsOf(text: string, { dependencies }: { dependencies: readonly RawDependency[] } = { dependencies: [] }): ResolutionRequest[] {
-  const inComments = commentModuleRequests(text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
+function moduleRequestsOf(source: string, relative: string, text: string, { dependencies } = extractDependencies(source, relative, text)): ResolutionRequest[] {
+  const inComments = jsdocModules(relative, text).map((specifier) => ({ kind: "import_type", specifier, literal: true, typeOnly: true }));
   const requests = [...dependencies, ...inComments];
   if (!text.includes("resolution-mode")) return requests;
   return requests.flatMap((request) => [request, { ...request, resolutionMode: "import" as const }, { ...request, resolutionMode: "require" as const }]);
@@ -4189,7 +4190,7 @@ async function importedJsonFiles(
   const files = new Set<string>();
   for (const [relative, text] of sources) {
     const source = path.join(root, ...relative.split("/"));
-    for (const request of moduleRequestsOf(text, extractions.get(relative))) {
+    for (const request of moduleRequestsOf(source, relative, text, extractions.get(relative))) {
       const { targets } = await resolver.resolve({ ...request, useTypesCondition: true }, source, owningPackage(workspace, source));
       for (const { absolutePath } of targets.filter(isJsonFile)) files.add(absolutePath);
     }
@@ -4203,8 +4204,9 @@ async function readJsonModules(root: string, files: readonly string[]): Promise<
   let remainingBytes = MAX_JSON_MODULES_BYTES;
   // The configuration of the worker takes the place of the root `tsconfig.json`.
   for (const file of files.filter((candidate) => candidate !== path.join(root, "tsconfig.json"))) {
-    const source = await readUtf8Within(root, file, Math.min(MAX_JSON_MODULE_BYTES, remainingBytes));
-    const text = source === null ? null : normalizedJson(source);
+    const maxBytes = Math.min(MAX_JSON_MODULE_BYTES, remainingBytes);
+    const source = await readUtf8Within(root, file, maxBytes);
+    const text = source === null ? null : normalizedJson(source, maxBytes);
     if (text === null) continue;
     remainingBytes -= Buffer.byteLength(text, "utf8");
     modules.set(normalizeRelative(path.relative(root, file)), text);
@@ -4217,11 +4219,16 @@ function isNestedWithin(value: unknown, depth: number): boolean {
   return depth > 0 && Object.values(value).every((item) => isNestedWithin(item, depth - 1));
 }
 
-/** Writes the value again, so that the depth also holds for the text, such as with a key that occurs twice. */
-function normalizedJson(text: string): string | null {
+/**
+ * Writes the value again, so that the depth also holds for the text, such as
+ * with a key that occurs twice. A number such as `1e20` makes it longer.
+ */
+function normalizedJson(text: string, maxBytes: number): string | null {
   try {
-    const value: unknown = JSON.parse(text.replace(/^\uFEFF/u, ""));
-    return isNestedWithin(value, MAX_JSON_MODULE_DEPTH) ? JSON.stringify(value) : null;
+    const value: unknown = JSON.parse(text);
+    if (!isNestedWithin(value, MAX_JSON_MODULE_DEPTH)) return null;
+    const normalized = JSON.stringify(value);
+    return Buffer.byteLength(normalized, "utf8") <= maxBytes ? normalized : null;
   } catch {
     return null;
   }

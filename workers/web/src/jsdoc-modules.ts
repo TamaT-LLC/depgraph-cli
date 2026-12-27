@@ -13,9 +13,9 @@ const TYPE_TAGS: ReadonlySet<string> = new Set([
 
 const BACKTICK_SPANS = /```[\s\S]*?```|`[^`\r\n]*`/gu;
 
-/** The modules that the JSDoc of a JavaScript file imports for types. */
+/** The modules that JSDoc imports for types. The compiler reads it only in a JavaScript file. */
 export function jsdocModules(file: string, text: string): string[] {
-  if (!text.includes("/**") || !text.includes("import")) return [];
+  if (!/\.[cm]?jsx?$/iu.test(file) || !text.includes("/**") || !text.includes("import")) return [];
   return scanTypeScriptSyntaxTokensWithTrivia(text, canContainJsx(file))
     .filter((token) => token.kind === SyntaxKind.MultiLineCommentTrivia && token.text.startsWith("/**"))
     .flatMap((token) => tagsOf(token.text.slice(0, -"*/".length)).flatMap(modulesOfTag));
