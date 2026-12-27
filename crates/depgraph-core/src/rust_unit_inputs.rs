@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use depgraph_protocol::parallel;
+use depgraph_protocol::{parallel, read_bounded_repository_file};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -47,8 +47,8 @@ pub(crate) fn current_rust_input_digest(
     }
 }
 
-/// Digest of what the Rust worker reads of the repository, or `None` when a
-/// symlink makes that hard to tell.
+/// Digest of what the Rust worker reads of the repository, or `None` when that
+/// is hard to tell, because of a symlink or a file that cannot be read.
 ///
 /// The worker opens Rust sources, Cargo manifests and lockfiles, and toolchain
 /// and Cargo configuration. Of any other file it asks at most whether it
@@ -93,6 +93,9 @@ fn has_content_foreign_to_rust(path: &str) -> bool {
     has_suffix(path, &[".go", ".py", ".pyi"]) || has_suffix(path, &WEB_SOURCE_SUFFIXES)
 }
 
+/// A longer file is not read to tell what the worker finds.
+const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+
 /// The files with this name count by their content.
 const READ_BY_WORKER: [&str; 3] = ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"];
 
@@ -114,11 +117,13 @@ fn files_that_cargo_finds(
     inventory: &HashMap<String, PreflightFileWitness>,
 ) -> Option<BTreeSet<FoundFile>> {
     const TARGET_DIRECTORIES: [&str; 5] = ["src", "src/bin", "examples", "tests", "benches"];
-    // The inventory has the manifest, and has no symlinks.
-    let directory = normalized(Path::new(directory));
-    let package = canonical_root.join(&directory);
-    let manifest = fs::read_to_string(package.join("Cargo.toml"))
-        .ok()
+    let read = |path: &Path| read_bounded_repository_file(canonical_root, path, MAX_READ_BYTES);
+    // The worker reads no manifest that Git ignores.
+    let manifest = join_relative(directory, "Cargo.toml")
+        .filter(|path| inventory.contains_key(path))
+        .map_or(Ok(Vec::new()), |path| read(Path::new(&path)))
+        .ok()?;
+    let manifest = (std::str::from_utf8(&manifest).ok())
         .and_then(|manifest| manifest.parse::<toml::Table>().ok())
         .unwrap_or_default();
     // Any text in the manifest may be the path of a target or a package.
@@ -130,53 +135,56 @@ fn files_that_cargo_finds(
     if cfg!(windows) && texts.iter().any(may_be_absolute) {
         return None;
     }
+    let directory = normalized(Path::new(directory));
+    let package = canonical_root.join(&directory);
     let in_directories = TARGET_DIRECTORIES
         .into_iter()
         .map(|directory| entries_that_may_be_targets(&package.join(directory)))
         .collect::<Option<Vec<_>>>()?;
-    texts
-        .into_iter()
-        .map(PathBuf::from)
+    let files = (texts.into_iter().map(PathBuf::from))
         .chain(READ_BY_WORKER.map(PathBuf::from))
-        .chain(TARGET_DIRECTORIES.map(PathBuf::from))
-        .chain(["build.rs", ".cargo-checksum.json"].map(PathBuf::from))
-        .chain(in_directories.into_iter().flatten())
-        .map(|text| normalized(&package.join(text)))
-        .filter_map(|path| Some(path.strip_prefix(canonical_root).ok()?.to_path_buf()))
-        .filter_map(|path| {
-            let Some(name) = path.to_str().map(|name| {
-                if cfg!(windows) {
-                    name.replace('\\', "/")
-                } else {
-                    name.to_owned()
-                }
-            }) else {
-                return Some(None);
-            };
-            if inventory.contains_key(&name) {
-                return None;
-            }
-            let known = if path.starts_with(&directory) {
-                directory.as_path()
-            } else {
-                Path::new("")
-            };
-            let Some(file_type) = file_type_without_symlinks(canonical_root, known, &path) else {
-                return Some(None);
-            };
-            // Whether a directory exists changes nothing without files in it.
-            let is_file = file_type.filter(|file_type| !file_type.is_dir())?.is_file();
-            let content = (is_file && READ_BY_WORKER.contains(&file_name(&name)))
-                .then(|| fs::read(canonical_root.join(&path)).ok())
-                .flatten()
-                .map(|bytes| Sha256::digest(bytes).into());
-            Some(Some(FoundFile {
-                path: name,
-                kind: if is_file { "file" } else { "other" },
-                content,
-            }))
-        })
-        .collect()
+        .chain(["build.rs", ".cargo-checksum.json"].map(PathBuf::from));
+    let files_or_directories = (TARGET_DIRECTORIES.map(PathBuf::from).into_iter())
+        .chain(in_directories.into_iter().flatten());
+    let candidates = (files.map(|path| (path, true)))
+        .chain(files_or_directories.map(|path| (path, false)))
+        .map(|(path, is_for_file)| (normalized(&package.join(path)), is_for_file));
+
+    let mut found = BTreeSet::new();
+    for (path, is_for_file) in candidates {
+        let Ok(path) = path.strip_prefix(canonical_root) else {
+            continue;
+        };
+        let name = slash_separated(path.to_str()?);
+        if inventory.contains_key(&name) {
+            continue;
+        }
+        let known = if path.starts_with(&directory) {
+            directory.as_path()
+        } else {
+            Path::new("")
+        };
+        let Some(file_type) = file_type_without_symlinks(canonical_root, known, path)? else {
+            continue;
+        };
+        // The worker reports a directory where a file belongs. Whether any other
+        // directory exists changes nothing without files in it.
+        if file_type.is_dir() && !is_for_file && !name.ends_with(".rs") {
+            continue;
+        }
+        let is_read = file_type.is_file() && READ_BY_WORKER.contains(&file_name(&name));
+        let content = if is_read {
+            Some(Sha256::digest(read(path).ok()?).into())
+        } else {
+            None
+        };
+        found.insert(FoundFile {
+            path: name,
+            kind: if file_type.is_file() { "file" } else { "other" },
+            content,
+        });
+    }
+    Some(found)
 }
 
 /// The Rust sources in `directory`, and the `main.rs` of each directory in it.
@@ -217,6 +225,14 @@ fn strings_in(value: &toml::Value) -> Vec<String> {
         toml::Value::Array(values) => values.iter().flat_map(strings_in).collect(),
         toml::Value::Table(table) => table.values().flat_map(strings_in).collect(),
         _ => Vec::new(),
+    }
+}
+
+fn slash_separated(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
     }
 }
 
@@ -284,12 +300,7 @@ impl IncludeTarget {
             .as_deref()
             .zip(self.specifier.as_deref())
             .and_then(|(source, target)| {
-                let target = if cfg!(windows) {
-                    target.replace('\\', "/")
-                } else {
-                    target.to_owned()
-                };
-                join_relative(parent_directory(source), &target)
+                join_relative(parent_directory(source), &slash_separated(target))
             })
             .and_then(|target| canonical_root.join(target).canonicalize().ok())
             .is_some_and(|target| target.starts_with(canonical_root) && target.is_file())
@@ -325,7 +336,7 @@ pub(crate) fn includes_are_unchanged(root: &Path, targets: &[IncludeTarget]) -> 
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use serde_json::json;
 
     use super::*;
@@ -427,6 +438,21 @@ mod tests {
         fs::create_dir(root.join("tests/__pycache__"))?;
         assert_eq!(digest(), initial);
         fs::remove_dir(root.join("tests/__pycache__"))?;
+        // The worker reports a directory where a file belongs.
+        for directory in [
+            "Cargo.lock",
+            "build.rs",
+            "gen/made.rs",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "src/main.rs",
+            "src/bin/tool/main.rs",
+        ] {
+            fs::create_dir(root.join(directory))?;
+            assert_ne!(digest(), initial, "{directory}");
+            fs::remove_dir(root.join(directory))?;
+            assert_eq!(digest(), initial, "{directory}");
+        }
         fs::write(root.join("Cargo.lock"), "version = 3\n")?;
         let locked = digest();
         fs::write(root.join("Cargo.lock"), "version = 4\n")?;
@@ -460,6 +486,32 @@ mod tests {
         assert!(digest().is_some());
         symlink("gone", root.join("gen"))?;
         assert_eq!(digest(), None);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_git_ignores_is_not_opened() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repository");
+        fs::create_dir_all(root.join("crates/child/src"))?;
+        fs::create_dir(root.join("gen"))?;
+        fs::write(
+            root.join("crates/child/Cargo.toml"),
+            "[package]\nname = \"child\"\n",
+        )?;
+        fs::write(root.join("crates/child/src/lib.rs"), "")?;
+        let inventory = capture_input_witness(&root, None).context("an inventory")?;
+        let initial = rust_input_digest(&root, &inventory);
+        assert!(initial.is_some());
+        // The manifest outside names a file that would count.
+        let outside = fixture.path().join("Cargo.toml");
+        fs::write(&outside, "lib.path = \"gen/made.rs\"\n")?;
+        fs::write(root.join("gen/made.rs"), "")?;
+        symlink(&outside, root.join("Cargo.toml"))?;
+        assert_eq!(rust_input_digest(&root, &inventory), initial);
         Ok(())
     }
 
