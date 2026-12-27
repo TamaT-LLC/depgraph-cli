@@ -72,24 +72,26 @@ test("a server function is found however a route takes it", async (context) => {
   assert.deepEqual(startWarnings(model), []);
 });
 
-test("a code route takes the middleware of the root that it imports under another name", async (context) => {
+test("a route takes the middleware of the root that its getParentRoute leads to", async (context) => {
+  const start = 'import { createRootRoute, createRoute } from "@tanstack/react-router"; import { auth, log } from "./fn/auth";';
+  const imports = 'import { Route as rootRoute } from "./routes/__root"; import { appRoot } from "./root"; import { Route as postsRoute } from "./routes/posts";';
   const model = await scanApp(context, {
+    "src/fn/app.ts": 'import { createMiddleware } from "@tanstack/react-start"; export const app = createMiddleware().server(async ({ next }) => next());',
     "src/routes/__root.tsx": 'import { createRootRoute } from "@tanstack/react-router"; import { log } from "../fn/auth"; export const Route = createRootRoute({ server: { middleware: [log] } });',
-    "src/admin.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { auth } from "./fn/auth"; const rootRoute = createRootRoute({ server: { middleware: [auth] } });',
-    "src/router.ts": `import { createRoute } from "@tanstack/react-router"; import { Route as rootRoute } from "./routes/__root";
-      const users = createRoute({ getParentRoute: () => rootRoute, path: "/users" }); rootRoute.addChildren([users]);`,
+    "src/root.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { app } from "./fn/app"; export const appRoot = createRootRoute({ server: { middleware: [app] } });',
+    "src/routes/posts.tsx": `import { createRoute } from "@tanstack/react-router"; import { appRoot } from "../root"; import { getPosts } from "../fn/posts";
+      export const Route = createRoute({ getParentRoute: () => appRoot, path: "posts", loader: getPosts });`,
+    // The name of this root is also the name that the other file gives to the root of the files.
+    "src/admin.ts": `${start} export const rootRoute = createRootRoute({ server: { middleware: [auth] } });`,
+    "src/router.ts": `${start} ${imports} import { rootRoute as admin } from "./admin";
+      const users = createRoute({ getParentRoute: () => rootRoute, path: "/users" }); rootRoute.addChildren([users]);
+      const teams = createRoute({ getParentRoute: () => rootRoute, path: "/teams" }); admin.addChildren([teams]);
+      const team = createRoute({ getParentRoute: () => teams, path: "$id" }); teams.addChildren([team]);
+      appRoot.addChildren([postsRoute]);`,
   });
-  assert.deepEqual(relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).sort(), ["/ -> auth", "/ -> log", "/users -> log"]);
-});
-
-test("a file route takes the middleware of the root in another file that its getParentRoute names", async (context) => {
-  const model = await scanApp(context, {
-    "src/routes/__root.tsx": "export {};",
-    "src/root.ts": 'import { createRootRoute } from "@tanstack/react-router"; import { log } from "./fn/auth"; export const appRoot = createRootRoute({ server: { middleware: [log] } });',
-    "src/routes/posts.tsx": 'import { createRoute } from "@tanstack/react-router"; import { appRoot } from "../root"; export const Route = createRoute({ getParentRoute: () => appRoot, path: "posts" });',
-    "src/router.ts": 'import { appRoot } from "./root"; import { Route as postsRoute } from "./routes/posts"; appRoot.addChildren([postsRoute]);',
-  });
-  assert.ok(relations(model, "uses_middleware").includes("/posts -> log"));
+  const inherited = relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).filter((relation) => !relation.startsWith("/ "));
+  assert.deepEqual(inherited.sort(), ["/posts -> app", "/teams -> log", "/teams/$id -> log", "/users -> log"]);
+  assert.deepEqual(relations(model, "rpc_call"), ["/posts -> getPosts"]);
 });
 
 test("a name that the code around a call declares is not the imported one", async (context) => {

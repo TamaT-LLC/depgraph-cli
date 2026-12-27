@@ -34,17 +34,15 @@ import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-ca
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { isLocalName } from "./tanstack-scope";
-import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
+import { collectTanStackRouterSemanticDelta, type DeclaredRoute, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
   compareUtf8,
-  conditionStates,
   preferredWebEnvironment,
   PROFILE_ID,
   type Condition,
   type Diagnostic,
   type Evidence,
-  type GraphEdge,
   type GraphNode,
   type JsonValue,
   type ResolutionStatus,
@@ -760,36 +758,47 @@ export function collectTanStackStartSemanticDelta(
   const codeRootInstances = new Set(rootRoutes
     .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
     .map(({ node }) => node.properties.router_instance));
-  /** Whether two routes belong to different trees. The code routes below a file root have an instance of their own. */
-  const isOtherTree = (root: RouteRecord, route: RouteRecord): boolean => {
-    // The instance of a file route does not tell to which root its `getParentRoute` leads.
-    if (root.relativePath !== route.relativePath && route.node.properties.route_kind !== "tanstack-code-route") return false;
-    const [rootInstance, routeInstance] = [root, route].map(({ node }) => node.properties.router_instance);
+  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
+  const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
+    const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
     return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
   };
-  const parentsOf = new Map<string, GraphNode[]>();
-  const parentEdges = [...edges.values()].filter(({ kind, resolution_status: status }) => kind === "parent_route" && status === "resolved");
-  const isDeclaredParent = (edge: GraphEdge): boolean => conditionStates(edge.condition, "tanstack.parent_basis", ["declared"]);
-  const withDeclaredParent = new Set(parentEdges.filter(isDeclaredParent).map(({ source }) => source));
-  for (const edge of parentEdges) {
-    const parent = nodes.get(edge.target);
-    // The router runs the middleware of `getParentRoute`, also when another route registers the child.
-    if (parent && (isDeclaredParent(edge) || !withDeclaredParent.has(edge.source))) appendGroupedItem(parentsOf, edge.source, parent);
-  }
-  const routesAbove = (route: GraphNode): GraphNode[] => {
-    const above = new Set<GraphNode>(parentsOf.get(route.id));
-    for (const parent of above) for (const next of parentsOf.get(parent.id) ?? []) above.add(next);
-    above.delete(route);
-    return [...above];
-  };
   /** The roots of the package, for a route whose parents do not lead to one. */
-  const likelyRoots = (record: RouteRecord): GraphNode[] => (rootRoutes.includes(record) ? [] : rootRoutes)
+  const likelyRoots = (record: RouteRecord): GraphNode[] => rootRoutes
     .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
-    .filter((root) => !isOtherTree(root, record))
+    .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
     .map(({ node }) => node);
+  const parentsOf = new Map<string, GraphNode[]>();
+  for (const { kind, resolution_status: status, source, target } of edges.values()) {
+    const parent = nodes.get(target);
+    if (parent && kind === "parent_route" && status === "resolved") appendGroupedItem(parentsOf, source, parent);
+  }
+  const rootsAbove = (route: GraphNode): GraphNode[] => {
+    const lineage = new Set([route]);
+    for (const child of lineage) for (const parent of parentsOf.get(child.id) ?? []) lineage.add(parent);
+    return [...lineage].filter(isRootRoute);
+  };
+  const routesByName = new Map(declaredRoutes.map((route) => [fileNameKey(route), route]));
+  const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => {
+    const parent = parentName === null ? null : declarationOf({ relativePath, name: parentName });
+    return parent ? routesByName.get(fileNameKey(parent)) : undefined;
+  };
+  /** The route at the end of the `getParentRoute` functions. A file route has none, because its place comes from its file. */
+  const topRoute = (route: DeclaredRoute): GraphNode | null => {
+    const lineage = new Set([route]);
+    for (const child of lineage) {
+      const parent = declaredParentOf(child);
+      if (parent) lineage.add(parent);
+    }
+    return [...lineage].at(-1)!.node;
+  };
+  const declarationsByNode = Map.groupBy(declaredRoutes, ({ node }) => node);
+  /** The roots whose middleware runs before a route. */
   const rootsOf = (record: RouteRecord): GraphNode[] => {
-    const roots = routesAbove(record.node).filter(isRootRoute);
-    return roots.length > 0 ? roots : likelyRoots(record);
+    if (isRootRoute(record.node)) return [];
+    const tops = declarationsByNode.get(record.node)?.map(topRoute) ?? [record.node];
+    const roots = new Set(tops.flatMap((top) => (top ? rootsAbove(top) : [])));
+    return roots.size > 0 ? [...roots] : likelyRoots(record);
   };
   // A layout file can hold other routes. Only the route of the file is the layout.
   const layoutMiddleware = routeRecords
