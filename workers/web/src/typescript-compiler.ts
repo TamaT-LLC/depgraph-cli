@@ -15,6 +15,7 @@ import {
   type SourceFile,
 } from "typescript/unstable/ast";
 import type { FileSystem, FileSystemEntries } from "typescript/unstable/fs";
+import { perSourceFile } from "./memoize";
 import { compareUtf8, type TypeScriptProjectSummary } from "./types";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
 import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
@@ -539,7 +540,7 @@ function isEntirelyTypeOnlyExport(node: ExportDeclaration): boolean {
     && node.exportClause.elements.every((element) => element.isTypeOnly);
 }
 
-function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRange[] {
+function findTypeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRange[] {
   const ranges: TypeOnlyDependencyRange[] = [];
   const visited = new WeakSet<object>();
   const add = (node: Node, syntax: TypeOnlyDependencyRange["syntax"]): void => {
@@ -573,6 +574,8 @@ function typeOnlyDependencyRanges(sourceFile: SourceFile): TypeOnlyDependencyRan
   visit(sourceFile);
   return deduplicateTypeOnlyRanges(ranges);
 }
+
+const typeOnlyDependencyRanges = perSourceFile(findTypeOnlyDependencyRanges);
 
 function compareTypeOnlyRanges(left: TypeOnlyDependencyRange, right: TypeOnlyDependencyRange): number {
   return left.startOffset - right.startOffset || left.endOffset - right.endOffset || compareUtf8(left.syntax, right.syntax);

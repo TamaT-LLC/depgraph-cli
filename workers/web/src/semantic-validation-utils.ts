@@ -12,6 +12,11 @@ export function stringValue(value: JsonValue | undefined, field: string): string
   return value;
 }
 
+/** `push(...items)` fails on a list as long as a large file can make it. */
+export function appendAll<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) target.push(item);
+}
+
 export function appendGroupedItem<K, V>(groups: Map<K, V[]>, key: K, value: V): void {
   const list = groups.get(key);
   if (list === undefined) groups.set(key, [value]);

@@ -839,6 +839,54 @@ test("semantic AST depth limits are reported for the bounded source", async () =
   assert.equal(delta.typeCheckerQueries, 0);
 });
 
+test("the definition limit counts over all sources and nothing skipped after it is reported", async () => {
+  const leaf = (kind: SyntaxKind, properties: Readonly<Record<string, unknown>> = {}): Node => ({
+    kind,
+    modifierFlags: 0,
+    getStart: () => 0,
+    getEnd: () => 0,
+    forEachChild: () => undefined,
+    ...properties,
+  }) as unknown as Node;
+  const source = (relativePath: string, children: readonly Node[]): TypeScriptSemanticSource => {
+    const compilerPath = path.join(path.parse(process.execPath).root, "__depgraph_ts_semantic_limit__", relativePath);
+    const sourceFile = {
+      ...leaf(SyntaxKind.SourceFile),
+      path: compilerPath,
+      fileName: compilerPath,
+      text: "",
+      forEachChild: (visitor: (node: Node) => unknown): unknown => children.forEach(visitor),
+    } as unknown as TypeScriptSemanticSource["sourceFile"];
+    return { relativePath, compilerPath, expectedText: "", sourceFile, syntacticallyValid: true };
+  };
+  const computed = { name: { kind: SyntaxKind.ComputedPropertyName } };
+  const delta = await extractTypeScriptRawDefinitionDelta({} as Checker, [
+    source("src/a.ts", Array.from({ length: 99_999 }, () => leaf(SyntaxKind.ArrowFunction))),
+    source("src/b.ts", [
+      leaf(SyntaxKind.ArrowFunction),
+      leaf(SyntaxKind.MethodDeclaration, computed),
+      leaf(SyntaxKind.ArrowFunction),
+      leaf(SyntaxKind.MethodSignature, computed),
+    ]),
+    source("src/c.ts", [leaf(SyntaxKind.MethodSignature, computed)]),
+  ]);
+  assert.deepEqual(delta.definitions, []);
+  assert.deepEqual(delta.issues, [
+    {
+      code: "typescript_semantic_computed_member_skipped",
+      message: "A computed method name could not be canonicalized without evaluating project code",
+      relativePath: "src/b.ts",
+      fatal: false,
+    },
+    {
+      code: "typescript_semantic_definition_limit_exceeded",
+      message: "TypeScript semantic definition extraction exceeded 100000 candidates",
+      relativePath: "src/b.ts",
+      fatal: true,
+    },
+  ]);
+});
+
 test("semantic AST limits discard one source and continue with the shared checker", async () => {
   const sources = {
     "src/deep.ts": "",

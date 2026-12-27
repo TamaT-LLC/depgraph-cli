@@ -4,6 +4,7 @@ import { parse as parseAstro } from "@astrojs/compiler/sync";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, readJson, readUtf8, recordProbe, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { compareById } from "./ids";
+import { memoize } from "./memoize";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import type { TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
@@ -1986,18 +1987,6 @@ async function probePackageAtNodeModules(
   return { lexicalBoundary: true, record: await loadExternalPackageManifestAt(root, resolvedDir) };
 }
 
-function memoizeTarget<T>(
-  targetCache: Map<string, T>,
-  target: string,
-  compute: () => T,
-): T {
-  const existing = targetCache.get(target);
-  if (existing !== undefined) return existing;
-  const computed = compute();
-  targetCache.set(target, computed);
-  return computed;
-}
-
 function missingExternalTargetReason(exportsDefined: boolean): string {
   return exportsDefined ? "package_export_target_not_found" : "package_legacy_target_not_found";
 }
@@ -2265,17 +2254,21 @@ export class ModuleResolver {
     }
     if (this.#aliasRules.size > 0 && requests.length > 0) {
       const requestsBySpecifier = new Map<string, Set<string>>();
+      const inventoryFiles = new Map<string, { readonly file: string; readonly known: boolean }>();
+      const inventoryFile = (requested: string): { readonly file: string; readonly known: boolean } => {
+        const file = path.resolve(requested);
+        return { file, known: this.#fileSet.has(file) && isWithinRoot(this.#root, file) };
+      };
       for (const request of requests) {
-        const sourceFile = path.resolve(request.sourceFile);
+        const { file: sourceFile, known } = memoize(inventoryFiles, request.sourceFile, () => inventoryFile(request.sourceFile));
         if (
-          request.specifier === ""
+          !known
+          || request.specifier === ""
           || request.specifier.includes("*")
           || request.specifier.startsWith(".")
           || request.specifier.startsWith("/")
           || request.specifier.startsWith("node:")
           || nodeBuiltinLocator(request.specifier) !== null
-          || !this.#fileSet.has(sourceFile)
-          || !isWithinRoot(this.#root, sourceFile)
         ) continue;
         const sources = requestsBySpecifier.get(request.specifier) ?? new Set<string>();
         sources.add(sourceFile);
@@ -2554,7 +2547,7 @@ export class ModuleResolver {
     const subpath = subpathOf(specifier);
     const lookups = new Map<string, FileLookup>();
     const findFiles = (target: string): string[] => (
-      memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
+      memoize(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
     );
     const selection = await packageEntrySelection(
       record.manifest,
@@ -2889,7 +2882,7 @@ export class ModuleResolver {
       return null;
     };
     const resolveRootTarget = (target: string): Promise<string | null> => (
-      memoizeTarget(targetCache, target, () => resolveTarget(target))
+      memoize(targetCache, target, () => resolveTarget(target))
     );
     const selection = await packageEntrySelection(
       record.manifest,
@@ -3146,7 +3139,7 @@ export class ModuleResolver {
         };
     };
     const targetCache = new Map<string, Promise<Resolution>>();
-    const resolveTarget = (target: string): Promise<Resolution> => memoizeTarget(targetCache, target, async () => (
+    const resolveTarget = (target: string): Promise<Resolution> => memoize(targetCache, target, async () => (
       target.startsWith("./")
         ? resolveOwnFile(target)
         : await this.#resolve(
