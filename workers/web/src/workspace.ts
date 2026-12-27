@@ -48,7 +48,7 @@ export interface WorkspaceScope {
 type PlacedInstalls = ReadonlyMap<string, PlacedInstall>;
 
 interface PlacedInstall {
-  readonly importerName: string;
+  readonly importer: Pick<PackageRecord, "name" | "version">;
   readonly name: string;
   /** The range that the lockfile was written for. */
   readonly range: string;
@@ -556,7 +556,7 @@ function rangeAccepts(range: string | null, version: string): boolean {
   return range === null || (!hasPartialBound(range) && semverSatisfies(version, range) === true);
 }
 
-function overrideParentIsOwner({ parent }: PnpmOverride, owner: PackageRecord): boolean {
+function overrideParentIsOwner({ parent }: Pick<PnpmOverride, "parent">, owner: Pick<PackageRecord, "name" | "version">): boolean {
   return parent === null || (wildcardMatches(parent.name, owner.name) && rangeAccepts(parent.range, owner.version));
 }
 
@@ -1059,20 +1059,15 @@ function addLockInstance(result: Map<string, LockInstance[]>, name: string, vers
   if (!instances.some((instance) => instance.locator === locator)) instances.push({ version, locator });
 }
 
-/** As Yarn writes it in `resolutions`. */
-const ANY_PARENT = "**";
-
-type NestedEntry = [key: string, value: unknown, outerKey: string];
-
 /** The entries of an `overrides` object at any depth, as npm nests them. */
-function nestedEntries(value: unknown): NestedEntry[] {
-  const entries: NestedEntry[] = [];
+function nestedEntries(value: unknown): [string, unknown][] {
+  const entries: [string, unknown][] = [];
   // Not recursive, because the manifest sets the depth. The loop also visits what it adds.
-  const pending: [string, unknown][] = [[ANY_PARENT, value]];
-  for (const [outerKey, current] of pending) {
+  const pending = [value];
+  for (const current of pending) {
     for (const [key, nested] of objectEntries(current)) {
-      entries.push([key, nested, outerKey]);
-      pending.push([key, nested]);
+      entries.push([key, nested]);
+      pending.push(nested);
     }
   }
   return entries;
@@ -1184,7 +1179,7 @@ function placedInstalls(importers: LockedImporters, catalogs: Record<string, unk
       if (instance === null) return [];
       const catalogRange = catalogRangeOf(catalogs, name, installRange);
       const isOverridden = isOutside(catalogRange, instance.version);
-      return [[pnpmImporterKey(directory, name), { importerName: importer.name, name, range: installRange, catalogRange, instance, isOverridden }]];
+      return [[pnpmImporterKey(directory, name), { importer: { name: importer.name, version: String(importer.version ?? "") }, name, range: installRange, catalogRange, instance, isOverridden }]];
     })
   )));
 }
@@ -1239,17 +1234,11 @@ function npmLocator(name: string, version: string, location: string): string {
 }
 
 interface InstallOverride {
-  /** The package whose dependency it is for, or `ANY_PARENT`. */
-  readonly parent: string;
+  /** The package whose dependency it is for, or `null` for one in any place. */
+  readonly parent: PnpmOverrideSelector | null;
   readonly target: PnpmOverrideSelector;
   /** `null` for a `$name` that the root manifest does not declare. */
   readonly range: string | null;
-}
-
-/** Reads `$name`, which stands for the range that the root manifest declares, and `catalog:`. */
-function dereferenced(range: string, name: string, manifest: Record<string, unknown>): string | null {
-  const declared = range.startsWith("$") ? dependenciesOf(manifest).get(range.slice(1))?.installRange : range;
-  return declared === undefined ? null : catalogRangeOf(manifestCatalogs(manifest), name, declared);
 }
 
 /** Bun reads the catalogs in `workspaces` or beside it. */
@@ -1257,35 +1246,42 @@ function manifestCatalogs(manifest: Record<string, unknown>): Record<string, unk
   return { ...manifest, ...Object.fromEntries(objectEntries(manifest.workspaces)) };
 }
 
-/** Reads the last package of a key, which can be a path of names, and its range. */
-function overrideTarget(key: string): PnpmOverrideSelector {
-  const separator = key.search(/(?<=[^/])@/u);
-  const [path, range] = separator === -1 ? [key, null] : [key.slice(0, separator), key.slice(separator + 1)];
-  return { name: trailingPackageName(path), range };
+/** Reads `name@range`, or the `parent/name@range` of Yarn, from the outermost package in. */
+function overridePath(key: string): PnpmOverrideSelector[] {
+  const [names, range = null] = key.split(/(?<=[^/])@(.*)$/u, 2);
+  const path = names!.match(/(?:@[^/]+\/)?[^/]+/gu) ?? [];
+  return path.map((name, index) => ({ name, range: index === path.length - 1 ? range : null })).filter(({ name }) => name !== "**");
 }
 
-// The package whose dependency a key is for. Bun also reads the `parent>name` of pnpm, and the `parent/name` and `**/name` of Yarn.
-function overrideParent(key: string, outerKey: string): string {
-  const [parent, target] = splitPnpmOverrideKey(key);
-  const path = target.replace(/(?<=[^/])@.*$/u, "");
-  const above = path.slice(0, -trailingPackageName(path).length - 1);
-  return overrideTarget(parent ?? (above || outerKey)).name;
-}
-
-/** Every range that `overrides` give a package. */
-function installOverrides(overrides: unknown, manifest: Record<string, unknown>): InstallOverride[] {
-  return nestedEntries(overrides).flatMap(([key, value, outerKey]) => {
+/** The keys that lead to each range in `overrides`. Nothing is above an importer, so more than two are for another package. */
+function overrideRanges(overrides: unknown): { keys: string[]; range: string }[] {
+  const outer = objectEntries(overrides);
+  const nested = outer.flatMap(([key, value]) => objectEntries(value).map(([inner, range]) => ({ keys: [key, inner], value: range })));
+  return [...outer.map(([key, value]) => ({ keys: [key], value })), ...nested].flatMap(({ keys, value }) => {
     // One without `.` only changes what the package itself depends on.
     const range = isJsonObject(value) ? value["."] : value;
-    if (typeof range !== "string") return [];
-    const target = overrideTarget(splitPnpmOverrideKey(key)[1]);
-    return [{ parent: overrideParent(key, outerKey), target, range: dereferenced(range, target.name, manifest) }];
+    return typeof range === "string" ? [{ keys, range }] : [];
+  });
+}
+
+/** Every override that can be for a dependency of an importer. */
+function installOverrides(overrides: unknown, manifest: Record<string, unknown>): InstallOverride[] {
+  const declared = dependenciesOf(manifest);
+  const catalogs = manifestCatalogs(manifest);
+  // `$name` stands for the range that the root manifest declares.
+  const dereferenced = (range: string) => range.startsWith("$") ? declared.get(range.slice(1))?.installRange : range;
+  return overrideRanges(overrides).flatMap(({ keys, range: written }) => {
+    // Bun also reads the `parent>name` of pnpm.
+    const [target, parent = null, ...above] = keys.flatMap(splitPnpmOverrideKey).flatMap((key) => overridePath(key ?? "")).reverse();
+    if (target === undefined || above.length > 0) return [];
+    const range = dereferenced(written);
+    return [{ parent, target, range: range === undefined ? null : catalogRangeOf(catalogs, target.name, range) }];
   });
 }
 
 // Yarn 1 matches a key from the root down, so for the dependency of an importer it takes only `name` and `**/…`.
 function classicResolutions(resolutions: unknown): Record<string, unknown> {
-  return Object.fromEntries(objectEntries(resolutions).filter(([key]) => key.startsWith(`${ANY_PARENT}/`) || trailingPackageName(key) === key));
+  return Object.fromEntries(objectEntries(resolutions).filter(([key]) => key.startsWith("**/") || trailingPackageName(key) === key));
 }
 
 function overrideFields({ overrides, resolutions }: Record<string, unknown>, manager: string): unknown {
@@ -1321,13 +1317,10 @@ function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string
   )));
 }
 
-/**
- * A version outside the declared range needs an override that admits it. One
- * inside the range needs that only when an override is for this importer.
- */
-function isExplained({ importerName, instance, isOverridden }: PlacedInstall, overrides: readonly InstallOverride[]): boolean {
-  if (overrides.some(({ range }) => admits(range, instance.version))) return true;
-  return !isOverridden && !overrides.some(({ parent }) => parent === ANY_PARENT || parent === importerName);
+/** One of the overrides for the importer has to admit the locked version, or without any the declared range. */
+function isExplained({ importer, instance, isOverridden }: PlacedInstall, overrides: readonly InstallOverride[]): boolean {
+  const reaching = overrides.filter((override) => overrideParentIsOwner(override, importer));
+  return reaching.length === 0 ? !isOverridden : reaching.some(({ range }) => admits(range, instance.version));
 }
 
 function isForOtherRange(target: PnpmOverrideSelector, declared: string): boolean {
