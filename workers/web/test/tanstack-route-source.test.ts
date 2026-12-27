@@ -102,6 +102,9 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [plugin('{ dir: "a", ...(test ? { dir: "b" } : {}) }'), null], [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...(isApp && shared) }')}`, null], [plugin('{ dir: "a", ...(test ? { other: "b" } : {}) }'), "a"],
     [`const shared = { dir: "b" }; const picked = { ...shared }; ${plugin('{ dir: "a", ...(test ? picked : {}) }')}`, null], [plugin('{ dir: "a", ...(test ? {} as Options : { dir: "b" }) }'), null],
     [plugin('{ keep: (word) => { if (word) /\\(\\(/.test(word); }, dir: "a" }'), "a"], ['export default { keep: (word) => { if (word) /\\(\\(/.test(word); }, dir: "a" };', "a"],
+    [plugin('<Record<string, unknown>>{ dir: "a" }'), "a"], [plugin('{ router: { dir: "a" }, dir: "b" }'), null], [`const shared = { router: { dir: "a" } }; ${plugin("{ ...shared, router: { target: 1 } }")}`, undefined],
+    [`const extra = test ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...extra }')}`, null], [`const extra = { test: { dir: "b" } }[mode]; ${plugin('{ dir: "a", ...extra }')}`, null],
+    [`let options; const other = { dir: "a" }; ${plugin("options")}`, undefined], [`const extra = load()\nmodule.exports = [tanstackRouter({ dir: "a", ...extra })]`, "a"], [`const options = ({ dir: "a" }) as Options; ${plugin("options")}`, "a"],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
@@ -120,9 +123,9 @@ test("tells whether a part of the options is not read", () => {
 });
 
 test("knows options that are the result of a function", () => {
-  const isFunction = (options: string): boolean => readPluginSettings(`const own = {}; const load = () => own; function make() { return own; } tanstackRouter(${options})`).isFunction;
-  for (const options of ["() => own", "(): Options => own", "(() => own)", "function () { return own; }", "async () => own", "load", "make"]) assert.equal(isFunction(options), true, options);
-  for (const options of ["", "own", "{ target: () => own }", "(own)", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
+  const isFunction = (options: string): boolean => readPluginSettings(`const own = {}; const load = () => own; function make() { return own; } let later; const other = () => own; const named = function () {}; tanstackRouter(${options})`).isFunction;
+  for (const options of ["() => own", "(): Options => own", "(() => own)", "function () { return own; }", "async () => own", "load", "make", "named"]) assert.equal(isFunction(options), true, options);
+  for (const options of ["", "own", "{ target: () => own }", "(own)", "later", "load()", "isTest ? own : load"]) assert.equal(isFunction(options), false, options);
 });
 
 test("knows a call of the plugin by the exported name or the import", () => {

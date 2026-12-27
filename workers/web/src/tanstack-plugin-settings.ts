@@ -1,6 +1,6 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
-import { declarationIndexOf, importClauses, indexAfter, kindAt, literalOf, PROPERTY_SEPARATORS, type Kinds, type Tokens } from "./tanstack-route-source";
+import { declarationIndexOf, importClauses, kindAt, literalOf, PROPERTY_SEPARATORS, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What the TanStack plugin in a config module gets. */
 export interface PluginSettings {
@@ -21,6 +21,11 @@ export interface PluginSettings {
 const OBJECT_CONTINUATIONS: Kinds = new Set([
   SyntaxKind.OpenBracketToken, SyntaxKind.DotToken, SyntaxKind.QuestionDotToken, SyntaxKind.QuestionToken,
   SyntaxKind.BarBarToken, SyntaxKind.AmpersandAmpersandToken, SyntaxKind.QuestionQuestionToken,
+]);
+/** The tokens that end a statement, also one without a semicolon. */
+const STATEMENT_ENDS: Kinds = new Set([
+  SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, SyntaxKind.EqualsToken, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword,
+  SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword, SyntaxKind.ImportKeyword,
 ]);
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
@@ -158,8 +163,8 @@ function startsFunction(expression: Tokens): boolean {
 function isFunction(tokens: Tokens, expression: Tokens): boolean {
   if (expression.length !== 1) return startsFunction(expression);
   const { text } = expression[0]!;
-  const declaration = declarationIndexOf(tokens, text);
-  if (declaration !== null) return startsFunction(tokens.slice(indexAfter(tokens, declaration, SyntaxKind.EqualsToken)));
+  const value = declaredValue(tokens, text);
+  if (value) return startsFunction(value);
   return tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === text);
 }
 
@@ -170,38 +175,47 @@ function functionResult(argument: Tokens): Tokens {
   return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
 }
 
-/** The tokens of the object in `const name = { ... }`. */
-function declaredObject(tokens: Tokens, name: string): Tokens | null {
+/** The index of the `=` in `const name = value`. Null when the declaration has no value. */
+function equalsIndexOf(tokens: Tokens, name: string): number | null {
   const declaration = declarationIndexOf(tokens, name);
   if (declaration === null) return null;
-  const start = indexAfter(tokens, declaration, SyntaxKind.EqualsToken);
-  if (kindAt(tokens, start) !== SyntaxKind.OpenBraceToken) return null;
-  const end = start + 2 + argumentTokens(tokens, start).length;
-  return OBJECT_CONTINUATIONS.has(kindAt(tokens, end)) ? null : tokens.slice(start, end);
+  const [end = 0] = outerIndexes(tokens.slice(declaration), STATEMENT_ENDS);
+  return kindAt(tokens, declaration + end) === SyntaxKind.EqualsToken ? declaration + end : null;
 }
 
-type ObjectLookup = (name: string) => Tokens | null;
+/** The tokens of the value in `const name = value`. */
+function declaredValue(tokens: Tokens, name: string): Tokens | null {
+  const equals = equalsIndexOf(tokens, name);
+  if (equals === null) return null;
+  const value = argumentTokens(tokens, equals);
+  // The value itself can start with `function`.
+  return value.slice(0, outerIndexes(value, STATEMENT_ENDS).find((index) => index > 0));
+}
 
-/** Finds the objects that a file declares, and searches the file only once for each name. */
-function objectLookup(tokens: Tokens): ObjectLookup {
-  const objects = new Map<string, Tokens | null>();
+type ValueLookup = (name: string) => Tokens | null;
+
+/** Finds the values of the variables that a file declares, and searches the file only once for each name. */
+function valueLookup(tokens: Tokens): ValueLookup {
+  const values = new Map<string, Tokens | null>();
   return (name) => {
-    const object = objects.get(name) ?? (objects.has(name) ? null : declaredObject(tokens, name));
-    objects.set(name, object);
-    return object;
+    const value = values.get(name) ?? (values.has(name) ? null : declaredValue(tokens, name));
+    values.set(name, value);
+    return value;
   };
 }
 
-/** The object that an expression names. Null when the scanner misread it. */
-function namedObject(lookup: ObjectLookup, name: string): Tokens | null {
-  const object = lookup(name);
-  return object && hasMatchingBrackets(object) ? object : null;
+/** The object at the start of a value. Null when only a part of it is used, or when the scanner misread it. */
+function objectAtStart(value: Tokens): Tokens | null {
+  if (kindAt(value, 0) !== SyntaxKind.OpenBraceToken) return null;
+  const object = value.slice(0, argumentTokens(value, 0).length + 2);
+  return !OBJECT_CONTINUATIONS.has(kindAt(value, object.length)) && hasMatchingBrackets(object) ? object : null;
 }
 
 /** The object that an expression states or names. Null for any other one, such as an import, a call or a condition. */
-function objectOf(lookup: ObjectLookup, expression: Tokens): Tokens | null {
-  if (kindAt(expression, 0) === SyntaxKind.OpenBraceToken) return isEnclosed(expression) ? expression : null;
-  return expression.length === 1 ? namedObject(lookup, expression[0]!.text) : null;
+function objectOf(lookup: ValueLookup, expression: Tokens): Tokens | null {
+  const value = expression.length === 1 ? lookup(expression[0]!.text) : null;
+  if (value) return objectAtStart(plainExpression(value));
+  return kindAt(expression, 0) === SyntaxKind.OpenBraceToken && isEnclosed(expression) ? expression : null;
 }
 
 /** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
@@ -214,6 +228,8 @@ const textOf = (token: TypeScriptSyntaxToken): string => literalOf(token)?.value
 
 /** What an expression says about one setting. */
 interface SettingReading {
+  /** Whether the expression sets the property, or the object that would hold it. */
+  isStated: boolean;
   /** Null for a value that is no string literal, and undefined for none. */
   value: string | null | undefined;
   /** Whether a part of the expression is no object of the file. */
@@ -222,34 +238,35 @@ interface SettingReading {
   isPossible: boolean;
 }
 
-const NO_READING: SettingReading = { value: undefined, hasUnread: false, isPossible: false };
+const NO_READING: SettingReading = { isStated: false, value: undefined, hasUnread: false, isPossible: false };
 /** Objects that nest or name each other deeper than this are not read. */
 const MAX_OBJECT_DEPTH = 64;
 
 /** The value of the later part, or else that of the earlier one, which a later part that only shows the setting hides. */
 function lastValue(earlier: SettingReading, later: SettingReading): SettingReading["value"] {
-  if (later.value !== undefined || earlier.value === undefined) return later.value;
+  if (later.isStated || earlier.value === undefined) return later.value;
   return later.isPossible ? null : earlier.value;
 }
 
 /** What two parts of an object say together. */
 function bothReadings(earlier: SettingReading, later: SettingReading): SettingReading {
   return {
+    isStated: earlier.isStated || later.isStated,
     value: lastValue(earlier, later),
     hasUnread: earlier.hasUnread || later.hasUnread,
     isPossible: earlier.isPossible || later.isPossible,
   };
 }
 
-/** Whether an expression or an object that it leads to shows a setting. */
-function showsSetting(lookup: ObjectLookup, expression: Tokens, name: string): boolean {
+/** Whether an expression or a variable that it leads to shows a setting. */
+function showsSetting(lookup: ValueLookup, expression: Tokens, name: string): boolean {
   const names = new Set(expression.map(({ text }) => text));
   const shown = [expression];
   // The loop also visits the names that it adds.
   for (const text of names) {
-    const object = lookup(text) ?? [];
-    shown.push(object);
-    for (const token of object) names.add(token.text);
+    const value = lookup(text) ?? [];
+    shown.push(value);
+    for (const token of value) names.add(token.text);
   }
   return shown.some((part) => propertyIndexes(part, name).length > 0);
 }
@@ -258,8 +275,8 @@ function stringOf(expression: Tokens): string | null {
   return expression.length === 1 ? literalOf(expression[0])?.value ?? null : null;
 }
 
-/** Reads one setting from the options of a call, as running them would do. */
-function readSetting(lookup: ObjectLookup, options: Tokens, name: string): SettingReading {
+/** Reads one setting from the options of a call, as running them would do. `holder` is the option whose object holds it. */
+function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder: string | null, startDepth = 0): SettingReading {
   const readings = new Map<number, SettingReading>();
   const readObject = (object: Tokens, depth: number): SettingReading => {
     const { start } = object[0]!;
@@ -273,19 +290,18 @@ function readSetting(lookup: ObjectLookup, options: Tokens, name: string): Setti
   };
   const readExpression = (source: Tokens, depth: number): SettingReading => {
     const object = depth < MAX_OBJECT_DEPTH ? objectOf(lookup, plainExpression(source)) : null;
-    return object ? readObject(object, depth + 1) : { value: undefined, hasUnread: true, isPossible: showsSetting(lookup, source, name) };
+    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, source, name) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
-    if (property === name) return { ...NO_READING, value: stringOf(plainExpression(value)) };
-    return NESTED_OPTIONS.includes(property) ? readExpression(value, depth) : NO_READING;
+    if (property === holder) return { ...readSetting(lookup, value, name, null, depth), isStated: true };
+    return property === name && holder === null ? { ...NO_READING, isStated: true, value: stringOf(plainExpression(value)) } : NO_READING;
   };
   const readMember = (member: Tokens, depth: number): SettingReading => {
     if (kindAt(member, 0) === SyntaxKind.DotDotDotToken) return readExpression(member.slice(1), depth);
     const value = valueOfMember(member);
     return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
   };
-  const [argument] = commaParts(options);
-  return argument ? readExpression(functionResult(plainExpression(argument)), 0) : NO_READING;
+  return readExpression(options, startDepth);
 }
 
 /** The tokens outside of the import clauses, whose names state no property. */
@@ -314,15 +330,19 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 }
 
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
-  const lookup = objectLookup(tokens);
-  const read = (name: string): SettingReading => readSetting(lookup, call.options, name);
-  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(tokens, plainExpression(commaParts(call.options)[0] ?? [])) };
+  const lookup = valueLookup(tokens);
+  const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(tokens, argument) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
+  const options = functionResult(argument);
+  const read = (name: string): SettingReading[] => (
+    options.length === 0 ? [] : [null, ...NESTED_OPTIONS].map((holder) => readSetting(lookup, options, name, holder))
+  );
   return {
     ...facts,
-    hasUnread: read("").hasUnread,
-    has: (name) => read(name).value !== undefined,
-    stringOf: (name) => read(name).value,
+    hasUnread: read("").some(({ hasUnread }) => hasUnread),
+    has: (name) => read(name).some(({ isStated, value }) => isStated && value !== undefined),
+    stringOf: (name) => onlyValue(read(name).map(({ value }) => value).filter((value) => value !== undefined)),
   };
 }
 
