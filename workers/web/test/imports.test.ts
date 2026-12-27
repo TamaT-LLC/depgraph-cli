@@ -2250,6 +2250,8 @@ test("a pnpm link does not stand for a package that changed after the lockfile w
     ["workspace:1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
     ["workspace:lib@1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
     ["workspace:latest", "link:../lib", "1.0.0", true],
+    ["workspace:>=1.0.0 <2.0.0", "link:../lib", "2.0.0-beta.1", true],
+    ["workspace:>=1.0.0 <2.0.0", "link:../lib", "2.0.0", false],
     ["workspace:^", "link:../lib", "1.0.0", true],
     ["workspace:~", "link:../lib", "1.0.0", true],
     ["workspace:../lib", "link:../lib", "1.0.0", true],
@@ -2268,6 +2270,11 @@ test("a pnpm link does not stand for a package that changed after the lockfile w
     });
     const label = `${specifier} ${version} ${lib}`;
     assert.equal(selection.workspacePackages.length === 1 && selection.precision === "exact", isLinked, label);
+    // `workspace:` never leads to the registry.
+    if (specifier.startsWith("workspace:")) {
+      assert.deepEqual(selection.workspacePackages.map(({ relativePath }) => relativePath), ["packages/lib"], label);
+      assert.deepEqual(selection.externalInstances, [], label);
+    }
     if (version.startsWith("renamed@")) assert.deepEqual(selection.externalInstances.map(({ locator }) => locator), [`pnpm:${version}`]);
   }
 });
