@@ -1,15 +1,8 @@
 import {
   isArrayLiteralExpression,
-  isArrowFunction,
   isBlock,
   isCallExpression,
-  isCaseBlock,
-  isCatchClause,
-  isForInStatement,
-  isForOfStatement,
-  isForStatement,
   isFunctionDeclaration,
-  isFunctionExpression,
   isIdentifier,
   isMethodDeclaration,
   isObjectLiteralExpression,
@@ -18,19 +11,12 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
-  isVariableDeclarationList,
   isVariableStatement,
   NodeFlags,
-  type ArrowFunction,
   type Block,
   type CallExpression,
   type Expression,
-  type ForInStatement,
-  type ForOfStatement,
-  type ForStatement,
   type FunctionDeclaration,
-  type FunctionExpression,
-  type MethodDeclaration,
   type Node,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
@@ -42,7 +28,8 @@ import {
 } from "typescript/unstable/ast";
 import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
-import { boundNames, declaredNames, declaredValue, type FileName } from "./tanstack-module-names";
+import type { FileName } from "./tanstack-module-names";
+import { isFunctionNode, isLocalName } from "./tanstack-scope";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -62,12 +49,6 @@ export interface RouteHandler {
   /** The spreads beside the handler. They can add middleware. */
   spreads: Node[];
 }
-
-type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
-
-export const isFunctionNode = (node: Node): node is FunctionNode => (
-  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
-);
 
 /** The `return` statements of a function body, without those of the functions inside it. */
 function returnsIn(node: Node): ReturnStatement[] {
@@ -128,56 +109,6 @@ function functionChains(relativePath: string, statement: Statement): ChainDeclar
   if (!isFunctionDeclaration(statement) || !statement.name) return [];
   const chain = chainOf(statement);
   return chain ? [{ ...chain, relativePath, name: statement.name.text, declaration: statement, isConstant: true }] : [];
-}
-
-/** The statements that share the scope of a block or of a `switch`. */
-function scopeStatements(scope: Node): readonly Statement[] {
-  if (isCaseBlock(scope)) return scope.clauses.flatMap(({ statements }) => [...statements]);
-  return isBlock(scope) ? scope.statements : [];
-}
-
-const isLoop = (node: Node): node is ForStatement | ForOfStatement | ForInStatement => (
-  isForStatement(node) || isForOfStatement(node) || isForInStatement(node)
-);
-
-function loopDeclarations({ initializer }: ForStatement | ForOfStatement | ForInStatement): readonly VariableDeclaration[] {
-  return initializer && isVariableDeclarationList(initializer) ? initializer.declarations : [];
-}
-
-/** The variables of `for (const post of posts)` and of `catch (error)`. */
-function headDeclarations(scope: Node): readonly VariableDeclaration[] {
-  if (isLoop(scope)) return loopDeclarations(scope);
-  return isCatchClause(scope) && scope.variableDeclaration ? [scope.variableDeclaration] : [];
-}
-
-const namesByScope = new WeakMap<Node, ReadonlySet<string>>();
-
-function localNames(scope: Node): ReadonlySet<string> {
-  const known = namesByScope.get(scope);
-  if (known) return known;
-  const heads = isFunctionNode(scope) ? scope.parameters : headDeclarations(scope);
-  const names = new Set([...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)]);
-  namesByScope.set(scope, names);
-  return names;
-}
-
-/** The function or the block around a node that binds the name. */
-export function bindingScope(node: Node, name: string): Node | undefined {
-  let scope: Node | undefined = node.parent;
-  while (scope && !localNames(scope).has(name)) scope = scope.parent;
-  return scope;
-}
-
-/** The value of a name that a function around the node binds: null when the function does not state it, and undefined for another name. */
-export function localValue(node: Node, name: string): Expression | null | undefined {
-  const scope = bindingScope(node, name);
-  if (!scope) return undefined;
-  return declaredValue({ statements: scopeStatements(scope) }, name) ?? null;
-}
-
-/** Whether a function around a node binds the name. */
-export function isLocalName(node: Node, name: string): boolean {
-  return bindingScope(node, name) !== undefined;
 }
 
 /** The top-level names of a file that stand for a chain of calls. */

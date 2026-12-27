@@ -33,7 +33,8 @@ import {
 } from "typescript/unstable/ast";
 import { propertyName, typedLiteral, visit, withoutTypes } from "./tanstack-ast";
 import { boundNames, declaredValue, fileNameKey, type FileName } from "./tanstack-module-names";
-import { asObject, bindingScope, isLocalName, localValue } from "./tanstack-start-syntax";
+import { bindingScope, isLocalName, localValue } from "./tanstack-scope";
+import { asObject } from "./tanstack-start-syntax";
 
 /** An expression in a file. */
 export interface Located {
