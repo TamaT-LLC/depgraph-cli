@@ -506,6 +506,7 @@ test("gives a virtual module the same ID in every checkout", async () => {
       [`virtual:style:/@id/__x00__${repoRoot}/src/a dir/repo/main.css?from=${repoRoot}/src/main.tsx`]: {},
       [`virtual:@scope/entry${repoRoot}/src/main.tsx`]: {},
       [`virtual:all:${repoRoot}/src/a.js|${repoRoot}/src/b.js ${repoRoot}/src/(auth)/repo/c.js`]: {},
+      [`virtual:served:${repoRoot}/src/a.js /@fs${repoRoot}/src/b.js /@id/__x00__${repoRoot}/src/c.js`]: {},
       [source]: { isEntry: true },
     });
     await plugin.configResolved({ root: repoRoot, mode: "production", base: "/", plugins: [plugin] });
@@ -516,7 +517,7 @@ test("gives a virtual module the same ID in every checkout", async () => {
     return observations[0]?.builds[0]?.modules;
   };
   const modules = await modulesIn("/tmp/first");
-  assert.equal(modules?.length, 6);
+  assert.equal(modules?.length, 7);
   assert.deepEqual(modules, await modulesIn("/tmp/second"));
   // The names of these places are also in the relative part of an ID.
   for (const repoRoot of ["/repo", "/modules", "/repo+utils"]) assert.deepEqual(modules, await modulesIn(repoRoot), repoRoot);
