@@ -290,7 +290,7 @@ test("an option that later code can replace has no known target", async (context
       export function from(overrides: any) { useNavigate()({ to: "..", from: "/posts/$id", ...overrides }); }
       export function computed() { throw redirect({ to: "/login", [key]: "/posts" }); }
       export function changing() { throw redirect({ to: "/login", ...search }); }
-      export function readable(ok: boolean) { throw redirect({ to: "/login", ...known, ...(ok && { replace: true }), ...(ok ? { search: {} } : undefined), ...(ok ? known : null) }); }
+      export function readable(ok: boolean) { throw redirect({ to: "/login", ...known, ...(ok && { replace: true }), ...(ok ? { search: {} } : undefined), ...(ok ? known : null), ...(ok ? known : false) }); }
       const anyKey: any = {};
       anyKey[key] = "/posts";
       export function writesAny() { throw redirect({ to: "/login", ...anyKey }); }
@@ -327,11 +327,11 @@ test("a condition leads to known routes only when each branch does", async (cont
   assert.deepEqual(unresolved.map(({ specifier }) => specifier).sort(), ["/login | /elsewhere", "/login | <dynamic-route>"]);
 });
 
-test("a route mask resolves a relative target from the route that it masks", async (context) => {
+test("a relative target of a route mask starts from an unknown place", async (context) => {
   const model = await scanApp(context, {
     "src/routes/posts/$id.tsx": fileRoute("/posts/$id", "", `import { createRouteMask } from ${ROUTER}; export const up = createRouteMask({ routeTree: {} as any, from: "/posts/$id", to: ".." });`),
   });
-  assert.deepEqual(navigations(model, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> /posts"]);
+  assert.deepEqual(navigations(model, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> ?"]);
 });
 
 test("reads options that many objects and components share only once", { timeout: 60_000 }, async (context) => {

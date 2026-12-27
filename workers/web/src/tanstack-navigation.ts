@@ -3,7 +3,6 @@ import {
   isBindingElement,
   isBinaryExpression,
   isCallExpression,
-  isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
   isJsxAttribute,
@@ -17,7 +16,6 @@ import {
   isPropertyAssignment,
   isSpreadAssignment,
   NodeFlags,
-  SyntaxKind,
   type BindingName,
   type CallExpression,
   type Expression,
@@ -30,7 +28,7 @@ import {
   type PropertyAccessExpression,
   type SourceFile,
 } from "typescript/unstable/ast";
-import { propertyName, typedLiteral, visit, withoutTypes } from "./tanstack-ast";
+import { addsNothing, branches, propertyName, typedLiteral, visit, withoutTypes } from "./tanstack-ast";
 import { boundNames, declaredValue, type FileName } from "./tanstack-module-names";
 import { isMember, propertyWrites, type PropertyWrite } from "./tanstack-reassignment";
 import { bindingScope, isLocalName, localValue } from "./tanstack-scope";
@@ -135,15 +133,10 @@ function argumentItems(call: CallExpression): OptionItem[] {
   return call.arguments.slice(0, 1).map((options) => ({ spread: options }));
 }
 
-/** The values that a condition can have. The left side of `ok && options` has no options when it is the value. */
-function choices(value: Expression): Expression[] {
-  if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
-  if (!isBinaryExpression(value)) return [];
-  return value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken ? [value.right] : [value.left, value.right];
-}
-
-/** Whether a spread of the value adds nothing. */
-const isEmptyValue = (value: Expression): boolean => value.kind === SyntaxKind.NullKeyword || (isIdentifier(value) && value.text === "undefined");
+/** The values that a condition such as `a ? b : c` and `a ?? b` can have. Null for other expressions. */
+const choices = (value: Expression): Expression[] | null => (
+  branches(value) ?? (isBinaryExpression(value) ? [value.left, value.right] : null)
+);
 
 /** The `links` of `links.home` and of `links.tabs[0]`. */
 function memberRoot(value: Expression): Identifier | null {
@@ -378,7 +371,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   /** Whether the source states every option of an object. */
   function isReadableObject({ relativePath, expression }: Located): boolean {
     const value = withoutTypes(expression);
-    return isEmptyValue(value) || readObject({ relativePath, expression: value }) === true;
+    return addsNothing(value) || readObject({ relativePath, expression: value }) === true;
   }
   function isReadableCall(relativePath: string, call: CallExpression): boolean {
     return hasRole(relativePath, call, "options") && isReadable(relativePath, argumentItems(call));
@@ -388,8 +381,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     return value !== null && isFixed(relativePath, identifier, value) && isReadableObject(value);
   }
   function isReadableChoice(relativePath: string, value: Expression): boolean {
-    const values = choices(value);
-    return values.length > 0 && values.every((expression) => isReadableObject({ relativePath, expression }));
+    return choices(value)?.every((expression) => isReadableObject({ relativePath, expression })) ?? false;
   }
   const sharedOption = (relativePath: string, call: CallExpression, name: string): StatedOption => {
     if (!hasRole(relativePath, call, "options")) return null;
@@ -417,7 +409,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   }
   /** The option of `ok ? { to: "/posts" } : other` and of `ok && { to: "/posts" }`. The source does not say which one applies, and a member is not followed. */
   function choiceOption(relativePath: string, value: Expression, name: string): StatedOption {
-    const isStated = choices(value).some((expression) => objectOption({ relativePath, expression }, name) !== null);
+    const isStated = choices(value)?.some((expression) => objectOption({ relativePath, expression }, name) !== null);
     if (isStated) return { relativePath, expression: null };
     return isSharedMember(relativePath, value) ? hiddenOption(relativePath, name) : null;
   }

@@ -1270,13 +1270,14 @@ export function collectTanStackRouterSemanticDelta(
     const named = routes.length === 1 ? routes : routes.filter(({ pattern }) => pattern === joinRoutePath(packageBaseFor(relativePath), from));
     return named.length === 1 ? named[0]! : null;
   };
+  // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
   for (const mask of maskCalls) {
     const from = literal(propertyExpression(mask.options, "from"));
     const to = propertyExpression(mask.options, "to");
     const source = from ? maskSource(from, mask.relativePath) : null;
     if (source && to) addNavigation({
       relativePath: mask.relativePath, node: source.declaration?.node ?? mask.call, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask",
-    }, from);
+    }, null);
   }
   const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
   const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition) => string): Array<[string, string]> => (
