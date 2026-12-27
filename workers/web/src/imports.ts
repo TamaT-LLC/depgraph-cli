@@ -11,6 +11,7 @@ import { compareById } from "./ids";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
+import { packageTargetIsSyntacticallyValid } from "./package-targets";
 import { declaredPath, declaredTemplate, packageConfigNames, projectFileMatcher, referencedConfigs, type ConfigReference, type ProjectConfig } from "./typescript-project-files";
 import type { CommentDependency, TypeOnlyDependencyRange, TypeScriptStaticConfig } from "./typescript-compiler";
 import {
@@ -1788,35 +1789,6 @@ function matchesTypeScriptVersionRange(range: string): boolean | null {
     }
     return true;
   });
-}
-
-function packageTargetIsSyntacticallyValid(value: string, targetKind: "exports" | "imports"): boolean {
-  if (
-    value.includes("\0")
-    || value.includes("\\")
-    || value.startsWith("/")
-    || /^[A-Za-z]:/u.test(value)
-    || /%(?:2f|5c)/iu.test(value)
-  ) return false;
-  if (value.startsWith("./")) {
-    const rawSegments = value.slice(2).split("/");
-    if (rawSegments.some((segment) => {
-      const dotsDecoded = segment.replaceAll(/%2e/giu, ".");
-      return segment === ""
-        || dotsDecoded === "."
-        || dotsDecoded === ".."
-        || dotsDecoded.toLowerCase() === "node_modules";
-    })) return false;
-    const normalized = path.posix.normalize(value.slice(2));
-    return normalized !== ".."
-      && !normalized.startsWith("../")
-      && !path.posix.isAbsolute(normalized)
-      && !normalized.split("/").includes("node_modules");
-  }
-  return targetKind === "imports"
-    && !value.startsWith("../")
-    && value !== "."
-    && value !== "..";
 }
 
 function customConditionKey(key: string): string {

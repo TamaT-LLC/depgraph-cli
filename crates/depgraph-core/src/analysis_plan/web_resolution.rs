@@ -601,15 +601,19 @@ impl ProjectLoader<'_> {
             .web
             .name_index
             .get(&(scope.clone(), package.to_owned()))?;
-        let [id] = ids.as_slice() else {
-            return None;
-        };
-        self.units.iter().find(|unit| unit.id == *id)
+        // Package managers do not link the workspace root.
+        let mut members = self
+            .units
+            .iter()
+            .filter(|unit| ids.contains(&unit.id) && unit.unit_root != *scope);
+        let member = members.next()?;
+        members.next().is_none().then_some(member)
     }
 
     /// The file of a workspace package that `extends` names. There is none when
-    /// `exports` does not name one as a string: its conditions and patterns are
-    /// not read. `packageConfigNames` in the worker applies the same rule.
+    /// `exports` does not name one as a string, or names one outside the
+    /// package: its conditions and patterns are not read. `packageConfigNames`
+    /// in the worker applies the same rule.
     fn packaged_config(&self, unit_root: &str, subpath: &str) -> Option<String> {
         let manifest = join_relative(unit_root, "package.json")
             .and_then(|path| read_bounded(self.root, &path, MAX_MANIFEST_BYTES).ok())
@@ -627,9 +631,9 @@ impl ProjectLoader<'_> {
                     format!("{name}/tsconfig.json"),
                 ]
             }
-            (Value::String(target), "") => vec![target.clone()],
-            (exports, "") => vec![exports["."].as_str()?.to_owned()],
-            (exports, _) => vec![exports[format!("./{subpath}")].as_str()?.to_owned()],
+            (Value::String(target), "") => vec![exported_path(target)?],
+            (exports, "") => vec![exported_path(exports["."].as_str()?)?],
+            (exports, _) => vec![exported_path(exports[format!("./{subpath}")].as_str()?)?],
         };
         self.first_file(
             names
@@ -739,12 +743,26 @@ fn declared_strings(directory: &str, config: &Value, option: &str) -> Option<Dec
     })
 }
 
+/// The target when `exports` may name it, which is only a path inside the package.
+fn exported_path(target: &str) -> Option<String> {
+    let decoded = target.to_ascii_lowercase().replace("%2e", ".");
+    let is_inside = !decoded.contains(['\\', '\0'])
+        && !decoded.contains("%2f")
+        && !decoded.contains("%5c")
+        && !decoded
+            .strip_prefix("./")?
+            .split('/')
+            .any(|segment| ["", ".", "..", "node_modules"].contains(&segment));
+    is_inside.then(|| target.to_owned())
+}
+
 /// The `paths` that the config itself sets.
 fn declared_patterns(config: &Value) -> Option<BTreeMap<String, Vec<String>>> {
     let paths = config["compilerOptions"]["paths"].as_object()?;
     let patterns = paths.iter().map(|(pattern, values)| {
         let targets = values.as_array().into_iter().flatten();
-        let targets = targets.filter_map(Value::as_str).map(str::to_owned);
+        let targets = targets.filter_map(Value::as_str);
+        let targets = targets.map(|target| target.replace('\\', "/"));
         (pattern.clone(), targets.collect())
     });
     Some(patterns.collect())

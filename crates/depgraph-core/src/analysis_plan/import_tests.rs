@@ -1240,6 +1240,91 @@ fn a_parent_in_a_workspace_package_sets_aliases_and_file_lists_of_the_inheriting
 }
 
 #[test]
+fn an_export_outside_the_package_names_no_parent() -> Result<()> {
+    for target in [
+        "../one/app.json",
+        "./configs/../app.json",
+        "./%2E%2e/one/app.json",
+        "./node_modules/app.json",
+        "app.json",
+        r".\\app.json",
+    ] {
+        let manifest = format!(r#"{{"name":"config","exports":{{"./app":"{target}"}}}}"#);
+        let shared =
+            r#"{"compilerOptions":{"paths":{"@/*":["${configDir}/../../packages/one/*"]}}}"#;
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", r#"{"extends":"config/app"}"#),
+            ("packages/config/package.json", &manifest),
+            ("packages/config/app.json", shared),
+            ("packages/config/node_modules/app.json", shared),
+            ("packages/one/app.json", shared),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        assert_eq!(
+            only_web_import(&plan),
+            (None, AnalysisDependencyResolution::Unknown),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_member_does_not_extend_the_root_by_its_name() -> Result<()> {
+    let base = r#"{"compilerOptions":{"paths":{"@/*":["${configDir}/../../packages/one/*"]}}}"#;
+    let files = [
+        ("main.ts", "export {};"),
+        ("base.json", base),
+        ("apps/web/src/main.ts", "import { value } from '@/value';"),
+    ];
+    let by_name = (
+        "apps/web/tsconfig.json",
+        r#"{"extends":"workspace/base.json"}"#,
+    );
+    let plan = plan_with_web_configs(&[files.as_slice(), &[by_name]].concat())?;
+    assert_eq!(
+        only_web_import(&plan),
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+
+    // The root does not hide a member that has the same name.
+    let member = [
+        by_name,
+        ("packages/base/package.json", r#"{"name":"workspace"}"#),
+        ("packages/base/base.json", base),
+        ("packages/base/index.ts", "export {};"),
+    ];
+    let plan = plan_with_web_configs(&[files.as_slice(), &member].concat())?;
+    let one = executable(&plan, "packages/one").id.clone();
+    assert_eq!(
+        only_web_import(&plan),
+        (Some(one), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
+fn alias_targets_can_use_backslashes() -> Result<()> {
+    for target in [
+        r"${configDir}\\..\\..\\packages\\one\\*",
+        r"..\\..\\packages\\one\\*",
+    ] {
+        let config = format!(r#"{{"compilerOptions":{{"paths":{{"@/*":["{target}"]}}}}}}"#);
+        let plan = plan_with_web_configs(&[
+            ("apps/web/tsconfig.json", &config),
+            ("apps/web/src/main.ts", "import { value } from '@/value';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        assert_eq!(
+            only_web_import(&plan),
+            (Some(one), AnalysisDependencyResolution::Resolved),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_workspace_root_without_sources_can_extend_a_workspace_package() -> Result<()> {
     let plan = plan_with_web_configs(&[
         ("tsconfig.json", r#"{"extends":"config/base.json"}"#),
