@@ -35,7 +35,6 @@ pub(super) fn extract(text: &str, is_javascript: bool) -> Result<Vec<String>> {
     // In TypeScript files the `@import` tag is only prose.
     if is_javascript {
         found.imports.append(&mut found.tag_imports);
-        found.imports.extend(tag_modules_of_leading_comments(text)?);
     }
     finish(found.imports)
 }
@@ -300,24 +299,6 @@ fn module_after_from(clause: &[Token<'_>]) -> Option<String> {
     None
 }
 
-/// The tag modules of the JSDoc comments that begin a line. They are found in the
-/// raw text, because an apostrophe in JSX text hides what follows from the tokens.
-fn tag_modules_of_leading_comments(text: &str) -> Result<Vec<String>> {
-    let mut modules = Vec::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once("/**") {
-        let line = before.trim_end_matches([' ', '\t']);
-        if line.is_empty() || line.ends_with('\n') {
-            let (comment, next) = after.split_once("*/").unwrap_or((after, ""));
-            modules.extend(jsdoc_tag_modules(comment, 1)?);
-            rest = next;
-        } else {
-            rest = after;
-        }
-    }
-    Ok(modules)
-}
-
 /// The modules of the `@import` tags in a JSDoc comment. Each tag is read on its
 /// own, because an apostrophe in the prose before it would open a string.
 fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
@@ -521,10 +502,15 @@ fn regex_can_start(previous: Option<&Token<'_>>) -> bool {
     }
 }
 
+/// The value of a quoted string. An apostrophe in JSX text also begins one, so it
+/// ends with the line, as no string goes past an unescaped line break.
 fn literal(text: &str, at: &mut usize, quote: u8) -> Option<String> {
     let mut value = String::new();
     while *at < text.len() {
         let ch = text[*at..].chars().next()?;
+        if ch == '\n' {
+            return None;
+        }
         *at += ch.len_utf8();
         if ch as u32 == quote as u32 {
             return Some(value);
@@ -729,6 +715,7 @@ mod tests {
         for example in [
             r#"const example = '/** @import { T } from "./example" */';"#,
             r#"const example = `/** @import { T } from "./example" */`;"#,
+            "const example = `\n  /** @import { T } from './example' */\n`;",
             r#"// /** @import { T } from "./example" */"#,
             r#"/* @import { T } from "./example" */"#,
             r#"/** @imported { T } from "./example" */"#,
@@ -755,6 +742,10 @@ mod tests {
             ),
             (
                 "const a = <p>Don't</p>;\n/** @import { T } from './a' */",
+                &["./a"],
+            ),
+            (
+                "const a = <p>Don't</p>;\nfunction f() { /** @import { T } from './a' */ }",
                 &["./a"],
             ),
             (
