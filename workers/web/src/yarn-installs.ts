@@ -78,7 +78,8 @@ export interface YarnResolutions {
 }
 
 interface YarnDependency {
-  readonly owner: string | null;
+  /** Empty for a package without a name. */
+  readonly owner: string;
   readonly name: string;
   readonly declared: string;
   readonly directory: string;
@@ -100,11 +101,17 @@ export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions,
   return applied === undefined ? { range: dependency.declared, origin: dependency.directory } : { range: String(applied[1]), origin: "." };
 }
 
-function resolutionApplies(pattern: string, { owner, name, declared, directory }: YarnDependency, spelled: (range: string) => string): boolean {
-  const groups = resolutionFor(name, pattern);
+function resolutionApplies(pattern: string, dependency: YarnDependency, spelled: (range: string) => string): boolean {
+  const groups = resolutionFor(dependency.name, pattern);
   if (groups === null) return false;
-  const { parent = owner, parentRange = `workspace:${directory}`, range = declared } = groups;
-  return parent === owner && parentRange === `workspace:${directory}` && spelled(range) === spelled(declared);
+  const { range = dependency.declared } = groups;
+  return isFromOwner(groups, dependency) && spelled(range) === spelled(dependency.declared);
+}
+
+function isFromOwner({ parent, parentRange }: Partial<Record<string, string>>, { owner, directory }: YarnDependency): boolean {
+  if (parentRange === undefined) return parent === undefined || parent === owner;
+  // Yarn makes up the name of a package without one, but not its directory.
+  return parentRange === `workspace:${directory}` && [parent, ""].includes(owner);
 }
 
 function resolutionFor(name: string, pattern: string): Partial<Record<string, string>> | null {
