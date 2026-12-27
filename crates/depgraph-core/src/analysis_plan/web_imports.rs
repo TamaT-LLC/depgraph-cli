@@ -64,13 +64,20 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with('(') {
+            if arguments.starts_with('(') && !continues_name(&markup[..start]) {
                 collect_code(&markup[start..end], imports)?;
                 end = start;
             }
         }
     }
     Ok(())
+}
+
+/// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
+fn continues_name(before: &str) -> bool {
+    let member = before.trim_end();
+    before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
+        || (member.ends_with('.') && !member.ends_with("..."))
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -613,6 +620,16 @@ import Card from "./Card.astro";
             r#"<p>Don't</p>{import.defer("./deferred")}{import.source('./source.wasm')}"#,
         )?;
         assert_eq!(imports, ["./deferred", "./source.wasm"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_method_in_an_astro_template_loads_nothing() -> Result<()> {
+        let imports = extract_astro(
+            r#"{api.import.defer("./a")}{api?.import.source("./b")}{api
+  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{import.defer("./real")}{api.import("./h")}"#,
+        )?;
+        assert_eq!(imports, ["./real", "./spread"]);
         Ok(())
     }
 
