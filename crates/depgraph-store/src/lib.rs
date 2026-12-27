@@ -435,6 +435,8 @@ pub struct Store {
     prospective_identity_cache: RefCell<Option<CachedProspectiveIdentity>>,
     health_node_facts: RefCell<Option<health_dependency::CachedHealthNodeFacts>>,
     background_checkpoints: Option<BackgroundCheckpoints>,
+    /// Tells this connection from others, for what holds only for one.
+    connection_id: Arc<()>,
 }
 
 impl Store {
@@ -452,6 +454,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            connection_id: Arc::default(),
         };
         store.migrate()?;
         Ok(store)
@@ -491,6 +494,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            connection_id: Arc::default(),
         };
         let current = store.schema_version()?;
         if !(minimum_schema..=maximum_schema).contains(&current) {
@@ -510,6 +514,7 @@ impl Store {
             prospective_identity_cache: RefCell::new(None),
             health_node_facts: RefCell::new(None),
             background_checkpoints: None,
+            connection_id: Arc::default(),
         };
         store.migrate()?;
         Ok(store)

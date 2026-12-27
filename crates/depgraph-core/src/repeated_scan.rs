@@ -47,7 +47,6 @@ pub(crate) struct CompletedScanRecord {
     /// The digest of the result of each unit, by unit ID.
     results: BTreeMap<String, String>,
     /// What the checkpoints hold that gave these results, by unit ID.
-    #[serde(default)]
     pub(crate) checkpoints: CheckpointNotes,
 }
 

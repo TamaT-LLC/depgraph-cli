@@ -294,7 +294,8 @@ The scan stores its graph as usual, as a new snapshot, when:
 - the current snapshot holds build or runtime data, or its stored graph is
   damaged;
 - `depgraph-mcp` runs the scan, or `--no-cache` is given;
-- `completed-scan` is absent, or larger than 64 MiB.
+- `completed-scan` is absent or larger than 64 MiB, or its content does not match
+  the digest in it.
 
 A strict scan that fails leaves the current snapshot, and the failed attempt
 keeps its own copy of the graph. A cancelled scan drops the results that
