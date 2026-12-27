@@ -28,7 +28,7 @@ import {
   type VariableDeclaration,
   NodeFlags,
 } from "typescript/unstable/ast";
-import { isAssignment, literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
+import { accessedProperty, isAssignment, literal, namedImports, propertyExpression, visit, withoutTypes } from "./tanstack-ast";
 import { exportedNames, isStarExport } from "./tanstack-module-names";
 
 /** A segment such as `/(auth)`. */
@@ -118,12 +118,6 @@ function rootVariable(node: Node): string[] {
   if (isAssignment(value)) return rootVariable(value.left);
   if (isAccess(value)) return rootVariable(value.expression);
   return isIdentifier(value) ? [value.text] : [];
-}
-
-/** The property that `routes.push` or `routes["push"]` names. */
-function accessedProperty(node: Node): string | null {
-  if (isPropertyAccessExpression(node)) return node.name.text;
-  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
 }
 
 /** The variable that `routes.push(a)` or `routes.children = [a]` changes. */

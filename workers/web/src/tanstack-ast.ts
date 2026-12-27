@@ -4,12 +4,14 @@ import {
   isBinaryExpression,
   isComputedPropertyName,
   isConditionalExpression,
+  isElementAccessExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
+  isPropertyAccessExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
   isShorthandPropertyAssignment,
@@ -51,6 +53,12 @@ export function literal(expression: Expression | null | undefined): string | nul
   if (!expression) return null;
   const value = unwrap(expression);
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
+}
+
+/** The property that `routes.push` or `routes["push"]` names. */
+export function accessedProperty(node: Node): string | null {
+  if (isPropertyAccessExpression(node)) return node.name.text;
+  return isElementAccessExpression(node) ? literal(node.argumentExpression) : null;
 }
 
 export function propertyName(node: Node): string | null {
