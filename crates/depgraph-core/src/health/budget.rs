@@ -30,13 +30,21 @@ impl HealthAnalysisBudget {
         &mut self,
         is_cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), HealthAnalysisError> {
-        if is_cancelled() {
-            return Err(HealthAnalysisError::Cancelled);
-        }
+        check_cancelled(is_cancelled)?;
         if self.used >= self.maximum {
             return Err(HealthAnalysisError::ResourceExhausted);
         }
         self.used += 1;
         Ok(())
     }
+}
+
+/// Observe cancellation on a row that is not charged.
+pub(crate) fn check_cancelled(
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), HealthAnalysisError> {
+    if is_cancelled() {
+        return Err(HealthAnalysisError::Cancelled);
+    }
+    Ok(())
 }

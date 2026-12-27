@@ -224,6 +224,18 @@ pub(crate) struct HealthNodeFacts {
     /// The nodes by the external crate that they stand for.
     crates: NamedRows,
     observers: FirstObservers,
+    /// The paths of the files that may be Python manifests. One without a
+    /// declaration can get its first one after the scan.
+    python_manifests: BTreeSet<String>,
+}
+
+/// The names that the Python worker takes for manifests, and a few more paths
+/// that hold `requirements`.
+fn may_be_python_manifest(path: &str) -> bool {
+    let path = format!("/{path}");
+    path.ends_with("/pyproject.toml")
+        || path.ends_with("/setup.cfg")
+        || (path.strip_suffix(".txt")).is_some_and(|stem| stem.contains("/requirements"))
 }
 
 /// The first node by its `manifest_path`, content hash, and `path`.
@@ -244,13 +256,15 @@ fn add_observer(observers: &mut FirstObservers, facts: [Option<String>; 3], id: 
 
 /// The first nodes with distinct facts about manifests, where a `path` counts
 /// only if it is that of a manifest: one that a node names, one that made a
-/// declaration, or a default one.
-fn manifest_observers(observers: &FirstObservers, declared: Vec<String>) -> BTreeSet<String> {
+/// declaration, one of Python, or a default one.
+fn manifest_observers(facts: &HealthNodeFacts, declared: Vec<String>) -> BTreeSet<String> {
+    let observers = &facts.observers;
     let manifest_paths = observers
         .keys()
         .filter_map(|[manifest_path, ..]| manifest_path.as_deref())
         .chain(DEFAULT_MANIFEST_PATHS)
         .chain(declared.iter().map(String::as_str))
+        .chain(facts.python_manifests.iter().map(String::as_str))
         .collect::<HashSet<_>>();
     let mut of_manifests = FirstObservers::new();
     for ([manifest_path, content_hash, path], id) in observers {
@@ -278,6 +292,7 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
         |batch| {
             let mut tape = JsonTape::default();
             let mut subject_languages = BTreeSet::new();
+            let mut python_manifests = BTreeSet::new();
             let mut observations = Vec::new();
             for row in batch.rows() {
                 let mut parsed = Value::Null;
@@ -286,13 +301,20 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
                     let language = properties.get("language").and_then(JsonView::as_str);
                     subject_languages.insert(language.map(Into::into));
                 }
+                if row.text(2)? == "file"
+                    && let Some(path) = properties.get("path").and_then(JsonView::as_str)
+                    && may_be_python_manifest(&path)
+                {
+                    python_manifests.insert(path.into());
+                }
                 observations.extend(NodeObservation::of(row, properties)?);
             }
-            Ok((subject_languages, observations))
+            Ok((subject_languages, python_manifests, observations))
         },
         (BTreeSet::new(), HealthNodeFacts::default()),
-        |(languages, facts), (mut found_languages, observations)| {
+        |(languages, facts), (mut found_languages, mut python_manifests, observations)| {
             languages.append(&mut found_languages);
+            facts.python_manifests.append(&mut python_manifests);
             for node in observations {
                 if let Some(name) = &node.package_name {
                     facts.packages.add(node.rowid, name)?;
@@ -489,8 +511,8 @@ impl Store {
     /// selecting usage. Unrelated node and edge records are not materialized.
     ///
     /// Manifest discovery observes every `manifest_path`; drift only consults
-    /// hashes attached to those paths, the manifests that made a declaration, or
-    /// the three default manifest names. So the nodes are the first ones of
+    /// hashes attached to those paths, the manifests that made a declaration, the
+    /// Python manifests, or the three default manifest names. So the nodes are the first ones of
     /// distinct relevant observations, plus every declaration source and target.
     pub fn load_health_dependency_metadata(
         &self,
@@ -505,7 +527,7 @@ impl Store {
         snapshot.sites = sites_by_rowid(connection, declarations, &mut work)?;
         let nodes = self.health_node_facts(scan_id)?;
         let manifests = declaring_manifests(connection, scan_id, &snapshot.sites)?;
-        let observers = manifest_observers(&nodes.observers, manifests);
+        let observers = manifest_observers(&nodes, manifests);
         let node_ids = observers
             .iter()
             .chain(
@@ -747,5 +769,43 @@ impl Store {
         let site_ids = sites.iter().map(|site| site.id.clone()).collect::<Vec<_>>();
         edges.extend(self.load_health_dependency_edges(identity, &site_ids, true, false, budget)?);
         Ok((edges, sites))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_manifests_are_recognized_like_by_their_glob_patterns() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        let mut matching = Vec::new();
+        for path in [
+            "pyproject.toml",
+            "tools/pyproject.toml",
+            "my-pyproject.toml",
+            "Pyproject.toml",
+            "a/setup.cfg",
+            "setup.cfg/a",
+            "requirements.txt",
+            "a/requirements-dev.txt",
+            "requirements/dev.txt",
+            "dev-requirements.txt",
+            "requirements.txt/a",
+            "requirements.in",
+            ".txt",
+            "",
+        ] {
+            let is_match = connection.query_row(
+                "SELECT '/' || ?1 GLOB '*/pyproject.toml' OR '/' || ?1 GLOB '*/setup.cfg'
+                     OR '/' || ?1 GLOB '*/requirements*.txt'",
+                [path],
+                |row| row.get::<_, bool>(0),
+            )?;
+            assert_eq!(may_be_python_manifest(path), is_match, "{path}");
+            matching.extend(is_match.then_some(path));
+        }
+        assert_eq!(matching.len(), 6, "{matching:?}");
+        Ok(())
     }
 }
