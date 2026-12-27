@@ -160,11 +160,11 @@ export function effectiveExpression(object: ObjectLiteralExpression | null, name
   return item && isNamedProperty(item) ? propertyValue(item) : null;
 }
 
-/** Imported names by local name, for the named imports of a file from some modules. */
-export function namedImports(sourceFile: SourceFile, modules: ReadonlySet<string>): Map<string, string> {
+/** Imported names by local name, for the named imports of a file from some modules, or from all. */
+export function namedImports(sourceFile: SourceFile, modules?: ReadonlySet<string>): Map<string, string> {
   return new Map(sourceFile.statements
     .filter(isImportDeclaration)
-    .filter(({ moduleSpecifier }) => isStringLiteral(moduleSpecifier) && modules.has(moduleSpecifier.text))
+    .filter(({ moduleSpecifier }) => !modules || (isStringLiteral(moduleSpecifier) && modules.has(moduleSpecifier.text)))
     .map(({ importClause }) => importClause?.namedBindings)
     .flatMap((bindings) => (bindings && isNamedImports(bindings) ? [...bindings.elements] : []))
     .map(({ name, propertyName: imported }) => [name.text, (imported ?? name).text] as const));

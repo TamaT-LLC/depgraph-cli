@@ -10,6 +10,7 @@ import {
   isFunctionLikeDeclaration,
   isIdentifier,
   isImportDeclaration,
+  isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -80,7 +81,7 @@ type ImportSite = TypeScriptRawDependencyDelta["sites"][number];
 type ComponentOption = (typeof COMPONENT_OPTIONS)[number];
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
-const TREE_BUILDERS: ReadonlySet<string> = new Set(["addChildren", "createRouter"]);
+const TREE_BUILDERS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
@@ -371,14 +372,15 @@ function calledMethod(call: CallExpression): string | null {
 function usedNames(sourceFile: SourceFile): Set<string> {
   const names = new Set<string>();
   for (const statement of sourceFile.statements.filter((node) => !isImportDeclaration(node))) visit(statement, (node) => {
-    if (isIdentifier(node) || isStringLiteral(node)) names.add(node.text);
+    if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) names.add(node.text);
   });
   return names;
 }
 
 /** Whether a file can make a tree in code, because it uses `addChildren` or `createRouter` in any way. An import alone is no use. */
-function canBuildTree(sourceFile: SourceFile, bindings: ReadonlyMap<string, string>): boolean {
-  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(bindings.get(name) ?? name));
+function canBuildTree(sourceFile: SourceFile): boolean {
+  const bindings = namedImports(sourceFile);
+  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(name) || TREE_BUILDERS.has(bindings.get(name)));
 }
 
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
@@ -766,7 +768,7 @@ export function collectTanStackRouterSemanticDelta(
   const leftOutRootFiles = new Set(input.routeHelpers
     .map(({ relativeFile }) => relativeFile)
     .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
-    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!, bindingsByPath.get(file)!)));
+    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!)));
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
