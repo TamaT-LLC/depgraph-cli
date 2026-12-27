@@ -65,7 +65,7 @@ const ORIGIN = "::locator=workspace:";
 
 /** Leaves the name of the workspace package out of a key, because Yarn makes one up where the manifest has none. */
 function withOrigin(descriptor: string): string {
-  return descriptor.replace(/::locator=.*%40workspace%3A/u, ORIGIN);
+  return descriptor.replace(/::locator=[^:]*%40workspace%3A/u, ORIGIN);
 }
 
 /** Without the longer forms, such as `parent@workspace:directory/name`. */
@@ -95,7 +95,7 @@ const GLOB_PATTERN = /(?:^|\/)\*+\//u;
 
 /** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
 export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): ResolvedRange | null {
-  const related = entries.filter(([pattern]) => !GLOB_PATTERN.test(pattern) && canBeFor(pattern, dependency.name));
+  const related = entries.filter(([pattern]) => canBeFor(pattern, dependency.name) && !GLOB_PATTERN.test(pattern));
   if (related.some(([pattern, range]) => !RESOLUTION_PATTERN.test(pattern) || typeof range !== "string")) return null;
   const spelled = isRangeVerbatim ? (range: string) => range : withProtocol;
   // Yarn applies the first one that matches.
@@ -111,12 +111,13 @@ function canBeFor(pattern: string, name: string): boolean {
 }
 
 function outerNames(pattern: string): string[] {
-  return [/^(?:@[^/@]+\/)?[^/@]+/u, /(?<![^/])(?:@[^/@]+\/)?[^/@]+(?=(?:@[^/]*)?$)/u].flatMap((form) => pattern.match(form)?.[0] ?? []);
+  return [/^(?:@[^/@]+\/)?[^/@]+/u, /(?<![^/])(?:@[^/@]+\/)?[^/@]+(?=(?:@[^/]*)?$)/u].flatMap((form) => pattern.match(form) ?? []);
 }
 
-function resolutionApplies(pattern: string, { owner, name, declared }: YarnDependency, spelled: (range: string) => string): boolean {
-  const { name: target, parent = owner, range = declared } = pattern.match(RESOLUTION_PATTERN)!.groups!;
-  return target === name && parent === owner && spelled(range) === spelled(declared);
+/** Whether a pattern for the same package also names the owner and the range, if any. */
+function resolutionApplies(pattern: string, { owner, declared }: YarnDependency, spelled: (range: string) => string): boolean {
+  const { parent = owner, range = declared } = pattern.match(RESOLUTION_PATTERN)!.groups!;
+  return parent === owner && spelled(range) === spelled(declared);
 }
 
 /** What Yarn 2, 3 and 4 write for a patch that they apply by themselves. */

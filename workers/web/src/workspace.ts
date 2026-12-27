@@ -401,8 +401,8 @@ function npmInstallKeys(importer: string, name: string): string[] {
   ));
 }
 
-function yarnInstallKeys({ owner, name, installRange }: InstallRequest): string[] {
-  return owner.dependencies.get(name)?.isPeerOnly ? [] : yarnDescriptors(name, installRange);
+function yarnInstallKeys({ dependencies }: Pick<PackageRecord, "dependencies">, name: string, installRange: string): string[] {
+  return dependencies.get(name)?.isPeerOnly ? [] : yarnDescriptors(name, installRange);
 }
 
 /** The keys that can hold the owner's install of the package, the one that wins first. */
@@ -410,7 +410,7 @@ function lockedInstallKeys(request: InstallRequest): string[] {
   const { owner, name } = request;
   if (owner.manager === "npm") return npmInstallKeys(importerPath(owner), name);
   if (owner.manager === "bun") return bunInstallKeys(importerPath(owner), owner.name, name);
-  return owner.manager === "yarn" ? yarnInstallKeys(request) : [];
+  return owner.manager === "yarn" ? yarnInstallKeys(owner, name, request.installRange) : [];
 }
 
 /** Whether the manifest still declares what the lockfile was written for. */
@@ -1233,10 +1233,7 @@ function admittedInstall(installs: YarnInstalls, name: string, resolved: Resolve
 
 /** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
 function yarnClassicInstanceLookup(installs: YarnInstalls): PlacedInstanceLookup {
-  return (_, importer, name) => {
-    const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
-    return isPeerOnly ? null : firstInstall(installs, yarnDescriptors(name, installRange));
-  };
+  return (_, importer, name) => firstInstall(installs, yarnInstallKeys(importer, name, importer.dependencies.get(name)!.installRange));
 }
 
 function firstInstall(installs: YarnInstalls, descriptors: readonly string[]): LockInstance | null {
