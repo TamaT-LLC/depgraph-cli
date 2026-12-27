@@ -505,7 +505,7 @@ test("gives a virtual module the same ID in every checkout", async () => {
       [`virtual:style:/@fs${repoRoot}/src/repo/main.css`]: {},
       [`virtual:style:/@id/__x00__${repoRoot}/src/a dir/repo/main.css?from=${repoRoot}/src/main.tsx`]: {},
       [`virtual:@scope/entry${repoRoot}/src/main.tsx`]: {},
-      [`virtual:all:${repoRoot}/src/a.js|${repoRoot}/src/b.js`]: {},
+      [`virtual:all:${repoRoot}/src/a.js|${repoRoot}/src/b.js ${repoRoot}/src/(auth)/repo/c.js`]: {},
       [source]: { isEntry: true },
     });
     await plugin.configResolved({ root: repoRoot, mode: "production", base: "/", plugins: [plugin] });

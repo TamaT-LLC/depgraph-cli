@@ -63,8 +63,10 @@ export function boundedModuleId(value: unknown): string | null {
 /** Rollup and Vite mark the ID of a module that has no file with `\0`. */
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
+const NAME_CHARACTER = "[\\p{L}\\p{N}_.~+@-]";
+
 /** The rest of a path. An ID can hold several paths, as in `/repo/a.js|/repo/b.js` and `/repo/a.css?from=/repo/a.js`. */
-const REST_OF_PATH = "(?![\\p{L}\\p{N}_.~+@-])([^\\0:?#&=,;|!\"'`]*)";
+const restOfPath = (root: string): string => `((?:(?!(?<!${NAME_CHARACTER}|[)\\]])${root})[^\\0:?#&=,;|!"'\`])*)`;
 
 /**
  * A virtual module ID without the place of the checkout, which changes with each
@@ -74,7 +76,7 @@ const REST_OF_PATH = "(?![\\p{L}\\p{N}_.~+@-])([^\\0:?#&=,;|!\"'`]*)";
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
   const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]");
-  return id.replace(new RegExp(`${root}${REST_OF_PATH}`, "gu"), "<repo>$1");
+  return id.replace(new RegExp(`${root}(?!${NAME_CHARACTER})${restOfPath(root)}`, "gu"), "<repo>$1");
 }
 
 /**
