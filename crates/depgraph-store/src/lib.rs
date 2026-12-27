@@ -1670,12 +1670,7 @@ impl Store {
         truncated: bool,
     ) -> Result<()> {
         self.change_staging_scan(scan_id, |tx| {
-            tx.execute(
-                "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
-                params![scan_id, adapter, stderr, truncated],
-            )?;
-            Ok(())
+            write_adapter_log(tx, scan_id, adapter, stderr, truncated)
         })
     }
 
@@ -3795,6 +3790,21 @@ fn validate_analysis_unit_status(status: &str) -> Result<()> {
     } else {
         bail!("analysis unit ledger status is invalid: {status}")
     }
+}
+
+fn write_adapter_log(
+    connection: &Connection,
+    scan_id: &str,
+    adapter: &str,
+    stderr: &str,
+    truncated: bool,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
+        params![scan_id, adapter, stderr, truncated],
+    )?;
+    Ok(())
 }
 
 fn ensure_scan_staging(tx: &Transaction<'_>, scan_id: &str) -> Result<()> {
