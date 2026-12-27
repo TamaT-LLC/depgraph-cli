@@ -389,7 +389,7 @@ pub fn select_affected_tests(
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
     // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
-    // 足した) は None のまま残り、上のパッケージを引かせない。
+    // 足した) は None のまま残り、上のパッケージを引かせない。消した `Cargo.toml` は使わない。
     let mut cargo_packages: BTreeMap<_, _> = snapshot
         .file_coverage
         .iter()
@@ -408,19 +408,14 @@ pub fn select_affected_tests(
             packages.insert(node.id.as_str(), node);
             if property(node, "ecosystem") == Some("cargo")
                 && let Some(manifest_path) = property(node, "manifest_path")
+                && !removed.contains(manifest_path)
             {
-                // ノードの ID、locator、ディレクトリのどれからも引けるようにする。消した
-                // `Cargo.toml` のディレクトリは、上のパッケージに属する。
-                let directory =
-                    (!removed.contains(manifest_path)).then(|| parent_directory(manifest_path));
-                let package = CargoPackage {
-                    name: property(node, "name"),
-                    manifest_path,
-                };
-                for key in [node.id.as_str(), &node.locator]
-                    .into_iter()
-                    .chain(directory)
-                {
+                // ノードの ID、locator、ディレクトリのどれからも引けるようにする。
+                for key in [&node.id, &node.locator, parent_directory(manifest_path)] {
+                    let package = CargoPackage {
+                        name: property(node, "name"),
+                        manifest_path,
+                    };
                     cargo_packages.insert(key, Some(package));
                 }
             }
@@ -868,6 +863,52 @@ mod tests {
         );
         for directory in ["tools/new", "tools/app"] {
             assert_eq!(hints(directory, true)?, of_package("root", "Cargo.toml"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_scanned_test_does_not_name_the_deleted_manifest_of_its_package() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let path = "tools/app/src/tests/mod.rs";
+        let manifest = "tools/app/Cargo.toml";
+        let mut graph = fixture();
+        graph.nodes.push(cargo_package("root", "Cargo.toml"));
+        graph.nodes.push(cargo_package("app", manifest));
+        graph.nodes.push(NodeRecord {
+            properties: json!({"language": "rust", "path": path, "package_locator": manifest}),
+            ..node("module", "file", None)
+        });
+        let mut contains = edge("package-module", manifest, "module", "prod");
+        contains.kind = "contains".into();
+        graph.edges.push(contains);
+        for (deleted, name, manifest_path) in [
+            (None, "app", manifest),
+            (Some(manifest), "root", "Cargo.toml"),
+        ] {
+            let mut changes = crate::impact::paths_changed_set([path], || false)?;
+            changes
+                .changes
+                .extend(deleted.map(|manifest| git_change("deleted", manifest)));
+            let result = crate::impact::impact_changed_set(
+                &graph,
+                &changes,
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert!(selection.tests.iter().any(|test| test.node_id == "module"));
+            assert_eq!(
+                selection.run_hints,
+                [TestRunHint::Cargo {
+                    package: Some(name.into()),
+                    manifest_path: Some(manifest_path.into()),
+                    integration_test: None,
+                }]
+            );
         }
         Ok(())
     }
