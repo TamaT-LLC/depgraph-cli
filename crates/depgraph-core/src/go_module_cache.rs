@@ -719,8 +719,10 @@ fn escape(name: &str) -> Option<String> {
 
 /// The hash `go mod verify` computes for an extracted module.
 fn hash_source(paths: &ModulePaths, max_bytes: u64) -> io::Result<String> {
+    // First, because `look_at` measures nothing of a source that isn't there.
+    let files = paths.source_files()?;
     let recorded = read_small_file(&paths.beside_download("ziphash"))?;
-    let hash = hash_files(&paths.source_files()?, max_bytes)?;
+    let hash = hash_files(&files, max_bytes)?;
     if recorded.trim_ascii() != hash.as_bytes() {
         // Go compares the recorded hash with `go.sum` and never looks at the
         // files again, so both are part of what it will do.
@@ -1117,6 +1119,20 @@ pub(crate) mod tests {
         assert_eq!(hold(), [true, true, false]);
         fs::write(manifest, "module example.test/other\n").unwrap();
         assert_eq!(hold(), [false, true, false]);
+    }
+
+    #[test]
+    fn nothing_is_read_for_a_source_that_is_not_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = install_module(directory.path());
+        // Its recorded hash would be an error.
+        let recorded = download_directory(directory.path()).join("v1.0.0.ziphash");
+        let file = fs::File::create(recorded).unwrap();
+        file.set_len(MAX_SMALL_FILE_BYTES + 1).unwrap();
+        let source_state = || state(directory.path(), &checksums()).source;
+        assert_eq!(source_state(), CachedPart::Unreadable);
+        fs::remove_dir_all(source).unwrap();
+        assert_eq!(source_state(), CachedPart::Absent);
     }
 
     /// Nothing proves such a module, but nothing has to if nothing requires it.
