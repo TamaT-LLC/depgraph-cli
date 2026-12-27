@@ -1215,7 +1215,7 @@ function yarnInstanceLookup(
     const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
     // A resolution applies to what the manifest spells, so before the catalog.
     const resolved = resolvedYarnRange(resolutions, { owner: importer.name, name, declared: installRange, directory });
-    return isPeerOnly || resolved === null ? null : admittedInstall(installs, name, catalogedRange(catalogs, name, resolved));
+    return isPeerOnly ? null : admittedInstall(installs, name, catalogedRange(catalogs, name, resolved));
   };
 }
 

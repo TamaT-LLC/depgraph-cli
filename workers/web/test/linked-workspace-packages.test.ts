@@ -555,8 +555,6 @@ test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lac
     // Only for the dependency of another package, or for another range.
     ["is-odd", { root: { resolutions: { "other/is-odd": "3.0.0" } } }],
     ["is-odd", { root: { resolutions: { "is-odd@npm:^2.0.0": "3.0.0" } } }],
-    // A form that is not read.
-    ["is-odd", { root: { resolutions: { "@fx/app@workspace:packages/app/is-odd": "3.0.0", "is-odd": "3.0.0" } } }],
     // Yarn 4.19.0 warns about the glob and ignores it.
     ["is-odd", { root: { resolutions: { "**/is-odd": "3.0.0" } } }],
   ];
@@ -574,16 +572,29 @@ test("Yarn applies a resolution for the importer, and the first one that matches
   }
 });
 
-test("a resolution that is not read concerns only the packages that it can be for", async (context) => {
-  for (const pattern of ["@fx/app@workspace:packages/app/is-odd-x", "@fx/app@workspace:packages/is-odd/other", "x-is-odd@patch:x-is-odd@npm%3A1.0.0#~/a/b.patch", "@fx/app@workspace:packages/app/@fx/is-odd"]) {
-    const selection = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
-    assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), pattern);
+test("Yarn ignores a resolution that it cannot parse", async (context) => {
+  // Yarn 4.19.0 and 3.8.7 warn about these, or take them for another package.
+  const ignored: Manifest[] = [
+    { "@fx/app@workspace:packages/app/is-odd": "2.0.0" }, { "@fx/app/is-odd@patch:is-odd@npm%3A3.0.1#./b.patch": "2.0.0" },
+    { "is-odd@patch:is-odd@npm%3A3.0.1#./b.patch": "2.0.0" }, { "x@patch:x@npm%3A1.0.0#./is-odd@3.0.1/x.patch": "2.0.0" },
+    { "@fx/is-odd": "2.0.0" }, { "is-odd-x": "2.0.0" }, { "*/is-odd": "2.0.0" }, { "**/is-odd": "2.0.0" }, { "@fx/app/is-odd": 2 },
+  ];
+  for (const resolutions of ignored) {
+    const selection = await selectYarn(context, "is-odd", { root: { resolutions: { ...resolutions, "is-odd": "3.0.0" } } });
+    assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), JSON.stringify(resolutions));
   }
-  for (const pattern of ["@fx/app@workspace:packages/app/is-odd@npm:^3.0.1", "is-odd@patch:is-odd@npm%3A3.0.1#~/a/b.patch",
-    "@fx/app/is-odd@patch:is-odd@npm%3A3.0.1#./b.patch", "@fx/app@workspace:packages/app/is-odd@patch:is-odd@npm%3A3.0.1#./b.patch",
-  ]) {
-    const { reason } = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
-    assert.doesNotMatch(reason ?? "", /from_lockfile/u, pattern);
+});
+
+test("Yarn applies a resolution for the directory of the importer", async (context) => {
+  const select = async (pattern: string) => {
+    const root = { workspaces: ["app"], resolutions: { [pattern]: "3.0.0" } };
+    const settings = ["app/package.json", JSON.stringify({ name: "@fx/app", version: "1.0.0", dependencies: { "is-odd": "^3.0.1" } })] as const;
+    const workspace = await discoverFixture(context, { lock: ["yarn.lock", YARN_4_LOCK], root, settings });
+    return selectPackageInstallCandidates(workspace, workspace.packages.find((record) => record.relativePath === "app")!, "is-odd").reason;
+  };
+  for (const pattern of ["@fx/app@workspace:app/is-odd", "@fx/app@workspace:app/is-odd@^3.0.1"]) assert.equal(await select(pattern), OVERRIDDEN, pattern);
+  for (const pattern of ["@fx/app@workspace:other/is-odd", "@fx/app@1.0.0/is-odd", "@fx/app@workspace:^/is-odd"]) {
+    assert.notEqual(await select(pattern), OVERRIDDEN, pattern);
   }
 });
 

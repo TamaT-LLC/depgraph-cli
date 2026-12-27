@@ -68,8 +68,8 @@ function withOrigin(descriptor: string): string {
   return descriptor.replace(/::locator=[^:]*%40workspace%3A/u, ORIGIN);
 }
 
-/** Without the longer forms, such as `parent@workspace:directory/name`. */
-const RESOLUTION_PATTERN = /^(?:(?<parent>(?:@[^/@]+\/)?[^/@*]+)\/)?(?<name>(?:@[^/@]+\/)?[^/@*]+)(?:@(?<range>[^/]+))?$/u;
+/** What Yarn accepts: `parent/name`, each with an optional `@range` that has no `/`. It warns about any other pattern and ignores it. */
+const RESOLUTION_PATTERN = /^(?:(?<parent>(?:@[^/@*]+\/)?[^/@*]+)(?:@(?<parentRange>[^/]+))?\/)?(?<name>(?:@[^/@*]+\/)?[^/@*]+)(?:@(?<range>[^/]+))?$/u;
 
 export interface YarnResolutions {
   readonly entries: readonly (readonly [pattern: string, range: unknown])[];
@@ -90,34 +90,26 @@ export interface ResolvedRange {
   readonly origin: string;
 }
 
-// Yarn ignores a pattern with a glob, such as `**/name`.
-const GLOB_PATTERN = /(?:^|\/)\*+\//u;
-
-/** The range that `resolutions` give instead of the declared one, or `null` when a pattern that may match is in a form that is not read. */
-export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): ResolvedRange | null {
-  const related = entries.filter(([pattern]) => canBeFor(pattern, dependency.name) && !GLOB_PATTERN.test(pattern));
-  if (related.some(([pattern, range]) => !RESOLUTION_PATTERN.test(pattern) || typeof range !== "string")) return null;
+/** The range that `resolutions` give instead of the declared one. */
+export function resolvedYarnRange({ entries, isRangeVerbatim }: YarnResolutions, dependency: YarnDependency): ResolvedRange {
   const spelled = isRangeVerbatim ? (range: string) => range : withProtocol;
-  // Yarn applies the first one that matches.
-  const applied = related.find(([pattern]) => resolutionApplies(pattern, dependency, spelled));
+  // Yarn applies the first one that matches, and ignores a value that is no string.
+  const applied = entries.find(([pattern, range]) => (
+    typeof range === "string" && pattern.includes(dependency.name) && resolutionApplies(pattern, dependency, spelled)
+  ));
   return applied === undefined ? { range: dependency.declared, origin: dependency.directory } : { range: String(applied[1]), origin: "." };
 }
 
-/** A longer form can hold paths, so there each name before an `@` or at the end counts. */
-function canBeFor(pattern: string, name: string): boolean {
-  if (!pattern.includes(name)) return false;
-  const read = pattern.match(RESOLUTION_PATTERN)?.groups?.name;
-  return read === undefined ? spelledNames(pattern).includes(name) : read === name;
+function resolutionApplies(pattern: string, { owner, name, declared, directory }: YarnDependency, spelled: (range: string) => string): boolean {
+  const groups = resolutionFor(name, pattern);
+  if (groups === null) return false;
+  const { parent = owner, parentRange = `workspace:${directory}`, range = declared } = groups;
+  return parent === owner && parentRange === `workspace:${directory}` && spelled(range) === spelled(declared);
 }
 
-function spelledNames(pattern: string): string[] {
-  return pattern.match(/(?<![^/])(?:@[^/@]+\/)?[^/@]+(?=@|$)/gu) ?? [];
-}
-
-/** Whether a pattern for the same package also names the owner and the range, if any. */
-function resolutionApplies(pattern: string, { owner, declared }: YarnDependency, spelled: (range: string) => string): boolean {
-  const { parent = owner, range = declared } = pattern.match(RESOLUTION_PATTERN)!.groups!;
-  return parent === owner && spelled(range) === spelled(declared);
+function resolutionFor(name: string, pattern: string): Partial<Record<string, string>> | null {
+  const groups = pattern.match(RESOLUTION_PATTERN)?.groups;
+  return groups?.name === name ? groups : null;
 }
 
 /** What Yarn 2, 3 and 4 write for a patch that they apply by themselves. */
