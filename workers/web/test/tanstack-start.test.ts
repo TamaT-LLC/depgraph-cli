@@ -436,6 +436,10 @@ test("routes take the middleware of every route above them", async (context) => 
     // The brackets keep the underscore in the URL.
     "src/routes/blog[_].tsx": `import { createFileRoute } from "@tanstack/react-router"; ${middleware} export const Route = createFileRoute("/blog_")({ server: { middleware: [log] } });`,
     "src/routes/blog[_].post.tsx": nested("/blog_/post"),
+    "src/routes/[_]auth[_].tsx": nested("/_auth_"),
+    "src/routes/[_]auth[_].child.tsx": nested("/_auth_/child"),
+    "src/routes/[_auth_].whole.tsx": nested("/_auth_/whole"),
+    "src/routes/_auth[_].end.tsx": nested("/_auth_/end"),
   });
   const [breakouts, scopes] = [true, false].map((isBreakout) => middlewareScopes(model).filter((relation) => relation.includes("breakout") === isBreakout));
   assert.deepEqual(breakouts!.map((relation) => relation.split(" (")[0]), [

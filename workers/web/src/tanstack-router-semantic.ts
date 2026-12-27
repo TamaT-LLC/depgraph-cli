@@ -38,7 +38,9 @@ import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-modu
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
+import { ROUTE_EXPORT_NAMES } from "./tanstack-route-source";
 import {
+  brokenOutLayouts,
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
@@ -153,6 +155,8 @@ export interface TanStackRouterSemanticInput {
   repositoryEntries: readonly RouteEntry[];
   routeTree: RouteTree;
   virtualRouteSources: readonly VirtualRouteSource[];
+  /** The files among the file routes that are none. */
+  routeHelpers: readonly RouteFile[];
   /** ASTs of the parent route files that another unit emits. */
   contextSourceFiles: ReadonlyMap<string, SourceFile>;
   sources: ReadonlyMap<string, string>;
@@ -187,6 +191,8 @@ export interface TanStackRouterSemanticResult {
   declaredRoutes: readonly DeclaredRoute[];
   /** The place of each file route in the route tree, by node ID. It is known also without a literal ID in the file. */
   treeRouteIds: ReadonlyMap<string, string>;
+  /** The pathless layouts that each file route leaves, by node ID. */
+  leftLayouts: ReadonlyMap<string, readonly string[]>;
 }
 
 function evidence(
@@ -704,7 +710,16 @@ export function collectTanStackRouterSemanticDelta(
   }
 
   const registered = new Map<string, "resolved" | "candidates">();
-  for (const declaration of declarations.values()) if (declaration.kind === "root" || declaration.kind === "file" || declaration.kind === "lazy-file") {
+  const parentDeclarations = new Set(registrations.map(({ relativePath, parentName }) => declarationNamed(relativePath, parentName)));
+  const virtualPackages = new Set(input.virtualRouteSources.map(({ relativePath }) => input.ownerForPath(relativePath)));
+  /** The files that the settings for names leave out. A virtual tree can still name one. */
+  const leftOutFiles = new Set(input.routeHelpers.map(({ relativeFile }) => relativeFile).filter((file) => !virtualPackages.has(input.ownerForPath(file))));
+  /** Whether a declaration is the root of the file routes in a file that is left out. One with children in code is the root of those. */
+  const isLeftOutRoot = (declaration: RouteDeclaration): boolean => (
+    declaration.kind === "root" && ROUTE_EXPORT_NAMES.includes(declaration.name)
+    && leftOutFiles.has(declaration.relativePath) && !parentDeclarations.has(declaration)
+  );
+  for (const declaration of declarations.values()) if (declaration.kind !== "code" && !isLeftOutRoot(declaration)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
   for (const registration of registrations) {
@@ -1348,5 +1363,6 @@ export function collectTanStackRouterSemanticDelta(
     options: route.options,
   }));
   const treeRouteIds = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, entry.treeRouteId ?? ""]));
-  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds };
+  const leftLayouts = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, brokenOutLayouts(entry)]));
+  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds, leftLayouts };
 }

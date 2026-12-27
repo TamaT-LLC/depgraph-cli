@@ -3696,6 +3696,7 @@ export async function scan(
     repositoryEntries: routeDiscovery.entries,
     routeTree,
     virtualRouteSources: routeDiscovery.virtualRouteSources,
+    routeHelpers,
     contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
     sources: compilerSources,
     definitions: nativeTypeScript.definitionGraph,
