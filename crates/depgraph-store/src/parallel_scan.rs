@@ -4,6 +4,7 @@
 //! threads read a table faster only over connections of their own.
 
 use std::{
+    cell::RefCell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use depgraph_protocol::parallel::{available_threads, joined};
 use rusqlite::{Connection, OpenFlags, Row};
 
@@ -27,7 +28,87 @@ const MIN_ROWS_PER_CONNECTION: usize = if cfg!(test) { 4 } else { 16 * 1024 };
 /// How many steps of SQLite's virtual machine a reader takes before it looks
 /// whether it still has to go on.
 const STEPS_BETWEEN_STOP_CHECKS: i32 = 10_000;
+/// One connection reads sooner than it would after a wait for the others.
+const TIME_TO_WAIT_FOR_HELP: Duration = Duration::ZERO;
 const TIME_BETWEEN_CANCELLATION_CHECKS: Duration = Duration::from_millis(1);
+
+thread_local! {
+    /// The read transaction of this thread whose state other connections can
+    /// find again.
+    static SHARED_READ: RefCell<Option<(usize, CommitWatch)>> = const { RefCell::new(None) };
+}
+
+/// Another connection to the same database, which tells whether anybody else
+/// has committed since it was opened.
+pub(crate) struct CommitWatch {
+    connection: Connection,
+    data_version: i64,
+}
+
+impl CommitWatch {
+    /// To be called before the read transaction of `connection` begins. `None`
+    /// when there can be no second connection.
+    pub(crate) fn start(connection: &Connection) -> Option<Self> {
+        open_same_file(connection, |path| {
+            let connection = open_read_only(path)?;
+            connection.busy_timeout(TIME_TO_WAIT_FOR_HELP)?;
+            let data_version = data_version(&connection)?;
+            Ok(Self {
+                connection,
+                data_version,
+            })
+        })
+    }
+
+    fn has_seen_no_commit(&self) -> bool {
+        data_version(&self.connection).is_ok_and(|now| now == self.data_version)
+    }
+}
+
+/// While this lives, other connections may help the read transaction that it
+/// was made for.
+#[must_use = "dropping this leaves the transaction to its own connection"]
+pub(crate) struct SharedRead {
+    previous: Option<(usize, CommitWatch)>,
+}
+
+impl SharedRead {
+    /// To be called right after the read transaction of `connection` began. The
+    /// transaction must not write.
+    pub(crate) fn start(connection: &Connection, watch: Option<CommitWatch>) -> Self {
+        // The first read fixes the state that the transaction sees. Without a
+        // commit until then, it is the state that `watch` started with.
+        let is_fixed = connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .is_ok();
+        let shared = watch
+            .filter(|watch| is_fixed && watch.has_seen_no_commit())
+            .map(|watch| (connection_key(connection), watch));
+        Self {
+            previous: SHARED_READ.replace(shared),
+        }
+    }
+}
+
+impl Drop for SharedRead {
+    fn drop(&mut self) {
+        SHARED_READ.set(self.previous.take());
+    }
+}
+
+fn connection_key(connection: &Connection) -> usize {
+    std::ptr::from_ref(connection) as usize
+}
+
+fn data_version(connection: &Connection) -> Result<i64> {
+    Ok(connection.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+}
+
+fn open_read_only(path: &str) -> Result<Connection> {
+    // One pass over a table gains nothing from the larger cache of a store.
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Ok(Connection::open_with_flags(path, flags)?)
+}
 
 /// Splits the rows of `scan_id` into parts in storage order, and folds each
 /// part with `visit` from what `start` returns, several at once when there are
@@ -44,7 +125,7 @@ pub(crate) fn fold_rows<P: Send>(
         return Ok(Vec::new());
     };
     let rows = usize::try_from(rowids.1.abs_diff(rowids.0)).unwrap_or(usize::MAX);
-    let readers = open_readers(connection, scan_id, rows);
+    let readers = open_readers(connection, rows);
     read_parts(connection, readers, rowids, |connection, rowids| {
         let mut part = start();
         let mut visit = |row: &Row<'_>| visit(&mut part, row);
@@ -53,7 +134,7 @@ pub(crate) fn fold_rows<P: Send>(
     })
 }
 
-/// Other connections that see the same rows of a completed scan.
+/// Other connections that see the same rows.
 #[derive(Default)]
 pub(crate) struct Readers {
     connections: Vec<Connection>,
@@ -72,10 +153,10 @@ pub(crate) fn connections_for(rows: usize) -> usize {
 }
 
 /// As many readers as help `connection` to read `rows` rows.
-pub(crate) fn open_readers(connection: &Connection, scan_id: &str, rows: usize) -> Readers {
+pub(crate) fn open_readers(connection: &Connection, rows: usize) -> Readers {
     let must_stop = Arc::default();
     let connections = (1..connections_for(rows))
-        .map_while(|_| open_reader(connection, scan_id, &must_stop))
+        .map_while(|_| open_reader(connection, &must_stop))
         .collect();
     Readers {
         connections,
@@ -169,42 +250,30 @@ fn split((first, last): (i64, i64), parts: usize) -> Vec<(i64, i64)> {
     starts.map(|start| (start, end(start))).collect()
 }
 
-/// A second connection with a read transaction that sees the same rows of
-/// `scan_id` as the transaction of `connection`, or `None` when there cannot be
-/// one, such as for a database in memory.
-fn open_reader(
-    connection: &Connection,
-    scan_id: &str,
-    must_stop: &Arc<AtomicBool>,
-) -> Option<Connection> {
-    if connection.is_autocommit() {
-        return None;
-    }
-    // `VACUUM`, which may renumber the rows, changes this number too.
-    let schema = |connection: &Connection| {
-        connection.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
-    };
-    let status = |connection: &Connection| {
-        let status = "SELECT status FROM scans WHERE id=?1";
-        connection.query_row(status, [scan_id], |row| row.get::<_, String>(0))
-    };
-    open_same_file(connection, |path| {
-        let reader = begin_reading(path)?;
-        stop_statements_when(&reader, must_stop);
-        // The rows of a completed scan only ever change by disappearing with
-        // it, which another process may have done in the meantime. `connection`
-        // itself may still be writing any other scan.
-        ensure!(status(connection)? == "completed" && status(&reader)? == "completed");
-        ensure!(schema(&reader)? == schema(connection)?);
-        Ok(reader)
+/// A second connection with a read transaction that sees the same rows as the
+/// [`SharedRead`] of `connection`. `None` without one, or once anybody has
+/// committed since.
+fn open_reader(connection: &Connection, must_stop: &Arc<AtomicBool>) -> Option<Connection> {
+    SHARED_READ.with_borrow(|shared| {
+        let (_, watch) = shared
+            .as_ref()
+            .filter(|(key, _)| *key == connection_key(connection))?;
+        open_same_file(connection, |path| {
+            let reader = begin_reading(path)?;
+            stop_statements_when(&reader, must_stop);
+            reader.busy_timeout(TIME_TO_WAIT_FOR_HELP)?;
+            reader
+                .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+                .context("the state of the second connection is not fixed")?;
+            ensure!(watch.has_seen_no_commit());
+            Ok(reader)
+        })
     })
 }
 
 /// Another connection to the database at `path`, with a read transaction.
 pub(crate) fn begin_reading(path: &str) -> Result<Connection> {
-    // One pass over a table gains nothing from the larger cache of a store.
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let reader = Connection::open_with_flags(path, flags)?;
+    let reader = open_read_only(path)?;
     reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
     Ok(reader)
 }
@@ -219,7 +288,7 @@ pub(crate) fn stop_statements_when(connection: &Connection, must_stop: &Arc<Atom
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{Context, bail};
+    use anyhow::bail;
 
     const ROWS: i64 = 100_000;
 
@@ -227,15 +296,18 @@ mod tests {
         let connection = Connection::open(path)?;
         connection.execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
-             CREATE TABLE scans(id TEXT PRIMARY KEY, status TEXT);
              CREATE TABLE records(scan_id TEXT, id INTEGER, PRIMARY KEY(scan_id, id));
-             INSERT INTO scans VALUES('one', 'completed'), ('other', 'completed'),
-                                      ('running', 'running');
              INSERT INTO records VALUES('other', -1);
              WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < {ROWS})
              INSERT INTO records SELECT 'one', id FROM ids;"
         ))?;
         Ok(connection)
+    }
+
+    fn begin(connection: &Connection) -> Result<SharedRead> {
+        let watch = CommitWatch::start(connection);
+        connection.execute_batch("BEGIN")?;
+        Ok(SharedRead::start(connection, watch))
     }
 
     fn ids(connection: &Connection) -> Result<Vec<Vec<i64>>> {
@@ -251,13 +323,18 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let all = (1..=ROWS).collect::<Vec<_>>();
         let connection = database(&directory.path().join("store.db"))?;
-        // Without a transaction there is no second connection.
+        // Nothing tells which state another connection has to see.
         assert_eq!(ids(&connection)?, std::slice::from_ref(&all));
-        connection.execute_batch("BEGIN")?;
-        assert_eq!(ids(&connection)?.concat(), all);
+        let shared = begin(&connection)?;
+        let parts = ids(&connection)?;
+        assert_eq!(parts.len() > 1, cfg!(unix) && available_threads() > 1);
+        assert_eq!(parts.concat(), all);
+        drop(shared);
+        assert_eq!(ids(&connection)?, std::slice::from_ref(&all));
         // No second connection sees a database in memory.
-        let parts = ids(&database(":memory:".as_ref())?)?;
-        assert_eq!(parts, [all]);
+        let connection = database(":memory:".as_ref())?;
+        let _shared = begin(&connection)?;
+        assert_eq!(ids(&connection)?, [all]);
         Ok(())
     }
 
@@ -279,17 +356,25 @@ mod tests {
         let path = directory.path().join("store.db");
         let writer = database(&path)?;
         let connection = Connection::open(&path)?;
-        let is_open = |scan_id| open_reader(&connection, scan_id, &Arc::default()).is_some();
-        // The transaction keeps the state of its first read.
-        connection.execute_batch("BEGIN; SELECT * FROM scans;")?;
-        assert!(is_open("one") && is_open("other") && !is_open("running"));
-        writer.execute_batch(
-            "DELETE FROM records WHERE scan_id='other'; DELETE FROM scans WHERE id='other';",
-        )?;
-        assert!(is_open("one") && !is_open("other"));
-        writer.execute_batch("VACUUM")?;
-        assert!(!is_open("one"));
-        assert_eq!(ids(&connection)?.concat(), (1..=ROWS).collect::<Vec<_>>());
+        let another = Connection::open(&path)?;
+        let is_open = |connection| open_reader(connection, &Arc::default()).is_some();
+        {
+            let _shared = begin(&connection)?;
+            assert!(is_open(&connection));
+            assert!(!is_open(&another));
+            // The rows of the scan change, but nothing else that it has.
+            writer.execute_batch("UPDATE records SET id=-id WHERE scan_id='one'")?;
+            assert!(!is_open(&connection));
+            assert_eq!(ids(&connection)?, [(1..=ROWS).collect::<Vec<_>>()]);
+        }
+        connection.execute_batch("COMMIT")?;
+
+        // The same between the start of the watch and the first read.
+        let watch = CommitWatch::start(&connection);
+        connection.execute_batch("BEGIN")?;
+        writer.execute_batch("UPDATE records SET id=-id WHERE scan_id='one'")?;
+        let _shared = SharedRead::start(&connection, watch);
+        assert!(!is_open(&connection));
         Ok(())
     }
 
@@ -297,7 +382,7 @@ mod tests {
     fn the_first_failure_in_storage_order_is_reported() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let connection = database(&directory.path().join("store.db"))?;
-        connection.execute_batch("BEGIN")?;
+        let _shared = begin(&connection)?;
         let visit = |(): &mut (), row: &Row<'_>| match row.get::<_, i64>(0)? {
             id if id == 7 || id == ROWS => bail!("row {id}"),
             _ => Ok(()),
@@ -315,13 +400,13 @@ mod tests {
     fn a_cancellation_after_the_own_part_stops_the_other_connection() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let connection = database(&directory.path().join("store.db"))?;
-        connection.execute_batch("BEGIN")?;
+        let _shared = begin(&connection)?;
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&is_cancelled);
         connection.progress_handler(100, Some(move || cancelled.load(Ordering::Relaxed)));
         let must_stop = Arc::default();
         let readers = Readers {
-            connections: vec![open_reader(&connection, "one", &must_stop).context("no reader")?],
+            connections: vec![open_reader(&connection, &must_stop).context("no reader")?],
             must_stop,
         };
         let own = thread::current().id();

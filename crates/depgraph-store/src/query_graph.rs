@@ -1441,6 +1441,7 @@ impl EvidencePart {
 mod tests {
     use super::*;
     use crate::{parallel_scan::open_readers, snapshot::identity_tests::stage_fixture};
+    use depgraph_protocol::parallel::available_threads;
 
     const SCAN: &str = "scan";
 
@@ -1520,15 +1521,17 @@ mod tests {
             .connection
             .execute("UPDATE scans SET status='completed'", [])?;
 
-        // Without a transaction there is no second connection.
+        // Without a shared transaction there is no second connection.
         let expected = everything(&store.connection)?;
-        store.connection.execute_batch("BEGIN")?;
-        let has_readers = !open_readers(&store.connection, SCAN, 1_000).is_empty();
-        assert_eq!(
-            has_readers,
-            cfg!(unix) && std::thread::available_parallelism()?.get() > 1
-        );
-        assert_eq!(everything(&store.connection)?, expected);
+        let (has_readers, parts) = store.interruptible_read(
+            || false,
+            |store| {
+                let has_readers = !open_readers(&store.connection, 1_000).is_empty();
+                Ok((has_readers, everything(&store.connection)?))
+            },
+        )?;
+        assert_eq!(has_readers, cfg!(unix) && available_threads() > 1);
+        assert_eq!(parts, expected);
         assert!(expected[4].contains("ListedSite"), "{}", expected[4]);
         Ok(())
     }
