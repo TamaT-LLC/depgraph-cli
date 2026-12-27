@@ -1559,6 +1559,8 @@ interface PackageEntrySelection {
    * does not check that their files exist.
    */
   droppedTargets?: ConditionalStringTarget[];
+  /** The dropped targets may still apply, because no other branch fails whatever the unknown conditions are. */
+  mayApplyDropped?: boolean;
   /** The search decided every branch. A limit or an unsupported selector ends it early. */
   searchComplete: boolean;
   exportsDefined: boolean;
@@ -2109,7 +2111,7 @@ async function searchPackageTargets(
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[],
-): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
+): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "mayApplyDropped" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
     : environments.map((environment) => ({
@@ -2139,7 +2141,7 @@ async function searchPackageTargets(
   if (targets.length === outcomes.length && targets.length > 0) return { targets, searchComplete, reason: null };
   const failure = [...SEARCH_FAILURE_REASONS[targetKind]]
     .find(([state]) => outcomes.some((outcome) => outcome.state === state));
-  return { targets: [], droppedTargets: targets, searchComplete, reason: failure![1] };
+  return { targets: [], droppedTargets: targets, mayApplyDropped: mayStillApply(targets, outcomes), searchComplete, reason: failure![1] };
 }
 
 async function packageEntrySelection(
@@ -2483,17 +2485,26 @@ function externalPackageReason(
 }
 
 /** A condition such as `@w/source` holds only when the runtime or the tsconfig names it. */
-function dependsOnUnknownCondition(declarations: readonly ConditionalStringTarget[]): boolean {
-  return declarations.some(({ guards }) => guards.some(({ op }) => op === "defined" || op === "not"));
+function dependsOnUnknownCondition(branches: ReadonlyArray<{ guards: readonly Condition[] }>): boolean {
+  return branches.some(({ guards }) => guards.some(({ op }) => op === "defined" || op === "not"));
+}
+
+/** Whether a branch names an unusable target, or is undecided, whatever the unknown conditions are. */
+function failsInAnyCondition(branch: ConditionalSearchResult): boolean {
+  if (branch.state === "blocked" || branch.state === "invalid") return !dependsOnUnknownCondition([branch]);
+  return branch.state !== "target" && branch.state !== "missing";
+}
+
+function mayStillApply(targets: readonly ConditionalStringTarget[], outcomes: readonly ConditionalSearchResult[]): boolean {
+  return dependsOnUnknownCondition(targets) && !outcomes.some(failsInAnyCondition);
 }
 
 /**
  * The targets to look for. Where a condition is unknown, a branch without a
  * target or a file, such as `dist` before a build, leaves the others possible.
  */
-function declarationsOf({ targets, droppedTargets = [], reason }: PackageEntrySelection): readonly ConditionalStringTarget[] {
-  const lacksOnlyFiles = reason === SEARCH_FAILURE_REASONS.exports.get("target");
-  return lacksOnlyFiles && dependsOnUnknownCondition(droppedTargets) ? droppedTargets : targets;
+function declarationsOf({ targets, droppedTargets = [], mayApplyDropped }: PackageEntrySelection): readonly ConditionalStringTarget[] {
+  return mayApplyDropped ? droppedTargets : targets;
 }
 
 interface LocatedSelection {
@@ -3030,7 +3041,7 @@ export class ModuleResolver {
   /** The file that every importer gets through `import` and `require`, when one of them has custom conditions. */
   async #customConditionTarget(specifier: string, importers: readonly string[]): Promise<string | null> {
     if (specifier.includes("*") || !this.#workspace.packageByName.has(packageNameOf(specifier))) return null;
-    if (!importers.some((importer) => this.#customConditionSetsOf(importer).some((set) => set.size > 0))) return null;
+    if (!importers.some((importer) => this.#hasCustomConditions(importer))) return null;
     const resolutions = await Promise.all(importers.flatMap((importer) => (["import", "require"] as const).map((resolutionMode) => this.resolve(
       { kind: "type_import", specifier, literal: true, typeOnly: true, resolutionMode },
       importer,
@@ -3127,10 +3138,19 @@ export class ModuleResolver {
     return projects;
   }
 
-  /** Every distinct set of conditions that may apply to the types of a file. */
-  #customConditionSetsOf(sourceFile: string): ReadonlySet<string>[] {
-    const sets = this.#projectsOf(path.resolve(sourceFile)).flatMap(({ customConditionSets }) => customConditionSets);
-    return [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
+  #hasCustomConditions(sourceFile: string): boolean {
+    return this.#projectsOf(path.resolve(sourceFile)).some(({ customConditionSets }) => customConditionSets.some((set) => set.size > 0));
+  }
+
+  /**
+   * Every distinct set of conditions that may apply to the types of a specifier.
+   * A project whose path alias certainly finds a file reads no conditions.
+   */
+  #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
+    const sets = this.#projectsOf(path.resolve(sourceFile))
+      .filter(({ rules, knowsRules }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, false)?.files.length)
+      .flatMap(({ customConditionSets }) => customConditionSets);
+    return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
 
   /** Files of one directory with the same key get the same aliases. */
@@ -4176,11 +4196,11 @@ export class ModuleResolver {
 
   /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
   async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
-    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
-    if (conditionSets.length === 1) return this.#resolve({ ...dependency, customConditions: conditionSets[0]! }, sourceFile, owner, new Set(), 0, null, sourceDir);
-    return mergeConditionSets(await Promise.all(conditionSets.map((customConditions) => (
+    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsFor(dependency.specifier, sourceFile) : [NO_CUSTOM_CONDITIONS];
+    const outcomes = await Promise.all(conditionSets.map((customConditions) => (
       this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
-    ))));
+    )));
+    return outcomes.length === 1 ? outcomes[0]! : mergeConditionSets(outcomes);
   }
 
   async #resolve(

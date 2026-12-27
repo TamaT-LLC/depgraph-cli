@@ -77,11 +77,39 @@ export function externalDeclarationRequests(
   sources: ReadonlyMap<string, string>,
   preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
 ): TypeScriptPathRequest[] {
+  return requestsWithComments(root, sources, preextractedByPath, (_relative, text) => text);
+}
+
+/** The module requests that the compiler resolves. It reads those of comments only in the JSDoc of JavaScript. */
+export function compilerModuleRequests(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
+): TypeScriptPathRequest[] {
+  return requestsWithComments(root, sources, preextractedByPath, (relative, text) => (
+    /\.[cm]?jsx?$/iu.test(relative) ? jsdocOf(text) : ""
+  ));
+}
+
+/** Splits at the comment ends, so that comments without one do not make the search start over. */
+function jsdocOf(text: string): string {
+  return text.split("*/").slice(0, -1).flatMap((beforeEnd) => {
+    const start = beforeEnd.indexOf("/**");
+    return start < 0 ? [] : beforeEnd.slice(start);
+  }).join("\n");
+}
+
+function requestsWithComments(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  preextractedByPath: ReadonlyMap<string, { dependencies: readonly RawDependency[] }> | undefined,
+  commentsOf: (relative: string, text: string) => string,
+): TypeScriptPathRequest[] {
   return [...sources].flatMap(([relative, text]) => {
     const sourceFile = path.join(root, relative);
     const specifiers = [
       ...declarationRequests(sourceFile, relative, text, preextractedByPath?.get(relative)),
-      ...commentModuleRequests(text),
+      ...commentModuleRequests(commentsOf(relative, text)),
     ];
     return [...new Set(specifiers)].map((specifier) => ({ sourceFile, specifier }));
   });
