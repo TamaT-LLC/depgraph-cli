@@ -29,7 +29,6 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   "FileRoute", "RootRoute", "rootRouteWithContext",
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
-const COMMENT_KINDS: Kinds = new Set([SyntaxKind.SingleLineCommentTrivia, SyntaxKind.MultiLineCommentTrivia]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -119,10 +118,13 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 
 /**
  * The comments of a file, except those that can be the scanner's misreading of
- * a regular expression such as `/\/*$/`. Such a comment has no end, or ends
- * with the next real one and so holds the start of that.
+ * a regular expression such as `/\/*$/`. Such a block comment has no end, or
+ * ends with the next real one and so holds the start of that.
  */
 export function scanCertainComments(source: string, jsx: boolean): TypeScriptSyntaxToken[] {
   return scanTypeScriptSyntaxTokensWithTrivia(source, jsx)
-    .filter(({ kind, text, unterminated }) => COMMENT_KINDS.has(kind) && !unterminated && !text.includes("/*", 2));
+    .filter(({ kind, text, unterminated }) => (
+      kind === SyntaxKind.SingleLineCommentTrivia
+      || (kind === SyntaxKind.MultiLineCommentTrivia && !unterminated && !text.includes("/*", 2))
+    ));
 }
