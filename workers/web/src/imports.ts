@@ -405,6 +405,24 @@ function isOperandInContext(token: Token, previous: Token | undefined, previousI
   return isStringValue(token, previous);
 }
 
+const LITERAL_TYPE_TOKENS = new Set([
+  SyntaxKind.AmpersandToken,
+  SyntaxKind.BarToken,
+  SyntaxKind.DotToken,
+  SyntaxKind.Identifier,
+  SyntaxKind.StringLiteral,
+]);
+
+type LiteralTypeAlias = "none" | "keyword" | "name" | "value";
+
+/** Follows `type Name = "a" | "b"` token by token. No comparison continues it, so `<` on the next line opens an element. */
+function advanceLiteralTypeAlias(alias: LiteralTypeAlias, kind: SyntaxKind): LiteralTypeAlias {
+  if (kind === SyntaxKind.TypeKeyword) return "keyword";
+  if (alias === "keyword" && kind === SyntaxKind.Identifier) return "name";
+  if (alias === "name" && kind === SyntaxKind.EqualsToken) return "value";
+  return alias === "value" && LITERAL_TYPE_TOKENS.has(kind) ? "value" : "none";
+}
+
 function isContextualGenericCallee(kind: SyntaxKind): boolean {
   return kind >= SyntaxKind.FirstContextualKeyword
     && kind <= SyntaxKind.LastContextualKeyword
@@ -523,6 +541,7 @@ function scanTokens(
   const tokens: Token[] = [];
   let previousSignificantToken: Token | undefined;
   let previousSignificantTokenIsOperand = false;
+  let literalTypeAlias: LiteralTypeAlias = "none";
   let braceDepth = 0;
   const templateBases: number[] = [];
   let consumedOffset = 0;
@@ -586,7 +605,9 @@ function scanTokens(
     tokens.push(token);
     if (isSignificantTokenInMode(modeAtScan, token)) {
       codeTokensOut?.push(token);
-      previousSignificantTokenIsOperand = isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
+      literalTypeAlias = advanceLiteralTypeAlias(literalTypeAlias, kind);
+      previousSignificantTokenIsOperand = literalTypeAlias !== "value"
+        && isOperandInContext(token, previousSignificantToken, previousSignificantTokenIsOperand);
       previousSignificantToken = token;
     }
     consumedOffset = end;

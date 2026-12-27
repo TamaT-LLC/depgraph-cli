@@ -1805,6 +1805,16 @@ test("JavaScript files are read with the JSX lexical rules", () => {
   }
 });
 
+test("an element after a type alias that ends with a string is not a comparison", () => {
+  for (const alias of ['type Status = "ok"', "export type Status = 'ok' | 'ng'", 'type Status = | Other.Name | "ok"']) {
+    for (const newline of ["\n", "\u2028"]) {
+      const { dependencies, parseErrors } = extractDependencies("/repo/alias.tsx", "alias.tsx", `${alias}${newline}<p>it's</p>; import("./d.js");\n`);
+      assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./d.js"], alias);
+      assert.deepEqual(parseErrors, [], alias);
+    }
+  }
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
