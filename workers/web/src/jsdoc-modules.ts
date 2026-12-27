@@ -3,16 +3,26 @@ import { canContainJsx, scanTypeScriptSyntaxTokensWithTrivia } from "./imports";
 
 /** The tags whose braces hold a type. In others, such as `@example`, an import is only text. */
 const TYPE_TAGS: ReadonlySet<string> = new Set([
-  "arg", "argument", "augments", "enum", "exception", "extends", "implements", "param", "prop", "property",
+  "arg", "argument", "augments", "exception", "extends", "implements", "param", "prop", "property",
   "return", "returns", "satisfies", "template", "this", "throws", "type", "typedef",
 ]);
+
+/** The tags among them that also take a type without braces. */
+const BARE_TYPE_TAGS: ReadonlySet<string> = new Set(["augments", "extends", "implements", "template", "this", "type"]);
+
+const CODE_SAMPLES = /```[\s\S]*?```|`[^`\r\n]*`/gu;
 
 /** The modules that the JSDoc of a JavaScript file imports for types. */
 export function jsdocModules(file: string, text: string): string[] {
   if (!text.includes("/**") || !text.includes("import")) return [];
   return scanTypeScriptSyntaxTokensWithTrivia(text, canContainJsx(file))
     .filter((token) => token.kind === SyntaxKind.MultiLineCommentTrivia && token.text.startsWith("/**"))
-    .flatMap((token) => token.text.slice(0, -"*/".length).split(/(?<=[\s*])@(?=[a-z])/iu).slice(1).flatMap(modulesOfTag));
+    .flatMap((token) => tagsOf(token.text.slice(0, -"*/".length)).flatMap(modulesOfTag));
+}
+
+/** Each tag of a comment without its `@`. */
+function tagsOf(comment: string): string[] {
+  return comment.replace(CODE_SAMPLES, "").split(/(?<=[\s*])@(?=[A-Za-z])/u).slice(1);
 }
 
 function modulesOfTag(tag: string): string[] {
@@ -23,11 +33,11 @@ function modulesOfTag(tag: string): string[] {
   return [...typeOfTag(name, body).matchAll(/\bimport\s*\(\s*["']([^"'\r\n]+)["']/gu)].map((match) => match[1]!);
 }
 
-/** The type in braces, which may follow the name of a parameter. `@type` also takes one without braces. */
+/** The type in braces, which may follow the name of a parameter, or a bare one. */
 function typeOfTag(name: string, body: string): string {
-  const opening = /^[\s*]*(?:[^\s*{]+[\s*]+)?\{/u.exec(body);
+  const opening = /^[\s*]*(?:(?:\[[^\]]*\]|[^\s*{[]+)[\s*]+)?\{/u.exec(body);
   if (opening !== null) return bracedText(body.slice(opening[0].length));
-  return name === "type" ? body : "";
+  return BARE_TYPE_TAGS.has(name) ? body : "";
 }
 
 /** The text up to the brace that closes the one before it. */
