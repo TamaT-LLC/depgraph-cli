@@ -145,6 +145,8 @@ interface SuffixedFiles {
   files: string[];
   /** Whether `moduleSuffixes`, which the compiler does not get, changes the files. */
   needsModuleSuffix: boolean;
+  /** Whether only names with a suffix lead to the files, so that a build for another platform finds none. */
+  hasOnlySuffixedFiles: boolean;
 }
 
 interface AliasLookup extends SuffixedFiles {
@@ -3249,7 +3251,7 @@ export class ModuleResolver {
     const filesFor = (suffixes: readonly string[]): string[] => firstNonEmpty(bases.map((base) => () => this.#resolveFileBase(base, isRuntime, suffixes)));
     const plain = filesFor(DEFAULT_FILE_LOOKUP.moduleSuffixes);
     const suffixed = moduleSuffixes.filter((moduleSuffix) => moduleSuffix !== "").flatMap((moduleSuffix) => filesFor([moduleSuffix, ""]));
-    return { files: [...new Set([...suffixed, ...plain])].sort(compareUtf8), needsModuleSuffix: suffixed.some((file) => !plain.includes(file)) };
+    return { files: [...new Set([...suffixed, ...plain])].sort(compareUtf8), needsModuleSuffix: suffixed.some((file) => !plain.includes(file)), hasOnlySuffixedFiles: plain.length === 0 && suffixed.length > 0 };
   }
 
   /** The base itself, and then the same path in every other directory of `rootDirs`. */
@@ -3295,6 +3297,7 @@ export class ModuleResolver {
     return {
       files,
       needsModuleSuffix: lookups.some(({ needsModuleSuffix }) => needsModuleSuffix),
+      hasOnlySuffixedFiles: lookups.some(({ hasOnlySuffixedFiles }) => hasOnlySuffixedFiles),
       missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
       isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
@@ -4218,13 +4221,15 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
-      if (aliases.coversEveryProject) return resolutionOfAlias(aliases);
+      if (aliases.coversEveryProject && !aliases.hasOnlySuffixedFiles) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
+      const isKnown = isLocated || owner.dependencies.has(packageNameOf(specifier));
+      if (aliases.coversEveryProject) return withTargetsOfOtherPlatforms(aliases, resolution, isKnown);
       const ofAlias = resolutionOfAlias(aliases);
       // As above, for the projects whose alias finds no file.
       const missed = isLocated ? NO_UNLOCATED_TARGETS : this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        ...withOrdinaryTargets(aliases, ofAlias, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier))),
+        ...withOrdinaryTargets(aliases, ofAlias, resolution, isKnown),
         unlocated: mergeUnlocatedTargets([missed, ...[ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? [])]),
       };
     }
@@ -4417,6 +4422,18 @@ function isExactInEveryProject({ uncertainty }: ProjectAliasLookup, ordinary: Re
 function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, resolution: Resolution, isKnown: boolean): Resolution {
   if (!isKnown || resolution.targets.length === 0) return { ...ofAlias, mayHaveOtherTargets: true };
   return mergedTargets(aliases, ofAlias, resolution);
+}
+
+/** Adds what the import means in a build that does not find the suffixed file of the alias, if it leads somewhere there. */
+function withTargetsOfOtherPlatforms(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
+  const ofAlias = resolutionOfAlias(aliases);
+  const union = unionOfTargets(isKnown ? [ofAlias, resolution] : [ofAlias]);
+  if (union.targets.length === ofAlias.targets.length) return ofAlias;
+  return {
+    ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }),
+    ...union,
+    mayHaveOtherTargets: [ofAlias, resolution].some(isOpen),
+  };
 }
 
 /** Whether the resolution may lead to more than the files that it lists. */

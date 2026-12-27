@@ -347,7 +347,8 @@ pub(super) fn resolve_in_root_dirs(
     }
     let specifier = specifier.split(['?', '#']).next()?;
     let path = join_relative(parent_directory(source), specifier)?;
-    if source_owner(&path, files, units).is_some() {
+    let owner_of = |path: &str| owner_of_first_file(worker_candidates(path), files, units);
+    if owner_of(&path).is_some() {
         return None;
     }
     let paths = root_dirs
@@ -375,11 +376,7 @@ pub(super) fn resolve_in_root_dirs(
     }
     let owners = paths
         .iter()
-        .map(|paths| {
-            paths
-                .iter()
-                .find_map(|path| source_owner(path, files, units))
-        })
+        .map(|paths| paths.iter().find_map(|path| owner_of(path)))
         .collect::<BTreeSet<_>>();
     if owners.iter().all(Option::is_none) {
         return None;
@@ -420,7 +417,15 @@ pub(super) fn source_owner(
     files: &BTreeMap<String, FileKind>,
     units: &[AnalysisUnit],
 ) -> Option<String> {
-    source_candidates(path).into_iter().find_map(|path| {
+    owner_of_first_file(source_candidates(path), files, units)
+}
+
+fn owner_of_first_file(
+    candidates: Vec<String>,
+    files: &BTreeMap<String, FileKind>,
+    units: &[AnalysisUnit],
+) -> Option<String> {
+    candidates.into_iter().find_map(|path| {
         files
             .contains_key(&path)
             .then(|| {
@@ -429,6 +434,35 @@ pub(super) fn source_owner(
             })
             .flatten()
     })
+}
+
+/// Exactly the files that the worker tries for a relative import of `path`, as
+/// `fileBaseCandidates` in `imports.ts` lists them. A file that only
+/// [`source_candidates`] has must not hide one in another root directory.
+fn worker_candidates(path: &str) -> Vec<String> {
+    let name_start = path.rfind('/').map_or(0, |index| index + 1);
+    let (stem, extension) = match path[name_start..].rfind('.') {
+        Some(dot) if dot > 0 => path.split_at(name_start + dot),
+        _ => (path, ""),
+    };
+    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
+        ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
+        ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
+        ".mjs" => &[".mts", ".d.mts", ".mjs"],
+        ".cjs" => &[".cts", ".d.cts", ".cjs"],
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".json" | ".astro" => return vec![path.to_owned()],
+        _ => {
+            let extensions = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".astro"];
+            let appended = ["", "/index"]
+                .into_iter()
+                .flat_map(|index| extensions.map(|extension| format!("{path}{index}{extension}")));
+            return std::iter::once(path.to_owned()).chain(appended).collect();
+        }
+    };
+    substitutes
+        .iter()
+        .map(|substitute| format!("{stem}{substitute}"))
+        .collect()
 }
 
 /// The files an import of `path` may name, in TypeScript's lookup order.

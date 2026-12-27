@@ -157,6 +157,7 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
     "src/shadow/index.ts": "export {};",
     "src/lib/package.json": { main: "./main.ts" },
     "src/lib/main.ts": "export {};",
+    "src/lib/main.ios.ts": "export {};",
     "src/lib/index.ios.ts": "export {};",
     "src/panel.ts": "export {};",
     "src/panel/index.ios.ts": "export {};",
@@ -187,9 +188,39 @@ test("rootDirs and moduleSuffixes decide which file an import leads to", async (
   // A file comes before a directory, whatever the suffix.
   assert.deepEqual(await resolve("src/main.ts", "./panel"), ["resolved", "src/panel.ts"]);
   assert.deepEqual(await resolve("src/main.ts", "./shadow"), ["candidates", "src/shadow.ios.ts", "src/shadow/index.ts"]);
-  assert.deepEqual(await resolve("src/main.ts", "./lib"), ["resolved", "src/lib/main.ts"]);
+  // TypeScript also adds the suffixes to the `main` of a directory.
+  assert.deepEqual(await resolve("src/main.ts", "./lib"), ["candidates", "src/lib/main.ios.ts", "src/lib/main.ts"]);
   // The package that was not read may replace the options.
   assert.deepEqual(await resolve("partial/src/main.ts", "./button"), ["resolved", "partial/src/button.ts"]);
+});
+
+test("a package stays a candidate when only a module suffix leads its alias to a file", async (context) => {
+  const { resolve } = await resolverFor(context, {
+    "package.json": { name: "root", private: true, workspaces: ["apps/*", "packages/*"] },
+    "packages/ui/package.json": { name: "ui", version: "1.0.0", main: "./index.ts" },
+    "packages/ui/index.ts": "export {};",
+    "packages/ios/package.json": { name: "ios", version: "1.0.0", main: "./index.ts" },
+    "packages/ios/index.ios.ts": "export {};",
+    "packages/same/package.json": { name: "same", version: "1.0.0", main: "./index.ios.ts" },
+    "packages/same/index.ios.ts": "export {};",
+    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", published: "1.0.0" } },
+    "apps/web/tsconfig.json": { compilerOptions: {
+      moduleSuffixes: [".ios", ""],
+      paths: { ui: ["./src/ui"], both: ["./src/both"], unlisted: ["./src/ui"], published: ["./src/ui"], ios: ["../../packages/ios/index"], same: ["../../packages/same/index"] },
+    } },
+    "apps/web/src/ui.ios.ts": "export {};",
+    "apps/web/src/both.ios.ts": "export {};",
+    "apps/web/src/both.ts": "export {};",
+    "apps/web/src/main.ts": "export {};",
+  });
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "ui"), ["candidates", "apps/web/src/ui.ios.ts", "packages/ui/index.ts"]);
+  // The other candidate is the published package, which is no file.
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "published"), ["candidates", "apps/web/src/ui.ios.ts"]);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "both"), ["candidates", "apps/web/src/both.ios.ts", "apps/web/src/both.ts"]);
+  // Without the alias, these imports lead nowhere or to the same file.
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "unlisted"), ["resolved", "apps/web/src/ui.ios.ts"]);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "ios"), ["resolved", "packages/ios/index.ios.ts"]);
+  assert.deepEqual(await resolve("apps/web/src/main.ts", "same"), ["resolved", "packages/same/index.ios.ts"]);
 });
 
 test("a relative import stays open when only one project of the file has rootDirs", async (context) => {

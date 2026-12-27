@@ -1130,6 +1130,44 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
 }
 
 #[test]
+fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Result<()> {
+    let target_of = |own_file: &str, specifier: &str| {
+        let source = format!("import {{ value }} from '{specifier}';");
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one"]}}"#,
+            ),
+            (own_file, "export const value = 1;"),
+            ("packages/one/value.mts", "export const value = 1;"),
+            ("apps/web/src/main.ts", &source),
+        ])?;
+        let ids = ["apps/web", "packages/one"].map(|root| executable(&plan, root).id.clone());
+        let (target, _) = only_web_import(&plan);
+        anyhow::Ok(ids.iter().position(|id| Some(id) == target.as_ref()))
+    };
+    const OWN: Option<usize> = Some(0);
+    const OTHER: Option<usize> = Some(1);
+    for (own_file, specifier, expected) in [
+        ("apps/web/src/value.mts", "./value", OTHER),
+        ("apps/web/src/value.mts", "./value.mjs", OWN),
+        ("apps/web/src/value.tsx", "./value", OWN),
+        ("apps/web/src/value.tsx", "./value.js", OWN),
+        ("apps/web/src/value.tsx", "./value.ts", OTHER),
+        ("apps/web/src/value.ts", "./value.mjs", OTHER),
+        ("apps/web/src/value/index.ts", "./value", OWN),
+        ("apps/web/src/value/index.mts", "./value", OTHER),
+    ] {
+        assert_eq!(
+            target_of(own_file, specifier)?,
+            expected,
+            "{own_file} {specifier}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn module_suffixes_leave_an_alias_open_only_between_units() -> Result<()> {
     let plan_for = |first: &str, second: &str| {
         let config = format!(
