@@ -216,7 +216,7 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
     `export const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
     `export const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
     `const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
-    ...["let options\nlet cache: Cache\noptions", "let options\nlet cache: Cache<string>\noptions", "let options\nlet cache: Cache\n(options as Options)", "let cache: Cache\n[a.options]", "let options; function f() { let unused: string }; options", "const options: { const?: string }", "export const options: { let?: boolean }", "let unused: Foo<<T>(x: T) => T>, options"]
+    ...["let options\nlet cache: Cache\noptions", "let options\nlet cache: Cache<string>\noptions", "let options\nlet cache: Cache\n(options as Options)", "let cache: Cache\n[a.options]", `let cache: Cache\n["a"].options`, "let cache: Cache\nimport.meta.options", "let readonly;\nlet cache: Cache\nreadonly", "let options; function f() { let unused: string }; options", "const options: { const?: string }", "export const options: { let?: boolean }", "let unused: Foo<<T>(x: T) => T>, options"]
       .map((declaration) => `${declaration} = { virtualRouteConfig: "./plugin.ts" };\n${routerPlugin("options")}`),
     `let cache: Cache\nexport function routes(options = { virtualRouteConfig: "./plugin.ts" }) { return tanstackRouter(options) }`,
     `let unused: string; let options; options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,

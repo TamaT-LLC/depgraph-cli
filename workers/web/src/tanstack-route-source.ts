@@ -35,12 +35,11 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
-const INDEX_LITERALS: Kinds = new Set([SyntaxKind.NumericLiteral, SyntaxKind.StringLiteral]);
-/** The tokens that a part of the same type always follows. */
 const TYPE_JOINERS: Kinds = new Set([
   SyntaxKind.ColonToken, SyntaxKind.DotToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken, SyntaxKind.EqualsGreaterThanToken,
-  SyntaxKind.TypeOfKeyword, SyntaxKind.KeyOfKeyword, SyntaxKind.ReadonlyKeyword, SyntaxKind.ImportKeyword,
 ]);
+/** The words in front of a type. They can also start a statement, such as `import.meta.options = ...`. */
+const TYPE_OPERATORS: Kinds = new Set([SyntaxKind.TypeOfKeyword, SyntaxKind.KeyOfKeyword, SyntaxKind.ReadonlyKeyword, SyntaxKind.ImportKeyword]);
 const TYPE_PARTS: Kinds = new Set([
   ...TYPE_JOINERS, SyntaxKind.LessThanToken, SyntaxKind.GreaterThanToken, SyntaxKind.OpenBraceToken, SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken,
 ]);
@@ -202,16 +201,10 @@ function declarationOf(tokens: Tokens, opener: number): number | null {
   return type.length === 0 || isOneType(type) ? keyword : null;
 }
 
-/** Whether a bracket behind a type is `[]`, `[0]` or `["router"]`. Any other one, such as `[options.router]`, can start a statement. */
-function opensTypeSuffix(type: Tokens, opener: number): boolean {
-  const closer = INDEX_LITERALS.has(kindAt(type, opener + 1)) ? opener + 2 : opener + 1;
-  return TYPE_JOINERS.has(kindAt(type, opener - 1)) || kindAt(type, closer) === SyntaxKind.CloseBracketToken;
-}
-
-/** Whether a token without brackets around it continues a type such as `Partial<Options> & base.Config[]`. A statement without a semicolon before it can start with any other one. */
-function continuesType(type: Tokens, index: number): boolean {
-  if (kindAt(type, index) === SyntaxKind.OpenBracketToken) return opensTypeSuffix(type, index);
-  return TYPE_PARTS.has(kindAt(type, index)) || TYPE_JOINERS.has(kindAt(type, index - 1));
+/** Whether a token without brackets around it continues a type such as `Partial<Options>["router"] & base.Config[]`. A statement without a semicolon before it can start with any other one, also with a bracket on a new line. */
+function continuesType(before: TypeScriptSyntaxToken, token: TypeScriptSyntaxToken): boolean {
+  if (TYPE_JOINERS.has(before.kind) || TYPE_OPERATORS.has(before.kind) || TYPE_PARTS.has(token.kind)) return true;
+  return token.kind === SyntaxKind.OpenBracketToken && token.start === before.end;
 }
 
 /** How many brackets are open behind each token of a type. */
@@ -226,7 +219,7 @@ function typeDepths(type: Tokens): number[] {
 /** Whether the tokens between the name of a variable and its `=` are one type. */
 function isOneType(type: Tokens): boolean {
   const depths = typeDepths(type);
-  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(type, index)));
+  const isType = depths.every((depth, index) => depth >= 0 && (index === 0 || depths[index - 1]! > 0 || continuesType(type[index - 1]!, type[index]!)));
   return isType && depths.at(-1) === 0 && kindAt(type, 0) === SyntaxKind.ColonToken;
 }
 
