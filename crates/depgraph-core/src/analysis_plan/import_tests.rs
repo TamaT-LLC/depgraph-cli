@@ -1164,6 +1164,7 @@ fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Re
         // The inventory of the plan leaves out `value.JS`, which the worker finds first.
         ("apps/web/src/value.JS", "./value.JS", OPEN),
         ("apps/web/src/unrelated.ts", "./value.JS", OPEN),
+        ("apps/web/src/value.js", "./value.JS", OPEN),
         ("apps/web/src/value.ts", "./value.JS", OWN),
     ] {
         assert_eq!(

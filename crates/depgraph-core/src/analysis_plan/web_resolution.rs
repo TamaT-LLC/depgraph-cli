@@ -371,7 +371,7 @@ pub(super) fn resolve_in_root_dirs(
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
     let lower_case = extension.to_ascii_lowercase();
     // `files` leaves out an image, so its path decides.
-    let is_asset = ASSET_EXTENSIONS.contains(&lower_case.as_str());
+    let is_asset = ASSET_EXTENSIONS.contains(&extension);
     // The plan reads neither a suffixed name nor the entry in the manifest of a
     // directory, and `files` leaves out a script with an upper-case extension.
     let has_unread_name = root_dirs.iter().any(|roots| roots.has_module_suffixes)
@@ -468,7 +468,8 @@ fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
         _ => (path, ""),
     };
-    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
+    let lower_case = extension.to_ascii_lowercase();
+    let substitutes: &[&str] = match lower_case.as_str() {
         ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
         ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
         ".mjs" => &[".mts", ".d.mts", ".mjs"],
@@ -494,7 +495,13 @@ fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
     };
     substitutes
         .iter()
-        .map(|substitute| format!("{stem}{substitute}"))
+        .map(|substitute| {
+            if *substitute == lower_case {
+                path.to_owned()
+            } else {
+                format!("{stem}{substitute}")
+            }
+        })
         .collect()
 }
 
