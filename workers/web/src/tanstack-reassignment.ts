@@ -12,7 +12,7 @@ import {
   type PropertyAccessExpression,
 } from "typescript/unstable/ast";
 import { accessedProperty, isAssignment, visit, withoutTypes } from "./tanstack-ast";
-import { bindingScope } from "./tanstack-scope";
+import { bindingScope, varNames } from "./tanstack-scope";
 
 /** What can stand between a name and the `=` that sets it: `[make] = makers`, `({ ...make } = other)`, `(make as unknown) = other`. */
 const TARGET_WRAPPERS: ReadonlySet<SyntaxKind> = new Set([
@@ -69,7 +69,10 @@ function isChanged(name: string, scope: Node): boolean {
   return changed;
 }
 
+/** Whether a second `var` in the function can give the variable another value. */
+const isRepeated = (name: string, scope: Node): boolean => varNames(scope).filter((declared) => declared === name).length > 1;
+
 /** Whether a name stands for the variable of this function or body, and no code in it gives the variable another value. */
 export function keepsValue(name: Node, scope: Node): boolean {
-  return isIdentifier(name) && isVariable(name, name.text, scope) && !isChanged(name.text, scope);
+  return isIdentifier(name) && isVariable(name, name.text, scope) && !isRepeated(name.text, scope) && !isChanged(name.text, scope);
 }
