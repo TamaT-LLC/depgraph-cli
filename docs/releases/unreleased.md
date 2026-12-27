@@ -41,3 +41,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `/` で始まるパスの import は、`astro.config.*` がある最も近いディレクトリと、そのファイルが属するパッケージのルートを、ファイルに近い方から探し、なければこれまでどおりリポジトリのルートから探します。
 - frontmatter の前に全角文字を含むコメントがあるファイルも、frontmatter とテンプレートの両方を Astro のコンパイラの結果から読みます。
 - `<script>` の本文の構文に誤りがあるときは、`web.unsupported_syntax` の診断を出します。
+
+## Astro のページが別パッケージの `.astro` を import しても scan が失敗しない
+
+- モノレポの `.astro` ファイルが別パッケージの `.astro` を import すると、`conflicting canonical shared node payload` のエラーで scan が終了コード 3 になっていました（#964）。今後は scan が終わります。
+- 別パッケージの部品をテンプレートで使うと、`web.astro_semantic_delta_discarded` が出て、その解析単位の Astro のグラフがすべて消えていました。今後はページとルートのグラフを残します。別パッケージや、大きいパッケージを分けて解析したときの別の組など、その解析単位が受け持たないファイルの部品は、理由 `astro_component_file_not_covered` の `unresolved` にし、`web.astro_component_unresolved` の診断を出します。`unresolved` があるため、その解析単位のフレームワークの解析は `incomplete` になります。
