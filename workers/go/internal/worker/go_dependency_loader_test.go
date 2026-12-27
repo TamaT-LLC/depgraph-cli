@@ -177,7 +177,7 @@ func TestGoDependencyLoaderStopsAtTheDeadline(t *testing.T) {
 	cancel()
 	dependenciesFirst := slices.Collect(packages.Postorder(roots))
 	dependencies := startGoSSADependencies(token.NewFileSet(), len(dependenciesFirst), newGoSSABuilding())
-	checkGoPackages(ctx, dependencies.program.Fset, roots, dependenciesFirst, dependencies)
+	checkGoPackages(ctx, dependencies.program.Fset, "go1.26", roots, dependenciesFirst, dependencies)
 	dependencies.finish()
 	<-dependencies.done
 	if index := slices.IndexFunc(roots, func(root *packages.Package) bool { return root.Syntax != nil }); index >= 0 {

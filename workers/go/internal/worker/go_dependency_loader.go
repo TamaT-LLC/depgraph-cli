@@ -51,11 +51,13 @@ func goDependencyLoader(buildsSSA bool) (load goPackagesLoadFunc, useDependencie
 	building := newGoSSABuilding()
 	resumeBuilding := building.besideLoading()
 	load = func(config *packages.Config, patterns ...string) ([]*packages.Package, error) {
-		language := version.Lang(runtime.Version())
 		if goCommand == "" {
 			goCommand = goCommandVersionIn(config.Context, config.Dir, config.Env)
 		}
-		if language == "" || version.Lang(goCommand) != language || len(config.Overlay) > 0 {
+		// The library adds an error of its own when the Go command is newer.
+		language := version.Lang(goCommand)
+		isNewer := version.Compare(language, version.Lang(runtime.Version())) > 0
+		if language == "" || isNewer || len(config.Overlay) > 0 {
 			return packages.Load(config, patterns...)
 		}
 		listing := *config
@@ -71,7 +73,7 @@ func goDependencyLoader(buildsSSA bool) (load goPackagesLoadFunc, useDependencie
 			dependencies = startGoSSADependencies(fileSet, len(dependenciesFirst), building)
 			defer dependencies.finish()
 		}
-		isSame := checkGoPackages(config.Context, fileSet, roots, dependenciesFirst, dependencies)
+		isSame := checkGoPackages(config.Context, fileSet, language, roots, dependenciesFirst, dependencies)
 		if err := config.Context.Err(); err != nil {
 			dependencies.abandon()
 			return nil, err
@@ -109,7 +111,10 @@ func goDependencyLoader(buildsSSA bool) (load goPackagesLoadFunc, useDependencie
 type goPackageCheck struct {
 	context context.Context
 	fileSet *token.FileSet
-	roots   map[*packages.Package]bool
+	// language is the version of packages without a module, such as the standard
+	// library: the one of the Go command that listed them.
+	language string
+	roots    map[*packages.Package]bool
 	// dependencies is nil when only the types of dependencies are needed.
 	dependencies *goSSADependencies
 
@@ -124,9 +129,9 @@ type goPackageCheck struct {
 
 // checkGoPackages type-checks the roots of a listing and their dependencies. It
 // reports whether they are now the ones of packages.Load.
-func checkGoPackages(ctx context.Context, fileSet *token.FileSet, roots, dependenciesFirst []*packages.Package, dependencies *goSSADependencies) bool {
+func checkGoPackages(ctx context.Context, fileSet *token.FileSet, language string, roots, dependenciesFirst []*packages.Package, dependencies *goSSADependencies) bool {
 	c := &goPackageCheck{
-		context: ctx, fileSet: fileSet, roots: map[*packages.Package]bool{}, dependencies: dependencies,
+		context: ctx, fileSet: fileSet, language: language, roots: map[*packages.Package]bool{}, dependencies: dependencies,
 		rootFiles: map[string]bool{}, shared: map[string]func() (*ast.File, error){},
 		running: make(chan struct{}, runtime.GOMAXPROCS(0)),
 	}
@@ -230,7 +235,7 @@ func (c *goPackageCheck) checkTypes(pkg *packages.Package, needsInfo bool) {
 	if needsInfo {
 		pkg.TypesInfo = newGoTypesInfo()
 	}
-	language := version.Lang(runtime.Version())
+	language := c.language
 	if pkg.Module != nil && pkg.Module.GoVersion != "" {
 		language = "go" + pkg.Module.GoVersion
 	}
