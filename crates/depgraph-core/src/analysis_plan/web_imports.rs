@@ -626,7 +626,9 @@ fn code_tokens<'a>(
                     }
                 }
             }
-            b'`' => {
+            // A backtick with no partner is JSX text or part of a misread regex, not a
+            // template that hides the rest of the file.
+            b'`' if text[*at..].contains('`') => {
                 let mut value = String::new();
                 let mut interpolated = false;
                 while *at < bytes.len() {
@@ -1013,6 +1015,22 @@ mod tests {
             ),
         ] {
             assert_eq!(extract(tags, true)?, modules, "{tags}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unclosed_quote_or_backtick_hides_no_later_import() -> Result<()> {
+        for line in [
+            r#"const quoted = (s) => /["'`]/.test(s);"#,
+            "const a = <p>Don't type ` here</p>;",
+            // The template after the apostrophe is a real one.
+            "const a = ok ? <p>Don't</p> : <style>{`\n  .a {}\n`}</style>;",
+            "const a = <><p>Don't</p><input accept=\"image/png,\n  video/*\" /></>;",
+            r#"const a = <p>Don't type =" here</p>;"#,
+        ] {
+            let source = format!("{line}\n/** @import {{ T }} from './a' */\nimport './b';");
+            assert_eq!(extract(&source, true)?, ["./a", "./b"], "{line}");
         }
         Ok(())
     }
