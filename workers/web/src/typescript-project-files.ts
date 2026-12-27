@@ -1,3 +1,4 @@
+import { packageTargetIsSyntacticallyValid } from "./package-targets";
 import { resolvePortableRepositoryPath } from "./fs";
 
 /** A parsed config and its repository-relative directory. A chain lists the parents of a config before it. */
@@ -208,11 +209,14 @@ function exportedConfig(exports: unknown, subpath: string): unknown {
 
 /**
  * The files of a workspace package that an `extends` entry may name, relative to
- * the package. There is none when `exports` does not name one as a string.
+ * the package. There is none when `exports` does not name one as a string, or
+ * names one outside the package.
  */
 export function packageConfigNames(manifest: Record<string, unknown>, subpath: string): string[] {
   const { exports } = manifest;
-  if (exports !== undefined && exports !== null) return [exportedConfig(exports, subpath)].filter((target) => typeof target === "string");
+  if (exports !== undefined && exports !== null) {
+    return [exportedConfig(exports, subpath)].filter((target): target is string => typeof target === "string" && packageTargetIsSyntacticallyValid(target, "exports"));
+  }
   const name = [subpath, manifest.tsconfig, "tsconfig.json"].find((candidate) => typeof candidate === "string" && candidate !== "") as string;
   return [name, `${name}.json`, `${name}/tsconfig.json`];
 }
