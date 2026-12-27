@@ -47,16 +47,30 @@ const ENTRYPOINT_PROPERTY: ReadonlyArray<ReadonlySet<SyntaxKind>> = [
   new Set([SyntaxKind.Identifier, SyntaxKind.StringLiteral]),
   new Set([SyntaxKind.ColonToken]),
   new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]),
-  new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken, SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]),
+  new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]),
 ];
+
+const TYPE_OPERATORS = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
+
+type SyntaxToken = ReturnType<typeof scanTypeScriptSyntaxTokens>[number];
+
+function hasKind(token: SyntaxToken | undefined, kinds: ReadonlySet<SyntaxKind>): boolean {
+  return token !== undefined && kinds.has(token.kind);
+}
+
+/** The tokens around the key at the index, without a type of one word after the value, such as `as const`. */
+function propertyAround(tokens: readonly SyntaxToken[], index: number): SyntaxToken[] {
+  const property = tokens.slice(Math.max(index - 1, 0), index + 6);
+  return hasKind(property[4], TYPE_OPERATORS) ? property.toSpliced(4, 2) : property;
+}
 
 /** A value that continues after the string, such as `"./a" + name`, is not read. */
 function cloudflareEntries(config: string): string[] {
   const tokens = scanTypeScriptSyntaxTokens(config);
   return tokens.flatMap(({ value }, index) => {
     if (value !== "entrypoint") return [];
-    const property = tokens.slice(Math.max(index - 1, 0), index + 4);
-    return ENTRYPOINT_PROPERTY.every((kinds, offset) => kinds.has(property[offset]?.kind ?? SyntaxKind.Unknown)) ? [property[3]!.value] : [];
+    const property = propertyAround(tokens, index);
+    return ENTRYPOINT_PROPERTY.every((kinds, offset) => hasKind(property[offset], kinds)) ? [property[3]!.value] : [];
   });
 }
 

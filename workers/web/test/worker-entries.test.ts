@@ -99,6 +99,8 @@ test("a literal entrypoint of cloudflare.config.ts is an entry point", async (co
     `const example = \`{ entrypoint: "./src/unused.ts" }\`; export default {};`,
     `export default { worker: { entrypoint: "./src/unused.ts" + suffix } };`,
     `export default { worker: { entrypoint: "./src/unused.ts".replace("unused", name) } };`,
+    `export default { worker: { entrypoint: "./src/unused.ts" as const + suffix } };`,
+    `export default { worker: { entrypoint: "./src/unused.ts" satisfies string + suffix } };`,
     `export default { worker: other ? entrypoint : "./src/unused.ts" };`,
   ];
   for (const text of unread) {
