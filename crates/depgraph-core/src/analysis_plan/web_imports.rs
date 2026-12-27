@@ -81,33 +81,29 @@ fn continues_name(before: &str) -> bool {
         || (line.ends_with(['\n', '/']) && ends_with_member_access(before))
 }
 
-/// Reads the code before a line break or a comment, so that a period in a comment
-/// does not count. Where the start of the code is unclear, the call stays a candidate.
+/// Whether a member access goes on after a line break or a comment. A period that
+/// may belong to a comment does not count, so that the call stays a candidate.
 fn ends_with_member_access(before: &str) -> bool {
     const NEARBY_BYTES: usize = 1024;
     let mut start = before.len().saturating_sub(NEARBY_BYTES);
     while !before.is_char_boundary(start) {
         start += 1;
     }
-    let Some(brace) = before[start..].find('{') else {
-        return false;
-    };
-    let code = &before[start + brace..];
-    // An apostrophe in the text of the page can make a string look like code.
-    if !code
-        .match_indices('.')
-        .any(|(index, _)| is_blank(&code[index + 1..]))
-    {
-        return false;
-    }
-    let mut tokens = Vec::new();
-    if code_tokens(code, &mut 0, false, 0, &mut tokens, &mut Vec::new()).is_err() {
-        return false;
-    }
-    match tokens.as_slice() {
-        [.., previous, last] => last.punct(b'.') && !previous.punct(b'.'),
-        _ => false,
-    }
+    let nearby = &before[start..];
+    nearby.match_indices('.').any(|(index, _)| {
+        is_blank(&nearby[index + 1..])
+            && !nearby[..index].ends_with('.')
+            && !may_be_in_comment(&nearby[..index])
+    })
+}
+
+/// Whether a comment is open at the end of the text. The `//` of a URL opens none.
+fn may_be_in_comment(text: &str) -> bool {
+    let line = text.rsplit('\n').next().unwrap_or(text);
+    text.rfind("/*") > text.rfind("*/")
+        || line
+            .match_indices("//")
+            .any(|(index, _)| !line[..index].ends_with(':'))
 }
 
 /// Whether the text holds only spaces and comments.
@@ -696,6 +692,8 @@ import Card from "./Card.astro";
             "<p>it's</p>{ready && (\n  // Load {name}.\n  import.defer(\"./a\")\n)}",
             "<p>it's</p>{ready && (\n  // Load it. /* chunk */\n  import(\"./a\")\n)}",
             "<p>{name}, it's</p>{t('Saved.')}\n{ready && (\n  import(\"./a\")\n)}",
+            "<p>{name}, it's</p>{ready && (\n  // Don't block the page.\n  import(\"./a\")\n)}",
+            "{[...\n  import(\"./a\")]}",
             r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
         ] {
             assert_eq!(extract_astro(loader)?, ["./a"], "{loader}");
