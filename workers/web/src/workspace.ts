@@ -52,8 +52,8 @@ interface PlacedInstall {
   readonly name: string;
   /** The range that the lockfile was written for. */
   readonly range: string;
-  /** What `range` meant then, which differs for `catalog:`. */
-  readonly catalogRange: string;
+  /** What `range` meant then, which differs for `catalog:`, or `null` for a package that the catalog lacked. */
+  readonly catalogRange: string | null;
   readonly instance: LockInstance;
   /** Whether the version is outside the range, which takes an override. */
   readonly isOverridden: boolean;
@@ -1179,8 +1179,7 @@ function placedInstalls(importers: LockedImporters, catalogs: Record<string, unk
       const instance = lookup(directory, importer, name);
       if (instance === null) return [];
       const catalogRange = catalogRangeOf(catalogs, name, installRange);
-      if (catalogRange === null) return [];
-      const isOverridden = isOutside(catalogRange, instance.version);
+      const isOverridden = catalogRange === null || isOutside(catalogRange, instance.version);
       return [[pnpmImporterKey(directory, name), { directory, name, range: installRange, catalogRange, instance, isOverridden }]];
     })
   )));
@@ -1207,13 +1206,14 @@ function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedIns
 function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string | null {
   const group = range.match(/^catalog:(.*)$/u)?.[1]?.trim();
   if (group === undefined) return range;
-  const catalogRange = ownValue(catalogGroup(catalogs, group || "default"), name);
+  const catalogRange = catalogEntry(catalogs, group || "default", name);
   return typeof catalogRange === "string" ? catalogRange : null;
 }
 
-function catalogGroup(catalogs: Record<string, unknown>, group: string): unknown {
-  // `catalog` and `catalogs.default` are the same one.
-  return ownValue(catalogs.catalogs, group) ?? (group === "default" ? catalogs.catalog : undefined);
+function catalogEntry(catalogs: Record<string, unknown>, group: string, name: string): unknown {
+  const entry = ownValue(ownValue(catalogs.catalogs, group), name);
+  // Bun reads the default catalog from both fields, and rejects a package that is in each of them.
+  return group === "default" ? entry ?? ownValue(catalogs.catalog, name) : entry;
 }
 
 function npmLocator(name: string, version: string, location: string): string {
@@ -1321,7 +1321,9 @@ function isForOtherVersion(parent: PnpmOverrideSelector | null, { version }: Loc
   return typeof version !== "string" || isOutside(parent.range, version);
 }
 
-function isForOtherRange(target: PnpmOverrideSelector, declared: string): boolean {
+function isForOtherRange(target: PnpmOverrideSelector, declared: string | null): boolean {
+  // Bun applies one with a range to no `catalog:` that the catalog lacks.
+  if (declared === null) return target.range !== null;
   return target.range !== null && areDisjoint(target.range, declared);
 }
 

@@ -405,6 +405,22 @@ test("Bun reads the default catalog from either field", async (context) => {
   const { workspaces: { packages, catalog }, overrides } = BUN_ROOT;
   const root = { overrides, workspaces: { packages, catalogs: { default: catalog } } };
   assert.deepEqual(await selectBun(context, root, "@fx/app", "is-number"), placed("bun:is-number@7.0.0"));
+  const both = { overrides, workspaces: { packages, catalog, catalogs: { default: { other: "1.0.0" } } } };
+  assert.deepEqual(await selectBun(context, both, "@fx/app", "is-number"), placed("bun:is-number@7.0.0"));
+});
+
+test("an override stands in for an entry that the Bun catalog lacks", async (context) => {
+  const app = { dependencies: { ms: "catalog:" } };
+  const lock = ["bun.lock", BUN_LOCK.replace('"ms":"^2.1.0"', '"ms":"catalog:"')] as const;
+  const select = async (overrides: Manifest) => {
+    const workspace = await discoverFixture(context, { lock, app, root: { workspaces: BUN_ROOT.workspaces, overrides } });
+    return selectPackageInstallCandidates(workspace, workspace.packages.find(({ name }) => name === "@fx/app")!, "ms");
+  };
+  const overridden = await select({ ms: "2.0.0" });
+  assert.deepEqual([overridden.precision, overridden.reason], ["exact", OVERRIDDEN]);
+  for (const overrides of [{}, { "ms@^2": "2.0.0" }, { ms: "catalog:" }]) {
+    assert.notEqual((await select(overrides)).precision, "exact", JSON.stringify(overrides));
+  }
 });
 
 test("Bun does not take an install from before a change of the root manifest", async (context) => {

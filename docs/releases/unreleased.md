@@ -35,5 +35,5 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `bun.lock` を構造で読み、`packages` の鍵（`packages/app` の名前が `app` なら `app/is-number`、なければ `is-number`）が指すものだけを `exact` にします（#729）。`catalog:`、`npm:` の別名、`overrides` か `resolutions` で範囲の外の版に固定した依存も 1 件に決まります。これまでは、同じ名前のすべての版を候補にしたり、`bun:ms@^2.1.0` のように実在しないパッケージを出したりしていました。
 - `npm:` の別名のロケーターは `bun:num6@npm:is-number@6.0.0` のように、別名、実際の名前、版を並べた形です。
 - `overrides` の鍵 `"is-odd@^3"` を、版が `^3` のパッケージとして数えなくなりました。
-- `package.json` の範囲か `catalog` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。`overrides` と `resolutions` の値も、npm の `overrides` と同じように lockfile の版と比べます。`parent>name`、`parent/name`、`**/name` の形も読みます。ルートが宣言していない `$名前` は、Bun と同じく無視します。親の名前と版は、lockfile ではなく今の `package.json` で比べます。`overrides` の `catalog:` が指す項目がないときは、決めません。
+- `package.json` の範囲か `catalog` を変えたあとに `bun.lock` を更新していないときは、npm と同じく、この規則では決めません。`overrides` と `resolutions` の値も、npm の `overrides` と同じように lockfile の版と比べます。`parent>name`、`parent/name`、`**/name` の形も読みます。ルートが宣言していない `$名前` は、Bun と同じく無視します。親の名前と版は、lockfile ではなく今の `package.json` で比べます。`overrides` の `catalog:` が指す項目がないとき、その値は根拠にしません。
 - JSON（コメントと末尾のカンマを許す）として読めない `bun.lock` は、`web.lockfile_invalid` として報告します。
