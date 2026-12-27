@@ -624,7 +624,7 @@ fn run_health_findings(
             result.snapshot_id().as_str(),
             InteractiveQueryWindow::whole(result.findings()),
             summary_of(result.findings()),
-            &findings_page_context(&request, result.collection_digest(), result.partial()),
+            &findings_page_context(&request, result.collection_digest()),
             output,
             json,
             Some(&snapshot),
@@ -648,17 +648,15 @@ fn run_health_findings(
 /// The cursor is bound to this value, so it must be the same in every process
 /// that asks for the same findings. Execution diagnostics are not: the peak
 /// memory and the checkpoint reuse change from one run to the next.
-pub(crate) fn findings_page_context(
+fn findings_page_context(
     request: &HealthFindingsRequest,
     collection_digest: &str,
-    partial_ranges: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "collection_digest": collection_digest,
         "kinds": request.kinds().iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
         "severities": request.severities().iter().map(|severity| severity.as_str()).collect::<Vec<_>>(),
         "confidences": request.confidences().iter().map(|confidence| confidence.as_str()).collect::<Vec<_>>(),
-        "partial_ranges": partial_ranges,
     })
 }
 
