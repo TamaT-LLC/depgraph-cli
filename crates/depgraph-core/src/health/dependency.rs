@@ -14,7 +14,7 @@ use super::{
 };
 use super::{
     HealthAnalysisError,
-    budget::HealthAnalysisBudget,
+    budget::{HealthAnalysisBudget, check_cancelled},
     python_manifest::{is_requirements_file, normalize_distribution_name},
 };
 use crate::analysis_plan::web_import_package_name;
@@ -809,7 +809,7 @@ pub(super) fn rust_crate_name(dependency: &str) -> String {
     dependency.replace('-', "_")
 }
 
-fn string_property<'a>(node: &'a NodeRecord, key: &str) -> Option<&'a str> {
+pub(super) fn string_property<'a>(node: &'a NodeRecord, key: &str) -> Option<&'a str> {
     node.properties.get(key).and_then(serde_json::Value::as_str)
 }
 
@@ -1016,6 +1016,7 @@ pub(super) fn needs_declaration_evidence(site: &SiteRecord, package: &NodeRecord
 
 /// The manifests that only the evidence of a declaration names, by site ID. Work is
 /// charged for these declarations alone, so other languages do not pay for them.
+/// Every row still observes cancellation.
 fn declaration_paths<'a>(
     snapshot: &'a GraphSnapshot,
     nodes: &BTreeMap<&str, &NodeRecord>,
@@ -1023,22 +1024,25 @@ fn declaration_paths<'a>(
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<&'a str, &'a str>, HealthAnalysisError> {
     let mut declarations = BTreeSet::new();
-    for site in snapshot.sites.iter().filter(|site| {
-        nodes
+    for site in &snapshot.sites {
+        check_cancelled(is_cancelled)?;
+        if nodes
             .get(site.source.as_str())
             .is_some_and(|package| needs_declaration_evidence(site, package))
-    }) {
-        budget.step(is_cancelled)?;
-        declarations.insert(site.id.as_str());
+        {
+            budget.step(is_cancelled)?;
+            declarations.insert(site.id.as_str());
+        }
     }
     let mut paths = BTreeMap::new();
-    for evidence in snapshot.evidence.iter().filter(|evidence| {
-        evidence.owner_type == "site" && declarations.contains(evidence.owner_id.as_str())
-    }) {
-        budget.step(is_cancelled)?;
-        paths
-            .entry(evidence.owner_id.as_str())
-            .or_insert(evidence.path.as_str());
+    for evidence in &snapshot.evidence {
+        check_cancelled(is_cancelled)?;
+        if evidence.owner_type == "site" && declarations.contains(evidence.owner_id.as_str()) {
+            budget.step(is_cancelled)?;
+            paths
+                .entry(evidence.owner_id.as_str())
+                .or_insert(evidence.path.as_str());
+        }
     }
     Ok(paths)
 }
@@ -2995,6 +2999,9 @@ mod tests {
         };
         let mut manifest_file = ecosystem_file("manifest", "pyproject.toml", "python");
         manifest_file.properties["content_hash"] = json!("sha256:a");
+        let mut without_declarations =
+            ecosystem_file("without-declarations", "docs/requirements.txt", "python");
+        without_declarations.properties["content_hash"] = json!("sha256:b");
         let declarations = [
             ("used", "Used_Lib", "pypi:used-lib", "pyproject.toml"),
             ("idle", "idle", "pypi:idle", "pyproject.toml"),
@@ -3007,6 +3014,7 @@ mod tests {
             vec![
                 project,
                 manifest_file,
+                without_declarations,
                 distribution("pypi:used-lib"),
                 distribution("pypi:idle"),
                 distribution("pypi:gone"),
@@ -3057,10 +3065,12 @@ mod tests {
             })
             .collect();
         let projected = project_snapshot(&snapshot, 500);
-        assert!(
-            projected.nodes.iter().any(|node| node.id == "manifest"),
-            "the drift check needs the manifest's content hash"
-        );
+        for id in ["manifest", "without-declarations"] {
+            assert!(
+                projected.nodes.iter().any(|node| node.id == id),
+                "the drift check needs the content hash of {id}"
+            );
+        }
         let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         let manifest = |path: &str, declared: &[&str]| ManifestIdentity {
             path: path.to_owned(),

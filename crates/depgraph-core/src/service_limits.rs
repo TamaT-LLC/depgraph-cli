@@ -126,5 +126,10 @@ pub const MAX_HEALTH_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Maximum live manifests read for one snapshot-scoped health request.
 pub const MAX_HEALTH_MANIFESTS: usize = 1_024;
 
+/// Maximum live Python manifests that declared nothing when scanned and are read
+/// besides those, within a byte total of the same size. The ones after it in path
+/// order are not compared.
+pub(crate) const MAX_HEALTH_UNDECLARING_MANIFESTS: usize = 1_024;
+
 /// Maximum aggregate manifest bytes retained by one health request.
 pub const MAX_HEALTH_TOTAL_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
