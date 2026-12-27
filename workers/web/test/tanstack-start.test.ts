@@ -104,12 +104,15 @@ test("a name that the code around a call declares is not the imported one", asyn
     block: "function Page() { if (ready) { const getPosts = () => 1; getPosts(); useServerFn(getPosts); } return null; }",
     loop: "function Page() { for (const getPosts of loaders) getPosts(); return null; }",
     caught: "function Page() { try { run(); } catch (getPosts) { getPosts(); } return null; }",
+    hoisted: "function Page() { { var getPosts = () => 1; } for (var useServerFn of hooks) useServerFn(getPosts); return getPosts(); }",
+    own: "const Page = function getPosts() { return getPosts(); };",
+    setter: "class Store { set posts(getPosts) { getPosts(); } } function Page() { return null; }",
     hook: "function Page({ useServerFn }) { useServerFn(getPosts); return null; }",
   };
   const imports = 'import { getPosts } from "../fn/posts"; import { useServerFn } from "@tanstack/react-start";';
   const model = await scanApp(context, {
     ...Object.assign({}, ...Object.entries(hidden).map(([name, page]) => route(name, imports, "component: Page", page))),
-    ...route("beside", imports, "component: Page", "function Page() { return getPosts(); } function other(getPosts) { return getPosts; }"),
+    ...route("beside", imports, "component: Page", "function Page() { const inner = () => { var getPosts = 1; return getPosts; }; return getPosts(); } function other() { var getPosts = 1; return getPosts; }"),
   });
   assert.deepEqual(relations(model, "rpc_call"), ["Page -> getPosts"]);
 });
