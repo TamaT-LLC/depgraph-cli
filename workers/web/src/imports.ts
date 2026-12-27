@@ -145,6 +145,8 @@ interface SuffixedFiles {
   files: string[];
   /** Whether `moduleSuffixes`, which the compiler does not get, changes the files. */
   needsModuleSuffix: boolean;
+  /** Whether only names with a suffix lead to the files, so that a build for another platform finds none. */
+  hasOnlySuffixedFiles: boolean;
 }
 
 interface AliasLookup extends SuffixedFiles {
@@ -2735,6 +2737,10 @@ const DIFFERING_PROJECTS_REASON = "path_alias_differs_between_projects";
 /** The platform that a bundler builds for, or the project that the import belongs to, decides between the files. */
 const SEVERAL_FILES_REASON = "tsconfig_file_lookup_not_unique";
 
+function findsFileOnEveryPlatform(lookup: AliasLookup | null): boolean {
+  return lookup !== null && lookup.files.length > 0 && !lookup.hasOnlySuffixedFiles;
+}
+
 function aliasUncertainty(projects: readonly TypeScriptProject[], lookups: readonly AliasLookup[], isAgreed: boolean): string | null {
   if (projects.some(({ knowsRules }) => !knowsRules)) return UNKNOWN_CONFIG_REASON;
   if (lookups.some(({ files }) => files.length > 1)) return SEVERAL_FILES_REASON;
@@ -3110,11 +3116,11 @@ export class ModuleResolver {
 
   /**
    * Every distinct set of conditions that may apply to the types of a specifier.
-   * A project whose path alias certainly finds a file reads no conditions.
+   * A project whose path alias certainly finds a file on every platform reads no conditions.
    */
   #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
     const sets = this.#projectsOf(path.resolve(sourceFile))
-      .filter(({ rules, knowsRules, fileLookup }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, fileLookup, false)?.files.length)
+      .filter(({ rules, knowsRules, fileLookup }) => !knowsRules || !findsFileOnEveryPlatform(this.#resolveAliasRules(specifier, rules, fileLookup, false)))
       .flatMap(({ customConditionSets }) => customConditionSets);
     return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
@@ -3278,7 +3284,7 @@ export class ModuleResolver {
     const filesFor = (suffixes: readonly string[]): string[] => firstNonEmpty(bases.map((base) => () => this.#resolveFileBase(base, isRuntime, suffixes)));
     const plain = filesFor(DEFAULT_FILE_LOOKUP.moduleSuffixes);
     const suffixed = moduleSuffixes.filter((moduleSuffix) => moduleSuffix !== "").flatMap((moduleSuffix) => filesFor([moduleSuffix, ""]));
-    return { files: [...new Set([...suffixed, ...plain])].sort(compareUtf8), needsModuleSuffix: suffixed.some((file) => !plain.includes(file)) };
+    return { files: [...new Set([...suffixed, ...plain])].sort(compareUtf8), needsModuleSuffix: suffixed.some((file) => !plain.includes(file)), hasOnlySuffixedFiles: plain.length === 0 && suffixed.length > 0 };
   }
 
   /** The base itself, and then the same path in every other directory of `rootDirs`. */
@@ -3324,6 +3330,7 @@ export class ModuleResolver {
     return {
       files,
       needsModuleSuffix: lookups.some(({ needsModuleSuffix }) => needsModuleSuffix),
+      hasOnlySuffixedFiles: lookups.some(({ hasOnlySuffixedFiles }) => hasOnlySuffixedFiles),
       missedBases: [...new Set(lookups.flatMap((lookup) => lookup.missedBases))],
       coversEveryProject,
       isNamedInEveryProject: projects.every(({ knowsRules }) => knowsRules) && lookups.filter(namesTarget).length === projects.length,
@@ -4246,13 +4253,15 @@ export class ModuleResolver {
       return builtinResolution(specifier);
     }
     if (aliases !== null) {
-      if (aliases.coversEveryProject) return resolutionOfAlias(aliases);
+      if (aliases.coversEveryProject && !aliases.hasOnlySuffixedFiles) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
+      const isKnown = isLocated || owner.dependencies.has(packageNameOf(specifier));
+      if (aliases.coversEveryProject) return withTargetsOfOtherPlatforms(aliases, resolution, isKnown || leadsToListedImport(specifier, resolution));
       const ofAlias = resolutionOfAlias(aliases);
       // As above, for the projects whose alias finds no file.
       const missed = isLocated ? NO_UNLOCATED_TARGETS : this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        ...withOrdinaryTargets(aliases, ofAlias, resolution, isLocated || owner.dependencies.has(packageNameOf(specifier))),
+        ...withOrdinaryTargets(aliases, ofAlias, resolution, isKnown),
         unlocated: mergeUnlocatedTargets([missed, ...[ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? [])]),
       };
     }
@@ -4447,6 +4456,31 @@ function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, r
   return mergedTargets(aliases, ofAlias, resolution);
 }
 
+/** Whether the `imports` of a package.json lead a `#` specifier to more than a guess from the name of a package. */
+function leadsToListedImport(specifier: string, resolution: Resolution): boolean {
+  return specifier.startsWith("#") && (resolution.targets.length === 0 || leadsToListedPackage(resolution));
+}
+
+/** Whether the resolution leads to an entry of a package that no file provides, for example before a build. */
+function leadsToMissingFile({ unlocated }: Resolution): boolean {
+  return unlocated !== undefined && unlocated.packages.length > 0;
+}
+
+/** Adds what the import means in a build that does not find the suffixed file of the alias, if it leads somewhere there. */
+function withTargetsOfOtherPlatforms(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
+  const ofAlias = resolutionOfAlias(aliases);
+  if (!isKnown) return ofAlias;
+  const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
+  const union = unionOfTargets([ofAlias, resolution]);
+  const hasOtherTarget = union.targets.length > ofAlias.targets.length || leadsToMissingFile(resolution);
+  if (!hasOtherTarget) return withUnlocated(ofAlias, unlocated);
+  return withUnlocated({ ...mergedCandidates(aliases, union), mayHaveOtherTargets: [ofAlias, resolution].some(isOpen) }, unlocated);
+}
+
+function mergedCandidates(aliases: ProjectAliasLookup, union: Pick<Resolution, "targets" | "targetConditions" | "condition">): Resolution {
+  return { ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }), ...union };
+}
+
 /** Whether the resolution may lead to more than the files that it lists. */
 function isOpen({ targets, precision, mayHaveOtherTargets }: Resolution): boolean {
   return precision === "heuristic" || mayHaveOtherTargets === true || targets.some(({ kind }) => kind !== "file");
@@ -4483,11 +4517,16 @@ function withUnlocated(resolution: Resolution, unlocated: readonly UnlocatedTarg
   return unlocated.length === 0 ? resolution : { ...resolution, unlocated: mergeUnlocatedTargets(unlocated) };
 }
 
+/** Of outcomes with the same targets, one that says that there may be others. */
+function mostOpen(outcomes: readonly Resolution[]): Resolution {
+  return outcomes.find(({ mayHaveOtherTargets }) => mayHaveOtherTargets) ?? outcomes[0]!;
+}
+
 /** Combines what a reference means under each set of custom conditions that may apply. */
 function mergeConditionSets(outcomes: readonly Resolution[]): Resolution {
   const keys = outcomes.map(({ targets }) => JSON.stringify(targets.map(resolvedTargetKey)));
   const unlocated = outcomes.flatMap((outcome) => outcome.unlocated ?? []);
-  if (new Set(keys).size === 1) return withUnlocated(outcomes[0]!, unlocated);
+  if (new Set(keys).size === 1) return withUnlocated(mostOpen(outcomes), unlocated);
   const found = outcomes.filter(({ targets }) => targets.length > 0);
   const reasons = found.flatMap(({ precision, reason }) => precision === "exact" ? [] : reason ?? []);
   const guessesFile = found.some(({ precision, targets }) => precision === "heuristic" && targets.some(({ kind }) => kind === "file"));

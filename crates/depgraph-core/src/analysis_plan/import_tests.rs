@@ -1130,6 +1130,107 @@ fn a_relative_import_reaches_the_other_root_dirs_only_without_a_file_of_its_own(
 }
 
 #[test]
+fn a_file_that_the_import_does_not_name_leaves_it_to_the_other_root_dirs() -> Result<()> {
+    let target_of = |own_file: &str, specifier: &str| {
+        let source = format!("import {{ value }} from '{specifier}';");
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one"]}}"#,
+            ),
+            (own_file, "export const value = 1;"),
+            ("packages/one/value.mts", "export const value = 1;"),
+            ("apps/web/src/main.ts", &source),
+        ])?;
+        let ids = ["apps/web", "packages/one"].map(|root| executable(&plan, root).id.clone());
+        let (target, _) = only_web_import(&plan);
+        anyhow::Ok(ids.iter().position(|id| Some(id) == target.as_ref()))
+    };
+    const OWN: Option<usize> = Some(0);
+    const OTHER: Option<usize> = Some(1);
+    const OPEN: Option<usize> = None;
+    for (own_file, specifier, expected) in [
+        ("apps/web/src/value.mts", "./value", OTHER),
+        ("apps/web/src/value.mts", "./value.mjs", OWN),
+        ("apps/web/src/value.tsx", "./value", OWN),
+        ("apps/web/src/value.tsx", "./value.js", OWN),
+        ("apps/web/src/value.tsx", "./value.ts", OTHER),
+        ("apps/web/src/value.ts", "./value.mjs", OTHER),
+        ("apps/web/src/value/index.ts", "./value", OWN),
+        ("apps/web/src/value/index.mts", "./value", OTHER),
+        // An import for types passes over JSON, and one for values does not.
+        ("apps/web/src/value/index.json", "./value", OPEN),
+        ("apps/web/src/value", "./value", OTHER),
+        // The inventory of the plan leaves out `value.JS`, which the worker finds first.
+        ("apps/web/src/value.JS", "./value.JS", OPEN),
+        ("apps/web/src/unrelated.ts", "./value.JS", OPEN),
+        ("apps/web/src/value.js", "./value.JS", OPEN),
+        ("apps/web/src/value.ts", "./value.JS", OWN),
+    ] {
+        assert_eq!(
+            target_of(own_file, specifier)?,
+            expected,
+            "{own_file} {specifier}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_declaration_in_another_root_dir_leaves_a_style_import_open() -> Result<()> {
+    let resolution_with = |other: &str| {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one"]}}"#,
+            ),
+            ("apps/web/src/style.css", ""),
+            (other, ""),
+            ("apps/web/src/main.ts", "import styles from './style.css';"),
+        ])?;
+        let web = executable(&plan, "apps/web").id.clone();
+        let (target, resolution) = only_web_import(&plan);
+        anyhow::Ok((target.map(|id| id == web), resolution))
+    };
+    assert_eq!(
+        resolution_with("packages/one/style.css.d.ts")?,
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    assert_eq!(
+        resolution_with("packages/one/style.css")?,
+        (Some(true), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
+fn data_in_one_root_dir_does_not_settle_an_import_that_may_be_for_types() -> Result<()> {
+    let target_with = |second: &str| {
+        let plan = plan_with_web_configs(&[
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"rootDirs":["./src","../../packages/one","../../packages/two"]}}"#,
+            ),
+            ("packages/one/data/index.json", "{}"),
+            (second, "export const value = 1;"),
+            ("apps/web/src/main.ts", "import { value } from './data';"),
+        ])?;
+        let one = executable(&plan, "packages/one").id.clone();
+        let (target, resolution) = only_web_import(&plan);
+        anyhow::Ok((target.map(|id| id == one), resolution))
+    };
+    assert_eq!(
+        target_with("packages/two/data.ts")?,
+        (None, AnalysisDependencyResolution::Unknown)
+    );
+    assert_eq!(
+        target_with("packages/two/other.ts")?,
+        (Some(true), AnalysisDependencyResolution::Resolved)
+    );
+    Ok(())
+}
+
+#[test]
 fn module_suffixes_leave_an_alias_open_only_between_units() -> Result<()> {
     let plan_for = |first: &str, second: &str| {
         let config = format!(
