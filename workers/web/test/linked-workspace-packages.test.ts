@@ -232,7 +232,8 @@ test("npm takes a version outside the range only when an override explains it", 
     { overrides: { "@fx/lib": "$@fx/lib" } },
     // These are for ranges that the importer does not declare.
     { overrides: { "@fx/lib@^2.0.0": "2.0.0" } }, { overrides: { "@fx/lib@<1": "2.0.0" } },
-    // This one is for a dependency of the package.
+    // These are for a dependency of the package, and of another one.
+    { overrides: { other: { "@fx/lib": "2.0.0" } } },
     { overrides: { "@fx/lib": { other: "2.0.0" } } },
   ];
   for (const root of unexplained) {
@@ -304,7 +305,10 @@ test("npm takes the nearest install beside overrides for other dependencies", as
 
 test("npm does not take an install that an override for the importer rules out", async (context) => {
   const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
-  for (const overrides of [{ "@fx/lib": "3.0.0" }, { "@fx/app": { "@fx/lib": "3.0.0" } }, { "@fx/app@1": { "@fx/lib": "3.0.0" } }, { "@fx/lib": "$@fx/lib" }]) {
+  for (const overrides of [{ "@fx/lib": "3.0.0" }, { "@fx/app": { "@fx/lib": "3.0.0" } }, { "@fx/app@1": { "@fx/lib": "3.0.0" } }, { "@fx/lib": "$@fx/lib" },
+    // The value for another package explains nothing.
+    { "@fx/app": { "@fx/lib": "3.0.0" }, other: { "@fx/lib": "1.5.0" } },
+  ]) {
     assert.notEqual((await selectPublished(context, { lock, root: { overrides } })).precision, "exact", JSON.stringify(overrides));
   }
 });
@@ -405,7 +409,8 @@ test("Bun keeps an install inside the range unless an override for the importer 
   }
   for (const root of [
     { overrides: { "is-odd@^2": "2.0.0" } }, { overrides: { "@fx/lib": { "is-odd": "3.0.0" } } }, { overrides: { "@fx/lib>is-odd": "3.0.0" } },
-    { resolutions: { "@fx/lib/is-odd": "3.0.0" } },
+    { resolutions: { "@fx/lib/is-odd": "3.0.0" } }, { overrides: { "@fx/app@2": { "is-odd": "3.0.0" } } },
+    { overrides: { "@fx/lib": { "@fx/app": { "is-odd": "3.0.0" } } } }, { resolutions: { "@fx/lib/@fx/app/is-odd": "3.0.0" } },
     // Bun warns about a reference to a dependency that the root does not declare, and ignores it.
     { overrides: { "is-odd": "$is-odd" } },
   ]) {
