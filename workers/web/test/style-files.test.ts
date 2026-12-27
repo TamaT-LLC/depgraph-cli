@@ -36,7 +36,10 @@ test("a style names other files with a literal reference rule", () => {
     '/* theme */ @import "./theme.css";',
     '.a { background: url(a"b.png); }\n@use "./vars";',
     '.a::before { content: "\\""; }\n@use "./vars";',
-  ]) assert.equal(namesOtherFiles(style), true, style);
+    `@import "https://fonts.example/a.css?font='Roboto'&v=1", "./theme";`,
+    `@import url(https://fonts.example/a.css?font='Roboto'&v=1); @import './theme';`,
+    '// fonts\n  @use "./vars";',
+  ]) assert.equal(namesOtherFiles(style, ".scss"), true, style);
   for (const style of [
     "",
     ":root { --a: 1px; }",
@@ -45,6 +48,13 @@ test("a style names other files with a literal reference rule", () => {
     ".a::before { content: '@import \"./theme.css\"'; }",
     '@import "https://fonts.example/css2?family=A:wght@400;700";',
     '@import url("//cdn.example/a.css");',
+    `@import "https://fonts.example/a.css?font='Roboto'&v=1";`,
+    `@import 'https://fonts.example/a.css?font="Roboto"&v=1';`,
+    '@import "https://fonts.example/a.css?font=\\"Roboto\\"&v=1";',
+    `@import url("https://fonts.example/a.css?font='Roboto'&v=1");`,
+    `@import url(https://fonts.example/a.css?font='Roboto'&v=1);`,
+    '@import "";',
+    '@import url( );',
     '@use "sass:math";',
     '@use "sass:math"\n.a\n  content: "./theme.css"',
     '@import "https://fonts.example/a.css" screen;\n.a { content: "./theme.css"; }',
@@ -55,7 +65,23 @@ test("a style names other files with a literal reference rule", () => {
     '@source "../src/**/*.tsx";',
     "@config: 1px;",
     '@media (min-width: 1px) { .a { background: url("./a.png"); } }',
-  ]) assert.equal(namesOtherFiles(style), false, style);
+  ]) assert.equal(namesOtherFiles(style, ".scss"), false, style);
+});
+
+test("a comment of the indented syntax goes on over the deeper lines below it", () => {
+  for (const style of [
+    '// disabled\n  @import "./theme"\nbody\n  color: red',
+    '// disabled\r\n\r\n\t@import "./theme"\r\n',
+    '.a\n  // disabled\n    @import "./theme"\n  color: red',
+    '// disabled\n    @import "./a"\n  @import "./b"',
+  ]) assert.equal(namesOtherFiles(style, ".sass"), false, style);
+  for (const style of [
+    '// disabled\n  @import "./old"\n@import "./theme"',
+    '// disabled\n\n@import "./theme"',
+    '.a\n  // disabled\n    @import "./old"\n  @import "./theme"',
+    '.a // note\n  @import "./theme"',
+    '@import "https://fonts.example/a.css"\n@import "./theme"',
+  ]) assert.equal(namesOtherFiles(style, ".sass"), true, style);
 });
 
 test("a style that names other files is a skipped file in both stages", async (context) => {
@@ -67,6 +93,7 @@ test("a style that names other files is a skipped file in both stages", async (c
     "app.css": '@import "./theme.css";',
     "plain.css": ".a {}",
     "unused.scss": '@use "./vars";',
+    "disabled.sass": '// disabled\n  @import "./theme"',
   };
   const files = Object.keys(sources).map((name) => path.join(root, name));
   await Promise.all(Object.values(sources).map(async (text, index) => writeFile(files[index]!, text)));
