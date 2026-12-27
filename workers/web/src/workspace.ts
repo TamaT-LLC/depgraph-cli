@@ -1215,15 +1215,20 @@ function yarnInstanceLookup(
     const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
     // A resolution applies to what the manifest spells, so before the catalog.
     const resolved = resolvedYarnRange(resolutions, { owner: importer.name, name, declared: installRange, directory });
-    return isPeerOnly || resolved === null ? null : admittedInstall(installs, catalogs, name, resolved);
+    return isPeerOnly || resolved === null ? null : admittedInstall(installs, name, catalogedRange(catalogs, name, resolved));
   };
 }
 
+/** The catalogs are in a file at the root. */
+function catalogedRange(catalogs: Record<string, unknown>, name: string, resolved: ResolvedRange): ResolvedRange {
+  const range = catalogRangeOf(catalogs, name, resolved.range);
+  return range === null || range === resolved.range ? resolved : { range, origin: "." };
+}
+
 /** An edit by hand can leave a version that the range rejects. */
-function admittedInstall(installs: YarnInstalls, catalogs: Record<string, unknown>, name: string, { range: spelled, origin }: ResolvedRange): LockInstance | null {
-  const range = catalogRangeOf(catalogs, name, spelled) ?? spelled;
-  const instance = firstInstall(installs, yarnInstallDescriptors(name, { range, origin }));
-  return instance !== null && admits(range, instance.version) ? instance : null;
+function admittedInstall(installs: YarnInstalls, name: string, resolved: ResolvedRange): LockInstance | null {
+  const instance = firstInstall(installs, yarnInstallDescriptors(name, resolved));
+  return instance !== null && admits(resolved.range, instance.version) ? instance : null;
 }
 
 /** The keys that Yarn 1 writes already hold every range that a resolution replaced. */

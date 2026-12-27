@@ -605,8 +605,10 @@ test("Yarn starts the path of a patch from the package that declares it", async 
   const [app, other, root] = ["%40fx%2Fapp%40workspace%3Apackages%2Fapp", "other%40workspace%3Apackages%2Fother", "root-workspace-0b6124%40workspace%3A."];
   const declaring = { root: {}, app: { dependencies: { ms: patch } } };
   const resolving = { root: { resolutions: { ms: patch } } };
+  const cataloged = { root: {}, app: { dependencies: { ms: "catalog:" } }, settings: `catalog:\n  ms: "${patch}"\n` };
   for (const [change, origin, isInstalled] of [
     [declaring, app, true], [declaring, other, false], [declaring, root, false], [resolving, root, true], [resolving, app, false],
+    [cataloged, root, true], [cataloged, app, false],
   ] as const) {
     const { reason } = await selectYarn(context, "ms", { ...change, lock: locked(origin!) });
     assert.equal(/from_lockfile/u.test(reason ?? ""), isInstalled, `${JSON.stringify(change)} ${origin}`);
