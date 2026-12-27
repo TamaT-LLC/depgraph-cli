@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-type PackageReader = fn(&[u8]) -> BTreeSet<String>;
+/// `None` for a file that it cannot parse.
+type PackageReader = fn(&[u8]) -> Option<BTreeSet<String>>;
 
 /// Adds `yarn.lock` and `bun.lock` where no lockfile that `locked` holds
 /// already decides. A repository can keep an old one of another package manager.
@@ -25,11 +26,13 @@ pub(super) fn add_yarn_and_bun(
         if locked.keys().any(|decided| is_within(directory, decided)) {
             continue;
         }
-        if let Ok(bytes) = read_bounded(root, path, MAX_MANIFEST_BYTES) {
+        let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES).ok();
+        // An unreadable lockfile must not hide one in a directory above it.
+        if let Some(packages) = bytes.and_then(|bytes| read_packages(&bytes)) {
             added
                 .entry(directory.to_owned())
                 .or_default()
-                .extend(read_packages(&bytes));
+                .extend(packages);
         }
     }
     locked.extend(added);
@@ -37,8 +40,8 @@ pub(super) fn add_yarn_and_bun(
 
 fn reader(file_name: &str) -> Option<PackageReader> {
     match file_name {
-        "yarn.lock" => Some(|bytes| yarn_packages(&String::from_utf8_lossy(bytes))),
-        "bun.lock" => Some(|bytes| bun_packages(&jsonc(bytes).unwrap_or_default())),
+        "yarn.lock" => Some(|bytes| Some(yarn_packages(&String::from_utf8_lossy(bytes)))),
+        "bun.lock" => Some(|bytes| jsonc(bytes).map(|lock| bun_packages(&lock))),
         _ => None,
     }
 }
@@ -65,31 +68,53 @@ pub(super) fn npm_v1_packages(lock: &Value) -> BTreeSet<String> {
 /// Each entry starts with a line of the descriptors that lead to it, such as
 /// `"a@^1.0.0", a@^1.1.0:` from Yarn 1 and `"a@npm:^1.0.0, a@npm:^1.1.0":` later.
 fn yarn_packages(text: &str) -> BTreeSet<String> {
-    text.lines()
-        .filter(|line| !line.starts_with([' ', '\t', '#']))
-        .filter_map(yarn_entry_packages)
-        .flatten()
-        .collect()
+    let mut packages = BTreeSet::new();
+    let mut entry = Vec::new();
+    for line in text.lines() {
+        if yarn_installs_directory(line) {
+            entry.clear();
+        } else if let Some(names) = yarn_entry_packages(line) {
+            packages.extend(std::mem::replace(&mut entry, names));
+        }
+    }
+    packages.extend(entry);
+    packages
 }
 
-/// `None` for a line that starts no entry, and for an entry of a local directory.
+/// `None` for a line that starts no entry. Empty for an entry of a local directory.
 fn yarn_entry_packages(line: &str) -> Option<Vec<String>> {
+    if line.starts_with([' ', '\t', '#']) {
+        return None;
+    }
     // Yarn 2 and later write a long key as `? "key"`, with the colon on the next line.
     let key = line
         .strip_prefix("? ")
-        .or_else(|| line.trim_end().strip_suffix(':'))?
+        .or_else(|| line.trim_end().strip_suffix(':'))
+        .filter(|key| !key.is_empty())?
         .replace('"', "");
     let descriptors = key
         .split(", ")
         .filter_map(name_and_version)
         .collect::<Vec<_>>();
-    let is_local = descriptors.iter().any(|(_, range)| yarn_local_range(range));
-    (!is_local).then(|| {
+    if descriptors.iter().any(|(_, range)| yarn_local_range(range)) {
+        return Some(Vec::new());
+    }
+    Some(
         descriptors
             .iter()
             .map(|(name, _)| (*name).to_owned())
-            .collect()
-    })
+            .collect(),
+    )
+}
+
+/// Whether a field of an entry says that a local directory is installed, which
+/// the ranges in its key can leave out. Yarn 1 marks a `link:` with an empty `uid`.
+fn yarn_installs_directory(line: &str) -> bool {
+    line == "  uid \"\""
+        || line
+            .strip_prefix("  resolution: ")
+            .and_then(|locator| name_and_version(locator.trim_matches('"')))
+            .is_some_and(|(_, reference)| yarn_local_range(reference))
 }
 
 /// A patch quotes what it applies to, such as `patch:a@file%3A./a#./a.patch`.
@@ -150,7 +175,7 @@ mod tests {
     }
 
     fn read(file_name: &str, text: &str) -> Vec<String> {
-        names(reader(file_name).unwrap()(text.as_bytes()))
+        names(reader(file_name).unwrap()(text.as_bytes()).unwrap())
     }
 
     #[test]
@@ -177,7 +202,10 @@ mod tests {
             "\"@scope/a@^1.0.0\", \"@scope/a@>= 1.0.0 < 2\":\n  version \"1.0.0\"\n  dependencies:\n    below \"^1.0.0\"\n\n",
             "\"alias@npm:real@^1.0.0\":\n  version \"1.0.0\"\n\n",
             "\"local@file:./vendor/local\", local@^1.0.0:\n  version \"1.0.0\"\n\n",
-            "ms@^2.1.0:\n  version \"2.1.3\"\n",
+            "ms@^2.1.0:\n  version \"2.1.3\"\n\n",
+            // `resolutions` can send a published range to a directory.
+            "linked@^1.0.0:\n  version \"0.0.0\"\n  uid \"\"\n\n",
+            "\"linked@link:./vendor/linked\":\n  version \"0.0.0\"\n  uid \"\"\n",
         );
         assert_eq!(read("yarn.lock", classic), ["@scope/a", "alias", "ms"]);
         let berry = concat!(
@@ -188,9 +216,11 @@ mod tests {
             "\"linked@portal:./vendor/linked::locator=root%40workspace%3A.\":\r\n  version: 0.0.0-use.local\r\n\r\n",
             "\"ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=root%40workspace%3A.\":\r\n  version: 2.1.3\r\n\r\n",
             "\"patched-local@patch:patched-local@file%3A./vendor/x#./x.patch::locator=root%40workspace%3A.\":\r\n  version: 1.0.0\r\n\r\n",
+            "\"resolved-local@npm:^1.0.0\":\r\n  version: 0.0.0-use.local\r\n  resolution: \"resolved-local@portal:./vendor/y::locator=root%40workspace%3A.\"\r\n\r\n",
+            "\"z@npm:^1.0.0\":\r\n  version: 1.0.0\r\n  resolution: \"z@npm:1.0.0\"\r\n\r\n",
             "? \"long@npm:^1.0.0, long@npm:^1.1.0\"\r\n:\r\n  version: 1.1.0\r\n",
         );
-        assert_eq!(read("yarn.lock", berry), ["@scope/a", "long", "ms"]);
+        assert_eq!(read("yarn.lock", berry), ["@scope/a", "long", "ms", "z"]);
     }
 
     #[test]
@@ -214,6 +244,6 @@ mod tests {
             read("bun.lock", lock),
             ["@scope/nested", "alias", "below", "ms", "remote"]
         );
-        assert!(read("bun.lock", "not a lockfile").is_empty());
+        assert_eq!(reader("bun.lock").unwrap()(b"not a lockfile"), None);
     }
 }

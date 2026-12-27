@@ -117,6 +117,32 @@ fn a_leftover_yarn_lockfile_changes_nothing_beside_a_pnpm_one() -> Result<()> {
 }
 
 #[test]
+fn a_broken_bun_lockfile_does_not_hide_the_one_above_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        ),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"]}}"#,
+        ),
+        ("packages/a/package.json", r#"{"name":"a"}"#),
+        ("packages/a/i.js", "import ms from 'ms';"),
+        ("packages/a/bun.lock", "not a lockfile"),
+    ] {
+        write(temp.path(), path, text)?;
+    }
+    let plan = plan(temp.path())?;
+    let [reference] = references(executable(&plan, "packages/a"), "ms")[..] else {
+        panic!("one reference to ms");
+    };
+    assert_eq!(reference.resolution, AnalysisDependencyResolution::External);
+    Ok(())
+}
+
+#[test]
 fn go_source_imports_use_the_longest_module_namespace_and_own_checkout() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for (directory, module) in [
