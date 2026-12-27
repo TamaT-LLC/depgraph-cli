@@ -51,14 +51,16 @@ const ENTRYPOINT_PROPERTY: ReadonlyArray<ReadonlySet<SyntaxKind>> = [
 ];
 
 const TYPE_OPERATORS = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
-const TYPE_PUNCTUATION = new Set([
-  SyntaxKind.AmpersandToken,
-  SyntaxKind.BarToken,
-  SyntaxKind.CloseBracketToken,
-  SyntaxKind.DotToken,
-  SyntaxKind.GreaterThanToken,
-  SyntaxKind.LessThanToken,
-  SyntaxKind.OpenBracketToken,
+const TYPE_PUNCTUATION = new Set([SyntaxKind.AmpersandToken, SyntaxKind.BarToken, SyntaxKind.DotToken, SyntaxKind.EqualsGreaterThanToken]);
+const TYPE_BRACKETS: ReadonlyMap<SyntaxKind, number> = new Map([
+  [SyntaxKind.OpenBraceToken, 1],
+  [SyntaxKind.OpenBracketToken, 1],
+  [SyntaxKind.OpenParenToken, 1],
+  [SyntaxKind.LessThanToken, 1],
+  [SyntaxKind.CloseBraceToken, -1],
+  [SyntaxKind.CloseBracketToken, -1],
+  [SyntaxKind.CloseParenToken, -1],
+  [SyntaxKind.GreaterThanToken, -1],
 ]);
 
 type SyntaxToken = ReturnType<typeof scanTypeScriptSyntaxTokens>[number];
@@ -67,15 +69,26 @@ function hasKind(token: SyntaxToken | undefined, kinds: ReadonlySet<SyntaxKind>)
   return token !== undefined && kinds.has(token.kind);
 }
 
-function continuesType({ kind }: SyntaxToken): boolean {
+function continuesType(kind: SyntaxKind): boolean {
   return kind < SyntaxKind.FirstPunctuation || kind > SyntaxKind.LastPunctuation || TYPE_PUNCTUATION.has(kind);
+}
+
+/** The first token after a type. A comma or an operator inside brackets, as in `Path<"a", "b">`, belongs to the type. */
+function tokenAfterType(tokens: readonly SyntaxToken[]): SyntaxToken | undefined {
+  let depth = 0;
+  return tokens.find(({ kind }) => {
+    const step = TYPE_BRACKETS.get(kind) ?? 0;
+    const isInside = depth > 0 || step > 0;
+    depth += step;
+    return !isInside && !continuesType(kind);
+  });
 }
 
 /** The tokens around the key at the index, without the types after the value, such as `as const satisfies string`. */
 function propertyAround(tokens: readonly SyntaxToken[], index: number): Array<SyntaxToken | undefined> {
   const start = index + 3;
   const property = tokens.slice(Math.max(index - 1, 0), start);
-  return [...property, hasKind(tokens[start], TYPE_OPERATORS) ? tokens.slice(start).find((token) => !continuesType(token)) : tokens[start]];
+  return [...property, hasKind(tokens[start], TYPE_OPERATORS) ? tokenAfterType(tokens.slice(start)) : tokens[start]];
 }
 
 /** A value that continues after the string, such as `"./a" + name`, is not read. */

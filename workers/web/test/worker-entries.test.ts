@@ -93,7 +93,7 @@ test("a literal entrypoint of cloudflare.config.ts is an entry point", async (co
   for (const text of ['({ "entrypoint": `./src/worker.ts` })', "({ name, 'entrypoint': './src/worker.ts' /* the entry */ })"]) {
     assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": `export default ${text};` }), ["src/worker.ts"], text);
   }
-  for (const type of ["as const", "satisfies string", "as const satisfies string", "as string | undefined", 'satisfies Types.Path<"x">[]']) {
+  for (const type of ["as const", "satisfies string", "as const satisfies string", "as string | undefined", 'satisfies Types.Path<"x", { a: string }>[]', "satisfies (string | undefined)", 'as import("./types").Path', "as (typeof paths)[number]"]) {
     const text = `export default { entrypoint: "./src/worker.ts" ${type} };`;
     assert.deepEqual(await entryPoints(context, { ...PACKAGE, "cloudflare.config.ts": text }), ["src/worker.ts"], type);
   }
@@ -105,6 +105,7 @@ test("a literal entrypoint of cloudflare.config.ts is an entry point", async (co
     `export default { worker: { entrypoint: "./src/unused.ts".replace("unused", name) } };`,
     `export default { worker: { entrypoint: "./src/unused.ts" as const + suffix } };`,
     `export default { worker: { entrypoint: "./src/unused.ts" satisfies string + suffix } };`,
+    `export default { worker: { entrypoint: "./src/unused.ts" as Exclude<string, undefined> + suffix } };`,
     `export default { worker: other ? entrypoint : "./src/unused.ts" };`,
   ];
   for (const text of unread) {
