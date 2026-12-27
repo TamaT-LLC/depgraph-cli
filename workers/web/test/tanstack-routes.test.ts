@@ -1236,6 +1236,15 @@ test("a chain of lists that is too deep to read leaves the other routes", async 
   assert.deepEqual(unreadVirtualRoutes(model), [["vite.config.ts", "TanStack virtual route config nests its routes deeper than is read"]]);
 });
 
+test("a config that only names the option as a string leaves the base path of the code routes", async (context) => {
+  const model = await scanWhole(await project(context, {
+    ...codeRoutesOf('const aboutRoute = createRoute({ getParentRoute: () => rootRoute, path: "about" });', 'createRouter({ routeTree: rootRoute.addChildren([aboutRoute]), basepath: "/base" });'),
+    "vite.config.ts": 'const known = ["virtualRouteConfig", "routesDirectory"];',
+  }));
+  assert.deepEqual(codeRoutePositions(model), ["/base/about"]);
+  assert.deepEqual(unreadVirtualRoutes(model), []);
+});
+
 test("a config that ends before the value of virtualRouteConfig leaves the file routes", async (context) => {
   const model = await scanWhole(await project(context, { ...virtualAppFiles, "vite.config.ts": "export default { plugins: [tanstackRouter({ virtualRouteConfig:" }));
   assert.deepEqual(virtualPositions(model), []);

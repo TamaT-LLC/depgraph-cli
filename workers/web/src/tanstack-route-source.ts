@@ -30,7 +30,6 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
 ]);
 const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
-const PROPERTY_NAME_FOLLOWERS: Kinds = new Set([...VALUE_ENDS, SyntaxKind.ColonToken]);
 const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
 const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
@@ -182,6 +181,12 @@ function isInBraces(tokens: Tokens, index: number): boolean {
   return false;
 }
 
+/** Whether a name can be that of a property. A string can only be one in front of a colon. */
+function canNameProperty(tokens: Tokens, index: number): boolean {
+  const next = kindAt(tokens, index + 1);
+  return next === SyntaxKind.ColonToken || (VALUE_ENDS.has(next) && kindAt(tokens, index) === SyntaxKind.Identifier);
+}
+
 /** Whether a name is surely that of a property, and not an argument, an element, or a branch of a condition. */
 function isCertainProperty(tokens: Tokens, index: number): boolean {
   const before = kindAt(tokens, index - 1);
@@ -219,7 +224,7 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
-    .filter((property) => PROPERTY_NAME_FOLLOWERS.has(kindAt(tokens, property + 1)))
+    .filter((property) => canNameProperty(tokens, property))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.
