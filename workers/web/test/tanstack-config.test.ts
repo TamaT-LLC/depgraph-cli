@@ -210,9 +210,19 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
   // Without a tree in the file, an object that nothing uses still adds none.
   const { "tsr.config.json": _, ...withoutJson } = files;
-  assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const unused = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}` })), []);
+  for (const type of ["", ": Options", ": Partial<base.Options> & Other[]", ": Record<string, string>", ": { virtualRouteConfig: string; target?: string }"]) {
+    assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const unused${type} = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}` })), [], type);
+  }
   for (const config of [
     `export const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
+    `export const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
+    `const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
+    ...["let options\nlet cache: Cache\noptions", "let options\nlet cache: Cache<string>\noptions", "let options\nlet cache: Cache\n(options as Options)", "let cache: Cache\n[a.options]", "let options; function f() { let unused: string }; options", "const options: { const?: string }", "export const options: { let?: boolean }", "let unused: Foo<<T>(x: T) => T>, options"]
+      .map((declaration) => `${declaration} = { virtualRouteConfig: "./plugin.ts" };\n${routerPlugin("options")}`),
+    `let cache: Cache\nexport function routes(options = { virtualRouteConfig: "./plugin.ts" }) { return tanstackRouter(options) }`,
+    `let unused: string; let options; options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
+    `let unused: string, options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
+    `let unused: string, options: object = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
     'const withRouter = (options) => tanstackRouter({ ...options }); export default { plugins: [withRouter({ virtualRouteConfig: "./plugin.ts" })] };',
     'const done = (async () => { await build({ plugins: [tanstackRouter({ virtualRouteConfig: "./plugin.ts" })] }); })();',
     'const built = { result: build(tanstackRouter({ virtualRouteConfig: "./plugin.ts" })) };',
