@@ -993,12 +993,6 @@ test("a tree of virtual routes is the same however the config states it", async 
       'import "dotenv/config";', builderImport, `const tree = ${virtualAppTree};`,
     ) },
     "path in parentheses": { "vite.config.ts": routerConfig("virtualRouteConfig: (('./routes.ts'))"), "routes.ts": routesFile },
-    "constant path": { "vite.config.ts": routerConfig("virtualRouteConfig: treePath", 'const treePath = "./routes.ts";'), "routes.ts": routesFile },
-    "constant path of two configs": {
-      "vite.config.ts": 'const virtualRouteConfig = "./routes.ts"\nconsole.log(virtualRouteConfig);\n'
-        + "export default { plugins: [tanstackRouter({ virtualRouteConfig: virtualRouteConfig }), tanstackRouter({ virtualRouteConfig })], watch: [virtualRouteConfig] };",
-      "routes.ts": routesFile,
-    },
     "default export beside a local pattern": {
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": `${builderImport}\nconst { env } = process;\nexport default ${virtualAppTree};`,
     },
@@ -1075,19 +1069,8 @@ test("what only running a virtual route config can tell is reported beside the r
       "tree.ts": `${builderImport}\nexport const virtualRouteConfig = ${virtualAppTree};`,
       subjects: ["a route"], positions: [],
     }])),
-    ...Object.fromEntries([
-      ["virtualRouteConfig: './routes.ts' as const", ""],
-      ["virtualRouteConfig: treePath", 'const treePath: string = "./routes.ts";'],
-      ["virtualRouteConfig: treePath", 'const treePath = "./routes" + ".ts";'],
-      ["virtualRouteConfig: ((treePath) => treePath)(load())", 'const treePath = "./routes.ts";'],
-    ].map(([options, line]) => [`${options} ${line}`, {
-      "vite.config.ts": routerConfig(options!, line!), "tree.ts": `${builderImport}\nexport const routes = ${virtualAppTree};`,
-      subjects: ["a route"], positions: [],
-    }])),
-    ...Object.fromEntries([
-      "({ treePath }) =>", "({ path: treePath }) =>", "([treePath]) =>", "(treePath: string) =>", "treePath =>", "function (treePath)", "function (treePath): object",
-    ].map((parameters) => [parameters, {
-      "vite.config.ts": `const treePath = "./tree.ts";\nexport default ${parameters} { return tanstackRouter({ virtualRouteConfig: treePath }); }`,
+    ...Object.fromEntries(['"./tree.ts" as const', "treePath", "(treePath)"].map((value) => [value, {
+      "vite.config.ts": routerConfig(`virtualRouteConfig: ${value}`, 'const treePath = "./tree.ts";'),
       "tree.ts": `${builderImport}\nexport const routes = ${virtualAppTree};`, subjects: ["a route"], positions: [],
     }])),
     "object spread": { "vite.config.ts": inConfig("{ type: \"route\", path: \"/a\", ...more }", "const more = { file: \"a.tsx\" };"), subjects: ["a route"] },

@@ -36,13 +36,6 @@ const OPENING_BRACKETS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.O
 const CLOSING_BRACKETS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseParenToken]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
-const ASSIGNMENT_ENDS: Kinds = new Set([SyntaxKind.EqualsToken, SyntaxKind.EqualsGreaterThanToken]);
-/** The tokens after parameters or a pattern: `=>`, `=`, the body of a function or its type. */
-const BINDING_ENDS: Kinds = new Set([...ASSIGNMENT_ENDS, SyntaxKind.OpenBraceToken, SyntaxKind.ColonToken]);
-/** The tokens after a declaration. Without a semicolon, the next statement follows. */
-const STATEMENT_ENDS: Kinds = new Set([
-  undefined, SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, SyntaxKind.Identifier, ...DECLARATION_KEYWORDS, SyntaxKind.ExportKeyword, SyntaxKind.FunctionKeyword,
-]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
 function kindAt(tokens: Tokens, index: number): SyntaxKind | undefined {
@@ -169,12 +162,12 @@ function importReference(tokens: Tokens, clauses: readonly ImportClause[], varia
 }
 
 /** The index of the only token of a value, which can have parentheses around it. Null when the value has more tokens. */
-function onlyToken(tokens: Tokens, start: number, ends: Kinds): number | null {
+function onlyToken(tokens: Tokens, start: number): number | null {
   let index = start;
   while (kindAt(tokens, index) === SyntaxKind.OpenParenToken) index += 1;
   const end = index + 1 + index - start;
   const isClosed = tokens.slice(index + 1, end).every(({ kind }) => kind === SyntaxKind.CloseParenToken);
-  return isClosed && ends.has(kindAt(tokens, end)) ? index : null;
+  return isClosed && VALUE_ENDS.has(kindAt(tokens, end)) ? index : null;
 }
 
 /** 1 for an opening bracket, -1 for a closing one. */
@@ -182,48 +175,10 @@ function depthChange({ kind }: TypeScriptSyntaxToken): number {
   return Number(OPENING_BRACKETS.has(kind)) - Number(CLOSING_BRACKETS.has(kind));
 }
 
-/** The kinds of the tokens right after each pair of brackets around a token. */
-function kindsAfterBrackets(tokens: Tokens, index: number): Array<SyntaxKind | undefined> {
-  const after: Array<SyntaxKind | undefined> = [];
-  let depth = 0;
-  for (let position = index + 1; position < tokens.length; position += 1) {
-    depth += depthChange(tokens[position]!);
-    if (depth >= 0) continue;
-    after.push(kindAt(tokens, position + 1));
-    depth = 0;
-  }
-  return after;
-}
-
-/** Whether a name can be that of a parameter or a pattern, or gets a value: `(a) =>`, `const { b: a } = c`, `a = b`. */
-function canBind(tokens: Tokens, index: number): boolean {
-  return ASSIGNMENT_ENDS.has(kindAt(tokens, index + 1)) || kindsAfterBrackets(tokens, index).some((kind) => BINDING_ENDS.has(kind));
-}
-
-/** Whether a constant can have another value at a place that reads it. */
-function isRedeclared(tokens: Tokens, declaration: number, use: number): boolean {
-  return tokens.some(({ text }, index) => (
-    text === tokens[declaration]!.text && index !== declaration && index !== use && canBind(tokens, index)
-  ));
-}
-
-/** The string literal that a declaration such as `const a = "b"` gives a variable. */
-function declaredLiteral(tokens: Tokens, declaration: number): ExportedTanStackRoute["literal"] {
-  if (kindAt(tokens, declaration - 1) !== SyntaxKind.ConstKeyword || kindAt(tokens, declaration + 1) !== SyntaxKind.EqualsToken) return null;
-  const value = onlyToken(tokens, declaration + 2, STATEMENT_ENDS);
-  return value === null ? null : literalOf(tokens[value]);
-}
-
-/** The string literal that the constant at an index stands for. */
-function constantLiteral(tokens: Tokens, use: number): ExportedTanStackRoute["literal"] {
-  const declaration = declarationIndexOf(tokens, tokens[use]!.text);
-  return declaration === null || isRedeclared(tokens, declaration, use) ? null : declaredLiteral(tokens, declaration);
-}
-
 function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], start: number): VirtualRouteConfigReference | undefined {
-  const index = onlyToken(tokens, start, VALUE_ENDS);
+  const index = onlyToken(tokens, start);
   if (index === null) return undefined;
-  const path = literalOf(tokens[index]) ?? constantLiteral(tokens, index);
+  const path = literalOf(tokens[index]);
   return path ? { kind: "path", path: path.value } : importReference(tokens, clauses, tokens[index]!.text);
 }
 
