@@ -7590,6 +7590,43 @@ fn issue_423_health_repo() -> (
 }
 
 #[test]
+fn health_finding_pages_follow_their_cursor_to_the_last_finding() {
+    let (root, _cache, store_path, _revision) = issue_423_health_repo();
+    let run = |command: &[&str], options: &[&str]| -> serde_json::Value {
+        let assert = Command::cargo_bin("depgraph")
+            .unwrap()
+            .current_dir(root.path())
+            .arg("--store")
+            .arg(&store_path)
+            .args(command)
+            .args(["--kind", "unused-file", "--json"])
+            .args(options)
+            .assert()
+            .code(0);
+        serde_json::from_slice(&assert.get_output().stdout).unwrap()
+    };
+    for command in [&["health", "list"][..], &["cleanup"][..]] {
+        let full = run(command, &["--all"]);
+        let expected = full["data"]["findings"].as_array().unwrap();
+        assert!(expected.len() >= 2, "{command:?}: {expected:?}");
+
+        let mut paged = Vec::new();
+        let mut cursor = None::<String>;
+        for _ in 0..expected.len() {
+            let mut options = vec!["--max-items", "1"];
+            if let Some(cursor) = &cursor {
+                options.extend(["--cursor", cursor]);
+            }
+            let page = run(command, &options);
+            paged.extend(page["items"].as_array().unwrap().iter().cloned());
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(cursor, None, "{command:?}");
+        assert_eq!(&paged, expected, "{command:?}");
+    }
+}
+
+#[test]
 fn issue_423_health_cli_help_json_paging_and_baseline_transitions() {
     Command::cargo_bin("depgraph")
         .unwrap()
