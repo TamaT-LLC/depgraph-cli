@@ -254,6 +254,7 @@ test("the compiler reads only the modules that the JSDoc of JavaScript uses as t
     '/** @template {object} [T=import("library").Run] */',
     '/** @type {`id-${import("library").Id}`} */',
     '/** @type {`${string}@latest` | import("library").Run} */',
+    '/**\n * @param {string} open The ` ``` ` marker\n * @param {import("library").Run} run\n * @param {string} close The ` ``` ` marker\n */',
     '/** @this import("library").Run */',
     '/** @extends Base<import("library").Run> */',
     '/** @template [T=import("library").Run] */',
