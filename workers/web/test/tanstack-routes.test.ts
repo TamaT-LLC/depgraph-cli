@@ -209,13 +209,14 @@ test("a file whose exported route cannot be read is still a route", async (conte
   };
   const parents = ["src/routes/posts.$id.tsx -> src/routes/screens/list.tsx", "src/routes/screens/list.tsx -> src/routes/__root.tsx"];
   // The scanner takes these expressions for a division and the start of a template or a comment, so it sees no export.
-  for (const [expression, rest] of [["/`/", ""], ["/\\/*$/", ""], ["/\\/*$/", "\n/** The page. */"], ["/[ /*]/", "\n/** The page. */"]] as const) {
-    const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
-    assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
-  }
   for (const [expression, before, after] of [
-    // The backquote of the expression ends at that of the glob, whose rest then looks like the start of a comment.
+    ["/`/", "", ""],
+    ["/\\/*$/", "", ""],
+    ["/\\/*$/", "", "/** The page. */"],
+    ["/[ /*]/", "", "/** The page. */"],
+    // The backquote of the expression ends at that of the next template, whose rest then looks like the start of a comment.
     ["/`/", "const glob = `src/*`;", "/** The page. */"],
+    ["/`/", "const headers = `\n/*\n  X-Frame-Options: DENY\n`;", "/** The page. */"],
     // The comment that the scanner sees ends in a glob, or at a comment right after a word.
     ["/\\/*$/", "", 'const files = import.meta.glob("src/**/*.tsx");'],
     ["/\\/*$/", "", "const page = load/* the page */();"],

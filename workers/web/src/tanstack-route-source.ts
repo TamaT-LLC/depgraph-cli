@@ -118,13 +118,15 @@ export function readExportedTanStackRoute(source: string, jsx: boolean): Exporte
 
 /**
  * Whether a block comment can be the scanner's misreading of an expression such
- * as `/\/*$/`. Such a comment starts after other code on its line. It has no
- * end, or ends with a later one and so holds the start of that. A real comment
- * can hold the same characters in a path such as `/posts/*`.
+ * as `/\/*$/` after a parenthesis. Such a comment has no end, or ends with a
+ * later one and so holds the start of that. A real comment can hold the same
+ * characters in a path such as `/posts/*`: they follow a word there, and the
+ * comment is the first text on its line.
  */
 function canBeMisread({ text, start, unterminated }: TypeScriptSyntaxToken, source: string): boolean {
-  const startsLine = source.slice(source.lastIndexOf("\n", start) + 1, start).trim() === "";
-  return unterminated || (!startsLine && text.includes("/*", 2));
+  if (unterminated || !text.includes("/*", 2)) return unterminated;
+  const lineStart = source.lastIndexOf("\n", start) + 1;
+  return /\W\/\*/.test(text.slice(1)) || source.slice(lineStart, start).trim() !== "";
 }
 
 /** The comments of a file, except those that the scanner can have misread. */
