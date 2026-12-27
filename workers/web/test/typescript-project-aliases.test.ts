@@ -206,7 +206,7 @@ test("a package stays a candidate when only a module suffix leads its alias to a
     "packages/ios/index.ios.ts": "export {};",
     "packages/same/package.json": { name: "same", version: "1.0.0", main: "./index.ios.ts" },
     "packages/same/index.ios.ts": "export {};",
-    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", typed: "workspace:*", unbuilt: "workspace:*", published: "1.0.0" }, imports: { "#ui": "ui", "#unbuilt": "unbuilt", "#published": "published" } },
+    "apps/web/package.json": { name: "web", version: "1.0.0", dependencies: { ui: "workspace:*", ios: "workspace:*", same: "workspace:*", typed: "workspace:*", unbuilt: "workspace:*", published: "1.0.0" }, imports: { "#ui": "ui", "#unbuilt": "unbuilt", "#published": "published", "#guessed": "guessed" } },
     "apps/web/tsconfig.json": { compilerOptions: {
       moduleSuffixes: [".ios", ""],
       customConditions: ["source"],
@@ -223,7 +223,7 @@ test("a package stays a candidate when only a module suffix leads its alias to a
   assert.deepEqual(await resolve("apps/web/src/main.ts", "#ui"), ["candidates", "apps/web/src/ui.ios.ts", "packages/ui/index.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "both"), ["candidates", "apps/web/src/both.ios.ts", "apps/web/src/both.ts"]);
   // Without the alias, these imports lead nowhere or to the same file.
-  assert.deepEqual(await resolve("apps/web/src/main.ts", "unlisted"), ["resolved", "apps/web/src/ui.ios.ts"]);
+  for (const specifier of ["unlisted", "#guessed", "#unlisted"]) assert.deepEqual(await resolve("apps/web/src/main.ts", specifier), ["resolved", "apps/web/src/ui.ios.ts"], specifier);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "ios"), ["resolved", "packages/ios/index.ios.ts"]);
   assert.deepEqual(await resolve("apps/web/src/main.ts", "same"), ["resolved", "packages/same/index.ios.ts"]);
   const main = path.join(root, "apps/web/src/main.ts");

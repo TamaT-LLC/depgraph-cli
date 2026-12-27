@@ -375,7 +375,7 @@ pub(super) fn resolve_in_root_dirs(
     if !is_asset && has_unread_name {
         return Some((None, AnalysisDependencyResolution::Unknown));
     }
-    let owners = paths
+    let mut owners = paths
         .iter()
         .map(|paths| {
             paths
@@ -387,8 +387,8 @@ pub(super) fn resolve_in_root_dirs(
         return None;
     }
     // Only an import for types passes over the file, and the plan does not tell them apart.
-    if owner_of(&path, WorkerLookup::Runtime).is_some() {
-        return Some((None, AnalysisDependencyResolution::Unknown));
+    if let Some(owner) = owner_of(&path, WorkerLookup::Runtime) {
+        owners.insert(Some(owner));
     }
     Some(shared_owner(owners))
 }
@@ -462,8 +462,7 @@ fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
         Some(dot) if dot > 0 => path.split_at(name_start + dot),
         _ => (path, ""),
     };
-    let lower_case = extension.to_ascii_lowercase();
-    let substitutes: &[&str] = match lower_case.as_str() {
+    let substitutes: &[&str] = match extension.to_ascii_lowercase().as_str() {
         ".js" => &[".ts", ".tsx", ".d.ts", ".js", ".jsx"],
         ".jsx" => &[".tsx", ".ts", ".d.ts", ".jsx", ".js"],
         ".mjs" => &[".mts", ".d.mts", ".mjs"],
@@ -488,13 +487,7 @@ fn worker_candidates(path: &str, lookup: WorkerLookup) -> Vec<String> {
     };
     substitutes
         .iter()
-        .map(|substitute| {
-            if *substitute == lower_case {
-                path.to_owned()
-            } else {
-                format!("{stem}{substitute}")
-            }
-        })
+        .map(|substitute| format!("{stem}{substitute}"))
         .collect()
 }
 

@@ -4228,7 +4228,7 @@ export class ModuleResolver {
       if (aliases.coversEveryProject && !aliases.hasOnlySuffixedFiles) return resolutionOfAlias(aliases);
       const { resolution, isLocated } = await resolveWithoutAliases();
       const isKnown = isLocated || owner.dependencies.has(packageNameOf(specifier));
-      if (aliases.coversEveryProject) return withTargetsOfOtherPlatforms(aliases, resolution, isKnown || specifier.startsWith("#"));
+      if (aliases.coversEveryProject) return withTargetsOfOtherPlatforms(aliases, resolution, isKnown || leadsToListedImport(specifier, resolution));
       const ofAlias = resolutionOfAlias(aliases);
       // As above, for the projects whose alias finds no file.
       const missed = isLocated ? NO_UNLOCATED_TARGETS : this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
@@ -4428,11 +4428,17 @@ function withOrdinaryTargets(aliases: ProjectAliasLookup, ofAlias: Resolution, r
   return mergedTargets(aliases, ofAlias, resolution);
 }
 
+/** Whether the `imports` of a package.json lead a `#` specifier to more than a guess from the name of a package. */
+function leadsToListedImport(specifier: string, resolution: Resolution): boolean {
+  return specifier.startsWith("#") && (resolution.targets.length === 0 || leadsToListedPackage(resolution));
+}
+
 /** Adds what the import means in a build that does not find the suffixed file of the alias, if it leads somewhere there. */
 function withTargetsOfOtherPlatforms(aliases: ProjectAliasLookup, resolution: Resolution, isKnown: boolean): Resolution {
   const ofAlias = resolutionOfAlias(aliases);
+  if (!isKnown) return ofAlias;
   const unlocated = [ofAlias, resolution].flatMap((outcome) => outcome.unlocated ?? []);
-  const union = unionOfTargets(isKnown ? [ofAlias, resolution] : [ofAlias]);
+  const union = unionOfTargets([ofAlias, resolution]);
   if (union.targets.length === ofAlias.targets.length) return withUnlocated(ofAlias, unlocated);
   return withUnlocated({
     ...resolutionOfAlias({ ...aliases, uncertainty: aliases.uncertainty ?? SEVERAL_FILES_REASON }),
