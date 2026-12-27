@@ -63,19 +63,18 @@ export function boundedModuleId(value: unknown): string | null {
 /** Rollup and Vite mark the ID of a module that has no file with `\0`. */
 export const isVirtualModuleId = (id: string): boolean => id.startsWith("\0") || id.startsWith("virtual:");
 
-/** An earlier part of the same path, as in `node_modules/repo`. Vite puts `/@fs` and `/@id/__x00__` before an absolute path. */
-const AFTER_SEGMENT = "(?<![\\\\/][^\\\\/\\0:?#&=]+(?<!/@fs|/@id/__x00__))";
-const BEFORE_NAME = "(?![\\p{L}\\p{N}_.~+@-])";
+/** The rest of a path. An ID can hold several paths, as in `/repo/a.js|/repo/b.js` and `/repo/a.css?from=/repo/a.js`. */
+const REST_OF_PATH = "(?![\\p{L}\\p{N}_.~+@-])([^\\0:?#&=,;|!\"'`]*)";
 
 /**
  * A virtual module ID without the place of the checkout, which changes with each
  * build. The CommonJS plugin of Rollup makes `\0/repo/node_modules/react/index.js?commonjs-module`.
- * The place is an absolute path, so `/repo` stays in `node_modules/repo/index.js` and in `/repo-utils`.
+ * The place is at the start of a path, so the second `/repo` stays in `/repo/node_modules/repo/index.js`.
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
   const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]");
-  return id.replace(new RegExp(`${AFTER_SEGMENT}${root}${BEFORE_NAME}`, "gu"), "<repo>");
+  return id.replace(new RegExp(`${root}${REST_OF_PATH}`, "gu"), "<repo>$1");
 }
 
 /**
