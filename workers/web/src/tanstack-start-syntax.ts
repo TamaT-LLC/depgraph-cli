@@ -1,5 +1,6 @@
 import {
   isArrayLiteralExpression,
+  isBindingElement,
   isBlock,
   isCallExpression,
   isFunctionDeclaration,
@@ -14,6 +15,8 @@ import {
   isSpreadAssignment,
   isVariableStatement,
   NodeFlags,
+  type BindingElement,
+  type BindingName,
   type Block,
   type CallExpression,
   type Expression,
@@ -27,7 +30,7 @@ import {
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
-import { propertyExpression, propertyName, withoutTypes } from "./tanstack-ast";
+import { effectiveExpression, effectiveItem, isUnclearItem, propertyName, replacementsOf, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
@@ -47,8 +50,8 @@ export interface RouteHandler {
   handler: Node | null;
   middleware: Expression | null;
   node: Node;
-  /** The spreads beside the handler. They can add middleware. */
-  spreads: Node[];
+  /** The items beside the handler that can add or replace middleware. */
+  unclear: Node[];
 }
 
 /** The `return` statements of a function body, without those of the functions inside it. */
@@ -126,36 +129,67 @@ export function listItems(expression: Expression | null | undefined): Expression
 
 /** The value of `{ name: value }`, or the method of `{ name() {} }`. */
 function member(object: ObjectLiteralExpression, name: string): Node | null {
-  const value = propertyExpression(object, name);
+  const value = effectiveExpression(object, name);
   if (value) return withoutTypes(value);
-  return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
+  const item = effectiveItem(object, name);
+  return item && isMethodDeclaration(item) ? item : null;
 }
 
 function statedHandler(item: Exclude<ObjectLiteralElementLike, SpreadAssignment>): Omit<RouteHandler, "method" | "node"> {
-  if (isShorthandPropertyAssignment(item)) return { handler: item.name, middleware: null, spreads: [] };
-  if (!isPropertyAssignment(item)) return { handler: item, middleware: null, spreads: [] };
+  if (isShorthandPropertyAssignment(item)) return { handler: item.name, middleware: null, unclear: [] };
+  if (!isPropertyAssignment(item)) return { handler: item, middleware: null, unclear: [] };
   const value = withoutTypes(item.initializer);
   return isObjectLiteralExpression(value)
-    ? { handler: member(value, "handler"), middleware: propertyExpression(value, "middleware"), spreads: value.properties.filter(isSpreadAssignment) }
-    : { handler: value, middleware: null, spreads: [] };
+    ? { handler: member(value, "handler"), middleware: effectiveExpression(value, "middleware"), unclear: replacementsOf(value, "handler", "middleware") }
+    : { handler: value, middleware: null, unclear: [] };
 }
 
-function routeHandler(item: ObjectLiteralElementLike): RouteHandler | null {
+function routeHandler(object: ObjectLiteralExpression, item: ObjectLiteralElementLike): RouteHandler | null {
   if (isSpreadAssignment(item)) return null;
   const method = propertyName(item.name);
-  return method === null ? null : { ...statedHandler(item), method, node: item };
+  return method === null || effectiveItem(object, method) !== item ? null : { ...statedHandler(item), method, node: item };
 }
 
-function isCreateHandlers(callee: Expression): boolean {
-  const name = isPropertyAccessExpression(callee) ? callee.name : callee;
-  return isIdentifier(name) && name.text === "createHandlers";
+const isNamed = (node: Node | undefined, name: string): boolean => node !== undefined && isIdentifier(node) && node.text === name;
+
+/** Whether `{ createHandlers }` or `{ createHandlers: name }` gives the function a local name. */
+const bindsCreateHandlers = ({ name, propertyName: property }: BindingElement, localName: string): boolean => (
+  isNamed(name, localName) && isNamed(property ?? name, "createHandlers")
+);
+
+const isMemberCreateHandlers = (callee: Expression, object: string): boolean => (
+  isPropertyAccessExpression(callee) && isNamed(callee.name, "createHandlers") && isNamed(callee.expression, object)
+);
+
+/** Whether a call uses the `createHandlers` that the router gives to a function in this parameter or pattern. */
+function isCreateHandlers(callee: Expression, parameter: BindingName): boolean {
+  if (isIdentifier(parameter)) return isMemberCreateHandlers(callee, parameter.text);
+  return isIdentifier(callee) && parameter.elements.filter(isBindingElement).some((element) => bindsCreateHandlers(element, callee.text));
+}
+
+/** The parameter of a function, and the patterns that its body reads from it: `const { createHandlers } = tools`. */
+function parameterBindings(node: Node): BindingName[] {
+  if (!isFunctionLikeDeclaration(node) || !node.parameters[0]) return [];
+  const { name } = node.parameters[0];
+  return isIdentifier(name) ? [name, ...patternsOf(node.body, name.text)] : [name];
+}
+
+function patternsOf(body: Node | undefined, parameter: string): BindingName[] {
+  const statements = body && isBlock(body) ? body.statements.filter(isVariableStatement) : [];
+  return statements.flatMap(({ declarationList }) => [...declarationList.declarations])
+    .filter(({ name, initializer }) => !isIdentifier(name) && isNamed(initializer, parameter))
+    .map(({ name }) => name);
+}
+
+/** The object that a function gives to the `createHandlers` of its parameter. */
+function createdHandlers(node: Node, { expression, arguments: [object] }: CallExpression): ObjectLiteralExpression | null {
+  return parameterBindings(node).some((binding) => isCreateHandlers(expression, binding)) ? asObject(object) : null;
 }
 
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
 function handlersObject(value: Node): ObjectLiteralExpression | null {
   const stated = returnedValue(value) ?? value;
-  if (!isCallExpression(stated)) return asObject(stated);
-  return isCreateHandlers(stated.expression) ? asObject(stated.arguments[0]) : null;
+  return isCallExpression(stated) ? createdHandlers(value, stated) : asObject(stated);
 }
 
 export interface RouteHandlers {
@@ -167,9 +201,10 @@ export interface RouteHandlers {
 function handlersIn(value: Node): RouteHandlers {
   const object = handlersObject(value);
   if (!object) return { handlers: [], unread: [value] };
+  const handlers = object.properties.flatMap((item) => routeHandler(object, item) ?? []);
   return {
-    handlers: object.properties.flatMap((item) => routeHandler(item) ?? []),
-    unread: object.properties.flatMap((item) => routeHandler(item)?.spreads ?? [item]),
+    handlers,
+    unread: [...object.properties.filter(isUnclearItem), ...handlers.flatMap(({ unclear }) => unclear)],
   };
 }
 
@@ -180,5 +215,5 @@ export function routeHandlers(server: Expression | null): RouteHandlers {
   if (!object) return { handlers: [], unread: [server] };
   const value = member(object, "handlers");
   const { handlers, unread } = value ? handlersIn(value) : { handlers: [], unread: [] };
-  return { handlers, unread: [...object.properties.filter(isSpreadAssignment), ...unread] };
+  return { handlers, unread: [...replacementsOf(object, "handlers", "middleware"), ...unread] };
 }
