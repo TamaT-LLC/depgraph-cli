@@ -28,9 +28,8 @@ const STATEMENT_ENDS: Kinds = new Set([
   SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword,
   SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword,
 ]);
-const VALUE_ENDS: Kinds = new Set([...STATEMENT_ENDS, SyntaxKind.CommaToken]);
 const VALUE_LASTS: Kinds = new Set([
-  SyntaxKind.Identifier, SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
+  SyntaxKind.Identifier, SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
   SyntaxKind.RegularExpressionLiteral, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
 ]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
@@ -158,9 +157,25 @@ function outerIndexes(tokens: Tokens, kinds: Kinds | null): number[] {
   });
 }
 
+/** The first and the last index of each `<...>` around type arguments. A comparison has only one of the two. */
+function typeArguments(tokens: Tokens): Array<[number, number]> {
+  const openers: number[] = [];
+  return tokens.flatMap(({ kind }, index) => {
+    if (kind === SyntaxKind.LessThanToken) openers.push(index);
+    const opener = kind === SyntaxKind.GreaterThanToken ? openers.pop() : undefined;
+    return opener === undefined ? [] : [[opener, index]];
+  });
+}
+
+/** The indexes of the commas that no brackets and no type arguments have around them. */
+function outerCommas(tokens: Tokens): number[] {
+  const types = typeArguments(tokens);
+  return outerIndexes(tokens, COMMA).filter((comma) => !types.some(([start, end]) => start < comma && comma < end));
+}
+
 /** The parts between the commas of an argument list or of the inside of an object. */
 function commaParts(tokens: Tokens): Tokens[] {
-  const commas = outerIndexes(tokens, COMMA);
+  const commas = outerCommas(tokens);
   return [-1, ...commas].map((comma, position) => tokens.slice(comma + 1, commas[position])).filter(({ length }) => length > 0);
 }
 
@@ -201,12 +216,26 @@ function namesFunction(tokens: Tokens, expression: Tokens): boolean {
   return expression.length === 1 && tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === expression[0]!.text);
 }
 
+/** What a function body gives when it is only `{ return value }`, and else the body itself. */
+function returnedValue(body: Tokens): Tokens {
+  const isReturn = kindAt(body, 0) === SyntaxKind.OpenBraceToken && kindAt(body, 1) === SyntaxKind.ReturnKeyword;
+  return isReturn ? argumentTokens(body, 1).filter(({ kind }, index, { length }) => kind !== SyntaxKind.SemicolonToken || index < length - 1) : body;
+}
+
+/** The body of a function expression. A function without an arrow has it in the first outer braces. */
+function functionBody(expression: Tokens): Tokens {
+  const [arrow] = outerIndexes(expression, ARROW);
+  if (arrow !== undefined) return expression.slice(arrow + 1);
+  return expression.slice(expression.findIndex(({ kind }) => kind === SyntaxKind.OpenBraceToken));
+}
+
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
 function functionResult(argument: Tokens): Tokens {
   if (!startsFunction(argument)) return argument;
-  const [arrow] = outerIndexes(argument, ARROW);
-  // Braces after the arrow are a function body.
-  return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
+  const body = functionBody(argument);
+  const result = returnedValue(body);
+  // Other braces are a body with more statements.
+  return result === body && kindAt(body, 0) === SyntaxKind.OpenBraceToken ? argument : result;
 }
 
 const isKeyword = (kind: SyntaxKind): boolean => kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword;
@@ -214,10 +243,16 @@ const isKeyword = (kind: SyntaxKind): boolean => kind >= SyntaxKind.FirstKeyword
 /** Whether a token is a name, a literal, a bracket or a word that can end a value. */
 const canEndValue = (kind: SyntaxKind): boolean => VALUE_LASTS.has(kind) || CLOSERS.has(kind) || (isKeyword(kind) && !PREFIX_WORDS.has(kind));
 
+/** Whether the token at an index can end a value or the type of a cast behind it. */
+function endsValueAt(tokens: Tokens, index: number): boolean {
+  const kind = kindAt(tokens, index);
+  if (kind === SyntaxKind.GreaterThanToken) return typeArguments(tokens.slice(0, index + 1)).some(([, end]) => end === index);
+  return kind !== undefined && canEndValue(kind);
+}
+
 /** Whether the tokens before an index can be a value. A `!` can be behind it. */
 function endsValue(tokens: Tokens, index: number): boolean {
-  const last = tokens[index - 1]?.kind === SyntaxKind.ExclamationToken ? tokens[index - 2] : tokens[index - 1];
-  return last !== undefined && canEndValue(last.kind);
+  return endsValueAt(tokens, kindAt(tokens, index - 1) === SyntaxKind.ExclamationToken ? index - 2 : index - 1);
 }
 
 /** Whether a token is a name or a keyword that is no operator. */
@@ -234,7 +269,7 @@ function startsStatement(tokens: Tokens, index: number): boolean {
 function valueEnd(tokens: Tokens): number | undefined {
   // The value itself can start with `function`, and a type in front of it can have commas.
   const start = indexAfterAssertion(tokens);
-  const ends = outerIndexes(tokens, VALUE_ENDS);
+  const ends = [...outerIndexes(tokens, STATEMENT_ENDS), ...outerCommas(tokens)];
   const statements = outerIndexes(tokens, null).filter((index) => startsStatement(tokens, index));
   return [...ends, ...statements].filter((index) => index > start).sort((left, right) => left - right)[0];
 }
@@ -242,8 +277,7 @@ function valueEnd(tokens: Tokens): number | undefined {
 /** The tokens behind the `=` of a declaration, from those behind its name. None when the declaration has no value. */
 function tokensAfterEquals(declaration: Tokens): Tokens {
   // Only a type can be before the `=`, and that can have commas.
-  const ends = kindAt(declaration, 0) === SyntaxKind.ColonToken ? STATEMENT_ENDS : VALUE_ENDS;
-  const [end = 0] = outerIndexes(declaration, ends);
+  const [end = 0] = kindAt(declaration, 0) === SyntaxKind.ColonToken ? outerIndexes(declaration, STATEMENT_ENDS) : [];
   return kindAt(declaration, end) === SyntaxKind.EqualsToken ? argumentTokens(declaration, end) : [];
 }
 

@@ -97,7 +97,7 @@ test("reads a string setting only where the config gives it to the plugin", () =
     [`const options = { dir }; ${plugin("options")}`, null], [`import { shared, dir } from "./paths"; ${plugin("shared")}`, undefined], ["import { tanstackStart as", undefined], [`const options = {}; ${plugin("options")}`, undefined],
     [plugin('test ? { dir: "a" } : {}'), undefined], [plugin('merge({ dir: "a" })'), undefined], [plugin('{ ...(test ? { dir: "b" } : {}), dir: "a" }'), "a"],
     [plugin('{ router: test ? { dir: "a" } : {} }'), undefined], [plugin('{ ...(test && { router: { dir: "b" } }), router: { dir: "a" } }'), "a"], [plugin('{ target: test ? dir : "b" }'), undefined],
-    [plugin('{ ...{ dir: "a" } }'), "a"], [plugin('{ dir: "b", ...{ dir: "a" } }'), "a"], [plugin('({ dir: "a" })'), "a"], [plugin('() => ({ dir: "a" })'), "a"], [plugin('() => { return { dir: "a" }; }'), undefined],
+    [plugin('{ ...{ dir: "a" } }'), "a"], [plugin('{ dir: "b", ...{ dir: "a" } }'), "a"], [plugin('({ dir: "a" })'), "a"], [plugin('() => ({ dir: "a" })'), "a"], [plugin('() => { return { dir: "a" }; }'), "a"], [plugin('function () { return { dir: "a" } }'), "a"], [plugin('() => { const base = load(); return { dir: "a" }; }'), undefined],
     [plugin('{ router: ({ dir: ("a") } as const) }'), "a"], [`const options = { dir: "a" }; ${plugin("options!")}`, "a"], [`const options = { dir: "a", ...options }; ${plugin("options")}`, "a"],
     [plugin('{ dir: "a", ...(test ? { dir: "b" } : {}) }'), null], [`const shared = { dir: "b" }; ${plugin('{ dir: "a", ...(isApp && shared) }')}`, null], [plugin('{ dir: "a", ...(test ? { other: "b" } : {}) }'), "a"],
     [`const shared = { dir: "b" }; const picked = { ...shared }; ${plugin('{ dir: "a", ...(test ? picked : {}) }')}`, null], [plugin('{ dir: "a", ...(test ? {} as Options : { dir: "b" }) }'), null],
@@ -116,6 +116,8 @@ test("reads a string setting only where the config gives it to the plugin", () =
     ...["load() as any", "load() as Partial<Options>", "mode as boolean", "process.env.X!", "pkg.type", "undefined", "index++", "pkg.return"].map((value) => (
       [`const base = ${value}\nreturn { plugins: [tanstackRouter({ dir: "a", ...base })] }`, "a"] as const
     )),
+    [`const base = load() as Partial<Options>\nplugins.push(tanstackRouter({ dir: "a", ...base }))`, "a"], [`const isMany = count > limit ? { dir: "b" } : {}; ${plugin('{ dir: "a", ...isMany }')}`, null],
+    [plugin('(): Partial<Record<string, unknown>> => ({ dir: "a" })'), "a"], [`const load = (): Record<string, unknown> => ({ dir: "a" }); ${plugin("load")}`, "a"], [plugin('{ router: <Record<string, unknown>>{ dir: "a" } }'), "a"],
     [plugin('<Partial<Options>>{ dir: "a" }'), "a"], [plugin('(): Options => ({ dir: "a" })'), "a"], [`const options = { dev: { dir: "a" }, dir: "b" }[mode]; ${plugin("options")}`, undefined],
     [`const shared = { ...(test ? { dir: "b" } : {}) }; ${plugin('{ dir: "a", ...shared }')}`, null], [plugin("{ router: "), undefined], [plugin('{ dir: "a", ...'), "a"], [plugin('{ keep: (word) => /\\(/.test(word), dir: "a" }'), "a"],
     ['export default { dir: "a" };', "a"], ["export default { dir: dir() };", null],
@@ -124,13 +126,13 @@ test("reads a string setting only where the config gives it to the plugin", () =
 
 test("tells whether a part of the options is not read", () => {
   const hasUnread = (call: string): boolean => readPluginSettings(`import { base } from "./base"; const local = { ...base }; const own = {}; ${call}`).hasUnread;
-  for (const options of ["base", "{ ...base }", "{ router: base }", "local", "own.router", "load(own)", "() => { return own; }", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
+  for (const options of ["base", "{ ...base }", "{ router: base }", "local", "own.router", "load(own)", "() => { log(); return own; }", "{ ...(isTest ? { dir: 1 } : {}) }", "{ ...(own ?? {}) }"]) {
     assert.equal(hasUnread(`tanstackRouter(${options})`), true, options);
   }
   assert.equal(hasUnread("const options = { dev: { target: 1 } }.dev; tanstackRouter(options)"), true);
   assert.equal(hasUnread("tanstackRouter({ keep: (word) => { if (word) /\\(/.test(word); }, router: own })"), true);
   assert.equal(hasUnread("const options = { keep: (word) => { if (word) /\\(/.test(word); }, target: 1 }; tanstackRouter(options)"), true);
-  for (const options of ["", "own", "own as Options", "() => own", "(own)", "{ ...{ target: 1 } }", "own, base", "{ ...own }", "{ router: own, target: base }", "{ target: base }"]) assert.equal(hasUnread(`tanstackRouter(${options})`), false, options);
+  for (const options of ["", "own", "own as Options", "() => own", "() => { return own; }", "(own)", "{ ...{ target: 1 } }", "own, base", "{ ...own }", "{ router: own, target: base }", "{ target: base }"]) assert.equal(hasUnread(`tanstackRouter(${options})`), false, options);
 });
 
 test("knows options that are the result of a function", () => {
