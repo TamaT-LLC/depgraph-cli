@@ -2690,10 +2690,10 @@ test("a module that Astro, Bun or a plugin supplies is not a package of npm", as
   for (const locator of ["astro:content", "astro:db", "astro:env/server", "bun:sqlite"]) {
     assert.deepEqual(await outcomeOf(locator), ["external", "exact", null, [{ kind: "external_package", name: locator, version: "builtin", locator }], undefined]);
   }
-  for (const specifier of ["virtual:pwa-register", "astro:missing", "bun:missing", "cloudflare:worker"]) {
+  for (const specifier of ["virtual:pwa-register", "astro:missing", "bun:missing", "cloudflare:worker", "virtual:config?base=https://example.com/"]) {
     assert.deepEqual(await outcomeOf(specifier), ["unresolved", "heuristic", "virtual_module_unresolved", [], false], specifier);
   }
-  for (const address of ["npm:chalk", "https://example.com/x.js", "gi://Gtk"]) {
+  for (const address of ["npm:chalk", "https://example.com/x.js", "git+ssh://example.com/x", "gi://Gtk"]) {
     assert.equal(((await outcomeOf(address)) as unknown[])[0], "external", address);
   }
 });

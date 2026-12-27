@@ -2749,7 +2749,7 @@ fn add_static_source_imports(
                                 });
                         (
                             None,
-                            if specifier.contains("://")
+                            if web_imports::url(&specifier)
                                 || web_inputs.external(&owner.unit_root, package)
                                 || declared.is_some_and(|reference| {
                                     reference.resolution == AnalysisDependencyResolution::External

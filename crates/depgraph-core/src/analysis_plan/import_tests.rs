@@ -521,7 +521,7 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
     write(
         temp.path(),
         "index.ts",
-        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\n",
+        "import \"astro:content\";\nimport \"bun:sqlite\";\nimport \"virtual:pages\";\nimport \"astro:missing\";\nimport \"virtual:config?base=https://example.com/\";\nimport \"https://example.com/x.js\";\nimport \"git+ssh://example.com/x\";\n",
     )?;
     let plan = plan(temp.path())?;
     let unit = executable(&plan, ".");
@@ -530,6 +530,9 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
         "bun:sqlite",
         "virtual:pages",
         "astro:missing",
+        "virtual:config?base=https://example.com/",
+        "https://example.com/x.js",
+        "git+ssh://example.com/x",
     ];
     let resolutions = specifiers.map(|specifier| {
         let references = references(unit, specifier);
@@ -537,7 +540,12 @@ fn modules_of_astro_and_bun_are_external_and_those_of_a_plugin_are_unknown() -> 
         references[0].resolution
     });
     use AnalysisDependencyResolution::{External, Unknown};
-    assert_eq!(resolutions, [External, External, Unknown, Unknown]);
+    assert_eq!(
+        resolutions,
+        [
+            External, External, Unknown, Unknown, Unknown, External, External
+        ]
+    );
     Ok(())
 }
 
