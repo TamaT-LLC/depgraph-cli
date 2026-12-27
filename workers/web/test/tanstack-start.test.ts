@@ -640,9 +640,11 @@ test("a createHandlers that the function replaces does not make handlers", async
     ...handlers("hoisted", "{ createHandlers: make }", "return make({ GET: list }); function make() { return {}; }"),
     ...handlers("object", "tools", "tools = custom; const { createHandlers } = tools; return createHandlers({ GET: list });"),
     ...handlers("member", "tools", "tools.createHandlers = custom.make; return tools.createHandlers({ GET: list });"),
+    ...handlers("inside", "tools", "return tools.createHandlers({ async GET() { const tools = custom; let count = tools; count = 1; return tools; } });"),
+    ...handlers("property", "tools", "custom.tools = tools; tools.count = 1; ({ tools: custom.last } = custom); return tools.createHandlers({ GET: list });"),
     ...handlers("kept", "tools", "let count = 0; count = 1; let { createHandlers: make } = tools; return make({ GET: list });"),
   });
-  assert.deepEqual(handledMethods(model), ["/kept GET -> list"]);
+  assert.deepEqual(handledMethods(model), ["/inside GET -> GET", "/kept GET -> list", "/property GET -> list"]);
   assert.deepEqual(
     startWarnings(model).map(([, file]) => file).sort(),
     ["again", "alias", "hoisted", "member", "object", "parameter", "pattern"].map((name) => `src/routes/${name}.tsx`),

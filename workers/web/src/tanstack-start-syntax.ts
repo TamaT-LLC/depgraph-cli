@@ -22,6 +22,7 @@ import {
   type CallExpression,
   type Expression,
   type FunctionDeclaration,
+  type Identifier,
   type Node,
   type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
@@ -34,7 +35,7 @@ import {
 import { effectiveExpression, effectiveItem, isAssignment, isUnclearItem, propertyName, replacementsOf, visit, withoutTypes } from "./tanstack-ast";
 import { callChain, type CallChain } from "./tanstack-call-chain";
 import type { FileName } from "./tanstack-module-names";
-import { isLocalName } from "./tanstack-scope";
+import { bindingScope, isLocalName } from "./tanstack-scope";
 
 /** A variable whose value is a chain of calls, or a function that returns one. */
 export interface ChainDeclaration extends FileName, CallChain {
@@ -164,10 +165,17 @@ const isMemberCreateHandlers = (callee: Expression, object: string): boolean => 
   isPropertyAccessExpression(callee) && isNamed(callee.name, "createHandlers") && isNamed(callee.expression, object)
 );
 
-function namesIn(node: Node): string[] {
-  const names: string[] = [];
-  visit(node, (child) => { if (isIdentifier(child)) names.push(child.text); });
+function identifiersIn(node: Node): Identifier[] {
+  const names: Identifier[] = [];
+  visit(node, (child) => { if (isIdentifier(child)) names.push(child); });
   return names;
+}
+
+/** Whether an assignment to this part gives the name, or its `createHandlers`, a new value: not in `cache.make = 1` or `tools.count = 1`. */
+function isAssigned(name: Identifier): boolean {
+  const { parent } = name;
+  if (isPropertyAccessExpression(parent)) return parent.expression === name && isNamed(parent.name, "createHandlers");
+  return !(isPropertyAssignment(parent) && parent.name === name);
 }
 
 const isNamedValue = (node: Node): node is VariableDeclaration | FunctionDeclaration => (
@@ -175,17 +183,18 @@ const isNamedValue = (node: Node): node is VariableDeclaration | FunctionDeclara
 );
 
 /** The names that `make = other`, `({ make } = other)`, `var make = other` or `function make() {}` gives a new value. */
-function replacedNamesAt(node: Node): string[] {
-  if (isAssignment(node)) return namesIn(node.left);
+function replacedNamesAt(node: Node): Identifier[] {
+  if (isAssignment(node)) return identifiersIn(node.left).filter(isAssigned);
   // The names of a pattern are not replaced: this is how a function reads its parameter.
-  return isNamedValue(node) ? [node.name].filter((name) => name !== undefined).filter(isIdentifier).map(({ text }) => text) : [];
+  return isNamedValue(node) ? [node.name].filter((name) => name !== undefined).filter(isIdentifier) : [];
 }
 
-/** The names that no longer stand for what the router gives, wherever the function replaces them. */
+/** The parameters and variables of a function that get another value in it. Those of the functions inside it are other variables. */
 function replacedNames(node: Node): Set<string> {
-  const names = new Set<string>();
-  visit(node, (child) => { for (const name of replacedNamesAt(child)) names.add(name); });
-  return names;
+  const scopes: (Node | undefined)[] = [node, functionBody(node)];
+  const names: Identifier[] = [];
+  visit(node, (child) => { names.push(...replacedNamesAt(child)); });
+  return new Set(names.filter((name) => scopes.includes(bindingScope(name, name.text))).map(({ text }) => text));
 }
 
 /** Whether a call uses the `createHandlers` that the router gives to a function in this parameter or pattern. */
