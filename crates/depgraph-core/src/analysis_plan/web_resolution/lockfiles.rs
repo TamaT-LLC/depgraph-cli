@@ -40,7 +40,10 @@ pub(super) fn add_yarn_and_bun(
 
 fn reader(file_name: &str) -> Option<PackageReader> {
     match file_name {
-        "yarn.lock" => Some(|bytes| Some(yarn_packages(&String::from_utf8_lossy(bytes)))),
+        "yarn.lock" => Some(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            is_yarn_lockfile(&text).then(|| yarn_packages(&text))
+        }),
         "bun.lock" => Some(|bytes| jsonc(bytes).map(|lock| bun_packages(&lock))),
         _ => None,
     }
@@ -63,6 +66,12 @@ pub(super) fn npm_v1_packages(lock: &Value) -> BTreeSet<String> {
         }
     }
     packages
+}
+
+/// An empty one counts, because it marks the root of a project for Yarn.
+fn is_yarn_lockfile(text: &str) -> bool {
+    let is_empty = |line: &str| line.trim().is_empty() || line.starts_with('#');
+    text.lines().all(is_empty) || text.lines().any(|line| yarn_entry_packages(line).is_some())
 }
 
 /// Each entry starts with a line of the descriptors that lead to it, such as
@@ -215,6 +224,19 @@ mod tests {
             "? \"long@npm:^1.0.0, long@npm:^1.1.0\"\r\n:\r\n  version: 1.1.0\r\n",
         );
         assert_eq!(read("yarn.lock", berry), ["@scope/a", "long", "ms", "z"]);
+    }
+
+    #[test]
+    fn an_empty_yarn_lockfile_is_not_a_broken_one() {
+        let packages = |text: &str| reader("yarn.lock").unwrap()(text.as_bytes());
+        for empty in [
+            "",
+            "# yarn lockfile v1\n\n\n",
+            "__metadata:\n  version: 8\n",
+        ] {
+            assert_eq!(packages(empty), Some(BTreeSet::new()), "{empty:?}");
+        }
+        assert_eq!(packages("not a lockfile"), None);
     }
 
     #[test]

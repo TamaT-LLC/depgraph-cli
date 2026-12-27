@@ -117,28 +117,37 @@ fn a_leftover_yarn_lockfile_changes_nothing_beside_a_pnpm_one() -> Result<()> {
 }
 
 #[test]
-fn a_broken_bun_lockfile_does_not_hide_the_one_above_it() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    for (path, text) in [
-        (
-            "package.json",
-            r#"{"name":"root","workspaces":["packages/*"]}"#,
-        ),
+fn a_broken_lockfile_does_not_hide_the_one_above_it() -> Result<()> {
+    for (name, lockfile) in [
+        ("yarn.lock", "ms@^2.1.0:\n  version \"2.1.3\"\n"),
         (
             "bun.lock",
             r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"]}}"#,
         ),
-        ("packages/a/package.json", r#"{"name":"a"}"#),
-        ("packages/a/i.js", "import ms from 'ms';"),
-        ("packages/a/bun.lock", "not a lockfile"),
     ] {
-        write(temp.path(), path, text)?;
+        let temp = tempfile::tempdir()?;
+        for (path, text) in [
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["packages/*"]}"#,
+            ),
+            (name, lockfile),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            ("packages/a/i.js", "import ms from 'ms';"),
+            (&format!("packages/a/{name}"), "not a lockfile"),
+        ] {
+            write(temp.path(), path, text)?;
+        }
+        let plan = plan(temp.path())?;
+        let [reference] = references(executable(&plan, "packages/a"), "ms")[..] else {
+            panic!("{name}: one reference to ms");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{name}"
+        );
     }
-    let plan = plan(temp.path())?;
-    let [reference] = references(executable(&plan, "packages/a"), "ms")[..] else {
-        panic!("one reference to ms");
-    };
-    assert_eq!(reference.resolution, AnalysisDependencyResolution::External);
     Ok(())
 }
 
