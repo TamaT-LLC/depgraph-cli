@@ -29,7 +29,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { literal, namedImports, property, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { appendGroupedItem } from "./semantic-validation-utils";
@@ -783,7 +783,7 @@ export function collectTanStackStartSemanticDelta(
   const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => (
     parentName === null ? undefined : declared(routesByName, { relativePath, name: parentName })
   );
-  /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. */
+  /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. Only `createRoute` needs one. */
   const topRoute = (route: DeclaredRoute): GraphNode | null => {
     const lineage = new Set([route]);
     for (const child of lineage) {
@@ -791,7 +791,7 @@ export function collectTanStackStartSemanticDelta(
       if (parent) lineage.add(parent);
     }
     const top = [...lineage].at(-1)!;
-    return property(top.options, "getParentRoute") ? null : top.node;
+    return top.kind === "code" ? null : top.node;
   };
   const declarationsByNode = Map.groupBy(declaredRoutes, ({ node }) => node);
   /** The roots whose middleware runs before a route. */

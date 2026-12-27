@@ -83,6 +83,8 @@ test("a route takes the middleware of the root that its getParentRoute leads to"
       export const Route = createRoute({ getParentRoute: () => appRoot, path: "posts", loader: getPosts });`,
     "src/routes/unread.tsx": `import { createRoute } from "@tanstack/react-router"; import * as roots from "../root";
       export const Route = createRoute({ getParentRoute: () => roots.appRoot, path: "unread" });`,
+    "src/routes/spread.tsx": `import { createRoute } from "@tanstack/react-router"; import { common } from "../common";
+      export const Route = createRoute({ ...common, path: "spread" });`,
     // The name of this root is also the name that the other file gives to the root of the files.
     "src/admin.ts": `${start} export const rootRoute = createRootRoute({ server: { middleware: [auth] } });`,
     "src/router.ts": `${start} ${imports} import { rootRoute as admin } from "./admin";
@@ -92,7 +94,7 @@ test("a route takes the middleware of the root that its getParentRoute leads to"
       appRoot.addChildren([postsRoute]);`,
   });
   const inherited = relations(model, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).filter((relation) => !relation.startsWith("/ "));
-  assert.deepEqual(inherited.sort(), ["/posts -> app", "/teams -> log", "/teams/$id -> log", "/unread -> app", "/unread -> auth", "/unread -> log", "/users -> log"]);
+  assert.deepEqual(inherited.sort(), ["/posts -> app", "/spread -> app", "/spread -> auth", "/spread -> log", "/teams -> log", "/teams/$id -> log", "/unread -> app", "/unread -> auth", "/unread -> log", "/users -> log"]);
   assert.deepEqual(relations(model, "rpc_call"), ["/posts -> getPosts"]);
 });
 

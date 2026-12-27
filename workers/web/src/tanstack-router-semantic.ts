@@ -97,13 +97,15 @@ type Span = {
   end_column: number;
 };
 
+type RouteKind = "root" | "code" | "file" | "lazy-file";
+
 interface RouteDeclaration {
   name: string;
   relativePath: string;
   sourceFile: SourceFile;
   node: Node;
   call: CallExpression;
-  kind: "root" | "code" | "file" | "lazy-file";
+  kind: RouteKind;
   /** Where the route sits below its parent, or null when the source does not say so in literals. */
   segment: RouteSegment | null;
   parentName: string | null;
@@ -173,6 +175,7 @@ export interface DeclaredRoute {
   node: GraphNode | null;
   relativePath: string;
   name: string;
+  kind: RouteKind;
   /** The variable that `getParentRoute` returns. */
   parentName: string | null;
   declaration: Node;
@@ -1308,6 +1311,7 @@ export function collectTanStackRouterSemanticDelta(
     node: (routeForDeclaration.get(route) ?? exportedFileRoute(route))?.node ?? null,
     relativePath: route.relativePath,
     name: route.name,
+    kind: route.kind,
     parentName: route.parentName,
     declaration: route.node,
     options: route.options,
