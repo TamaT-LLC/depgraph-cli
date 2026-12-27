@@ -72,6 +72,22 @@ test("a server function is found however a route takes it", async (context) => {
   assert.deepEqual(startWarnings(model), []);
 });
 
+test("a name that the code around a call declares is not the imported one", async (context) => {
+  const hidden = {
+    parameter: "function Page({ getPosts }) { const load = useServerFn(getPosts); getPosts(); return null; }",
+    block: "function Page() { if (ready) { const getPosts = () => 1; getPosts(); useServerFn(getPosts); } return null; }",
+    loop: "function Page() { for (const getPosts of loaders) getPosts(); return null; }",
+    caught: "function Page() { try { run(); } catch (getPosts) { getPosts(); } return null; }",
+    hook: "function Page({ useServerFn }) { useServerFn(getPosts); return null; }",
+  };
+  const imports = 'import { getPosts } from "../fn/posts"; import { useServerFn } from "@tanstack/react-start";';
+  const model = await scanApp(context, {
+    ...Object.assign({}, ...Object.entries(hidden).map(([name, page]) => route(name, imports, "component: Page", page))),
+    ...route("beside", imports, "component: Page", "function Page() { return getPosts(); } function other(getPosts) { return getPosts; }"),
+  });
+  assert.deepEqual(relations(model, "rpc_call"), ["Page -> getPosts"]);
+});
+
 test("each route of a file has its own server functions", async (context) => {
   const model = await scanApp(context, {
     "src/fn/two.ts": 'import { createServerFn } from "@tanstack/react-start"; export const getA = createServerFn().handler(async () => 1); export const getB = createServerFn().handler(async () => 2); export const getC = createServerFn().handler(async () => 3);',
@@ -151,6 +167,18 @@ test("the routes below take the middleware of the layout and the root, not that 
   assert.ok(inherited.some((relation) => /below -> log$/u.test(relation)), inherited.join());
   assert.ok(inherited.some((relation) => /apart -> auth$/u.test(relation)), inherited.join());
   assert.deepEqual(inherited.filter((relation) => /below -> auth$|apart -> log$/u.test(relation)), []);
+
+  const files = await scanApp(context, {
+    "src/routes/__root.tsx": `import { createRootRoute } from "@tanstack/react-router"; ${middleware} export const Route = createRootRoute({ server: { middleware: [log] } });`,
+    ...route("posts", "", ""),
+    "src/admin.ts": `import { createRootRoute, createRoute } from "@tanstack/react-router"; import { auth } from "./fn/auth";
+      const admin = createRootRoute({ server: { middleware: [auth] } });
+      const users = createRoute({ getParentRoute: () => admin, path: "/users" }); admin.addChildren([users]);`,
+  });
+  assert.deepEqual(
+    relations(files, "uses_middleware").map((relation) => relation.replace(/^.*route:/u, "")).sort(),
+    ["/ -> auth", "/ -> log", "/posts -> log", "/users -> auth"],
+  );
 });
 
 test("the first form of createServerFn takes the method and the handler", async (context) => {
@@ -179,9 +207,14 @@ test("a server function is found through the files that export it again", async 
     // The name that a file declares hides that of `export *`.
     ...barrel("function", 'export * from "./renamed"; export function list() { return []; }'),
     ...barrel("pattern", 'export * from "./renamed"; export const { list } = { list: () => [] };'),
+    // Two files of `export *` with the same name leave it out, unless both lead to one declaration.
+    "src/barrel/local.ts": "export function list() { return []; }",
+    ...barrel("ambiguous", 'export * from "./renamed"; export * from "./local";'),
+    ...barrel("ambiguous-below", 'export * from "./ambiguous";'),
+    ...barrel("same", 'export * from "./renamed"; export * from "./imported"; export * from "./star";'),
     ...barrel("private", 'import { getPosts } from "../fn/posts"; const list = getPosts; export const other = list;'),
   });
-  assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/star -> getPosts"]);
+  assert.deepEqual(relations(model, "rpc_call"), ["/default -> getPosts", "/imported -> getPosts", "/renamed -> getPosts", "/same -> getPosts", "/star -> getPosts"]);
   assert.deepEqual(startWarnings(model), []);
 });
 
@@ -212,9 +245,12 @@ test("a method that only running the code tells is not taken from the factory", 
       export const constant = post({ method }).handler(async () => 1);
       export const spread = post({ ...options }).handler(async () => 1);
       export const after = post({ ...options, method: "PUT" }).handler(async () => 1);
+      export const computed = post({ ["method"]: "PATCH" }).handler(async () => 1);
+      export const key = post({ [name]: "GET" }).handler(async () => 1);
+      export const afterKey = post({ [name]: "GET", method: "PUT" }).handler(async () => 1);
       export const variable = post(options).handler(async () => 1);`,
   });
-  assert.deepEqual(serverFunctions(model), [["after", "PUT"], ["constant", null], ["getPosts", "GET"], ["spread", null], ["strict", "POST"], ["typed", "GET"], ["variable", null]]);
+  assert.deepEqual(serverFunctions(model), [["after", "PUT"], ["afterKey", "PUT"], ["computed", "PATCH"], ["constant", null], ["getPosts", "GET"], ["key", null], ["spread", null], ["strict", "POST"], ["typed", "GET"], ["variable", null]]);
 });
 
 test("a server function takes the method, the validator and the middleware of its factory", async (context) => {
@@ -244,4 +280,15 @@ test("a server function takes the method, the validator and the middleware of it
     "web.tanstack_start_mutable_declaration_unsupported", "src/fn/secrets.ts",
     "TanStack Start createServerFn declaration mutable is mutable and was not promoted to a canonical semantic node",
   ]]);
+});
+
+test("a long line of builders is followed, also when it does not start with a server function", async (context) => {
+  const line = (name: string, start: string): string => [
+    `const ${name}0 = ${start};`, ...Array.from({ length: 3_000 }, (_, index) => `const ${name}${index + 1} = ${name}${index}.extend(1);`),
+  ].join("\n");
+  const model = await scanApp(context, {
+    "src/fn/line.ts": `import { createServerFn } from "@tanstack/react-start";\n${line("other", "makeBuilder()")}\n${line("post", 'createServerFn({ method: "POST" })')}
+      export const last = post3000.handler(async () => 1); export const none = other3000.handler(async () => 1);`,
+  });
+  assert.deepEqual(serverFunctions(model), [["getPosts", "GET"], ["last", "POST"]]);
 });

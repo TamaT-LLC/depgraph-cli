@@ -79,7 +79,7 @@ function listedNames({ exportClause, moduleSpecifier }: ExportDeclaration): Arra
   });
 }
 
-function boundNames(name: BindingName): string[] {
+export function boundNames(name: BindingName): string[] {
   if (isIdentifier(name)) return [name.text];
   return name.elements.flatMap((element) => (isBindingElement(element) && element.name ? boundNames(element.name) : []));
 }
@@ -89,7 +89,7 @@ const isNamedDeclaration = (statement: Statement): statement is FunctionDeclarat
 );
 
 /** The names that a declaration adds to its file. */
-function declaredNames(statement: Statement): string[] {
+export function declaredNames(statement: Statement): string[] {
   if (isVariableStatement(statement)) return statement.declarationList.declarations.flatMap(({ name }) => boundNames(name));
   return isNamedDeclaration(statement) && statement.name ? [statement.name.text] : [];
 }
@@ -135,35 +135,31 @@ export function declarationFinder(
     namesByPath.set(relativePath, names);
     return names;
   };
-  const inModule = (fromPath: string, { specifier, name }: ModuleName, visited: Set<string>): FileName | null => {
+  const inModule = (fromPath: string, { specifier, name }: ModuleName, visited: Set<string>): FileName[] => {
     const relativePath = moduleFile(fromPath, specifier);
-    return relativePath === null ? null : exported({ relativePath, name }, visited);
+    return relativePath === null ? [] : exported({ relativePath, name }, visited);
   };
-  const starExported = ({ relativePath, name }: FileName, { starExports }: FileNames, visited: Set<string>): FileName | null => {
+  const starExported = ({ relativePath, name }: FileName, { starExports }: FileNames, visited: Set<string>): FileName[] => (
     // `export *` leaves out the default export.
-    if (name === "default") return null;
-    for (const specifier of starExports) {
-      const found = inModule(relativePath, { specifier, name }, visited);
-      if (found) return found;
-    }
-    return null;
-  };
-  const fromSource = (relativePath: string, source: string | ModuleName, visited: Set<string>): FileName | null => (
+    name === "default" ? [] : starExports.flatMap((specifier) => inModule(relativePath, { specifier, name }, visited))
+  );
+  const fromSource = (relativePath: string, source: string | ModuleName, visited: Set<string>): FileName[] => (
     typeof source === "string" ? local({ relativePath, name: source }, visited) : inModule(relativePath, source, visited)
   );
-  const exported = (used: FileName, visited: Set<string>): FileName | null => {
+  /** The declarations to which an exported name leads. Files of `export *` can lead to several, and to one of them more than once. */
+  const exported = (used: FileName, visited: Set<string>): FileName[] => {
     const { relativePath, name } = used;
     const names = namesOf(relativePath);
     // One search visits a name once: a second visit finds nothing that the first one missed.
-    if (!names || visited.has(fileNameKey(used))) return null;
+    if (!names || visited.has(fileNameKey(used))) return [];
     visited.add(fileNameKey(used));
     const source = names.exports.get(name);
     if (source === undefined) return starExported(used, names, visited);
     return fromSource(relativePath, source, visited);
   };
-  const local = (used: FileName, visited: Set<string>): FileName | null => {
+  const local = (used: FileName, visited: Set<string>): FileName[] => {
     const imported = namesOf(used.relativePath)?.imports.get(used.name);
-    return imported ? inModule(used.relativePath, imported, visited) : used;
+    return imported ? inModule(used.relativePath, imported, visited) : [used];
   };
   /** By module file and exported name. Inside a search the visited names can hide an answer, so only whole searches are kept. */
   const foundByExport = new Map<string, FileName | null>();
@@ -171,7 +167,9 @@ export function declarationFinder(
     const key = fileNameKey(target);
     const known = foundByExport.get(key);
     if (known !== undefined) return known;
-    const declaration = exported(target, new Set());
+    const [first, ...others] = new Map(exported(target, new Set()).map((found) => [fileNameKey(found), found])).values();
+    // No module exports a name for which its files of `export *` have different declarations.
+    const declaration = first && others.length === 0 ? first : null;
     foundByExport.set(key, declaration);
     return declaration;
   };

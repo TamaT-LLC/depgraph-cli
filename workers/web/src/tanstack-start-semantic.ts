@@ -3,6 +3,7 @@ import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isArrayLiteralExpression,
   isCallExpression,
+  isComputedPropertyName,
   isIdentifier,
   isObjectLiteralExpression,
   isPropertyAssignment,
@@ -12,6 +13,7 @@ import {
   type CallExpression,
   type Expression,
   type Node,
+  type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
   type SourceFile,
   type VariableDeclaration,
@@ -30,6 +32,7 @@ import { stableId } from "./ids";
 import { literal, namedImports, propertyExpression, propertyName, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, callChain, type CallChain, type ChainStep } from "./tanstack-call-chain";
 import { declarationFinder, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { isLocalName } from "./tanstack-scope";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
@@ -125,6 +128,12 @@ function identifierText(expression: Expression | null | undefined): string | nul
   return isIdentifier(value) ? value.text : null;
 }
 
+/** The name of an expression, unless the code around it declares the name for something else. */
+function topLevelName(expression: Expression | undefined): string | null {
+  const name = identifierText(expression);
+  return name !== null && isLocalName(expression!, name) ? null : name;
+}
+
 /** The variables of a file that a chain of calls initializes. */
 function chainDeclarations(relativePath: string, sourceFile: SourceFile): ChainDeclaration[] {
   return sourceFile.statements.filter(isVariableStatement).flatMap(({ declarationList }) => declarationList.declarations.flatMap((declaration) => {
@@ -160,11 +169,16 @@ function handlerOf(steps: readonly ChainStep[]): Expression | undefined {
   return step ? step.call.arguments[0] : steps[0]?.call.arguments[1];
 }
 
+/** Whether an item is the method, or a spread or a computed name that can replace one before it. */
+function canSetMethod(item: ObjectLiteralElementLike): boolean {
+  if (isSpreadAssignment(item)) return true;
+  return (propertyName(item.name) ?? (isComputedPropertyName(item.name) ? "method" : null)) === "method";
+}
+
 /** The method of an object: undefined without one, null where only running the code tells it. */
 function methodOf({ properties }: ObjectLiteralExpression): string | null | undefined {
-  // A spread can replace a method before it.
-  const method = properties.findLast((item) => isSpreadAssignment(item) || propertyName(item.name) === "method");
-  return method && (isPropertyAssignment(method) ? literal(withoutTypes(method.initializer)) : null);
+  const method = properties.findLast(canSetMethod);
+  return method && (isPropertyAssignment(method) && propertyName(method.name) ? literal(withoutTypes(method.initializer)) : null);
 }
 
 function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
@@ -479,15 +493,18 @@ export function collectTanStackStartSemanticDelta(
     return factory?.isConstant && !handlerOf(factory.steps) ? factory : null;
   };
   const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
-  /** The steps of a server function or of a factory for them, after those of the factory that it starts from. */
-  const serverFunctionSteps = (chain: ChainDeclaration, visited: readonly ChainDeclaration[] = []): ServerFunctionStep[] | null => {
-    const inherited = startFactory(chain) === "createServerFn" ? [] : inheritedSteps(chain, visited);
-    return inherited && [...inherited, ...chain.steps.map((step) => ({ ...step, relativePath: chain.relativePath, isInherited: false }))];
-  };
-  const inheritedSteps = (chain: ChainDeclaration, visited: readonly ChainDeclaration[]): ServerFunctionStep[] | null => {
-    const factory = visited.includes(chain) ? null : factoryOf(chain);
-    const steps = factory && serverFunctionSteps(factory, [...visited, chain]);
-    return steps && steps.map((step) => ({ ...step, isInherited: true }));
+  const startsServerFunction = (chain: ChainDeclaration): boolean => startFactory(chain) === "createServerFn";
+  const extensionsOf = Map.groupBy(chains, factoryOf);
+  /** The chains that start from `createServerFn`, also through factories. */
+  const serverFunctionChains = new Set(chains.filter(startsServerFunction));
+  for (const factory of serverFunctionChains) for (const chain of extensionsOf.get(factory) ?? []) serverFunctionChains.add(chain);
+  /** The steps of a server function, after those of the factories that it starts from. */
+  const serverFunctionSteps = (chain: ChainDeclaration): ServerFunctionStep[] => {
+    const line = [chain];
+    while (!startsServerFunction(line.at(-1)!)) line.push(factoryOf(line.at(-1)!)!);
+    return line.reverse().flatMap((declaration) => (
+      declaration.steps.map((step) => ({ ...step, relativePath: declaration.relativePath, isInherited: declaration !== chain }))
+    ));
   };
   const spanIn = (relativePath: string, node: Node): Span => spanFor(input.sources.get(relativePath) ?? "", node);
   const definitionNode = (definition: TypeScriptRawDefinition | null): GraphNode | null => (definition ? input.definitionNode(definition.key) : null);
@@ -532,8 +549,7 @@ export function collectTanStackStartSemanticDelta(
   for (const chain of chains) {
     const { relativePath, name, declaration } = chain;
     const isMiddleware = startFactory(chain) === "createMiddleware";
-    const functionSteps = isMiddleware ? null : serverFunctionSteps(chain);
-    if (!isMiddleware && !functionSteps) continue;
+    if (!isMiddleware && !serverFunctionChains.has(chain)) continue;
     if (!chain.isConstant) {
       const factory = isMiddleware ? "createMiddleware" : "createServerFn";
       addDiagnostic({
@@ -551,7 +567,7 @@ export function collectTanStackStartSemanticDelta(
     // Without a handler it is a factory, which no code can call as a server function.
     const handler = handlerOf(chain.steps);
     if (isMiddleware) addMiddleware(chain, symbol);
-    else if (functionSteps && handler) addServerFunction(chain, functionSteps, handler, symbol);
+    else if (handler) addServerFunction(chain, serverFunctionSteps(chain), handler, symbol);
   }
 
   for (const serverFunction of serverFunctions.values()) {
@@ -658,7 +674,7 @@ export function collectTanStackStartSemanticDelta(
   };
   /** Adds the call of a server function at `node`, if the expression names one. */
   const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
-    const name = identifierText(expression);
+    const name = topLevelName(expression);
     if (name === null) return;
     const target = declared(serverFunctions, { relativePath, name });
     const caller = target && callerOf(relativePath, node);
@@ -677,7 +693,7 @@ export function collectTanStackStartSemanticDelta(
   for (const [relativePath, sourceFile] of supportedSourceFiles) {
     const imports = startImports.get(relativePath);
     // The hook gives the component a function that calls the server function.
-    const isHook = (called: Expression): boolean => imports?.get(identifierText(called) ?? "") === "useServerFn";
+    const isHook = (called: Expression): boolean => imports?.get(topLevelName(called) ?? "") === "useServerFn";
     visit(sourceFile, (node) => {
       if (isCallExpression(node)) addRpcCall(relativePath, isHook(node.expression) ? node.arguments[0] : node.expression, node);
     });
@@ -734,7 +750,7 @@ export function collectTanStackStartSemanticDelta(
   const codeRootInstances = new Set(rootRoutes
     .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
     .map(({ node }) => node.properties.router_instance));
-  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
+  /** Whether two routes belong to different trees. The code routes below a file root have an instance of their own. */
   const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
     const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
     return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
@@ -751,7 +767,7 @@ export function collectTanStackStartSemanticDelta(
     const recordOwner = input.ownerForPath(record.relativePath).locator;
     const recordDirectory = path.posix.dirname(record.relativePath);
     for (const root of rootRoutes) {
-      if (root.relativePath === record.relativePath && isOtherTree(root.node, record.node)) continue;
+      if (isOtherTree(root.node, record.node)) continue;
       if (rootRoutes.includes(record) || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
       for (const inherited of directMiddleware.get(root.node.id) ?? []) addRelation(
         record.node,
