@@ -3,14 +3,11 @@
 use std::thread;
 
 use anyhow::{Context, Result};
-use depgraph_protocol::parallel::{joined, thread_count};
-use rusqlite::{Connection, OptionalExtension};
+use depgraph_protocol::parallel::{MIN_ITEMS_PER_THREAD, joined, thread_count};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    CoverageRecord, Store, ValidatedScan,
-    read::{self, EVIDENCE},
-    read_cache::has_moved,
-    row_scan::most_rows,
+    CoverageRecord, Store, ValidatedScan, read, read_cache::has_moved,
     snapshot::completed_snapshot_identity,
 };
 
@@ -154,7 +151,7 @@ impl Store {
         // Without the identity, whoever needs it computes it and reports why it
         // failed.
         let prepared = self
-            .second_reader()
+            .second_reader(scan_id)
             .filter(|_| {
                 read::load_final_coverage(&self.connection, scan_id)
                     .is_ok_and(|coverage| accepts(&coverage))
@@ -188,22 +185,31 @@ impl Store {
         Ok(validation)
     }
 
-    /// Another handle that sees the same rows, if there is work for two and the
-    /// store has a file to open again.
-    fn second_reader(&self) -> Option<Self> {
-        let rows = most_rows(&self.connection, &EVIDENCE).ok()?;
+    /// Another handle that sees the same rows, if `scan_id` has work for two and
+    /// the store has a file to open again.
+    fn second_reader(&self, scan_id: &str) -> Option<Self> {
         let path = self.connection.path().filter(|path| !path.is_empty())?;
-        let is_worthwhile = self.connection.is_autocommit() && thread_count(rows) > 1;
+        let is_worthwhile = self.connection.is_autocommit()
+            && thread_count(self.some_evidence_rows(scan_id).ok()?) > 1;
         let reader = is_worthwhile.then(|| Self::open_read_only(path).ok())??;
         // The path still names the file of this handle after it was opened.
         (has_moved(&self.connection) == Some(false)).then_some(reader)
+    }
+
+    /// The number of evidence rows of `scan_id`, counted up to what two threads
+    /// need.
+    fn some_evidence_rows(&self, scan_id: &str) -> Result<usize> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT count(*) FROM (SELECT 1 FROM evidence WHERE scan_id=?1 LIMIT ?2)",
+            )?
+            .query_row(params![scan_id, 2 * MIN_ITEMS_PER_THREAD], |row| row.get(0))?)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::params;
-
     use super::*;
     use crate::snapshot::identity_tests::stage_fixture;
 
@@ -263,6 +269,21 @@ mod tests {
         assert_eq!(sites, u64::from(is_asked));
         assert!(store.prospective_identity_cache.borrow().is_none());
         store.finish_validated_scan(validation, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_small_scan_is_validated_alone_beside_the_rows_of_a_large_one() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path().join("store.db"))?;
+        stage(&mut store, "large", &["source"])?;
+        stage_fixture(&mut store, "small")?;
+        for (scan_id, has_work_for_two) in [("large", true), ("small", false)] {
+            store.validate_scan_for_promotion(scan_id, |_| true)?;
+            let brought = store.prospective_identity_cache.borrow_mut().take();
+            let is_expected = has_work_for_two && thread_count(EVIDENCE_ROWS) > 1 && cfg!(unix);
+            assert_eq!(brought.is_some(), is_expected, "{scan_id}");
+        }
         Ok(())
     }
 
