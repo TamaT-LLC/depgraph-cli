@@ -209,14 +209,14 @@ test("tsr.config.json can name the file of a virtual tree, unless the plugin doe
   assert.deepEqual(virtualUrls(await scanFiles(context, { ...files, "vite.config.ts": named })), ["/", "/plugin"]);
   // Without a tree in the file, an object that nothing uses still adds none.
   const { "tsr.config.json": _, ...withoutJson } = files;
-  for (const type of ["", ": Options", ": Partial<base.Options> & Other[]", ": Parameters<typeof tanstackRouter>[0]", `: Config["router"]["options"]`, ": typeof defaults", `: import("./types").Options`, ": readonly [Options]", ": Record<string, string>", ": { virtualRouteConfig: string; target?: string }"]) {
+  for (const type of ["", ": Options", ": Partial<base.Options> & Other[]", ": Options [] | Options", `: Config /* c */ ["router"]`, ": Parameters<typeof tanstackRouter>[0]", `: Config["router"]["options"]`, ": typeof defaults", `: import("./types").Options`, ": readonly [Options]", ": Record<string, string>", ": { virtualRouteConfig: string; target?: string }"]) {
     assert.deepEqual(virtualUrls(await scanFiles(context, { ...withoutJson, "vite.config.ts": `const unused${type} = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}` })), [], type);
   }
   for (const config of [
     `export const options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
     `export const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin()}`,
     `const options: Record<string, string> = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
-    ...["let options\nlet cache: Cache\noptions", "let options\nlet cache: Cache<string>\noptions", "let options\nlet cache: Cache\n(options as Options)", "let cache: Cache\n[a.options]", `let cache: Cache\n["a"].options`, "let cache: Cache\nimport.meta.options", "let cache: Cache\n{ setup() }[a.options]", "let options;\nlet locked: typeof flags.readonly\noptions", "let readonly;\nlet cache: Cache\nreadonly", "let options; function f() { let unused: string }; options", "const options: { const?: string }", "export const options: { let?: boolean }", "let unused: Foo<<T>(x: T) => T>, options"]
+    ...["let options\nlet cache: Cache\noptions", "let options\nlet cache: Cache<string>\noptions", "let options\nlet cache: Cache\n(options as Options)", "let cache: Cache\n[a.options]", "let cache: Cache /*\n*/ [a.options]", `let cache: Cache\n["a"].options`, "let cache: Cache\nimport.meta.options", "let cache: Cache\n{ setup() }[a.options]", "let options;\nlet locked: typeof flags.readonly\noptions", "let readonly;\nlet cache: Cache\nreadonly", "let options; function f() { let unused: string }; options", "const options: { const?: string }", "export const options: { let?: boolean }", "let unused: Foo<<T>(x: T) => T>, options"]
       .map((declaration) => `${declaration} = { virtualRouteConfig: "./plugin.ts" };\n${routerPlugin("options")}`),
     `let cache: Cache\nexport function routes(options = { virtualRouteConfig: "./plugin.ts" }) { return tanstackRouter(options) }`,
     `let unused: string; let options; options = { virtualRouteConfig: "./plugin.ts" }; ${routerPlugin("options")}`,
