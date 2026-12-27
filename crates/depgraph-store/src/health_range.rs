@@ -875,8 +875,8 @@ fn dependency_package_name_sql() -> String {
 }
 
 /// Manifest discovery observes every manifest_path; drift only consults
-/// hashes attached to those paths, the manifests that made a declaration, or
-/// the three default manifest names.
+/// hashes attached to those paths, the manifests that made a declaration, the
+/// Python manifests, or the three default manifest names.
 /// Keep real representatives of distinct relevant observations, plus every
 /// declaration source/target, without materializing unrelated graph nodes.
 fn dependency_metadata_nodes_sql() -> String {
@@ -889,7 +889,7 @@ fn dependency_metadata_nodes_sql() -> String {
     );
     format!(
         "WITH observations AS NOT MATERIALIZED (
-             SELECT id, {manifest} AS manifest_path, {path} AS path, {hash} AS content_hash
+             SELECT id, kind, {manifest} AS manifest_path, {path} AS path, {hash} AS content_hash
                FROM nodes WHERE scan_id=?1
          ), manifest_paths(path) AS (
              SELECT manifest_path FROM observations WHERE manifest_path IS NOT NULL
@@ -898,6 +898,10 @@ fn dependency_metadata_nodes_sql() -> String {
                        ON evidence.scan_id=sites.scan_id AND evidence.owner_type='site'
                       AND evidence.owner_id=sites.id
                WHERE sites.scan_id=?1 AND sites.kind IN {DEPENDENCY_SITE_KINDS_SQL}
+             UNION SELECT path FROM observations
+               WHERE kind='file'
+                 AND ('/' || path GLOB '*/pyproject.toml' OR '/' || path GLOB '*/setup.cfg'
+                      OR '/' || path GLOB '*/requirements*.txt')
          ), relevant AS NOT MATERIALIZED (
              SELECT id, manifest_path, content_hash,
                     CASE WHEN content_hash IS NOT NULL AND path IN (SELECT path FROM manifest_paths)

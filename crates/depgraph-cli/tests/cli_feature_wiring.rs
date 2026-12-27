@@ -572,6 +572,8 @@ fn direct_indirect_and_unmapped_tests_have_origins_and_hints() {
         .stdout(contains(r#""runner":"go""#));
 }
 
+// The Python worker requires POSIX.
+#[cfg(unix)]
 #[test]
 fn python_changes_reach_tests_through_conftest() {
     let f = Fixture::empty();
