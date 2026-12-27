@@ -128,14 +128,15 @@ The Web units of one scan share a private directory, which core creates outside 
 In it they keep the lexical facts of each source file, keyed by path and text, and the type diagnostics of a compiler context, keyed by every file and option that the compiler receives.
 A unit reads an entry only where it would compute the same value, and computes it when the entry is missing or unreadable.
 A killed scan leaves its directory beside the Store; a later scan with Web units removes such directories after 24 hours.
-A Web worker may run several units of one scan, one at a time.
-Core sets `DEPGRAPH_ANALYSIS_UNIT_REQUESTS=stdin` for the first while other Web units wait; a worker that knows the variable ends the output of each unit with the line `{"analysis_unit_finished":true}` on stdout and stderr, and reads the next request from stdin.
+A Web worker may run several units of one stage of a scan, one at a time.
+It never goes on to another stage, because the configured worker may be a script that acts on the stage it finds on its command line before it starts the real one.
+Core sets `DEPGRAPH_ANALYSIS_UNIT_REQUESTS=stdin` for the first while other Web units of the stage wait; a worker that knows the variable ends the output of each unit with the line `{"analysis_unit_finished":true}` on stdout and stderr, and reads the next request from stdin.
 It keeps its TypeScript compiler open, which reuses the unchanged files of the next compiler context, and the checked program when the context is the same.
 A worker that does not know the variable exits after its unit, and core starts another one.
 Timeouts, output limits, and the memory limit apply to each unit as they do in a worker of its own; on Windows the measured peak covers all units of the worker.
 A unit that fails in a worker that already finished another one runs again in a new worker, except after a cancellation, a security policy violation, or an exceeded output limit.
 A waiting worker takes the place of a running one: both together are at most `max_concurrent_units`.
-Core ends it when no waiting Web unit needs it, or instead of giving it a unit while it holds a quarter of `max_worker_memory_bytes`.
+Core ends the longest-waiting workers of a stage when more of them wait than units of that stage, and ends a worker instead of giving it a unit while it holds a quarter of `max_worker_memory_bytes`.
 In the progress, a finished unit stays `running`, and a reused one `queued`, until the Store takes its result.
 Cancellation stops admission and reaps active process trees.
 The Store still takes the results that already finished, at most about 256 MiB, before the scan ends as cancelled.

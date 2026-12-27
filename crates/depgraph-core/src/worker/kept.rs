@@ -110,11 +110,14 @@ impl Drop for KeptWorker {
     }
 }
 
-/// The workers of one scan that wait for a unit. Each takes a slot that no unit
-/// uses, so there are never more workers than slots.
+/// The workers of one scan that wait for a unit, each with the stage of its
+/// units. A worker never goes on to another stage: the configured worker may be
+/// a script that reads the request on its command line, does something for that
+/// stage, and starts the real worker, so it does not see later requests. Each
+/// worker takes a slot that no unit uses, so there are never more than slots.
 #[derive(Clone)]
 pub(crate) struct KeptWorkers {
-    waiting: Arc<Mutex<Vec<KeptWorker>>>,
+    waiting: Arc<Mutex<Vec<(String, KeptWorker)>>>,
     /// A worker that holds this much memory runs no other unit.
     max_kept_bytes: u64,
 }
@@ -127,35 +130,46 @@ impl KeptWorkers {
         }
     }
 
-    fn waiting(&self) -> MutexGuard<'_, Vec<KeptWorker>> {
+    fn waiting(&self) -> MutexGuard<'_, Vec<(String, KeptWorker)>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn keep(&self, worker: KeptWorker) {
-        self.waiting().push(worker);
+    pub(crate) fn keep(&self, stage: &str, worker: KeptWorker) {
+        self.waiting().push((stage.to_owned(), worker));
     }
 
     /// For a unit that starts, the worker that finished last if it can run the
     /// unit. The workers beyond the slots that are still free end.
-    pub(crate) fn take(&self, spec: &WorkerSpec, free_slots: usize) -> Option<KeptWorker> {
+    pub(crate) fn take(
+        &self,
+        spec: &WorkerSpec,
+        stage: Option<&str>,
+        free_slots: usize,
+    ) -> Option<KeptWorker> {
         let mut waiting = self.waiting();
-        let worker = (waiting.iter().rposition(|worker| worker.runs(spec)))
-            .map(|position| waiting.remove(position));
-        end_oldest(&mut waiting, free_slots);
+        let worker = (waiting.iter())
+            .rposition(|(kept_stage, worker)| stage == Some(kept_stage) && worker.runs(spec))
+            .map(|position| waiting.remove(position).1);
+        // The files that the last ones know are more likely those of the next unit.
+        let excess = waiting.len().saturating_sub(free_slots);
+        waiting.drain(..excess);
         drop(waiting);
         worker.filter(|worker| worker.holds_less_than(self.max_kept_bytes))
     }
 
-    /// Ends the workers that no unit will need any more.
-    pub(crate) fn end_all_but(&self, units: usize) {
-        end_oldest(&mut self.waiting(), units);
+    /// Ends the workers that no unit is left for. The ones that wait the longest
+    /// end first.
+    pub(crate) fn end_idle(&self, more_units_than: impl Fn(&str, usize) -> bool) {
+        let mut waiting = self.waiting();
+        for position in (0..waiting.len()).rev() {
+            let stage = waiting[position].0.as_str();
+            let newer = &waiting[position + 1..];
+            let newer = newer.iter().filter(|(other, _)| other == stage).count();
+            if !more_units_than(stage, newer) {
+                waiting.remove(position);
+            }
+        }
     }
-}
-
-/// Ends the workers that wait the longest, until `count` are left. The files
-/// that the others know are more likely those of the next unit.
-fn end_oldest(waiting: &mut Vec<KeptWorker>, count: usize) {
-    waiting.drain(..waiting.len().saturating_sub(count));
 }
 
 /// The output of one unit. It ends with the stream, or with the line that
@@ -334,26 +348,34 @@ mod tests {
         };
         let workers = KeptWorkers::new(&ScanConfig::default());
         for _ in 0..3 {
-            workers.keep(waiting("web")?);
+            workers.keep("syntax", waiting("web")?);
         }
-        assert!(workers.take(&spec("other"), 2).is_none());
+        assert!(workers.take(&spec("other"), Some("syntax"), 3).is_none());
+        assert!(workers.take(&spec("web"), Some("semantic"), 3).is_none());
+        assert!(workers.take(&spec("web"), None, 2).is_none());
         assert_eq!(workers.waiting().len(), 2);
-        assert!(workers.take(&spec("web"), 1).is_some());
+        assert!(workers.take(&spec("web"), Some("syntax"), 1).is_some());
         assert_eq!(workers.waiting().len(), 1);
         // The one that waits the longest ends first.
-        workers.keep(waiting("last")?);
-        workers.end_all_but(1);
-        assert!(workers.waiting()[0].runs(&spec("last")));
+        workers.keep("semantic", waiting("web")?);
+        assert!(workers.take(&spec("other"), Some("syntax"), 1).is_none());
+        assert_eq!(workers.waiting()[0].0, "semantic");
+        // The ones that no unit is left for end.
+        for worker in ["web", "last"] {
+            workers.keep("syntax", waiting(worker)?);
+        }
+        workers.end_idle(|stage, workers| stage == "syntax" && workers < 1);
         assert_eq!(workers.waiting().len(), 1);
-        workers.end_all_but(0);
+        assert!(workers.waiting()[0].1.runs(&spec("last")));
+        workers.end_idle(|_, _| false);
         assert!(workers.waiting().is_empty());
         // A worker that holds too much memory runs no other unit.
         let workers = KeptWorkers {
             max_kept_bytes: 1,
             ..workers
         };
-        workers.keep(waiting("web")?);
-        assert!(workers.take(&spec("web"), 1).is_none());
+        workers.keep("syntax", waiting("web")?);
+        assert!(workers.take(&spec("web"), Some("syntax"), 1).is_none());
         assert!(workers.waiting().is_empty());
         Ok(())
     }

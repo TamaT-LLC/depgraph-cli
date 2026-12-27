@@ -689,7 +689,8 @@ struct RunningUnit {
     index: usize,
     unit_id: String,
     adapter: AdapterKind,
-    takes_more_units: bool,
+    /// The stage that its worker may run more units of.
+    kept_worker_stage: Option<String>,
     /// When its worker started, once the task has told the executor.
     started: Option<Instant>,
 }
@@ -700,7 +701,7 @@ impl RunningUnit {
             index,
             unit_id: item.unit_id.clone(),
             adapter: item.spec.adapter,
-            takes_more_units: takes_more_units(item),
+            kept_worker_stage: kept_worker_stage(item).map(ToOwned::to_owned),
             started: None,
         }
     }
@@ -1113,6 +1114,8 @@ where
         self.progress.units[unit.index].status = "running".into();
         publish_unit_progress(&self.progress, unit.index);
         tracing::info!(unit_id = unit.unit_id, "analysis unit started");
+        // The unit does not wait any more, so nobody may need a kept worker.
+        self.end_idle_workers();
     }
 
     fn note_output(
@@ -1370,7 +1373,8 @@ where
         let task_unit = RunningUnit::waiting(index, &item);
         let slot = self.slots.admit(index);
         let kept_workers = self.kept_workers.clone();
-        let more_units = takes_more_units(&item) && self.units_for_kept_workers() > 0;
+        let stage = kept_worker_stage(&item).map(ToOwned::to_owned);
+        let more_units = (stage.as_deref()).is_some_and(|stage| self.more_units_than(stage, 0));
         let start_notices = self.start_notices.clone();
         let task = self.running.spawn(async move {
             if !slot.start(&cancellation).await {
@@ -1378,7 +1382,7 @@ where
             }
             let started = Instant::now();
             // Before the notice: a worker that no waiting unit needs is ended.
-            let kept_worker = kept_workers.take(&item.spec, slot.free_slots());
+            let kept_worker = kept_workers.take(&item.spec, stage.as_deref(), slot.free_slots());
             let _ = start_notices.send((tokio::task::id(), started));
             let inventory_file = (|| -> Result<_> {
                 let mut file = tempfile::Builder::new()
@@ -1472,8 +1476,10 @@ where
                 output.security_violation = true;
                 output.events.clear();
             }
-            if let Some(worker) = worker.filter(|_| output.error.is_none()) {
-                kept_workers.keep(worker);
+            if let Some(worker) = worker.filter(|_| output.error.is_none())
+                && let Some(stage) = &stage
+            {
+                kept_workers.keep(stage, worker);
             }
             slot.finish(output.memory_bytes());
             Some((
@@ -1551,18 +1557,26 @@ where
         Ok(())
     }
 
-    /// How many units that did not start can run in a worker of another unit.
-    fn units_for_kept_workers(&self) -> usize {
-        let items = (self.pending.iter().map(|(_, item)| item)).chain(self.not_replayed.values());
-        let admitted = self.running_units.values();
-        items.filter(|item| takes_more_units(item)).count()
-            + (admitted.filter(|unit| unit.takes_more_units && unit.started.is_none())).count()
+    /// Whether more than `count` units that did not start can run in a kept
+    /// worker of `stage`.
+    fn more_units_than(&self, stage: &str, count: usize) -> bool {
+        let items = (self.pending.iter().map(|(_, item)| item))
+            .chain(self.not_replayed.values())
+            .map(kept_worker_stage);
+        let admitted = (self.running_units.values())
+            .filter(|unit| unit.started.is_none())
+            .map(|unit| unit.kept_worker_stage.as_deref());
+        (items.chain(admitted))
+            .filter(|unit_stage| *unit_stage == Some(stage))
+            .nth(count)
+            .is_some()
     }
 
     /// Ends the kept workers that no waiting unit needs, so they do not hold
     /// memory until the scan ends.
     fn end_idle_workers(&self) {
-        self.kept_workers.end_all_but(self.units_for_kept_workers());
+        self.kept_workers
+            .end_idle(|stage, count| self.more_units_than(stage, count));
     }
 
     fn note_duration(&mut self, index: usize, started: Instant, finished: Instant) {
@@ -1774,9 +1788,11 @@ fn failed_task_output(adapter: AdapterKind, error: &JoinError) -> WorkerOutput {
     }
 }
 
-/// Whether the worker of the unit may run more units of the scan after it.
-fn takes_more_units(item: &AnalysisWorkItem) -> bool {
-    item.spec.adapter == AdapterKind::Web && item.request.is_some()
+/// The stage of a unit whose worker may run more units of that stage.
+fn kept_worker_stage(item: &AnalysisWorkItem) -> Option<&str> {
+    (item.spec.adapter == AdapterKind::Web)
+        .then(|| crate::analysis_read_witness::stage(item))
+        .flatten()
 }
 
 /// The environment variable that names the cache which the units of one scan
@@ -3080,8 +3096,8 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
         Ok(())
     }
 
-    /// A worker that takes further requests runs the Web units one after
-    /// another. A unit that fails there runs again in a worker of its own, one
+    /// A worker that takes further requests runs the Web units of a stage one
+    /// after another. A unit that fails there runs again in a worker of its own, one
     /// that violates the security policy does not, and no worker outlives the
     /// scan.
     #[tokio::test]
@@ -3098,7 +3114,7 @@ import readline from 'node:readline';
 const args = process.argv.slice(2);
 const arg = key => args[args.indexOf(key) + 1];
 const TYPESCRIPT = { typescript_analysis_mode:'semantic-definition-graph', typescript_project_model_status:'ready', typescript_typechecker_status:'definition-graph-emitted', typescript_definition_graph_status:'ready', typescript_semantic_graph_emission:'definition-graph-v1', typescript_semantic_node_count:'0', typescript_semantic_relation_count:'0', typescript_semantic_issue_count:'0', typescript_release_gate:'release-gate-pending' };
-// The last unit has no other after it, so its new worker is not asked to stay.
+// The last unit of a stage has no other after it, so its new worker is not asked to stay.
 const finished = process.env.DEPGRAPH_ANALYSIS_UNIT_REQUESTS === 'stdin' ? '{"analysis_unit_finished":true}\n' : '';
 let earlier = 0;
 const run = file => {
@@ -3126,7 +3142,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
             &worker,
             script.replace("LOG", &serde_json::to_string(&log)?),
         )?;
-        let units = ["a", "b", "fails-later", "violates-later", "c"];
+        let units = ["a", "b", "fails-later", "violates-later", "c", "semantic"];
         let work = units.map(|unit| AnalysisWorkItem {
             read_witness: None,
             key_parts: BTreeMap::new(),
@@ -3135,7 +3151,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
                 "contract_version":"depgraph-analysis-unit-v1",
                 "unit_id":unit,
                 "unit_root":".",
-                "stage":"syntax",
+                "stage":if unit == "semantic" { unit } else { "syntax" },
                 "source_paths":[]
             })),
             checkpoint_key: None,
@@ -3205,13 +3221,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
                 "fails-later",
                 "fails-later",
                 "violates-later",
-                "c"
+                "c",
+                "semantic"
             ]
         );
         let processes = runs.iter().map(|(process, _)| *process).collect::<Vec<_>>();
         assert_eq!(processes[..3], [processes[0]; 3]);
         assert_eq!(processes[3..5], [processes[3]; 2]);
-        assert_eq!(BTreeSet::from_iter(&processes).len(), 3);
+        assert_eq!(BTreeSet::from_iter(&processes).len(), 4);
         #[cfg(unix)]
         for process in processes {
             let process = process.parse::<i32>()?;
