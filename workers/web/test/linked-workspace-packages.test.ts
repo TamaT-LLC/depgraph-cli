@@ -306,11 +306,36 @@ test("npm takes the nearest install beside overrides for other dependencies", as
 test("npm does not take an install that an override for the importer rules out", async (context) => {
   const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
   for (const overrides of [{ "@fx/lib": "3.0.0" }, { "@fx/app": { "@fx/lib": "3.0.0" } }, { "@fx/app@1": { "@fx/lib": "3.0.0" } }, { "@fx/lib": "$@fx/lib" },
+    { "@fx/app@^1": { "@fx/lib": "3.0.0" } }, { "@fx/app@latest": { "@fx/lib": "3.0.0" } },
     // The value for another package explains nothing.
     { "@fx/app": { "@fx/lib": "3.0.0" }, other: { "@fx/lib": "1.5.0" } },
   ]) {
     assert.notEqual((await selectPublished(context, { lock, root: { overrides } })).precision, "exact", JSON.stringify(overrides));
   }
+});
+
+test("an npm override below the name of the root is not for what the root declares", async (context) => {
+  const root = { name: "root", dependencies: { "@fx/ext": "^1.0.0" }, overrides: { root: { "@fx/ext": "3.0.0" } } };
+  const lock = npmLock({ "": root, "node_modules/@fx/ext": { version: "1.5.0" }, "node_modules/other/node_modules/@fx/ext": { version: "1.4.0" } });
+  const workspace = await discoverFixture(context, { lock, root });
+  const owner = workspace.packages.find((record) => record.name === "root")!;
+  const { externalInstances } = selectPackageInstallCandidates(workspace, owner, "@fx/ext");
+  assert.deepEqual(externalInstances, [{ version: "1.5.0", locator: "npm:@fx/ext@1.5.0#node_modules/@fx/ext" }]);
+});
+
+test("many overrides for one package cost little", async (context) => {
+  const count = 4_000;
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.5.0" } });
+  const range = `^1.0.0${Array.from({ length: count }, (_, patch) => ` || 1.0.${patch}`).join("")}`;
+  const app = { dependencies: { "@fx/lib": range } };
+  const overrides = Object.fromEntries(Array.from({ length: count }, (_, patch) => [`@fx/lib@2.0.${patch}`, "2.0.0"]));
+  const start = performance.now();
+  const selection = await selectPublished(context, { lock: npmLock({ [NEAREST]: { version: "1.5.0" } }, {}, app), app, root: { overrides } });
+  assert.doesNotMatch(selection.reason ?? "", /from_lockfile/u);
+  // Comparing the range with each of them takes many seconds.
+  assert.ok(performance.now() - start < 2_000);
+  const few = Object.fromEntries(Object.entries(overrides).slice(0, 2));
+  assert.deepEqual(await selectPublished(context, { lock, root: { overrides: few } }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
 });
 
 test("npm does not take an install from before a change of the range", async (context) => {
