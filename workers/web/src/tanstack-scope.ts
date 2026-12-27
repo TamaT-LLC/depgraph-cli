@@ -1,34 +1,24 @@
 import {
-  isArrowFunction,
   isBlock,
   isCaseBlock,
   isCatchClause,
+  isClassStaticBlockDeclaration,
   isForInStatement,
   isForOfStatement,
   isForStatement,
-  isFunctionDeclaration,
   isFunctionExpression,
-  isMethodDeclaration,
+  isFunctionLikeDeclaration,
   isVariableDeclarationList,
-  type ArrowFunction,
+  NodeFlags,
   type Expression,
   type ForInStatement,
   type ForOfStatement,
   type ForStatement,
-  type FunctionDeclaration,
-  type FunctionExpression,
-  type MethodDeclaration,
   type Node,
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
 import { boundNames, declaredNames, declaredValue } from "./tanstack-module-names";
-
-type FunctionNode = ArrowFunction | FunctionExpression | FunctionDeclaration | MethodDeclaration;
-
-export const isFunctionNode = (node: Node): node is FunctionNode => (
-  isArrowFunction(node) || isFunctionExpression(node) || isFunctionDeclaration(node) || isMethodDeclaration(node)
-);
 
 /** The statements that share the scope of a block or of a `switch`. */
 function scopeStatements(scope: Node): readonly Statement[] {
@@ -50,14 +40,33 @@ function headDeclarations(scope: Node): readonly VariableDeclaration[] {
   return isCatchClause(scope) && scope.variableDeclaration ? [scope.variableDeclaration] : [];
 }
 
+/** Whether a node keeps the `var` declarations inside it. */
+const isVarScope = (node: Node): boolean => isFunctionLikeDeclaration(node) || isClassStaticBlockDeclaration(node);
+
+const isVarBody = (node: Node): boolean => isBlock(node) && isVarScope(node.parent);
+
+/** The names of the `var` declarations inside a node. They leave the blocks around them, but not the function. */
+function varNames(node: Node): string[] {
+  const names = isVariableDeclarationList(node) && (node.flags & NodeFlags.BlockScoped) === 0 ? node.declarations.flatMap(({ name }) => boundNames(name)) : [];
+  node.forEachChild((child) => { if (!isVarScope(child)) names.push(...varNames(child)); });
+  return names;
+}
+
+/** The names for the whole function. Those of its body are not there for the parameters. */
+function functionNames(scope: Node): string[] {
+  if (isVarBody(scope)) return varNames(scope);
+  // Only the code inside a function expression can use the name of the function.
+  return isFunctionExpression(scope) && scope.name ? [scope.name.text] : [];
+}
+
 const NO_NAMES: ReadonlySet<string> = new Set();
 const namesByScope = new WeakMap<Node, ReadonlySet<string>>();
 
 function localNames(scope: Node): ReadonlySet<string> {
   const known = namesByScope.get(scope);
   if (known) return known;
-  const heads = isFunctionNode(scope) ? scope.parameters : headDeclarations(scope);
-  const declared = [...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)];
+  const heads = isFunctionLikeDeclaration(scope) ? scope.parameters : headDeclarations(scope);
+  const declared = [...functionNames(scope), ...heads.flatMap(({ name }) => boundNames(name)), ...scopeStatements(scope).flatMap(declaredNames)];
   // Most nodes around a call declare nothing.
   const names = declared.length === 0 ? NO_NAMES : new Set(declared);
   namesByScope.set(scope, names);
