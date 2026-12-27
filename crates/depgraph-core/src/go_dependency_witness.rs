@@ -5,7 +5,9 @@
 //! decide whether a completed semantic result is reusable. This module
 //! records stable inputs that make an offline Go load eligible for reuse:
 //! module requirements and replacements, workspace membership/replacements,
-//! checksum files, and vendor manifests. A missing or ambiguous input makes
+//! checksum files, and vendor manifests. A vendor directory never proves a
+//! requirement, because the worker loads with `-mod=readonly` and reads the
+//! module cache instead. A missing or ambiguous input makes
 //! the witness unavailable, which deliberately disables semantic reuse. With
 //! [`compute_go_module_witness`], the module-cache contents of the modules the
 //! checksum files list are inputs too, and can prove a requirement.
@@ -204,8 +206,6 @@ struct SourceReader<'a> {
     workspace: Option<WorkspaceManifest>,
     checksums: ListedModules,
     cached_modules: CachedModules,
-    vendored: BTreeMap<String, BTreeSet<String>>,
-    vendor_source_witnesses: BTreeSet<(String, String)>,
     reasons: BTreeSet<String>,
 }
 
@@ -221,8 +221,6 @@ impl<'a> SourceReader<'a> {
             workspace: None,
             checksums: BTreeMap::new(),
             cached_modules: BTreeMap::new(),
-            vendored: BTreeMap::new(),
-            vendor_source_witnesses: BTreeSet::new(),
             reasons: BTreeSet::new(),
         }
     }
@@ -260,10 +258,9 @@ impl<'a> SourceReader<'a> {
                 }
                 continue;
             }
-            if (relative == "vendor/modules.txt" || relative.ends_with("/vendor/modules.txt"))
-                && let Some(contents) = self.read_input(&relative)
-            {
-                self.parse_vendor(&relative, &contents);
+            if relative == "vendor/modules.txt" || relative.ends_with("/vendor/modules.txt") {
+                // The worker's dependency snapshot records its digest.
+                self.read_input(&relative);
             }
         }
         // go.work.sum belongs to the root workspace. A nested module's
@@ -274,7 +271,6 @@ impl<'a> SourceReader<'a> {
             self.parse_checksums(&contents);
         }
         self.validate_workspace_members();
-        self.collect_vendor_source_witnesses();
         let Some(module_cache) = module_cache.filter(|_| self.reasons.is_empty()) else {
             return self.finish();
         };
@@ -318,44 +314,6 @@ impl<'a> SourceReader<'a> {
                 // for an ordinary remote requirement.
                 self.reasons
                     .insert("workspace-member-manifest-unavailable".to_owned());
-            }
-        }
-    }
-
-    fn collect_vendor_source_witnesses(&mut self) {
-        let vendored = self.vendored.clone();
-        for (owner, modules) in vendored {
-            for module_version in modules {
-                let Some((module, _version)) = module_version.split_once('@') else {
-                    self.reasons.insert("vendor-module-invalid".to_owned());
-                    continue;
-                };
-                let prefix = vendor_source_prefix(&owner, module);
-                let start = self
-                    .paths
-                    .partition_point(|path| path.as_str() < prefix.as_str());
-                let source_paths = self.paths[start..]
-                    .iter()
-                    .take_while(|path| path.starts_with(&prefix))
-                    .filter(|path| path.ends_with(".go") && valid_relative_path(path))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if source_paths.is_empty() {
-                    self.reasons.insert("vendor-source-unavailable".to_owned());
-                    continue;
-                }
-                let mut available = true;
-                for path in source_paths {
-                    if self.read_input(&path).is_none() {
-                        available = false;
-                    }
-                }
-                if available {
-                    self.vendor_source_witnesses
-                        .insert((owner.clone(), module_version));
-                } else {
-                    self.reasons.insert("vendor-source-unavailable".to_owned());
-                }
             }
         }
     }
@@ -434,29 +392,6 @@ impl<'a> SourceReader<'a> {
         }
     }
 
-    fn parse_vendor(&mut self, relative: &str, contents: &str) {
-        let owner = relative
-            .strip_suffix("/vendor/modules.txt")
-            .unwrap_or("")
-            .to_owned();
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.starts_with("##") {
-                continue;
-            }
-            let Some(rest) = line.strip_prefix('#') else {
-                continue;
-            };
-            let fields = rest.split_whitespace().collect::<Vec<_>>();
-            if fields.len() >= 2 {
-                self.vendored
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(format!("{}@{}", fields[0], fields[1]));
-            }
-        }
-    }
-
     fn finish(&mut self) -> GoDependencyWitness {
         self.manifests
             .sort_by(|left, right| left.path.cmp(&right.path));
@@ -510,7 +445,7 @@ impl<'a> SourceReader<'a> {
                 replacements.push(self.witness_replacement(&workspace.path, replacement));
             }
         }
-        if !self.checksums.is_empty() || !self.vendored.is_empty() {
+        if !self.checksums.is_empty() {
             has_dependency = true;
         }
         if !has_manifest && self.workspace.is_none() {
@@ -708,28 +643,17 @@ impl<'a> SourceReader<'a> {
         {
             return true;
         }
-        let key = format!("{module}@{version}");
         // A go.sum h1 line authenticates a module version, but it does not
         // prove that the exact module-cache bytes used by the prior scan are
-        // still present. The bytes there now have to hash to it, or an
-        // inventory-visible vendor manifest has to witness the source.
+        // still present. The bytes there now have to hash to it.
         let cached = ModuleVersion {
             module: module.to_owned(),
             version: version.to_owned(),
         };
-        let is_proved = self
-            .checksums
+        self.checksums
             .get(&cached)
             .zip(self.cached_modules.get(&cached))
-            .is_some_and(|(checksums, module)| module.is_proved(checksums));
-        is_proved
-            || self.vendored.iter().any(|(path, values)| {
-                manifest_directory(&owner.path) == path
-                    && values.contains(&key)
-                    && self
-                        .vendor_source_witnesses
-                        .contains(&(path.clone(), key.clone()))
-            })
+            .is_some_and(|(checksums, module)| module.is_proved(checksums))
     }
 
     fn witness_replacement(
@@ -782,23 +706,8 @@ fn member_path(relative: &str) -> String {
     }
 }
 
-fn manifest_directory(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(directory, _)| directory)
-}
-
-fn vendor_source_prefix(owner: &str, module: &str) -> String {
-    let vendor_root = if owner.is_empty() {
-        "vendor".to_owned()
-    } else {
-        format!("{}/vendor", owner)
-    };
-    format!("{}/{}/", vendor_root, escape_module_path(module))
-}
-
 // Go escapes uppercase module path elements in cache directories with a
-// leading ! followed by the lowercase letter. Requiring an exact escaped
-// module prefix avoids treating an unrelated vendored package as proof for a
-// declared dependency.
+// leading ! followed by the lowercase letter.
 pub(crate) fn escape_module_path(module: &str) -> String {
     module
         .chars()
@@ -1219,44 +1128,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn requirement_needs_checksum_or_vendor_witness() {
-        let root = tempfile::tempdir().unwrap();
+    fn write_vendored_module(root: &Path) {
         fs::write(
-            root.path().join("go.mod"),
+            root.join("go.mod"),
             "module example.test/app\n\nrequire example.test/dep v1.2.3\n",
         )
         .unwrap();
-        let result = witness(root.path());
-        assert_eq!(result.status(), "unavailable");
-        assert!(
-            result
-                .reasons()
-                .iter()
-                .any(|reason| reason == "dependency-checksum-missing")
-        );
         fs::write(
-            root.path().join("go.sum"),
+            root.join("go.sum"),
             "example.test/dep v1.2.3 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n",
         )
         .unwrap();
-        let result = witness(root.path());
-        assert_eq!(result.status(), "unavailable");
-        fs::create_dir_all(root.path().join("vendor")).unwrap();
+        fs::create_dir_all(root.join("vendor/example.test/dep")).unwrap();
         fs::write(
-            root.path().join("vendor/modules.txt"),
+            root.join("vendor/modules.txt"),
             "# example.test/dep v1.2.3\n## explicit\nexample.test/dep\n",
         )
         .unwrap();
-        fs::create_dir_all(root.path().join("vendor/example.test/dep")).unwrap();
-        fs::write(
-            root.path().join("vendor/example.test/dep/dep.go"),
-            "package dep\n\nfunc Value() int { return 1 }\n",
-        )
-        .unwrap();
+        fs::write(root.join("vendor/example.test/dep/dep.go"), "package dep\n").unwrap();
+    }
+
+    #[test]
+    fn checksums_and_vendored_sources_do_not_prove_a_requirement() {
+        let root = tempfile::tempdir().unwrap();
+        write_vendored_module(root.path());
         let result = witness(root.path());
-        assert_eq!(result.status(), "complete");
-        assert!(result.is_cacheable());
+        assert!(!result.is_cacheable());
+        assert_eq!(result.reasons(), ["dependency-checksum-missing"]);
     }
 
     #[test]
@@ -1305,77 +1203,16 @@ mod tests {
     }
 
     #[test]
-    fn vendor_source_content_is_part_of_the_witness() {
+    fn the_vendor_manifest_is_part_of_the_witness() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(
-            root.path().join("go.mod"),
-            "module example.test/app\n\nrequire example.test/dep v1.2.3\n",
-        )
-        .unwrap();
-        fs::create_dir_all(root.path().join("vendor/example.test/dep")).unwrap();
-        fs::write(
-            root.path().join("vendor/modules.txt"),
-            "# example.test/dep v1.2.3\n## explicit\nexample.test/dep\n",
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("vendor/example.test/dep/dep.go"),
-            "package dep\n\nconst Value = 1\n",
-        )
-        .unwrap();
+        write_vendored_module(root.path());
         let first = witness(root.path());
-        assert_eq!(first.status(), "complete");
-        fs::write(
-            root.path().join("vendor/example.test/dep/dep.go"),
-            "package dep\n\nconst Value = 2\n",
-        )
-        .unwrap();
-        let second = witness(root.path());
-        assert_eq!(second.status(), "complete");
-        assert_ne!(first.fingerprint(), second.fingerprint());
-    }
-
-    #[test]
-    fn parent_vendor_source_does_not_prove_nested_module_dependency() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("nested")).unwrap();
-        fs::create_dir_all(root.path().join("vendor/example.test/dep")).unwrap();
-        fs::write(
-            root.path().join("go.mod"),
-            "module example.test/root\n\nrequire example.test/dep v1.2.3\n",
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("nested/go.mod"),
-            "module example.test/nested\n\nrequire example.test/dep v1.2.3\n",
-        )
-        .unwrap();
         fs::write(
             root.path().join("vendor/modules.txt"),
-            "# example.test/dep v1.2.3\n## explicit\nexample.test/dep\n",
+            "# example.test/dep v1.2.4\n## explicit\nexample.test/dep\n",
         )
         .unwrap();
-        fs::write(
-            root.path().join("vendor/example.test/dep/dep.go"),
-            "package dep\n\nconst Value = 1\n",
-        )
-        .unwrap();
-        let result = compute_go_dependency_witness(
-            root.path(),
-            &[
-                "go.mod".to_owned(),
-                "nested/go.mod".to_owned(),
-                "vendor/modules.txt".to_owned(),
-                "vendor/example.test/dep/dep.go".to_owned(),
-            ],
-        );
-        assert_eq!(result.status(), "unavailable");
-        assert!(
-            result
-                .reasons()
-                .iter()
-                .any(|reason| reason == "dependency-checksum-missing")
-        );
+        assert_ne!(first.fingerprint(), witness(root.path()).fingerprint());
     }
 
     #[test]

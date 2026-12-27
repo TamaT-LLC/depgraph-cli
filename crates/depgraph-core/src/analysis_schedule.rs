@@ -1034,7 +1034,7 @@ fn prepare_source_batch_context_indexed(
         read_witness,
     } = batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
     // Compiler inputs outside the repository need their own content proof.
-    // Go's conservative witness permits local/workspace/vendor dependencies
+    // Go's conservative witness permits local and workspace dependencies
     // and declines reuse for unproved module-cache inputs. Those are proved
     // by their bytes, for the unit's own closure and its workspace: no other
     // module takes part in its load, whether it can be proved or not.
@@ -2235,19 +2235,38 @@ mod tests {
         assert!(!go_context(root, "app", None)?.semantic_reusable);
         assert!(!go_context(root, "other", Some(cache.path()))?.semantic_reusable);
 
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        assert!(!go_context(root, "app", Some(cache.path()))?.semantic_reusable);
+        Ok(())
+    }
+
+    #[test]
+    fn a_vendored_unit_is_reused_only_while_the_module_cache_proves_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = temp.path();
+        write_go_module(root, "app", "example.test/Dep")?;
         // The worker loads with `-mod=readonly`, which leaves `vendor` out.
-        std::fs::create_dir_all(root.join("app/vendor"))?;
+        let vendored = root.join("app/vendor/example.test/Dep");
+        std::fs::create_dir_all(&vendored)?;
+        std::fs::write(vendored.join("dep.go"), "package dep\n")?;
+        // The same module by its escaped name, so neither spelling is a proof.
+        let escaped = root.join("app/vendor/example.test/!dep");
+        std::fs::create_dir_all(&escaped)?;
+        std::fs::write(escaped.join("dep.go"), "package dep\n")?;
         std::fs::write(
             root.join("app/vendor/modules.txt"),
             "# example.test/Dep v1.0.0\n## explicit\nexample.test/Dep\n",
         )?;
-        assert!(
-            go_context(root, "app", Some(cache.path()))?
-                .go_modules
-                .is_some()
-        );
 
+        assert!(!go_context(root, "app", Some(cache.path()))?.semantic_reusable);
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let proved = go_context(root, "app", Some(cache.path()))?;
+        assert!(proved.semantic_reusable);
+        assert!(proved.go_modules.is_some());
         std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        assert!(!go_context(root, "app", Some(cache.path()))?.semantic_reusable);
+        std::fs::remove_dir_all(source)?;
         assert!(!go_context(root, "app", Some(cache.path()))?.semantic_reusable);
         Ok(())
     }
