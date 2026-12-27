@@ -93,17 +93,18 @@ fn ends_with_member_access(before: &str) -> bool {
     nearby.match_indices('.').any(|(index, _)| {
         is_blank(&nearby[index + 1..])
             && !nearby[..index].ends_with('.')
+            && (start == 0 || nearby[..index].contains('\n'))
             && !may_be_in_comment(&nearby[..index])
     })
 }
 
-/// Whether a comment is open at the end of the text. The `//` of a URL opens none.
+/// Whether a comment is open at the end of the text. The `//` of a web address opens none.
 fn may_be_in_comment(text: &str) -> bool {
     let line = text.rsplit('\n').next().unwrap_or(text);
     text.rfind("/*") > text.rfind("*/")
-        || line
-            .match_indices("//")
-            .any(|(index, _)| !line[..index].ends_with(':'))
+        || line.match_indices("//").any(|(index, _)| {
+            !line[..index].ends_with("http:") && !line[..index].ends_with("https:")
+        })
 }
 
 /// Whether the text holds only spaces and comments.
@@ -693,11 +694,18 @@ import Card from "./Card.astro";
             "<p>it's</p>{ready && (\n  // Load it. /* chunk */\n  import(\"./a\")\n)}",
             "<p>{name}, it's</p>{t('Saved.')}\n{ready && (\n  import(\"./a\")\n)}",
             "<p>{name}, it's</p>{ready && (\n  // Don't block the page.\n  import(\"./a\")\n)}",
+            "<p>it's</p>{ready ? cached :// Load lazily.\n  import.defer(\"./a\")}",
+            "<p>it's</p>{ready ? cached://Load lazily.\n  import.defer(\"./a\")}",
             "{[...\n  import(\"./a\")]}",
             r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
         ] {
             assert_eq!(extract_astro(loader)?, ["./a"], "{loader}");
         }
+        let long_comment = format!(
+            "<p>it's</p>{{ready && (\n  // {}.\n  import(\"./a\")\n)}}",
+            "読み込み".repeat(200)
+        );
+        assert_eq!(extract_astro(&long_comment)?, ["./a"]);
         Ok(())
     }
 
