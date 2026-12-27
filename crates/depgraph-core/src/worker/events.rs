@@ -1,9 +1,16 @@
 //! Compact retention of one worker's validated event stream (#598).
 
-use std::io::{BufRead, BufReader, BufWriter, Lines, Seek, Write};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, BufWriter, Lines, Seek, Write},
+    sync::{PoisonError, RwLock},
+};
 
 use anyhow::{Context, Result, ensure};
-use depgraph_protocol::{CommonFields, GraphEventKind, GraphObject, GraphObjects, ProtocolEvent};
+use depgraph_protocol::{
+    CompactEvidenceDecoder, CompactProfiles, ExpandedEvidence, GraphEventKind, GraphObject,
+    ProtocolError, ProtocolEvent, ProtocolValidator, evidence_site, normalize_conditions,
+};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -327,71 +334,255 @@ fn ensure_all_read(read: usize, count: usize) -> Result<()> {
     Ok(())
 }
 
-/// The accepted events of a stream whose graph objects the validator keeps.
-///
-/// Encoding an object takes longer than checking it. So only its place in the
-/// stream is noted while the stream is checked, and the objects are encoded
-/// together at the end.
+/// How the events of a stream are completed and written on other threads than
+/// the one that checks them.
+pub(crate) struct EventPreparation {
+    /// The profiles declared so far, when the worker may leave out evidence.
+    profiles: Option<RwLock<CompactProfiles>>,
+    /// Whether graph events are kept as text.
+    writes_text: bool,
+}
+
+/// An event with its own evidence, and its text.
+pub(crate) struct PreparedEvent {
+    pub(crate) event: ProtocolEvent,
+    /// `None` when its profile was not declared yet, or when completing it adds
+    /// much.
+    evidence: Option<ExpandedEvidence>,
+    text: Option<GraphEventText>,
+    /// The place among the accepted sites of the one whose evidence the event
+    /// stands for.
+    site: Option<usize>,
+}
+
+/// The text of a graph event, as [`EncodedEvent::from_protocol`] writes it. An
+/// edge that stands for the evidence of its site has none.
+struct GraphEventText {
+    event: EncodedEvent,
+    /// Where the evidence of a dependency site starts.
+    evidence_start: usize,
+}
+
+/// How many times its size an event may grow by before that is counted.
+const MAX_AHEAD_EXPANSION: usize = 4;
+
+/// How the text of an event ends after its evidence.
+const EVENT_END: &str = "}}";
+
+impl EventPreparation {
+    pub(crate) fn new(compact_evidence: bool, writes_text: bool) -> Self {
+        Self {
+            profiles: compact_evidence.then(RwLock::default),
+            writes_text,
+        }
+    }
+
+    /// Makes the declared profiles known to the threads that prepare events.
+    pub(crate) fn declare(&self, declared: &CompactProfiles) {
+        if let Some(profiles) = &self.profiles {
+            *profiles.write().unwrap_or_else(PoisonError::into_inner) = declared.clone();
+        }
+    }
+
+    /// Completes `event`, which was read from `json_len` bytes, and writes it
+    /// through `buffer`.
+    pub(crate) fn prepare(
+        &self,
+        buffer: &mut Vec<u8>,
+        event: ProtocolEvent,
+        json_len: usize,
+    ) -> PreparedEvent {
+        // Many events are prepared before the thread that checks them counts what
+        // that added to the stream. So an event that could grow much is left to
+        // that thread.
+        self.prepare_within(buffer, event, json_len.saturating_mul(MAX_AHEAD_EXPANSION))
+    }
+
+    fn prepare_within(
+        &self,
+        buffer: &mut Vec<u8>,
+        mut event: ProtocolEvent,
+        most_added: usize,
+    ) -> PreparedEvent {
+        let evidence = match &self.profiles {
+            None => Some(ExpandedEvidence::COMPLETE),
+            Some(profiles) => {
+                let profiles = profiles.read().unwrap_or_else(PoisonError::into_inner);
+                profiles.expand(&mut event, most_added)
+            }
+        };
+        let text = if self.writes_text && evidence.is_some() {
+            normalize_conditions(&mut event);
+            GraphEventText::write(buffer, &mut event)
+        } else {
+            None
+        };
+        PreparedEvent {
+            event,
+            evidence,
+            text,
+            site: None,
+        }
+    }
+}
+
+impl GraphEventText {
+    /// `None` for an event that is no graph event.
+    fn write(buffer: &mut Vec<u8>, event: &mut ProtocolEvent) -> Option<Self> {
+        let name = event.event_name();
+        if let ProtocolEvent::DependencySite(site) = event {
+            let evidence = std::mem::take(&mut site.site.evidence);
+            let mut evidence_start = 0;
+            let event = EncodedEvent::write(buffer, name, |json| {
+                GraphObject::Site(&site.site).write_event_json(json, &site.common);
+                evidence_start = json.len() - NO_EVIDENCE_END.len();
+                json.truncate(evidence_start);
+                serde_json::to_writer(&mut *json, &evidence).expect("evidence always serializes");
+                json.extend_from_slice(EVENT_END.as_bytes());
+            });
+            site.site.evidence = evidence;
+            return Some(Self {
+                event,
+                evidence_start,
+            });
+        }
+        let object = match &*event {
+            ProtocolEvent::NodeUpsert(event) => GraphObject::Node(&event.node),
+            ProtocolEvent::EdgeUpsert(event) => GraphObject::Edge(&event.edge),
+            ProtocolEvent::Diagnostic(event) => GraphObject::Diagnostic(&event.diagnostic),
+            _ => return None,
+        };
+        let common = event.common();
+        Some(Self {
+            event: EncodedEvent::write(buffer, name, |json| {
+                object.write_event_json(json, common);
+            }),
+            evidence_start: 0,
+        })
+    }
+
+    /// The evidence of a dependency site.
+    fn site_evidence(&self) -> &str {
+        let json = self.event.as_json();
+        &json[self.evidence_start..json.len() - EVENT_END.len()]
+    }
+}
+
+/// How the text of a site or edge without evidence ends.
+const NO_EVIDENCE_END: &str = "[]}}";
+
+impl PreparedEvent {
+    /// Completes the event with what the events before it tell, and counts what
+    /// that adds to the stream. `decoder` reads what the worker leaves out.
+    pub(crate) fn complete(
+        mut self,
+        buffer: &mut Vec<u8>,
+        preparation: &EventPreparation,
+        decoder: &mut CompactEvidenceDecoder,
+        validator: &ProtocolValidator,
+        accepted: &AcceptedEvents,
+    ) -> Result<Self, ProtocolError> {
+        if let ProtocolEvent::ProfileDeclared(declared) = &mut self.event {
+            decoder.declare(&mut declared.profile)?;
+            preparation.declare(decoder.profiles());
+        } else if self.evidence.is_none() {
+            // Its profile may have been declared while it was prepared.
+            self = preparation.prepare_within(buffer, self.event, usize::MAX);
+        }
+        match (self.evidence, &self.event) {
+            (Some(ExpandedEvidence::Complete { added }), _) => decoder.account(added)?,
+            (Some(ExpandedEvidence::OfSite), ProtocolEvent::EdgeUpsert(event)) => {
+                let site = evidence_site(&event.edge, |id| validator.dependency_site(id))?;
+                let place = accepted.site_places.get(&site.id).copied();
+                let place = place.expect("the validator knows only accepted sites");
+                decoder.account(accepted.sites[place].site_evidence().len())?;
+                self.site = Some(place);
+            }
+            // Validating the event refuses its profile.
+            _ => {}
+        }
+        Ok(self)
+    }
+
+    /// Validates the event, and adds it to `accepted` if that keeps it as text.
+    pub(crate) fn validate(
+        self,
+        validator: &mut ProtocolValidator,
+        accepted: Option<&mut AcceptedEvents>,
+    ) -> Result<(), ProtocolError> {
+        let Self {
+            event,
+            evidence,
+            text,
+            site,
+        } = self;
+        let evidence = evidence.unwrap_or(ExpandedEvidence::COMPLETE);
+        validator.push_expanded(event, evidence, |event| {
+            if let Some(accepted) = accepted {
+                accepted.push(event, text, site);
+            }
+        })
+    }
+}
+
+/// The accepted events of a stream, as text.
 #[derive(Default)]
 pub(crate) struct AcceptedEvents {
-    /// The fields that all events of the stream share, and one `seq`.
-    common: Option<CommonFields>,
     events: Vec<AcceptedEvent>,
+    sites: Vec<GraphEventText>,
+    /// Where the first event of each dependency site is in `sites`.
+    site_places: HashMap<String, usize>,
 }
 
 enum AcceptedEvent {
-    Encoded(EncodedEvent),
-    /// The event of the kept graph object with this ID.
-    Graph {
-        kind: GraphEventKind,
-        id: Box<str>,
-        seq: u64,
-    },
+    Whole(EncodedEvent),
+    /// The next of the sites.
+    Site,
+    /// An edge that stands for the evidence of the site at this place.
+    EdgeOfSite(EncodedEvent, usize),
 }
 
 impl AcceptedEvents {
-    /// Notes an event that the validator accepted.
-    pub(crate) fn push(&mut self, event: &ProtocolEvent) {
-        let (kind, id) = match event {
-            ProtocolEvent::NodeUpsert(event) => (GraphEventKind::Node, &event.node.id),
-            ProtocolEvent::DependencySite(event) => (GraphEventKind::Site, &event.site.id),
-            ProtocolEvent::EdgeUpsert(event) => (GraphEventKind::Edge, &event.edge.id),
-            ProtocolEvent::Diagnostic(event) => (GraphEventKind::Diagnostic, &event.diagnostic.id),
-            _ => {
-                let encoded = EncodedEvent::from_protocol(event);
-                return self.events.push(AcceptedEvent::Encoded(encoded));
+    fn push(&mut self, event: &ProtocolEvent, text: Option<GraphEventText>, site: Option<usize>) {
+        self.events.push(match (event, text, site) {
+            (_, None, _) => AcceptedEvent::Whole(EncodedEvent::from_protocol(event)),
+            (ProtocolEvent::DependencySite(event), Some(text), _) => {
+                let place = self.sites.len();
+                self.site_places
+                    .entry(event.site.id.clone())
+                    .or_insert(place);
+                self.sites.push(text);
+                AcceptedEvent::Site
             }
-        };
-        let common = event.common();
-        self.common.get_or_insert_with(|| common.clone());
-        self.events.push(AcceptedEvent::Graph {
-            kind,
-            id: id.as_str().into(),
-            seq: common.seq,
+            (_, Some(text), Some(site)) => AcceptedEvent::EdgeOfSite(text.event, site),
+            (_, Some(text), None) => AcceptedEvent::Whole(text.event),
         });
     }
 
-    /// Encodes the events, whose graph objects are among `objects`.
-    pub(crate) fn encode(self, objects: GraphObjects<'_>) -> WorkerEvents {
-        let Self { common, events } = self;
-        let object = |kind: GraphEventKind, id: &str| match kind {
-            GraphEventKind::Node => objects.nodes.get(id).map(GraphObject::Node),
-            GraphEventKind::Site => objects.sites.get(id).map(GraphObject::Site),
-            GraphEventKind::Edge => objects.edges.get(id).map(GraphObject::Edge),
-            GraphEventKind::Diagnostic => objects.diagnostics.get(id).map(GraphObject::Diagnostic),
-        };
-        let encode = |buffer: &mut Vec<u8>, event: &AcceptedEvent| match event {
-            AcceptedEvent::Encoded(event) => event.clone(),
-            AcceptedEvent::Graph { kind, id, seq } => {
-                let object = object(*kind, id).expect("the validator keeps accepted objects");
-                let common = common.as_ref().expect("a graph event noted these fields");
-                EncodedEvent::write(buffer, kind.event_name(), |json| {
-                    object.write_event_json(json, common, *seq);
-                })
-            }
-        };
+    /// Gives every edge the evidence that it stands for.
+    pub(crate) fn finish(self) -> WorkerEvents {
+        let Self {
+            mut events, sites, ..
+        } = self;
+        depgraph_protocol::parallel::update_all(
+            &mut events,
+            || (),
+            |(), event| {
+                if let AcceptedEvent::EdgeOfSite(edge, site) = event {
+                    let start = edge.as_json().strip_suffix(NO_EVIDENCE_END);
+                    let start = start.expect("the edge was written without evidence");
+                    let whole = [start, sites[*site].site_evidence(), EVENT_END].concat();
+                    edge.replace_json(whole);
+                }
+            },
+        );
+        let mut sites = sites.into_iter().map(|site| site.event);
+        let events = events.into_iter().map(|event| match event {
+            AcceptedEvent::Whole(event) | AcceptedEvent::EdgeOfSite(event, _) => event,
+            AcceptedEvent::Site => sites.next().expect("every site has its text"),
+        });
         WorkerEvents {
-            events: depgraph_protocol::parallel::map_all(&events, Vec::new, encode),
+            events: events.collect(),
         }
     }
 }
@@ -417,7 +608,6 @@ impl FromIterator<Value> for WorkerEvents {
 mod tests {
     use super::*;
     use anyhow::bail;
-    use depgraph_protocol::ProtocolValidator;
     use serde_json::json;
 
     fn stream() -> Vec<Value> {
@@ -494,25 +684,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deferred_encoding_matches_encoding_each_event() {
-        let fixture =
-            include_str!("../../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson");
+    /// Prepares and validates the events like a scan, and returns their text.
+    fn accepted_texts(events: Vec<ProtocolEvent>, compact: bool) -> WorkerEvents {
+        let preparation = EventPreparation::new(compact, true);
+        let mut decoder = CompactEvidenceDecoder::new();
         let mut validator = ProtocolValidator::for_safe_scan().without_graph_event_retention();
         let mut accepted = AcceptedEvents::default();
-        let mut typed = Vec::new();
+        let mut buffer = Vec::new();
+        for event in events {
+            let mut prepared = preparation.prepare(&mut buffer, event, usize::MAX);
+            if compact {
+                prepared = prepared
+                    .complete(
+                        &mut buffer,
+                        &preparation,
+                        &mut decoder,
+                        &validator,
+                        &accepted,
+                    )
+                    .expect("complete event");
+            }
+            prepared
+                .validate(&mut validator, Some(&mut accepted))
+                .expect("valid fixture stream");
+        }
+        accepted.finish()
+    }
+
+    #[test]
+    fn prepared_events_match_encoding_each_event() {
+        let fixture =
+            include_str!("../../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson");
+        let mut typed = Vec::<ProtocolEvent>::new();
         for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
             let mut event: Value = serde_json::from_str(line).expect("fixture event");
             // An object may be repeated under a new sequence number.
             for _ in 0..=usize::from(event["event"] == "node_upsert") {
                 event["seq"] = json!(typed.len() + 1);
-                let event = serde_json::from_value(event.clone()).expect("fixture event");
-                validator
-                    .push_observed(event, |event| {
-                        accepted.push(event);
-                        typed.push(event.clone());
-                    })
-                    .expect("valid fixture stream");
+                typed.push(serde_json::from_value(event.clone()).expect("fixture event"));
             }
         }
         for name in [
@@ -526,11 +735,53 @@ mod tests {
                 "{name}"
             );
         }
+        let events = typed.clone();
+        typed.iter_mut().for_each(normalize_conditions);
         let expected = WorkerEvents {
             events: typed.iter().map(EncodedEvent::from_protocol).collect(),
         };
-        assert_eq!(accepted.encode(validator.graph_objects()), expected);
         assert_eq!(WorkerEvents::from_protocol(&typed), expected);
+        assert_eq!(accepted_texts(events, false), expected);
+    }
+
+    #[test]
+    fn compact_events_are_completed_to_the_text_of_whole_events() {
+        let fixture = include_str!(
+            "../../../depgraph-protocol/tests/fixtures/protocol-v1.semantic.golden.ndjson"
+        );
+        let mut site_evidence = HashMap::new();
+        let mut whole = Vec::new();
+        let mut compact = Vec::new();
+        let mut shared = 0;
+        for line in fixture.lines() {
+            let mut event = serde_json::from_str::<ProtocolEvent>(line).expect("fixture event");
+            let mut without = event.clone();
+            match (&mut event, &mut without) {
+                (_, ProtocolEvent::ProfileDeclared(event)) => {
+                    let encoding = json!("compact-evidence-v1");
+                    let properties = &mut event.profile.properties;
+                    properties.insert("evidence_encoding".into(), encoding);
+                }
+                (ProtocolEvent::DependencySite(event), _) => {
+                    let site = &event.site;
+                    site_evidence.insert(site.id.clone(), site.evidence.clone());
+                }
+                (ProtocolEvent::EdgeUpsert(event), ProtocolEvent::EdgeUpsert(without)) => {
+                    let site = event.edge.site_id.as_ref();
+                    if let Some(evidence) = site.and_then(|id| site_evidence.get(id)) {
+                        event.edge.evidence.clone_from(evidence);
+                        without.edge.evidence.clear();
+                        shared += 1;
+                    }
+                }
+                _ => {}
+            }
+            whole.push(event);
+            compact.push(without);
+        }
+        assert!(shared > 0);
+        let expected = accepted_texts(whole, false);
+        assert_eq!(accepted_texts(compact, true), expected);
     }
 
     #[test]

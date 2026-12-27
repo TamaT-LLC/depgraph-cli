@@ -92,18 +92,91 @@ pub fn map_chunks_ahead<'a, T: Sync, S, R: Send, O>(
             .map(|thread| {
                 let (sender, receiver) = mpsc::sync_channel(WAITING_CHUNKS);
                 scope.spawn(move || {
-                    let mut state = state();
-                    for chunk in chunks().skip(thread).step_by(threads) {
-                        if sender.send(map(&mut state, chunk)).is_err() {
-                            return;
-                        }
-                    }
+                    let chunks = chunks().skip(thread).step_by(threads);
+                    send_mapped(chunks, state(), map, &sender);
                 });
                 receiver
             })
             .collect::<Vec<_>>();
         let mut in_turn = results.iter().cycle();
         consume(&mut std::iter::from_fn(|| in_turn.next()?.recv().ok()))
+    })
+}
+
+/// Sends the mapped `items` until nothing receives them.
+fn send_mapped<T, S, R>(
+    items: impl IntoIterator<Item = T>,
+    mut state: S,
+    map: impl Fn(&mut S, T) -> R,
+    results: &mpsc::SyncSender<R>,
+) {
+    for item in items {
+        if results.send(map(&mut state, item)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Maps the blocks that `blocks` receives like [`map_ahead`], while more of them
+/// arrive. It takes other threads only once `size` of the blocks that wait adds
+/// up to `min_parallel_size`.
+///
+/// What `consume` leaves in the iterator is discarded, and mapping stops.
+pub fn map_received_ahead<T: Send, S, R: Send, O>(
+    blocks: &mpsc::Receiver<T>,
+    size: impl Fn(&T) -> usize,
+    min_parallel_size: usize,
+    state: impl Fn() -> S + Sync,
+    map: impl Fn(&mut S, T) -> R + Sync,
+    consume: impl FnOnce(&mut dyn Iterator<Item = R>) -> O,
+) -> O {
+    let threads = available_threads();
+    let mut first = Vec::new();
+    let mut waiting = 0;
+    while threads > 1 && waiting < min_parallel_size {
+        let Ok(block) = blocks.recv() else { break };
+        waiting += size(&block);
+        first.push(block);
+    }
+    if threads == 1 || waiting < min_parallel_size {
+        let mut state = state();
+        let blocks = first.into_iter().chain(blocks.iter());
+        return consume(&mut blocks.map(|block| map(&mut state, block)));
+    }
+    let (state, map) = (&state, &map);
+    thread::scope(|scope| {
+        let mappers = (0..threads)
+            .map(|_| {
+                let (sender, dealt) = mpsc::channel();
+                let (result_sender, results) = mpsc::sync_channel(WAITING_CHUNKS);
+                scope.spawn(move || send_mapped(dealt, state(), map, &result_sender));
+                (sender, results)
+            })
+            .collect::<Vec<_>>();
+        // Blocks are dealt out in turn, so taking the results in turn restores
+        // their order. A mapper only goes away with a panic, which the scope
+        // passes on.
+        let mut senders = mappers.iter().map(|(sender, _)| sender).cycle();
+        let mut results = mappers.iter().map(|(_, results)| results).cycle();
+        let mut unfinished = 0_usize;
+        let mut deal = |block| senders.next()?.send(block).ok();
+        for block in first {
+            unfinished += 1;
+            deal(block);
+        }
+        consume(&mut iter::from_fn(|| {
+            while let Ok(block) = blocks.try_recv() {
+                unfinished += 1;
+                deal(block)?;
+            }
+            if unfinished == 0 {
+                let block = blocks.recv().ok()?;
+                unfinished += 1;
+                deal(block)?;
+            }
+            unfinished -= 1;
+            results.next()?.recv().ok()
+        }))
     })
 }
 
@@ -241,6 +314,39 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ITEMS: usize = MIN_ITEMS_PER_THREAD * 3 + 17;
+
+    #[test]
+    fn received_blocks_keep_their_order() {
+        let mapped = |blocks: usize, taken: usize| {
+            let (sender, receiver) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    (0..blocks).for_each(|block| sender.send(block).expect("receiver"))
+                });
+                map_received_ahead(
+                    &receiver,
+                    |_| 1,
+                    8,
+                    || 0,
+                    |calls, block| {
+                        *calls += 1;
+                        assert!(*calls <= blocks);
+                        block * 2
+                    },
+                    |results| {
+                        let kept = results.take(taken).collect::<Vec<_>>();
+                        // The end stays the end.
+                        assert_eq!(results.next().is_none(), kept.len() == blocks);
+                        kept
+                    },
+                )
+            })
+        };
+        for (blocks, taken) in [(0, 1), (7, 9), (8, 9), (1_000, 2_000), (1_000, 40)] {
+            let expected = (0..blocks.min(taken)).map(|block| block * 2);
+            assert_eq!(mapped(blocks, taken), expected.collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn results_keep_the_input_order() {
