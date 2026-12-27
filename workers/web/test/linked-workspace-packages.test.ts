@@ -219,6 +219,10 @@ test("npm takes a version outside the range only when an override explains it", 
   const unexplained: Manifest[] = [
     {}, { overrides: { other: "2.0.0" } }, { overrides: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": { ".": "3.0.0" } } },
     { overrides: { "@fx/lib": "$@fx/lib" }, dependencies: { "@fx/lib": "3.0.0" } }, { overrides: { "@fx/lib": "npm:@other/lib@3.0.0" } },
+    // npm rejects a reference to a dependency that the root does not declare.
+    { overrides: { "@fx/lib": "$@fx/lib" } },
+    // These are for ranges that the importer does not declare.
+    { overrides: { "@fx/lib@^2.0.0": "2.0.0" } }, { overrides: { "@fx/lib@<1": "2.0.0" } },
     // This one is for a dependency of the package.
     { overrides: { "@fx/lib": { other: "2.0.0" } } },
   ];
@@ -226,6 +230,29 @@ test("npm takes a version outside the range only when an override explains it", 
     const selection = await selectPublished(context, { lock, root });
     assert.notEqual(selection.precision, "exact", JSON.stringify(root));
   }
+});
+
+test("an npm override for another range does not hide the nearest install", async (context) => {
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, "node_modules/other/node_modules/@fx/lib": { version: "1.4.0" } });
+  for (const selector of ["^2.0.0", "2", "<1.0.0", "~2.1", ">=2.0.0 <3.0.0", "0.x || ^3.0.0"]) {
+    const root = { overrides: { [`@fx/lib@${selector}`]: "2.0.0" } };
+    assert.deepEqual(await selectPublished(context, { lock, root }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`), selector);
+  }
+  // These share a version with the declared range, or cannot be read.
+  for (const selector of ["^1.2.0", "<2.0.0", ">1.9.0", "1.x", "*", "0.x || 1.8.0", "^2.0.0-rc.1", "latest"]) {
+    const root = { overrides: { [`@fx/lib@${selector}`]: "2.0.0" } };
+    assert.notEqual((await selectPublished(context, { lock, root })).precision, "exact", selector);
+  }
+});
+
+test("a deep directory in package-lock.json that the repository does not have costs nothing", async (context) => {
+  const deep = `${"a/".repeat(20_000)}a`;
+  const app = { dependencies: { "@fx/lib": "^1.0.0" } };
+  const lock = npmLock({ [NEAREST]: { version: "1.5.0" }, [deep]: app });
+  const start = performance.now();
+  assert.deepEqual(await selectPublished(context, { lock }), placed(`npm:@fx/lib@1.5.0#${NEAREST}`));
+  // Looking for an install in each of its parents takes seconds.
+  assert.ok(performance.now() - start < 1_000);
 });
 
 test("npm takes a prerelease that the range does not admit only when an override explains it", async (context) => {
