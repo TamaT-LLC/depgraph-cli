@@ -254,13 +254,15 @@ fn hint(
             let target = field("target_name")
                 .filter(|_| field("target_kind") == Some("test"))
                 .or_else(|| path.and_then(integration_target));
-            (target.is_some() || package.is_some()).then(|| TestRunHint::Cargo {
-                package: cargo_package
-                    .and_then(|package| package.name)
-                    .or(package)
-                    .map(str::to_owned),
-                manifest_path: cargo_package.map(|package| package.manifest_path.to_owned()),
-                integration_test: target.map(str::to_owned),
+            (target.is_some() || package.is_some() || cargo_package.is_some()).then(|| {
+                TestRunHint::Cargo {
+                    package: cargo_package
+                        .and_then(|package| package.name)
+                        .or(package)
+                        .map(str::to_owned),
+                    manifest_path: cargo_package.map(|package| package.manifest_path.to_owned()),
+                    integration_test: target.map(str::to_owned),
+                }
             })
         }
         "go" => {
@@ -293,7 +295,7 @@ struct CargoPackage<'a> {
 }
 
 /// ファイルに最も近いパッケージ。`packages` はディレクトリから引ける。値が `None` の
-/// ディレクトリには、スキャンが読み飛ばした `Cargo.toml` がある。
+/// ディレクトリには、グラフにパッケージのない `Cargo.toml` がある。
 fn closest_cargo_package<'a>(
     packages: &BTreeMap<&str, Option<CargoPackage<'a>>>,
     path: &str,
@@ -504,10 +506,8 @@ fn apply_conftests<'a>(
             insert_candidate(&mut conftests, directory, candidate.clone());
         }
     }
-    let mut deleted = BTreeSet::new();
     for node in deleted_nodes {
         check_impact_cancellation(cancellation)?;
-        deleted.insert(node.id.as_str());
         if let Some(directory) = path_of(node).and_then(conftest_directory) {
             insert_candidate(&mut conftests, directory, changed_candidate(node));
         }
@@ -518,9 +518,6 @@ fn apply_conftests<'a>(
     for (&path, &node) in &files.tests {
         check_impact_cancellation(cancellation)?;
         let id = node.id.as_str();
-        if deleted.contains(id) {
-            continue;
-        }
         let applied: Vec<_> = ancestor_directories(path)
             .filter_map(|directory| conftests.get(directory))
             .collect();
@@ -771,6 +768,8 @@ pub fn select_affected_tests(
         TestImpact::ChangedSet(result) => (result.complete, result.mappings.as_slice(), &[][..]),
         TestImpact::Deleted(result) => (true, &[][..], result.deleted_nodes.as_slice()),
     };
+    let deleted: BTreeSet<_> = deleted_nodes.iter().map(|node| &node.id).collect();
+    pytest.tests.retain(|_, node| !deleted.contains(&node.id));
     let without_path = apply_conftests(&mut candidates, deleted_nodes, &pytest, cancellation)?;
     // コミットしていない編集はスキャンのあとかもしれない。テストを足した場合に備えて残す。
     for mapping in mappings {
@@ -784,11 +783,19 @@ pub fn select_affected_tests(
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
     let mut packages = BTreeMap::new();
+    // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
+    // 足した) は None のまま残り、上のパッケージを引かせない。消した `Cargo.toml` は使わない。
     let mut cargo_packages: BTreeMap<_, _> = snapshot
         .file_coverage
         .iter()
-        .filter(|file| file.skipped && file.path.rsplit('/').next() == Some("Cargo.toml"))
-        .map(|file| (parent_directory(&file.path), None))
+        .map(|file| file.path.as_str())
+        .chain(
+            mappings
+                .iter()
+                .filter_map(|mapping| mapping.change.new_path.as_deref()),
+        )
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml") && !removed.contains(*path))
+        .map(|path| (parent_directory(path), None))
         .collect();
     for node in &snapshot.nodes {
         check_impact_cancellation(cancellation)?;
@@ -796,6 +803,7 @@ pub fn select_affected_tests(
             packages.insert(node.id.as_str(), node);
             if property(node, "ecosystem") == Some("cargo")
                 && let Some(manifest_path) = property(node, "manifest_path")
+                && !removed.contains(manifest_path)
             {
                 // ノードの ID、locator、ディレクトリのどれからも引けるようにする。
                 for key in [&node.id, &node.locator, parent_directory(manifest_path)] {
@@ -908,7 +916,11 @@ pub fn select_affected_tests(
     }
     let mut unmapped = BTreeSet::new();
     // グラフにない conftest.py の変更は候補にならないため、適用範囲のテストをここで足す。
-    let directories = changed_conftest_directories(mappings, cancellation)?;
+    let mut directories = changed_conftest_directories(mappings, cancellation)?;
+    if let TestImpact::Deleted(result) = impact {
+        let paths = result.unmapped_paths.iter();
+        directories.extend(paths.filter_map(|path| conftest_directory(path)));
+    }
     for (&path, &node) in &pytest.tests {
         check_impact_cancellation(cancellation)?;
         if (without_path.contains(path) || is_below_any(path, &directories))
@@ -986,11 +998,20 @@ mod tests {
 
     use super::*;
     use crate::{
-        ImpactFilters, deleted_code_impact_between, impact,
-        impact::tests::{edge, graph, lock_impact_counters, node},
+        ImpactFilters, deleted_code_impact, deleted_code_impact_between, impact,
+        impact::tests::{edge, git_change, graph, lock_impact_counters, node},
         impact_paths_set,
     };
     use serde_json::json;
+
+    fn cargo_package(name: &str, manifest_path: &str) -> NodeRecord {
+        NodeRecord {
+            properties: json!({
+                "ecosystem": "cargo", "name": name, "manifest_path": manifest_path
+            }),
+            ..node(manifest_path, "package_instance", None)
+        }
+    }
 
     fn fixture() -> GraphSnapshot {
         let mut graph = graph();
@@ -1147,11 +1168,7 @@ mod tests {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
         for manifest_path in ["Cargo.toml", "tools/app/Cargo.toml"] {
-            let mut package = node(manifest_path, "package_instance", None);
-            package.properties = serde_json::from_value(json!({
-                "ecosystem": "cargo", "name": "app", "manifest_path": manifest_path
-            }))?;
-            graph.nodes.push(package);
+            graph.nodes.push(cargo_package("app", manifest_path));
         }
         let path = "shared/tests/smoke.rs";
         for (id, kind) in [
@@ -1210,6 +1227,146 @@ mod tests {
     }
 
     #[test]
+    fn a_new_test_module_runs_the_tests_of_its_package() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        graph
+            .nodes
+            .push(cargo_package("app", "tools/app/Cargo.toml"));
+        for path in [
+            "tools/app/src/tests/mod.rs",
+            "tools/app/tests/common/mod.rs",
+        ] {
+            let result = impact_paths_set(
+                &graph,
+                [path],
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert_eq!(selection.unmapped_test_files, [path]);
+            assert_eq!(
+                selection.run_hints,
+                [TestRunHint::Cargo {
+                    package: Some("app".into()),
+                    manifest_path: Some("tools/app/Cargo.toml".into()),
+                    integration_test: None,
+                }],
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_test_belongs_to_the_closest_manifest_that_still_exists() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = fixture();
+        graph.nodes.push(cargo_package("root", "Cargo.toml"));
+        graph
+            .nodes
+            .push(cargo_package("app", "tools/app/Cargo.toml"));
+        // `[workspace]` だけのファイルも、読み終えたファイルとして記録される。
+        graph.file_coverage = vec![serde_json::from_value(json!({
+            "adapter": "rust", "path": "tools/workspace/Cargo.toml", "discovered_sites": 0,
+            "emitted_sites": 0, "skipped_sites": 0, "skipped": false, "reason": null
+        }))?];
+        let hints = |directory: &str, manifest_deleted: bool| -> anyhow::Result<_> {
+            let tests = ["src/tests/mod.rs", "tests/smoke.rs"].map(|p| format!("{directory}/{p}"));
+            let added = ["Cargo.toml", "tools/new/Cargo.toml"].map(str::to_owned);
+            let mut changes =
+                crate::impact::paths_changed_set(added.iter().chain(&tests), || false)?;
+            if manifest_deleted {
+                let manifest = format!("{directory}/Cargo.toml");
+                changes.changes.push(git_change("deleted", &manifest));
+            }
+            let result = crate::impact::impact_changed_set(
+                &graph,
+                &changes,
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert_eq!(selection.unmapped_test_files, tests);
+            Ok(selection.run_hints)
+        };
+        let of_package = |name: &str, manifest_path: &str| {
+            [None, Some("smoke".to_owned())].map(|integration_test| TestRunHint::Cargo {
+                package: Some(name.to_owned()),
+                manifest_path: Some(manifest_path.to_owned()),
+                integration_test,
+            })
+        };
+        let of_unknown_package = [TestRunHint::Cargo {
+            package: None,
+            manifest_path: None,
+            integration_test: Some("smoke".into()),
+        }];
+        assert_eq!(hints("tools/new", false)?, of_unknown_package);
+        assert_eq!(hints("tools/workspace", false)?, of_unknown_package);
+        assert_eq!(
+            hints("tools/app", false)?,
+            of_package("app", "tools/app/Cargo.toml")
+        );
+        for directory in ["tools/new", "tools/app"] {
+            assert_eq!(hints(directory, true)?, of_package("root", "Cargo.toml"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_scanned_test_does_not_name_the_deleted_manifest_of_its_package() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let path = "tools/app/src/tests/mod.rs";
+        let manifest = "tools/app/Cargo.toml";
+        let mut graph = fixture();
+        graph.nodes.push(cargo_package("root", "Cargo.toml"));
+        graph.nodes.push(cargo_package("app", manifest));
+        graph.nodes.push(NodeRecord {
+            properties: json!({"language": "rust", "path": path, "package_locator": manifest}),
+            ..node("module", "file", None)
+        });
+        let mut contains = edge("package-module", manifest, "module", "prod");
+        contains.kind = "contains".into();
+        graph.edges.push(contains);
+        for (deleted, name, manifest_path) in [
+            (None, "app", manifest),
+            (Some(manifest), "root", "Cargo.toml"),
+        ] {
+            let mut changes = crate::impact::paths_changed_set([path], || false)?;
+            changes
+                .changes
+                .extend(deleted.map(|manifest| git_change("deleted", manifest)));
+            let result = crate::impact::impact_changed_set(
+                &graph,
+                &changes,
+                ImpactFilters::new(None, vec![], vec![], 20, 20)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::ChangedSet(&result),
+                &CancellationToken::new(),
+            )?;
+            assert!(selection.tests.iter().any(|test| test.node_id == "module"));
+            assert_eq!(
+                selection.run_hints,
+                [TestRunHint::Cargo {
+                    package: Some(name.into()),
+                    manifest_path: Some(manifest_path.into()),
+                    integration_test: None,
+                }]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_test_of_a_skipped_package_has_no_manifest_of_the_package_above() {
         let root = CargoPackage {
             name: Some("root"),
@@ -1231,11 +1388,7 @@ mod tests {
         let _guard = lock_impact_counters();
         let mut graph = fixture();
         for manifest_path in ["Cargo.toml", "tools/app/Cargo.toml"] {
-            let mut package = node(manifest_path, "package_instance", None);
-            package.properties = serde_json::from_value(json!({
-                "ecosystem": "cargo", "name": "app", "manifest_path": manifest_path
-            }))?;
-            graph.nodes.push(package);
+            graph.nodes.push(cargo_package("app", manifest_path));
         }
         let result = impact_paths_set(
             &graph,
@@ -2000,6 +2153,30 @@ mod tests {
             assert_eq!(test.depth, 1);
             assert_eq!(test.reached_from, ["tests/conftest.py"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_conftest_outside_the_graph_selects_surviving_tests() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        let mut graph = pytest_fixture();
+        graph.nodes.retain(|node| node.id != "tests/conftest.py");
+        graph.edges.remove(0);
+        let token = CancellationToken::new();
+        let filters = ImpactFilters::new(None, vec![], vec![], 1_000, 1_000)?;
+        let paths = ["tests/conftest.py", "tests/test_db.py"];
+        let result = deleted_code_impact(&graph, paths, &filters, &token)?;
+        assert_eq!(result.unmapped_paths, ["tests/conftest.py"]);
+        let selected = select_affected_tests(&graph, TestImpact::Deleted(&result), &token)?;
+        let expected = [
+            "tests/api/client_test.py",
+            "tests/apis/test_other.py",
+            "tests/checks.py",
+        ];
+        assert_eq!(selected.file_paths, expected);
+        assert_eq!(selected.unmapped_test_files, expected);
+        assert_eq!(selected.run_hints, pytest_hints(&expected));
+        assert!(selected.tests.is_empty());
         Ok(())
     }
 
