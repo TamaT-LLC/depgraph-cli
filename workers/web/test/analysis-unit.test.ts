@@ -624,6 +624,41 @@ test("unsupported README inventory remains a skipped file in both stages, not sy
   }
 });
 
+test("a Next page that loads a component of another package with next/dynamic keeps its graph", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-dynamic-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const page = "apps/web/app/page.tsx";
+  const heavy = "packages/ui/src/heavy.tsx";
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["apps/*", "packages/*"] }),
+    "apps/web/package.json": JSON.stringify({ name: "web", private: true, dependencies: { next: "16.5.3" } }),
+    "packages/ui/package.json": JSON.stringify({ name: "ui", version: "1.0.0" }),
+    [page]: 'import dynamic from "next/dynamic";\nconst Heavy = dynamic(() => import("../../../packages/ui/src/heavy"));\nexport default function Page() { return <Heavy />; }\n',
+    [heavy]: "export default function Heavy() { return null; }\n",
+  };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-dynamic", adapter: "web",
+    unit_root: "apps/web", source_paths: [page], context_paths: [page, heavy],
+    auxiliary_paths: ["apps/web/package.json", "package.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
+    context_fingerprint: "d".repeat(64),
+  }));
+  assert.deepEqual(
+    model.diagnostics.map(({ code }) => code).filter((code) => code.startsWith("web.next_")),
+    ["web.next_dynamic_import_unresolved"],
+  );
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  assert.deepEqual(
+    model.edges.filter(({ kind }) => kind === "renders")
+      .map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)} ${edge.resolution_status}`).sort(),
+    ["Page -> Unresolved web dependency unresolved", "next:app:page:/ -> Page resolved"],
+  );
+});
+
 test("isolated TypeScript diagnostics identify their environment and omitted count", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-diagnostic-environment-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
