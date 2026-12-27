@@ -3,6 +3,7 @@ import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
   isArrayLiteralExpression,
   isArrowFunction,
+  isBlock,
   isCallExpression,
   isConditionalExpression,
   isFunctionExpression,
@@ -91,13 +92,15 @@ type Span = {
   end_column: number;
 };
 
+type RouteKind = "root" | "code" | "file" | "lazy-file";
+
 interface RouteDeclaration {
   name: string;
   relativePath: string;
   sourceFile: SourceFile;
   node: Node;
   call: CallExpression;
-  kind: "root" | "code" | "file" | "lazy-file";
+  kind: RouteKind;
   /** Where the route sits below its parent, or null when the source does not say so in literals. */
   segment: RouteSegment | null;
   parentName: string | null;
@@ -167,6 +170,10 @@ export interface DeclaredRoute {
   /** Null for a route that is not registered, or whose place in the tree is not known. */
   node: GraphNode | null;
   relativePath: string;
+  name: string;
+  kind: RouteKind;
+  /** The variable that `getParentRoute` returns. */
+  parentName: string | null;
   declaration: Node;
   options: ObjectLiteralExpression | null;
 }
@@ -215,7 +222,7 @@ function returnedIdentifier(expression: Expression | null): { name: string; node
     const identifier = unwrap(value.body);
     return isIdentifier(identifier) ? { name: identifier.text, node: identifier } : null;
   }
-  if ("statements" in value.body) {
+  if (isBlock(value.body)) {
     for (const statement of value.body.statements) {
       if (isReturnStatement(statement) && statement.expression) {
         const returned = unwrap(statement.expression);
@@ -1320,7 +1327,13 @@ export function collectTanStackRouterSemanticDelta(
     [...fileRoutes.values()].find(({ entry, relativePath }) => relativePath === route.relativePath && entry?.routeVariable === route.name)
   );
   const declaredRoutes = [...declarations.values()].map((route) => ({
-    node: (routeForDeclaration.get(route) ?? exportedFileRoute(route))?.node ?? null, relativePath: route.relativePath, declaration: route.node, options: route.options,
+    node: (routeForDeclaration.get(route) ?? exportedFileRoute(route))?.node ?? null,
+    relativePath: route.relativePath,
+    name: route.name,
+    kind: route.kind,
+    parentName: route.parentName,
+    declaration: route.node,
+    options: route.options,
   }));
   const treeRouteIds = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, entry.treeRouteId ?? ""]));
   return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds };
