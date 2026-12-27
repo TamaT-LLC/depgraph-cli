@@ -36,9 +36,12 @@ const OPENING_BRACKETS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.O
 const CLOSING_BRACKETS: Kinds = new Set([SyntaxKind.CloseBraceToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseParenToken]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
+const ASSIGNMENT_ENDS: Kinds = new Set([SyntaxKind.EqualsToken, SyntaxKind.EqualsGreaterThanToken]);
+/** The tokens after parameters or a pattern: `=>`, `=`, the body of a function or its type. */
+const BINDING_ENDS: Kinds = new Set([...ASSIGNMENT_ENDS, SyntaxKind.OpenBraceToken, SyntaxKind.ColonToken]);
 /** The tokens after a declaration. Without a semicolon, the next statement follows. */
 const STATEMENT_ENDS: Kinds = new Set([
-  undefined, SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, ...DECLARATION_KEYWORDS, SyntaxKind.ExportKeyword, SyntaxKind.FunctionKeyword,
+  undefined, SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, SyntaxKind.Identifier, ...DECLARATION_KEYWORDS, SyntaxKind.ExportKeyword, SyntaxKind.FunctionKeyword,
 ]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
 
@@ -174,10 +177,33 @@ function onlyToken(tokens: Tokens, start: number, ends: Kinds): number | null {
   return isClosed && ends.has(kindAt(tokens, end)) ? index : null;
 }
 
-/** Whether a constant can have another value at a place that reads it, because a parameter or a pattern has its name. */
+/** 1 for an opening bracket, -1 for a closing one. */
+function depthChange({ kind }: TypeScriptSyntaxToken): number {
+  return Number(OPENING_BRACKETS.has(kind)) - Number(CLOSING_BRACKETS.has(kind));
+}
+
+/** The kinds of the tokens right after each pair of brackets around a token. */
+function kindsAfterBrackets(tokens: Tokens, index: number): Array<SyntaxKind | undefined> {
+  const after: Array<SyntaxKind | undefined> = [];
+  let depth = 0;
+  for (let position = index + 1; position < tokens.length; position += 1) {
+    depth += depthChange(tokens[position]!);
+    if (depth >= 0) continue;
+    after.push(kindAt(tokens, position + 1));
+    depth = 0;
+  }
+  return after;
+}
+
+/** Whether a name can be that of a parameter or a pattern, or gets a value: `(a) =>`, `const { b: a } = c`, `a = b`. */
+function canBind(tokens: Tokens, index: number): boolean {
+  return ASSIGNMENT_ENDS.has(kindAt(tokens, index + 1)) || kindsAfterBrackets(tokens, index).some((kind) => BINDING_ENDS.has(kind));
+}
+
+/** Whether a constant can have another value at a place that reads it. */
 function isRedeclared(tokens: Tokens, declaration: number, use: number): boolean {
   return tokens.some(({ text }, index) => (
-    text === tokens[declaration]!.text && index !== declaration && index !== use && kindAt(tokens, index - 1) !== SyntaxKind.ColonToken
+    text === tokens[declaration]!.text && index !== declaration && index !== use && canBind(tokens, index)
   ));
 }
 
@@ -203,10 +229,10 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], start
 
 /** Whether the innermost brackets around a token are braces. */
 function isInBraces(tokens: Tokens, index: number): boolean {
-  let closed = 0;
-  const opening = tokens.slice(0, index).findLast(({ kind }) => {
-    if (CLOSING_BRACKETS.has(kind)) closed += 1;
-    return OPENING_BRACKETS.has(kind) && closed-- === 0;
+  let depth = 0;
+  const opening = tokens.slice(0, index).findLast((token) => {
+    depth += depthChange(token);
+    return depth > 0;
   });
   return opening?.kind === SyntaxKind.OpenBraceToken;
 }
@@ -229,6 +255,8 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => isPropertyName(tokens, property))
     .map((property) => (kindAt(tokens, property + 1) === SyntaxKind.ColonToken ? property + 2 : property))
+    // A file that is being edited can end before the value.
+    .filter((valueIndex) => valueIndex < tokens.length)
     .map((valueIndex) => configuredValue(tokens, clauses, valueIndex) ?? { kind: "inline", valueStart: tokens[valueIndex]!.start });
 }
 

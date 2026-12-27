@@ -994,6 +994,11 @@ test("a tree of virtual routes is the same however the config states it", async 
     ) },
     "path in parentheses": { "vite.config.ts": routerConfig("virtualRouteConfig: (('./routes.ts'))"), "routes.ts": routesFile },
     "constant path": { "vite.config.ts": routerConfig("virtualRouteConfig: treePath", 'const treePath = "./routes.ts";'), "routes.ts": routesFile },
+    "constant path of two configs": {
+      "vite.config.ts": 'const virtualRouteConfig = "./routes.ts"\nconsole.log(virtualRouteConfig);\n'
+        + "export default { plugins: [tanstackRouter({ virtualRouteConfig: virtualRouteConfig }), tanstackRouter({ virtualRouteConfig })], watch: [virtualRouteConfig] };",
+      "routes.ts": routesFile,
+    },
     "default export beside a local pattern": {
       "vite.config.ts": routerConfig('virtualRouteConfig: "./routes.ts"'), "routes.ts": `${builderImport}\nconst { env } = process;\nexport default ${virtualAppTree};`,
     },
@@ -1079,10 +1084,12 @@ test("what only running a virtual route config can tell is reported beside the r
       "vite.config.ts": routerConfig(options!, line!), "tree.ts": `${builderImport}\nexport const routes = ${virtualAppTree};`,
       subjects: ["a route"], positions: [],
     }])),
-    "path constant shadowed by a pattern": {
-      "vite.config.ts": 'const treePath = "./tree.ts";\nexport default ({ treePath }) => tanstackRouter({ virtualRouteConfig: treePath });',
+    ...Object.fromEntries([
+      "({ treePath }) =>", "({ path: treePath }) =>", "([treePath]) =>", "(treePath: string) =>", "treePath =>", "function (treePath)", "function (treePath): object",
+    ].map((parameters) => [parameters, {
+      "vite.config.ts": `const treePath = "./tree.ts";\nexport default ${parameters} { return tanstackRouter({ virtualRouteConfig: treePath }); }`,
       "tree.ts": `${builderImport}\nexport const routes = ${virtualAppTree};`, subjects: ["a route"], positions: [],
-    },
+    }])),
     "object spread": { "vite.config.ts": inConfig("{ type: \"route\", path: \"/a\", ...more }", "const more = { file: \"a.tsx\" };"), subjects: ["a route"] },
     push: { "vite.config.ts": inConfig("...late", "const late = [];", "if (process.env.ADMIN) late.push(route(\"/admin\", \"a.tsx\"));"), subjects: ["a list of routes"] },
     "ignored mount": { "vite.config.ts": inConfig("physical(\"/legacy\", \"-legacy\")"), subjects: ["mounts a directory whose files are not read as file routes"] },
@@ -1237,6 +1244,12 @@ test("a chain of lists that is too deep to read leaves the other routes", async 
   }));
   assert.deepEqual(virtualPositions(model), ["/", "/kept"]);
   assert.deepEqual(unreadVirtualRoutes(model), [["vite.config.ts", "TanStack virtual route config nests its routes deeper than is read"]]);
+});
+
+test("a config that ends before the value of virtualRouteConfig leaves the file routes", async (context) => {
+  const model = await scanWhole(await project(context, { ...virtualAppFiles, "vite.config.ts": "export default { plugins: [tanstackRouter({ virtualRouteConfig:" }));
+  assert.deepEqual(virtualPositions(model), []);
+  assert.ok(model.nodes.some(({ properties }) => properties.route_id === "/_app/dash"));
 });
 
 test("the file of a virtual route is not taken from another package", async (context) => {
