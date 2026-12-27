@@ -247,12 +247,16 @@ struct GraphArtifact<'a> {
 
 fn generated_node(
     kind: &str,
-    identity: Value,
+    mut identity: Value,
     display_name: String,
     mut properties: Map<String, Value>,
     context: &EvidenceContext<'_>,
     artifact: GraphArtifact<'_>,
 ) -> GraphNode {
+    // The Cargo unit IDs of two packages with the same content are equal.
+    if !context.root_in_scan.is_empty() {
+        identity["root_in_scan"] = json!(context.root_in_scan);
+    }
     let id = stable_id_from_value(kind, &identity);
     properties.insert("build_generated".to_owned(), Value::Bool(true));
     properties.insert("build_identity".to_owned(), identity);
@@ -1722,13 +1726,17 @@ mod tests {
     }
 
     fn promote(store: &mut Store, fixture: &Fixture) -> Result<()> {
+        promote_below(store, "", fixture)
+    }
+
+    fn promote_below(store: &mut Store, root_in_scan: &str, fixture: &Fixture) -> Result<()> {
         let audit = serde_json::to_value(&fixture.audit)?;
         store.save_build_audit(&audit)?;
         store.start_build_attempt("safe-base", &audit)?;
         let base = store.load_snapshot("safe-base")?;
         let ndjson = compiler_precise_graph_ndjson(
             &base,
-            "",
+            root_in_scan,
             &fixture.audit,
             &fixture.pack,
             &fixture.graph,
@@ -1842,6 +1850,60 @@ mod tests {
             let events = serde_json::to_string(&events)?;
             assert!(events.contains(path));
             assert!(!events.contains(other_path));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packages_with_the_same_content_keep_their_own_nodes_when_built_in_turn() -> Result<()> {
+        let mut store = store_with_base(Path::new("/fixture"))?;
+        for (run_id, root_in_scan) in [
+            ("compiler-build-1", "apps/a"),
+            ("compiler-build-2", "apps/b"),
+            ("compiler-build-3", "apps/a"),
+            ("compiler-build-4", ""),
+        ] {
+            promote_below(&mut store, root_in_scan, &fixture(run_id)?)?;
+        }
+        let snapshot = store.load_snapshot("safe-base")?;
+        for (kind, path) in [
+            ("rust_compiler_unit", "/cargo_target/src_path"),
+            ("rust_mir_body", "/source_span/source_path"),
+            ("rust_compiler_instance", "/definition/span/source_path"),
+        ] {
+            let paths = snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.kind == kind)
+                .filter_map(|node| node.properties.pointer(path)?.as_str())
+                .filter(|path| path.ends_with("src/lib.rs"))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                paths,
+                BTreeSet::from([
+                    "repo://src/lib.rs",
+                    "repo://apps/a/src/lib.rs",
+                    "repo://apps/b/src/lib.rs",
+                ]),
+                "{kind}"
+            );
+        }
+        // Each call stays between the instances of one build.
+        let root_of = |id: &str| {
+            let node = snapshot.nodes.iter().find(|node| node.id == id);
+            node.expect("node").properties["build_identity"]["root_in_scan"].clone()
+        };
+        let calls = snapshot
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls")
+            .map(|edge| {
+                assert_eq!(root_of(&edge.source), root_of(&edge.target));
+                root_of(&edge.source)
+            })
+            .collect::<Vec<_>>();
+        for root in [json!("apps/a"), json!("apps/b"), Value::Null] {
+            assert!(calls.contains(&root), "{root}");
         }
         Ok(())
     }
