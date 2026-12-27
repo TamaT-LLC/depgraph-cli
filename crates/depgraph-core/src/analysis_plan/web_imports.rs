@@ -306,9 +306,9 @@ fn tag_modules_of_leading_comments(text: &str) -> Result<Vec<String>> {
     let mut modules = Vec::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("/**") {
-        let (comment, next) = after.split_once("*/").unwrap_or((after, ""));
         let line = before.trim_end_matches([' ', '\t']);
         if line.is_empty() || line.ends_with('\n') {
+            let (comment, next) = after.split_once("*/").unwrap_or((after, ""));
             modules.extend(jsdoc_tag_modules(comment, 1)?);
             rest = next;
         } else {
