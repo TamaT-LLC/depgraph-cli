@@ -35,6 +35,8 @@ const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
   [SyntaxKind.OpenBraceToken, 1], [SyntaxKind.OpenBracketToken, 1], [SyntaxKind.OpenParenToken, 1],
   [SyntaxKind.CloseBraceToken, -1], [SyntaxKind.CloseBracketToken, -1], [SyntaxKind.CloseParenToken, -1],
 ]);
+const TYPE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken]);
+const ANGLE_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
 /** The tokens after `import` in `import.meta`, `import("a")`, `import "a"` and the property `import: false`. */
 const NO_IMPORT_CLAUSE: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.OpenParenToken, SyntaxKind.StringLiteral, SyntaxKind.ColonToken]);
 const STRING_KINDS: Kinds = new Set([SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral]);
@@ -184,10 +186,29 @@ function enclosingIndexes(tokens: Tokens, index: number): number[] {
   return openers;
 }
 
-/** Whether a brace opens the object in `const name = { ... }`, and nothing else in the file has that name. */
+/** The index of the keyword in `const name: Type = { ... }`, from that of the brace. Null when the brace opens anything else, or a later variable of the declaration. */
+function declarationOf(tokens: Tokens, opener: number): number | null {
+  if (kindAt(tokens, opener - 1) !== SyntaxKind.EqualsToken) return null;
+  const keyword = tokens.slice(0, opener).findLastIndex(({ kind }) => DECLARATION_KEYWORDS.has(kind));
+  const type = tokens.slice(keyword + 2, opener - 1);
+  return isOneType(type) ? keyword : null;
+}
+
+/** Whether the tokens between the name of a variable and its `=` are at most one type. */
+function isOneType(type: Tokens): boolean {
+  let depth = 0;
+  const hasEnd = type.some(({ kind }) => {
+    depth += BRACKET_DEPTH.get(kind) ?? ANGLE_DEPTH.get(kind) ?? 0;
+    return depth === 0 && TYPE_ENDS.has(kind);
+  });
+  return !hasEnd && (type.length === 0 || kindAt(type, 0) === SyntaxKind.ColonToken);
+}
+
+/** Whether a brace opens the object of a variable, and nothing else in the file has its name. */
 function isUnusedObject(tokens: Tokens, opener: number): boolean {
-  const isDeclared = kindAt(tokens, opener - 1) === SyntaxKind.EqualsToken && DECLARATION_KEYWORDS.has(kindAt(tokens, opener - 3));
-  return isDeclared && kindAt(tokens, opener - 4) !== SyntaxKind.ExportKeyword && tokens.filter(({ text }) => text === tokens[opener - 2]!.text).length === 1;
+  const keyword = declarationOf(tokens, opener);
+  if (keyword === null || kindAt(tokens, keyword - 1) === SyntaxKind.ExportKeyword) return false;
+  return tokens.filter(({ text }) => text === tokens[keyword + 1]!.text).length === 1;
 }
 
 /** Whether the scanner surely misread a regular expression such as `/\{/`. It can then hide the use of a variable or the end of an object. */
