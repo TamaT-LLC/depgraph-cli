@@ -24,6 +24,8 @@ function jsonEntries(config: string): string[] {
 }
 
 const TOML_STRING_OR_COMMENT = /"""(?:\\[\s\S]|[^\\])*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|#[^\r\n]*/gu;
+/** A line such as `[env.staging]`. What follows an element of an array, such as `["src"]`, is a comma or the end of the array. */
+const TOML_TABLE = /^(?=[ \t]*\[.*\][ \t\r]*$(?!\s*[\],]))/mu;
 const ENVIRONMENT_TABLE = /^\s*\[\s*env\s*\.\s*(?:[\w-]+|"[^"]*"|'[^']*')\s*\]/u;
 
 /**
@@ -33,7 +35,7 @@ const ENVIRONMENT_TABLE = /^\s*\[\s*env\s*\.\s*(?:[\w-]+|"[^"]*"|'[^']*')\s*\]/u
 function tomlEntries(config: string): string[] {
   const lines = config.replace(/^\uFEFF/u, "").replace(TOML_STRING_OR_COMMENT, (text) => /^(?:#|"""|''')/u.test(text) ? "" : text);
   // The line in front keeps a table on the first line apart from the top level.
-  const [top = "", ...tables] = `\n${lines}`.split(/^(?=[ \t]*\[.*\][ \t\r]*$)/mu);
+  const [top = "", ...tables] = `\n${lines}`.split(TOML_TABLE);
   return [top, ...tables.filter((table) => ENVIRONMENT_TABLE.test(table))]
     .flatMap((table) => [...table.matchAll(/^[ \t]*main[ \t]*=[ \t]*(["'])([^"'\\\r\n]*)\1[ \t\r]*$/gmu)])
     .map((match) => match[2]!);

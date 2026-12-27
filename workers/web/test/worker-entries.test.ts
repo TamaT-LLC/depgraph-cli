@@ -66,8 +66,10 @@ test("main of another table or inside a string is not an entry point", async (co
   for (const text of texts) {
     assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.toml": text }), ["src/staging.ts"], text);
   }
-  const array = 'dirs = [\n  ["src"],\n]\nmain = "src/worker.ts"\n';
-  assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.toml": array }), ["src/worker.ts"]);
+  for (const elements of ['["src"],', '["src"]', '["src"] # last\n\n', '["src"]\n  , ["lib"]']) {
+    const text = `dirs = [\n  ${elements}\n]\nmain = "src/worker.ts"\n[vars]\nmain = "src/unused.ts"\n`;
+    assert.deepEqual(await entryPoints(context, { ...PACKAGE, "wrangler.toml": text }), ["src/worker.ts"], text);
+  }
 });
 
 test("a configuration that names no file of the package marks nothing", async (context) => {
