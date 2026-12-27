@@ -220,6 +220,8 @@ test("a file whose exported route cannot be read is still a route", async (conte
     // The comment that the scanner sees ends in a glob, or at a comment right after a word.
     ["/\\/*$/", "", 'const files = import.meta.glob("src/**/*.tsx");'],
     ["/\\/*$/", "", "const page = load/* the page */();"],
+    ["/`/", "const headers = `\n/* /index.html 200\n`;", 'const files = import.meta.glob("src/**/*.tsx");'],
+    ["/`/", "const headers = `\n/* /index.html 200\n`;", "const page = load/* the page */();"],
   ] as const) {
     const misread = `function f(x) { if (x) ${expression}.test(x) }\n${before}\n${fileRoute("/posts")}\n${after}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents, misread);
@@ -384,7 +386,7 @@ test("a comment in a helper does not state a parent route", async (context) => {
     '/*\nexport const Route = createFileRoute("/posts")({});\n*/',
     '/** Links to `createFileRoute("/posts")`. */',
     '/** createFileRoute("/posts") handles /posts/* */',
-    'export const base = "/posts";\n/**\n * createFileRoute("/posts") handles /posts/*\n */',
+    '/**\n * createFileRoute("/posts") handles\n * /posts/*\n */',
   ]) {
     const root = await project(context, {
       "package.json": manifest("comment"),
