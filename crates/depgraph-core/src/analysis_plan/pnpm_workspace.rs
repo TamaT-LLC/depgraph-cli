@@ -9,7 +9,8 @@ use serde_json::Value;
 /// workspace, so they are not read either.
 pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
     // Settings alone declare no packages, whatever their form is.
-    if !source.contains("packages") && !has_character_escape(source) {
+    let mut quotes = source.match_indices('"').map(|(index, _)| &source[index..]);
+    if !source.contains("packages") && !quotes.any(|text| after_double_quoted_key(text).is_some()) {
         return Some(Vec::new());
     }
     let text = source.replace("\r\n", "\n").replace('\r', "\n");
@@ -58,19 +59,31 @@ fn read_block_mapping(content: &str) -> Option<Vec<String>> {
     read_value(&value[..value.len() - next_key.map_or(0, str::len)])
 }
 
-/// Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, `"pack\u0061ges"`,
-/// and those after a `%YAML` line are not read.
+/// Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, and those after
+/// a `%YAML` line are not read.
 fn starts_unread_key(line: &str) -> bool {
-    line.starts_with(['?', '!', '&', '%', '*'])
-        || line.starts_with("<<")
-        || (line.starts_with('"') && has_character_escape(line))
+    line.starts_with(['?', '!', '&', '%', '*']) || line.starts_with("<<")
 }
 
-/// Whether the text can spell a letter by its code.
-fn has_character_escape(text: &str) -> bool {
-    ["\\x", "\\u", "\\U"]
-        .iter()
-        .any(|escape| text.contains(escape))
+/// The text after `"packages"`, where each letter can be an escape.
+fn after_double_quoted_key(text: &str) -> Option<&str> {
+    "packages"
+        .chars()
+        .try_fold(text.strip_prefix('"')?, after_letter)?
+        .strip_prefix('"')
+}
+
+fn after_letter(text: &str, letter: char) -> Option<&str> {
+    let escaped = || {
+        [("\\x", 2), ("\\u", 4), ("\\U", 8)]
+            .iter()
+            .find_map(|(escape, width)| {
+                let (code, rest) = text.strip_prefix(escape)?.split_at_checked(*width)?;
+                let is_letter = u32::from_str_radix(code, 16) == Ok(u32::from(letter));
+                is_letter.then_some(rest)
+            })
+    };
+    text.strip_prefix(letter).or_else(escaped)
 }
 
 /// The text from the start of each line after the first.
@@ -82,9 +95,10 @@ fn line_starts(text: &str) -> impl Iterator<Item = &str> {
 
 /// The text after the key, when a line starts with it.
 fn after_packages_key(line: &str) -> Option<&str> {
-    let rest = ["packages", "\"packages\"", "'packages'"]
+    let rest = ["packages", "'packages'"]
         .iter()
-        .find_map(|key| line.strip_prefix(key))?;
+        .find_map(|key| line.strip_prefix(key))
+        .or_else(|| after_double_quoted_key(line))?;
     let rest = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
     (rest.is_empty() || rest.starts_with(is_yaml_space)).then_some(rest)
 }
@@ -235,34 +249,64 @@ fn is_radix_integer(text: &str) -> bool {
         .any(|(digits, radix)| !digits.is_empty() && digits.chars().all(|ch| ch.is_digit(radix)))
 }
 
+/// pnpm keeps a number that is too large as a string.
 fn is_decimal(text: &str) -> bool {
-    text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') && text.parse::<f64>().is_ok()
+    text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
+        && text.parse().is_ok_and(f64::is_finite)
 }
 
-/// `2024-01-01`, which a time can follow.
+/// `2024-01-01`, or a date with a time, whose month and day can have one digit.
 fn is_timestamp(text: &str) -> bool {
-    let Some((date, time)) = text.split_at_checked(10) else {
-        return false;
-    };
-    let is_time_start = |time: &str| {
-        let time = time
-            .strip_prefix(['T', 't'])
-            .unwrap_or_else(|| time.trim_start_matches([' ', '\t']));
-        has_shape(time, "0:00:00") || has_shape(time, "00:00:00")
-    };
-    has_shape(date, "0000-00-00") && (time.is_empty() || is_time_start(time))
+    let is_date = text.len() == 10 && after_numbers(text, &[4, 2, 2], '-') == Some("");
+    is_date || after_date_and_time(text) == Some("")
 }
 
-/// Whether the text starts with the shape, where `0` stands for any digit.
-fn has_shape(text: &str, shape: &str) -> bool {
-    text.len() >= shape.len()
-        && text.bytes().zip(shape.bytes()).all(|(byte, expected)| {
-            if expected == b'0' {
-                byte.is_ascii_digit()
-            } else {
-                byte == expected
-            }
+fn after_date_and_time(text: &str) -> Option<&str> {
+    let date = after_digits(text, 4, 4)?.strip_prefix('-')?;
+    let date = after_digits(date, 1, 2)?.strip_prefix('-')?;
+    let separator = after_digits(date, 1, 2)?;
+    let time = separator
+        .strip_prefix(['T', 't'])
+        .or_else(|| separator.strip_prefix([' ', '\t']))?
+        .trim_start_matches(|ch| !separator.starts_with(['T', 't']) && matches!(ch, ' ' | '\t'));
+    let minutes = after_digits(time, 1, 2)?.strip_prefix(':')?;
+    let seconds = after_numbers(minutes, &[2, 2], ':')?;
+    let zone = seconds
+        .strip_prefix('.')
+        .map_or(seconds, |rest| {
+            rest.trim_start_matches(|ch: char| ch.is_ascii_digit())
         })
+        .trim_start_matches([' ', '\t']);
+    let Some(offset) = zone.strip_prefix(['+', '-']) else {
+        return Some(zone.strip_prefix('Z').unwrap_or(zone));
+    };
+    let rest = after_digits(offset, 1, 2)?;
+    rest.strip_prefix(':')
+        .map_or(Some(rest), |minutes| after_digits(minutes, 2, 2))
+}
+
+/// The text after numbers of these widths with the separator between them.
+fn after_numbers<'a>(text: &'a str, widths: &[usize], separator: char) -> Option<&'a str> {
+    widths
+        .iter()
+        .enumerate()
+        .try_fold(text, |text, (index, width)| {
+            let number = if index == 0 {
+                text
+            } else {
+                text.strip_prefix(separator)?
+            };
+            after_digits(number, *width, *width)
+        })
+}
+
+fn after_digits(text: &str, min: usize, max: usize) -> Option<&str> {
+    let count = text
+        .bytes()
+        .take(max)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    (count >= min).then(|| &text[count..])
 }
 
 fn single_quoted_end(text: &str) -> Option<usize> {

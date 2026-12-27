@@ -32,7 +32,13 @@ const FLOW_START = new RegExp(String.raw`^\[${GAP}`, "u");
 const FLOW_END = new RegExp(String.raw`^\]${GAP}$`, "u");
 
 const DOCUMENT_START = new RegExp(String.raw`^${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
-const PACKAGES_KEY = /(?<![^\n])(?:packages|"packages"|'packages')[ \t]*:(?=[ \t\n]|$)/gu;
+/** Each letter can be an escape. */
+const DOUBLE_QUOTED_KEY = `"${Array.from("packages", (letter) => {
+  const code = letter.charCodeAt(0).toString(16).replace("b", "[bB]");
+  return String.raw`(?:${letter}|\\x${code}|\\u00${code}|\\U000000${code})`;
+}).join("")}"`;
+const PACKAGES_KEY = new RegExp(String.raw`(?<![^\n])(?:packages|${DOUBLE_QUOTED_KEY}|'packages')[ \t]*:(?=[ \t\n]|$)`, "gu");
+const PACKAGES_NAME = new RegExp(`packages|${DOUBLE_QUOTED_KEY}`, "u");
 /** The first line that is no part of the value: a key or a document marker. */
 const NEXT_KEY = /(?<=\n)(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)/u;
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=[ \t\n])${GAP})?`, "u");
@@ -44,12 +50,17 @@ const OTHER_TYPE = new RegExp(`^(?:${[
   String.raw`~|null|Null|NULL|true|True|TRUE|false|False|FALSE|\.(?:nan|NaN|NAN)|[-+]?\.(?:inf|Inf|INF)`,
   String.raw`[-+]?0(?:b[01]+|o[0-7]+|x[\da-fA-F]+)`,
   String.raw`(?:[-+]?\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?`,
-  String.raw`\d{4}-\d{2}-\d{2}(?:(?:[Tt]|[ \t]*)\d{1,2}:\d{2}:\d{2}.*)?`,
+  String.raw`\d{4}-\d{2}-\d{2}|\d{4}-\d{1,2}-\d{1,2}(?:[Tt]|[ \t]+)\d{1,2}:\d{2}:\d{2}(?:\.\d*)?(?:[ \t]*(?:Z|[-+]\d{1,2}(?::\d{2})?))?`,
 ].join("|")})$`, "u");
+
+function isOtherType(scalar: string): boolean {
+  // pnpm keeps a number that is too large as a string.
+  return OTHER_TYPE.test(scalar) && Math.abs(Number(scalar)) !== Infinity;
+}
 
 function decodeScalar(scalar: string): string | null {
   if (/^['"]/u.test(scalar)) return parsePnpmScalar(scalar);
-  return isPnpmPatternText(scalar) && !OTHER_TYPE.test(scalar) ? scalar : null;
+  return isPnpmPatternText(scalar) && !isOtherType(scalar) ? scalar : null;
 }
 
 /** The indents of the lines that start with an item. */
@@ -98,9 +109,9 @@ function readJson(source: string): string[] | null {
 function readBlockMapping(content: string): string[] | null {
   const [key, duplicate] = [...content.matchAll(PACKAGES_KEY)];
   if (duplicate !== undefined) return null;
-  // Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, `"pack\u0061ges"`,
-  // and those after a `%YAML` line are not read.
-  if (key === undefined) return /(?<![^\n])(?:[?!&%*]|<<|"[^\n]*\\[xuU])/u.test(content) ? null : [];
+  // Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, and
+  // those after a `%YAML` line are not read.
+  if (key === undefined) return /(?<![^\n])(?:[?!&%*]|<<)/u.test(content) ? null : [];
   return readValue(content.slice(key.index + key[0].length).split(NEXT_KEY, 1)[0]!);
 }
 
@@ -116,8 +127,8 @@ function readDocument(start: string, content: string): string[] | null {
  * workspace, so they are not read either.
  */
 export function pnpmWorkspacePackages(source: string): string[] | null {
-  // Settings alone declare no packages, whatever their form is. An escape can spell a letter by its code.
-  if (!/packages|\\[xuU]/u.test(source)) return [];
+  // Settings alone declare no packages, whatever their form is.
+  if (!PACKAGES_NAME.test(source)) return [];
   const text = source.replace(/^\uFEFF/u, "").replaceAll(/\r\n?/gu, "\n");
   const [start] = text.match(DOCUMENT_START)!;
   return readDocument(start, text.slice(start.length));
