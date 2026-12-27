@@ -2240,6 +2240,35 @@ test("pnpm importers link to the packages of the workspace", async (context) => 
   }
 });
 
+test("a pnpm link does not stand for a package that changed after the lockfile was written", async (context) => {
+  for (const [specifier, version, lib, isLinked] of [
+    ["workspace:^2.0.0", "link:../lib", "1.0.0", false],
+    ["workspace:lib@^2.0.0", "link:../lib", "1.0.0", false],
+    ["workspace:lib@^1.0.0", "link:../lib", "1.2.0", true],
+    ["workspace:^1.0.0", "link:../lib", "1.0.0-beta.1", true],
+    ["workspace:^1.0.0", "link:../lib", "2.0.0-beta.1", false],
+    ["workspace:^", "link:../lib", "1.0.0", true],
+    ["workspace:~", "link:../lib", "1.0.0", true],
+    ["workspace:../lib", "link:../lib", "1.0.0", true],
+    // The lockfile or the specifier names another package, which was at that path.
+    ["catalog:", "renamed@file:packages/lib(ms@2.0.0)", "1.0.0", false],
+    ["npm:other@^1.0.0", "link:../lib", "1.0.0", false],
+    ["workspace:other@*", "link:../lib", "1.0.0", false],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: "^5.0.0" } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.startsWith("renamed@") ? [version] : [],
+      overrides: `overrides:\n  lib: '${specifier}'\n`,
+      manifests: { "packages/lib": { name: "lib", version: lib } },
+    });
+    const label = `${specifier} ${version} ${lib}`;
+    assert.equal(selection.workspacePackages.length === 1 && selection.precision === "exact", isLinked, label);
+    if (version.startsWith("renamed@")) assert.deepEqual(selection.externalInstances.map(({ locator }) => locator), [`pnpm:${version}`]);
+  }
+});
+
 test("a pnpm importer can link to the published directory of the workspace root", async (context) => {
   const selection = await pnpmAppSelection(context, {
     name: "root",

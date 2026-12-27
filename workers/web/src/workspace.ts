@@ -474,20 +474,28 @@ function linkedDirectory(root: string, { owner, name }: InstallRequest, imported
   return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
 }
 
+/** `workspace:` takes the names and ranges of `npm:`. Its ranges also admit prereleases. */
+function contradictsLink(alias: string, specifier: string, linked: PackageRecord): boolean {
+  const asked = specifier.replace(/^workspace:(?!\.)/u, "npm:");
+  const version = asked === specifier ? linked.version : linked.version.replace(/-.*$/u, "");
+  return contradictsSpecifier(alias, asked, linked.name, version);
+}
+
 /**
- * The linked package, unless its version contradicts the specifier. The analysis
+ * The linked package, unless its name or version contradicts the specifier. The analysis
  * plan finds packages by name in one workspace, so it would miss changes in a
  * package with another name or from another workspace.
  */
 function linkedPackageSelection(
   linked: PackageRecord,
   { owner, name }: InstallRequest,
-  { specifier }: PnpmImporterResolution,
+  { specifier, version }: PnpmImporterResolution,
   reason: string,
   installed: PackageInstallSelection | null,
 ): PackageInstallSelection | null {
-  if (linked.name !== name || linked.workspaceRoot !== owner.workspaceRoot) return installed;
-  if (contradictsRange(linked.version, rangeOfSpecifier(specifier))) return null;
+  const isNamed = [linked.name, lockedPackage(name, version).name].every((found) => found === name);
+  if (!isNamed || linked.workspaceRoot !== owner.workspaceRoot) return installed;
+  if (contradictsLink(name, specifier, linked)) return null;
   return { workspacePackages: [linked], externalInstances: [], declaredLocal: true, precision: "exact", reason };
 }
 
