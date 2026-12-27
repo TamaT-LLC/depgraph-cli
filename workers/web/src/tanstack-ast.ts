@@ -1,21 +1,29 @@
 import {
-  isComputedPropertyName,
   isAsExpression,
+  isBinaryExpression,
+  isComputedPropertyName,
+  isConditionalExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
+  isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAssignment,
   isSatisfiesExpression,
   isShorthandPropertyAssignment,
+  isSpreadAssignment,
   isStringLiteral,
+  SyntaxKind,
+  type BinaryExpression,
   type Expression,
   type Node,
+  type ObjectLiteralElementLike,
   type ObjectLiteralExpression,
   type PropertyAssignment,
   type ShorthandPropertyAssignment,
   type SourceFile,
+  type SpreadAssignment,
 } from "typescript/unstable/ast";
 
 export function visit(node: Node, action: (node: Node) => void): void {
@@ -42,22 +50,86 @@ export function literal(expression: Expression | null | undefined): string | nul
 }
 
 export function propertyName(node: Node): string | null {
-  if (isComputedPropertyName(node)) return literal(node.expression);
+  if (isComputedPropertyName(node)) return literal(withoutTypes(node.expression));
   return isIdentifier(node) ? node.text : literal(node as Expression);
 }
 
 type NamedProperty = PropertyAssignment | ShorthandPropertyAssignment;
 
+const isNamedProperty = (item: Node): item is NamedProperty => isPropertyAssignment(item) || isShorthandPropertyAssignment(item);
+
+function propertyValue(item: NamedProperty): Expression | null {
+  if (isPropertyAssignment(item)) return item.initializer;
+  return isIdentifier(item.name) ? item.name : null;
+}
+
 export function property(object: ObjectLiteralExpression | null, name: string): NamedProperty | null {
-  const isNamed = (item: Node): item is NamedProperty => isPropertyAssignment(item) || isShorthandPropertyAssignment(item);
-  return object?.properties.filter(isNamed).find((item) => propertyName(item.name) === name) ?? null;
+  return object?.properties.filter(isNamedProperty).find((item) => propertyName(item.name) === name) ?? null;
 }
 
 export function propertyExpression(object: ObjectLiteralExpression | null, name: string): Expression | null {
   const item = property(object, name);
-  if (!item) return null;
-  if (isPropertyAssignment(item)) return item.initializer;
-  return isIdentifier(item.name) ? item.name : null;
+  return item && propertyValue(item);
+}
+
+/** Whether only running the code tells the names that an item of an object sets. */
+export function isUnclearItem(item: ObjectLiteralElementLike): boolean {
+  return isSpreadAssignment(item) || (isComputedPropertyName(item.name) && propertyName(item.name) === null);
+}
+
+type NamedItem = Exclude<ObjectLiteralElementLike, SpreadAssignment>;
+
+function setsName(item: ObjectLiteralElementLike, name: string): item is NamedItem {
+  return !isSpreadAssignment(item) && propertyName(item.name) === name;
+}
+
+const addsNothing = (value: Expression): boolean => (
+  value.kind === SyntaxKind.NullKeyword || value.kind === SyntaxKind.FalseKeyword || (isIdentifier(value) && value.text === "undefined")
+);
+
+const isAnd = (value: Expression): value is BinaryExpression => isBinaryExpression(value) && value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken;
+
+/** The values that `a ? b : c` or `a && b` can have, without the `a` that a spread leaves out. Null for other expressions. */
+function branches(value: Expression): Expression[] | null {
+  if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
+  if (isAnd(value)) return [value.right];
+  return addsNothing(value) ? [] : null;
+}
+
+/** The objects that a spread adds: both sides of `...(dev ? { ssr: false } : {})`. Null where one of them is not written in place. */
+function spreadObjects(expression: Expression): ObjectLiteralExpression[] | null {
+  const value = withoutTypes(expression);
+  if (isObjectLiteralExpression(value)) return [value];
+  const objects = branches(value)?.map(spreadObjects) ?? [null];
+  return objects.every((found) => found !== null) ? objects.flat() : null;
+}
+
+/** Whether an item can set a name, though the code does not state that it does. */
+function canSetName(item: ObjectLiteralElementLike, name: string): boolean {
+  if (!isSpreadAssignment(item)) return isUnclearItem(item);
+  const objects = spreadObjects(item.expression);
+  return objects === null || objects.some(({ properties }) => properties.some((inner) => canAffectName(inner, name)));
+}
+
+const canAffectName = (item: ObjectLiteralElementLike, name: string): boolean => setsName(item, name) || canSetName(item, name);
+
+/** The items that can replace one of the names of an object, or add it where there is none. */
+export function replacementsOf({ properties }: ObjectLiteralExpression, ...names: string[]): Node[] {
+  return properties.filter((item, index) => names.some((name) => (
+    canSetName(item, name) && !properties.slice(index + 1).some((later) => setsName(later, name))
+  )));
+}
+
+/** The item that sets a name of an object: undefined without one, null where a later item can replace it. */
+export function effectiveItem({ properties }: ObjectLiteralExpression, name: string): NamedItem | null | undefined {
+  const last = properties.findLast((item) => canAffectName(item, name));
+  return last && (setsName(last, name) ? last : null);
+}
+
+/** The value that a name of an object has in the end, or null where the code does not state it as an expression. */
+export function effectiveExpression(object: ObjectLiteralExpression | null, name: string): Expression | null {
+  const item = object && effectiveItem(object, name);
+  return item && isNamedProperty(item) ? propertyValue(item) : null;
 }
 
 /** Imported names by local name, for the named imports of a file from some modules. */
