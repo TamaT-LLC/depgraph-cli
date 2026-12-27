@@ -47,7 +47,8 @@ export interface WorkspaceScope {
 type PlacedInstalls = ReadonlyMap<string, PlacedInstall>;
 
 interface PlacedInstall {
-  readonly importer: LockedImporter;
+  /** The directory of the importer. */
+  readonly directory: string;
   readonly name: string;
   /** The range that the lockfile was written for. */
   readonly range: string;
@@ -1076,7 +1077,9 @@ function nestedEntries(value: unknown): [string, unknown][] {
  * for one importer only, and it may have changed after the lockfile was written.
  */
 function withoutOverridden(packages: LinkedPackages = new Map(), manifest: Record<string, unknown> | null): LinkedPackages {
-  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedEntries).map(([pattern]) => `/${pattern}@`);
+  const patterns = [manifest?.resolutions, manifest?.overrides].flatMap(nestedEntries)
+    // Bun also reads the `parent>name` of pnpm.
+    .map(([pattern]) => `/${pattern.replaceAll(">", "/")}@`);
   return new Map([...packages].filter(([name]) => !patterns.some((pattern) => pattern.includes(`/${name}@`))));
 }
 
@@ -1086,7 +1089,7 @@ interface NamedInstall {
   readonly workspacePath: string | null;
 }
 
-/** What the lockfile records for each importer, by its directory. */
+/** What the lockfile, or the manifest itself, records for each importer, by its directory. */
 type LockedImporters = ReadonlyMap<string, LockedImporter>;
 
 interface LockedImporter {
@@ -1176,8 +1179,9 @@ function placedInstalls(importers: LockedImporters, catalogs: Record<string, unk
       const instance = lookup(directory, importer, name);
       if (instance === null) return [];
       const catalogRange = catalogRangeOf(catalogs, name, installRange);
+      if (catalogRange === null) return [];
       const isOverridden = isOutside(catalogRange, instance.version);
-      return [[pnpmImporterKey(directory, name), { importer, name, range: installRange, catalogRange, instance, isOverridden }]];
+      return [[pnpmImporterKey(directory, name), { directory, name, range: installRange, catalogRange, instance, isOverridden }]];
     })
   )));
 }
@@ -1199,14 +1203,17 @@ function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedIns
   };
 }
 
-/** Reads `catalog:` and `catalog:group`. Any other range, or one that the catalog lacks, stays as it is. */
-function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string {
+/** Reads `catalog:` and `catalog:group`, or gives `null` when the catalog lacks the package. Any other range stays as it is. */
+function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string | null {
   const group = range.match(/^catalog:(.*)$/u)?.[1]?.trim();
   if (group === undefined) return range;
+  const catalogRange = ownValue(catalogGroup(catalogs, group || "default"), name);
+  return typeof catalogRange === "string" ? catalogRange : null;
+}
+
+function catalogGroup(catalogs: Record<string, unknown>, group: string): unknown {
   // `catalog` and `catalogs.default` are the same one.
-  const groups = { default: catalogs.catalog, ...Object.fromEntries(objectEntries(catalogs.catalogs)) };
-  const catalogRange = ownValue(ownValue(groups, group || "default"), name);
-  return typeof catalogRange === "string" ? catalogRange : range;
+  return ownValue(catalogs.catalogs, group) ?? (group === "default" ? catalogs.catalog : undefined);
 }
 
 function npmLocator(name: string, version: string, location: string): string {
@@ -1217,8 +1224,8 @@ interface InstallOverride {
   /** The package whose dependency it is for, or `null` for one in any place. */
   readonly parent: PnpmOverrideSelector | null;
   readonly target: PnpmOverrideSelector;
-  /** `null` for a `$name` that the root manifest does not declare. */
-  readonly range: string | null;
+  /** `undefined` for a `$name` that the root manifest does not declare, and `null` for a package that the catalog lacks. */
+  readonly range: string | null | undefined;
 }
 
 /** Bun reads the catalogs in `workspaces` or beside it. */
@@ -1264,13 +1271,13 @@ function installOverrides(overrides: unknown, manifest: Record<string, unknown>)
     const [target, parent = null, ...above] = selectorPath(keys).reverse();
     if (target === undefined || above.length > 0) return [];
     const range = dereferenced(written);
-    return [{ parent, target, range: range === undefined ? null : catalogRangeOf(catalogs, target.name, range) }];
+    return [{ parent, target, range: range === undefined ? undefined : catalogRangeOf(catalogs, target.name, range) }];
   });
 }
 
 function rootOverrides(manager: string, manifest: Record<string, unknown>): InstallOverride[] {
   // Bun reads `resolutions` only without `overrides`, and ignores a `$name` that the root does not declare. npm rejects that.
-  if (manager === "bun") return installOverrides(manifest.overrides ?? manifest.resolutions, manifest).filter(({ range }) => range !== null);
+  if (manager === "bun") return installOverrides(manifest.overrides ?? manifest.resolutions, manifest).filter(({ range }) => range !== undefined);
   // Only Bun takes the name of the root for the parent of what the root itself declares.
   return installOverrides(manifest.overrides, manifest).filter(({ parent }) => parent === null || parent.name !== manifest.name);
 }
@@ -1278,21 +1285,30 @@ function rootOverrides(manager: string, manifest: Record<string, unknown>): Inst
 /** The root manifest sets how many there are for one install. */
 const MAX_COMPARED_OVERRIDES = 128;
 
+/** The manifests of a scope as they are now, by their directory in it. */
+type ScopeManifests = ReadonlyMap<string, Record<string, unknown> | null>;
+
 /**
- * Keeps the installs that the root manifest still leads to, because it may have
+ * Keeps the installs that the manifests still lead to, because they may have
  * changed after the lockfile was written.
  */
-function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string, manifest: Record<string, unknown> | null): PlacedInstalls {
-  const root = manifest ?? {};
+function explainedInstalls(installs: PlacedInstalls = new Map(), manager: string, manifests: ScopeManifests): PlacedInstalls {
+  const root = manifests.get(".") ?? {};
+  const importers = lockedImporters([...manifests]);
   const overrides = Map.groupBy(rootOverrides(manager, root), ({ target }) => target.name);
   const catalogs = manifestCatalogs(root);
   return new Map([...installs].filter(([, install]) => (
-    catalogRangeOf(catalogs, install.name, install.range) === install.catalogRange && isExplained(install, overrides.get(install.name) ?? [])
+    catalogRangeOf(catalogs, install.name, install.range) === install.catalogRange && isExplained(install, importers.get(install.directory), overrides.get(install.name) ?? [])
   )));
 }
 
 /** One of the overrides for the install has to admit the locked version, or without any the declared range. */
-function isExplained({ importer, catalogRange, instance, isOverridden }: PlacedInstall, overrides: readonly InstallOverride[]): boolean {
+function isExplained(
+  { catalogRange, instance, isOverridden }: PlacedInstall,
+  importer: LockedImporter | undefined,
+  overrides: readonly InstallOverride[],
+): boolean {
+  if (importer === undefined) return false;
   const reaching = overrides.filter(({ parent }) => parent === null || wildcardMatches(parent.name, importer.name));
   if (reaching.length > MAX_COMPARED_OVERRIDES) return false;
   const applicable = reaching.filter(({ parent, target }) => !isForOtherVersion(parent, importer) && !isForOtherRange(target, catalogRange));
@@ -1300,15 +1316,17 @@ function isExplained({ importer, catalogRange, instance, isOverridden }: PlacedI
 }
 
 function isForOtherVersion(parent: PnpmOverrideSelector | null, { version }: LockedImporter): boolean {
-  return typeof version === "string" && isOutside(parent?.range ?? "*", version);
+  if (!parent?.range) return false;
+  // Bun applies one with a range to no package without a version.
+  return typeof version !== "string" || isOutside(parent.range, version);
 }
 
 function isForOtherRange(target: PnpmOverrideSelector, declared: string): boolean {
   return target.range !== null && areDisjoint(target.range, declared);
 }
 
-function admits(range: string | null, version: string): boolean {
-  return range !== null && !isOutside(range, version);
+function admits(range: string | null | undefined, version: string): boolean {
+  return typeof range === "string" && !isOutside(range, version);
 }
 
 /** The range in `npm:name@range`. */
@@ -1956,6 +1974,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     if (!included) standalonePackagePaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
+  const packagesByScope = Map.groupBy(packageScopeRoots, ([, scopeRoot]) => scopeRoot);
+  const scopeManifests = (scopeRoot: string): ScopeManifests => new Map((packagesByScope.get(scopeRoot) ?? [])
+    .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
   const { manager, lockfile, ambiguousLockfiles } = detectManager(rootManifest, relativeFiles);
   for (const ambiguous of ambiguousLockfiles) {
@@ -2025,7 +2046,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
     linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
-    placedInstalls: explainedInstalls(lockLoad.placedInstalls, manager, rootManifest),
+    placedInstalls: explainedInstalls(lockLoad.placedInstalls, manager, scopeManifests(".")),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -2064,7 +2085,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
       linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
-      placedInstalls: explainedInstalls(loaded.placedInstalls, detected.manager, scopeManifest),
+      placedInstalls: explainedInstalls(loaded.placedInstalls, detected.manager, scopeManifests(workspaceRoot)),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
