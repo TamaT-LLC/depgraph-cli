@@ -37,25 +37,51 @@ use super::{
 #[derive(Debug)]
 pub struct RepeatedSnapshot {
     snapshot_id: String,
-    /// What SQLite calls the state of the database when the graph was checked.
-    data_version: i64,
+    /// The state of the database when the graph was checked.
+    checked_at: SeenState,
     pub coverage: CoverageRecord,
     pub diagnostics: Vec<DiagnosticRecord>,
     /// What the units of its scan reached. Only its profiles tell.
     pub semantic_complete_units: u64,
 }
 
+/// The state of the database as one connection sees it. SQLite counts the
+/// changes for each connection, so the counts of two cannot be compared.
+#[derive(Debug)]
+struct SeenState {
+    connection_id: Arc<()>,
+    data_version: i64,
+}
+
+impl SeenState {
+    fn of(connection_id: &Arc<()>, connection: &Connection) -> Result<Self> {
+        Ok(Self {
+            connection_id: Arc::clone(connection_id),
+            data_version: data_version(connection)?,
+        })
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection_id, &other.connection_id)
+            && self.data_version == other.data_version
+    }
+}
+
 /// A check of a stored graph that runs beside the scan which may repeat it.
 /// Dropping it stops the check.
 pub struct SealCheck {
-    /// The state of the database, as the connection of the scan sees it, when
-    /// the check started.
-    data_version: i64,
+    snapshot_id: String,
+    /// The state of the database when the check started.
+    started_at: SeenState,
     must_stop: Arc<AtomicBool>,
     checking: Option<JoinHandle<Result<()>>>,
 }
 
 impl SealCheck {
+    fn covers(&self, snapshot_id: &str, state: &SeenState) -> bool {
+        self.snapshot_id == snapshot_id && self.started_at.is_same(state)
+    }
+
     fn finish(mut self) -> Result<()> {
         let checking = self.checking.take().context("the check runs only once")?;
         checking.join().unwrap_or_else(|panic| resume_unwind(panic))
@@ -97,18 +123,19 @@ impl Store {
     /// is intact. `None` when there can be no second connection to the Store.
     pub fn start_seal_check(&self, snapshot_id: &str) -> Option<SealCheck> {
         // Taken first, so a write of another connection in the meantime shows.
-        let data_version = data_version(&self.connection).ok()?;
+        let started_at = SeenState::of(&self.connection_id, &self.connection).ok()?;
         let must_stop = Arc::new(AtomicBool::new(false));
         let reader = open_same_file(&self.connection, |path| {
             open_stoppable_reader(path, &must_stop)
         })?;
-        let snapshot_id = snapshot_id.to_owned();
+        let checked_id = snapshot_id.to_owned();
         let checking = thread::Builder::new()
             .name("seal-check".into())
-            .spawn(move || verify_completed_snapshot_seal(&reader, &snapshot_id))
+            .spawn(move || verify_completed_snapshot_seal(&reader, &checked_id))
             .ok()?;
         Some(SealCheck {
-            data_version,
+            snapshot_id: snapshot_id.to_owned(),
+            started_at,
             must_stop,
             checking: Some(checking),
         })
@@ -124,9 +151,9 @@ impl Store {
     ) -> Result<RepeatedSnapshot> {
         let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
             .context("the snapshot that the scan repeats is not the current one")?;
-        let data_version = data_version(&self.connection)?;
-        // A check of what another connection has changed since stops here.
-        let check = check.filter(|check| check.data_version == data_version);
+        let checked_at = SeenState::of(&self.connection_id, &self.connection)?;
+        // A check of something else, or of what has changed since, stops here.
+        let check = check.filter(|check| check.covers(snapshot_id, &checked_at));
         let is_intact = check.is_some_and(|check| check.finish().is_ok());
         if !is_intact {
             // The check may have failed for a reason of its own connection.
@@ -134,7 +161,7 @@ impl Store {
         }
         Ok(RepeatedSnapshot {
             snapshot_id: snapshot_id.to_owned(),
-            data_version,
+            checked_at,
             coverage: read::load_final_coverage(&self.connection, &source_scan_id)?,
             diagnostics: load_diagnostics(&self.connection, &source_scan_id)?,
             semantic_complete_units: self
@@ -160,8 +187,9 @@ impl Store {
         if source_if_still_current(&tx, scan_id, snapshot_id)?.is_none() {
             return Ok(None);
         }
-        let is_still_verified =
-            data_version(&tx)? == repeated.data_version && !may_trigger_other_writes(&tx)?;
+        let is_still_verified = SeenState::of(&self.connection_id, &tx)?
+            .is_same(&repeated.checked_at)
+            && !may_trigger_other_writes(&tx)?;
         // The snapshot has the diagnostics of the scan.
         tx.execute("DELETE FROM diagnostics WHERE scan_id=?1", [scan_id])?;
         let completed_at = now();
@@ -570,7 +598,7 @@ mod tests {
         let verify = |store: &Store, check| {
             store
                 .verify_repeated_snapshot("again", &snapshot, Some(check))
-                .map(|repeated| repeated.data_version)
+                .map(|repeated| repeated.checked_at.data_version)
         };
         // What the scan itself writes does not matter.
         let check = start_check(&store)?;
@@ -588,6 +616,14 @@ mod tests {
             "UPDATE nodes SET raw_json=replace(raw_json, '\"kind\"', '\"kinds\"')",
         )?;
         assert!(verify(&store, check).is_err());
+        // A check of another snapshot, or of another connection, says nothing.
+        let state = |of: &Store| SeenState::of(&of.connection_id, &of.connection);
+        assert!(start_check(&store)?.covers(&snapshot, &state(&store)?));
+        assert!(!start_check(&store)?.covers("another", &state(&store)?));
+        let same_file = Store::open(&path)?;
+        let mut foreign = state(&same_file)?;
+        foreign.data_version = state(&store)?.data_version;
+        assert!(!start_check(&store)?.covers(&snapshot, &foreign));
         // The next check sees the damage itself.
         assert!(verify(&store, start_check(&store)?).is_err());
         assert!(

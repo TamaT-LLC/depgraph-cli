@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     analysis_canonical::SourceBatchAliases,
+    analysis_checkpoint::{PruneGuard, UnitCheckpointStore},
     analysis_execution::{
         AnalysisExecutionContext, AnalysisExecutionProgress, AnalysisInputValidation,
         AnalysisWorkItem, TypedReferenceFingerprint, execute_analysis_units,
@@ -1177,6 +1178,18 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             .map(|it| std::mem::take(&mut it.checkpoints));
         KnownCheckpoints::new(notes.unwrap_or_default())
     });
+    // Runs after the last result was read, however the scan ends.
+    let checkpoint_pruning = checkpoint_store_path
+        .as_deref()
+        .filter(|_| known_checkpoints.is_some())
+        .and_then(|path| {
+            UnitCheckpointStore::open(path, config.scan.max_protocol_bytes)
+                .inspect_err(|error| {
+                    tracing::warn!(scan_id, %error, "analysis checkpoints will not be pruned");
+                })
+                .ok()
+        })
+        .map(|checkpoints| PruneGuard(Arc::new(checkpoints)));
     let mut checkpoint_notes = CheckpointNotes::new();
     let mut repeated = record.map(|record| {
         let seal_check = store.start_seal_check(&record.snapshot_id);
@@ -1758,7 +1771,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         for (adapter, (stderr, truncated)) in logs.into_iter().flatten() {
             store.save_adapter_log(&scan_id, adapter, &stderr, truncated)?;
         }
-        ScanGraph::Repeated(snapshot)
+        ScanGraph::Repeated(Box::new(snapshot))
     } else {
         let ingest_started = Instant::now();
         ingest_held_results(store, &execution_context, &mut repeated, &mut ingest)?;
@@ -1766,16 +1779,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
         ScanGraph::Staged
     };
     // Nothing is read from a checkpoint any more.
-    if known_checkpoints.is_some()
-        && let Some(path) = &checkpoint_store_path
-        && let Err(error) = crate::analysis_checkpoint::UnitCheckpointStore::open(
-            path,
-            config.scan.max_protocol_bytes,
-        )
-        .and_then(|checkpoints| checkpoints.prune())
-    {
-        tracing::warn!(scan_id, %error, "analysis checkpoint directory could not be pruned");
-    }
+    drop(checkpoint_pruning);
     failures.extend(
         unit_failures
             .into_inner()
@@ -2307,7 +2311,7 @@ enum ScanGraph {
     /// In the rows of the scan.
     Staged,
     /// In a stored snapshot. The scan has no rows of its own.
-    Repeated(RepeatedSnapshot),
+    Repeated(Box<RepeatedSnapshot>),
 }
 
 impl ScanGraph {
@@ -5854,6 +5858,39 @@ mod tests {
         // The scan noted its own results, so the next one repeats it.
         checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
         assert_eq!(store.current_snapshot_id()?, Some(stored_again));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_fails_prunes_the_checkpoints_too() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = web_project(temp.path())?;
+        let config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let path = store.database_path().context("no store file")?;
+        let base = path.with_file_name(".depgraph");
+        let stores = std::fs::read_dir(base.join("analysis-checkpoints-v1"))?;
+        let directory = stores.last().context("no checkpoint directory")??.path();
+        let checkpoints = || -> Result<usize> { Ok(std::fs::read_dir(&directory)?.count()) };
+        for index in 0..5_000 {
+            std::fs::write(directory.join(format!("{index}.json")), "{}")?;
+        }
+        rusqlite::Connection::open(&path)?.execute_batch(
+            // The logs come after all units of a scan that repeats another one.
+            "CREATE TRIGGER fail_log BEFORE INSERT ON adapter_logs
+             BEGIN SELECT RAISE(ABORT, 'no log is taken'); END",
+        )?;
+        assert!(checkpoints()? > 5_000);
+        let scan = checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await;
+        let error = scan.err().context("the scan has not failed")?;
+        assert!(
+            format!("{error:#}").contains("no log is taken"),
+            "{error:#}"
+        );
+        assert!(checkpoints()? < 5_000);
         Ok(())
     }
 
