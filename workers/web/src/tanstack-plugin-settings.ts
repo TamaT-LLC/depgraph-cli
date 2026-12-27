@@ -37,6 +37,11 @@ const COMPARISON_ENDS: Kinds = new Set([
   SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken, SyntaxKind.ColonToken,
   SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.PlusToken, SyntaxKind.DotDotDotToken,
 ]);
+/** The tokens before the braces of a type. */
+const TYPE_STARTS: Kinds = new Set([
+  SyntaxKind.ColonToken, SyntaxKind.LessThanToken, SyntaxKind.CommaToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken,
+]);
+const ALTERNATIVES: Kinds = new Set([SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken]);
 const QUESTION: Kinds = new Set([SyntaxKind.QuestionToken]);
 const AND: Kinds = new Set([SyntaxKind.AmpersandAmpersandToken]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */
@@ -222,10 +227,12 @@ function startsFunction(expression: Tokens): boolean {
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
 
-/** The function that an expression names, when the file declares it with `function`. */
+/** The function that an expression names, when the file declares it with `function`. Null when more than one has the name, or an import. */
 function namedFunction(tokens: Tokens, expression: Tokens): Tokens | null {
-  const index = expression.length === 1 ? tokens.findIndex(({ text }, position) => text === expression[0]!.text && kindAt(tokens, position - 1) === SyntaxKind.FunctionKeyword) : -1;
-  return index < 0 ? null : tokens.slice(index - 1);
+  const [name] = expression.length === 1 ? expression : [];
+  const functions = tokens.flatMap(({ text }, index) => (text === name?.text && kindAt(tokens, index - 1) === SyntaxKind.FunctionKeyword ? [index - 1] : []));
+  const isImported = importClauses(tokens).some(({ start, end }) => tokens.slice(start, end).some(({ text }) => text === name?.text));
+  return functions.length === 1 && !isImported ? tokens.slice(functions[0]) : null;
 }
 
 /** What a function body gives when it is only `{ return value }`, and else the body itself. */
@@ -234,14 +241,18 @@ function returnedValue(body: Tokens): Tokens {
   return isReturn ? argumentTokens(body, 1).filter(({ kind }, index, { length }) => kind !== SyntaxKind.SemicolonToken || index < length - 1) : body;
 }
 
-/** The body of a function expression, behind the arrow or in the first braces after the parameters. */
-function functionBody(expression: Tokens): Tokens {
-  const start = expression.findIndex(({ kind }) => kind === SyntaxKind.FunctionKeyword);
-  if (start < 0) return expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
+/** The body behind the parameters of a `function`. Braces can also be in the type between them. */
+function declaredBody(expression: Tokens): Tokens {
   const parameters = expression.findIndex(({ kind }) => kind === SyntaxKind.OpenParenToken);
   const behind = expression.slice(parameters + 2 + argumentTokens(expression, parameters).length);
-  const body = behind.slice(behind.findIndex(({ kind }) => kind === SyntaxKind.OpenBraceToken));
+  const body = behind.slice(behind.findIndex(({ kind }, index) => kind === SyntaxKind.OpenBraceToken && !TYPE_STARTS.has(kindAt(behind, index - 1))));
   return body.slice(0, argumentTokens(body, 0).length + 2);
+}
+
+/** The body of a function expression. */
+function functionBody(expression: Tokens): Tokens {
+  const isDeclared = expression.slice(0, 2).some(({ kind }) => kind === SyntaxKind.FunctionKeyword);
+  return isDeclared ? declaredBody(expression) : expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
 }
 
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
@@ -285,8 +296,9 @@ function valueEnd(tokens: Tokens): number | undefined {
   // The value itself can start with `function`, and a type in front of it can have commas.
   const start = indexAfterAssertion(tokens);
   // The scanner gives `>=` as two tokens.
+  const isCast = (index: number): boolean => kindAt(tokens, index) === SyntaxKind.ConstKeyword && kindAt(tokens, index - 1) === SyntaxKind.AsKeyword;
   const isComparison = (index: number): boolean => kindAt(tokens, index) === SyntaxKind.EqualsToken && tokens[index - 1]?.end === tokens[index]!.start && kindAt(tokens, index - 1) === SyntaxKind.GreaterThanToken;
-  const ends = [...outerIndexes(tokens, STATEMENT_ENDS).filter((index) => !isComparison(index)), ...outerCommas(tokens)];
+  const ends = [...outerIndexes(tokens, STATEMENT_ENDS).filter((index) => !isComparison(index) && !isCast(index)), ...outerCommas(tokens)];
   const statements = outerIndexes(tokens, null).filter((index) => startsStatement(tokens, index));
   return [...ends, ...statements].filter((index) => index > start).sort((left, right) => left - right)[0];
 }
@@ -320,9 +332,14 @@ function valueLookup(tokens: Tokens): ValueLookup {
 
 /** The value of an expression that is a variable of the file, or else the expression itself. */
 function resolvedValue(lookup: ValueLookup, source: Tokens): Tokens {
-  const expression = plainExpression(source);
-  const value = expression.length === 1 ? lookup(expression[0]!.text) : null;
-  return value ? plainExpression(value) : expression;
+  let expression = plainExpression(source);
+  // A variable can name another one, and also itself.
+  for (let depth = 0; depth < MAX_DEPTH && expression.length === 1; depth += 1) {
+    const value = lookup(expression[0]!.text);
+    if (!value) break;
+    expression = plainExpression(value);
+  }
+  return expression;
 }
 
 /** The object at the start of a value. Null when there is none, or only a part of it is used. */
@@ -392,8 +409,9 @@ function referencedNames(expression: Tokens): string[] {
 /** The part of `test && options` and `test ? options : others` behind the condition, which itself adds nothing. */
 function withoutCondition(expression: Tokens): Tokens {
   const inner = isInParentheses(expression) ? expression.slice(1, -1) : expression;
-  const [question] = outerIndexes(inner, QUESTION);
-  return inner.slice((question ?? outerIndexes(inner, AND).at(-1) ?? -1) + 1);
+  const hasAlternatives = outerIndexes(inner, ALTERNATIVES).length > 0;
+  const [end = -1] = hasAlternatives ? outerIndexes(inner, QUESTION) : outerIndexes(inner, AND).slice(-1);
+  return inner.slice(end + 1);
 }
 
 /** Whether an expression or a variable that it leads to shows one of some settings. */
