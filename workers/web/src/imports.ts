@@ -75,8 +75,14 @@ function usesTypes({ typeOnly, useTypesCondition }: ResolutionRequest): boolean 
   return typeOnly || useTypesCondition === true;
 }
 
-/** A dependency under one of the condition sets that may apply to its types. */
-type ConditionedDependency = ResolutionRequest & { customConditions: ReadonlySet<string> };
+/** Projects of a file whose types have the same custom conditions. */
+interface ConditionedProjects {
+  customConditions: ReadonlySet<string>;
+  projects: readonly TypeScriptProject[];
+}
+
+/** A dependency as some projects of its file read it. */
+type ConditionedDependency = ResolutionRequest & ConditionedProjects;
 
 export type ResolvedTarget =
   | { kind: "file"; absolutePath: string }
@@ -1486,6 +1492,8 @@ interface PackageEntrySelection {
    * does not check that their files exist.
    */
   droppedTargets?: ConditionalStringTarget[];
+  /** The branches that failed name no target, rather than an invalid or a blocked one. */
+  lacksOnlyTargets?: boolean;
   /** The search decided every branch. A limit or an unsupported selector ends it early. */
   searchComplete: boolean;
   exportsDefined: boolean;
@@ -2036,7 +2044,7 @@ async function searchPackageTargets(
   customConditions: ReadonlySet<string>,
   probe: (value: string) => boolean | Promise<boolean>,
   environments: readonly string[],
-): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "searchComplete" | "reason">> {
+): Promise<Pick<PackageEntrySelection, "targets" | "droppedTargets" | "lacksOnlyTargets" | "searchComplete" | "reason">> {
   const profiles = typeOnly
     ? [{ environment: "neutral", guards: [] as Condition[] }]
     : environments.map((environment) => ({
@@ -2066,7 +2074,8 @@ async function searchPackageTargets(
   if (targets.length === outcomes.length && targets.length > 0) return { targets, searchComplete, reason: null };
   const failure = [...SEARCH_FAILURE_REASONS[targetKind]]
     .find(([state]) => outcomes.some((outcome) => outcome.state === state));
-  return { targets: [], droppedTargets: targets, searchComplete, reason: failure![1] };
+  const lacksOnlyTargets = outcomes.every(({ state }) => state === "target" || state === "missing");
+  return { targets: [], droppedTargets: targets, lacksOnlyTargets, searchComplete, reason: failure![1] };
 }
 
 async function packageEntrySelection(
@@ -2417,9 +2426,8 @@ function dependsOnUnknownCondition(declarations: readonly ConditionalStringTarge
  * The targets to look for. Where a condition is unknown, a branch without a
  * target or a file, such as `dist` before a build, leaves the others possible.
  */
-function declarationsOf({ targets, droppedTargets = [], reason }: PackageEntrySelection): readonly ConditionalStringTarget[] {
-  const lacksOnlyFiles = reason === SEARCH_FAILURE_REASONS.exports.get("target");
-  return lacksOnlyFiles && dependsOnUnknownCondition(droppedTargets) ? droppedTargets : targets;
+function declarationsOf({ targets, droppedTargets = [], lacksOnlyTargets }: PackageEntrySelection): readonly ConditionalStringTarget[] {
+  return lacksOnlyTargets && dependsOnUnknownCondition(droppedTargets) ? droppedTargets : targets;
 }
 
 interface LocatedSelection {
@@ -2907,7 +2915,7 @@ export class ModuleResolver {
   /** The file that every importer gets through `import` and `require`, when one of them has custom conditions. */
   async #customConditionTarget(specifier: string, importers: readonly string[]): Promise<string | null> {
     if (specifier.includes("*") || !this.#workspace.packageByName.has(packageNameOf(specifier))) return null;
-    if (!importers.some((importer) => this.#customConditionSetsOf(importer).some((set) => set.size > 0))) return null;
+    if (!importers.some((importer) => this.#hasCustomConditions(importer))) return null;
     const resolutions = await Promise.all(importers.flatMap((importer) => (["import", "require"] as const).map((resolutionMode) => this.resolve(
       { kind: "type_import", specifier, literal: true, typeOnly: true, resolutionMode },
       importer,
@@ -3002,10 +3010,16 @@ export class ModuleResolver {
     return projects;
   }
 
-  /** Every distinct set of conditions that may apply to the types of a file. */
-  #customConditionSetsOf(sourceFile: string): ReadonlySet<string>[] {
-    const sets = this.#projectsOf(path.resolve(sourceFile)).flatMap(({ customConditionSets }) => customConditionSets);
-    return [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
+  /** The projects of a file by each distinct set of conditions that may apply to its types. */
+  #conditionedProjectsOf(sourceFile: string): ConditionedProjects[] {
+    const conditioned = this.#projectsOf(path.resolve(sourceFile))
+      .flatMap((project) => project.customConditionSets.map((customConditions) => ({ customConditions, project })));
+    return [...Map.groupBy(conditioned, ({ customConditions }) => conditionsKey(customConditions)).values()]
+      .map((group) => ({ customConditions: group[0]!.customConditions, projects: group.map(({ project }) => project) }));
+  }
+
+  #hasCustomConditions(sourceFile: string): boolean {
+    return this.#conditionedProjectsOf(sourceFile).some(({ customConditions }) => customConditions.size > 0);
   }
 
   /** Files of one directory with the same key get the same aliases. */
@@ -3132,7 +3146,10 @@ export class ModuleResolver {
 
   /** Every project of the file counts, because each one decides what the import means in it. */
   #resolveAlias(specifier: string, sourceFile: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
-    const projects = this.#projectsOf(path.resolve(sourceFile));
+    return this.#resolveAliasIn(this.#projectsOf(path.resolve(sourceFile)), specifier, stripSpecifierSuffix);
+  }
+
+  #resolveAliasIn(projects: readonly TypeScriptProject[], specifier: string, stripSpecifierSuffix: boolean): ProjectAliasLookup | null {
     const lookups = projects
       .map(({ rules }) => this.#resolveAliasRules(specifier, rules, stripSpecifierSuffix))
       .filter((lookup) => lookup !== null);
@@ -3149,9 +3166,9 @@ export class ModuleResolver {
   }
 
   /** Whether the alias leads to a file, such as an image, that only TypeScript does not load. */
-  #hasUntypedAliasFile(specifier: string, sourceFile: string, useTypesCondition: boolean): boolean {
-    if (!useTypesCondition) return false;
-    const atRuntime = this.#resolveAlias(specifier, sourceFile, true);
+  #hasUntypedAliasFile(dependency: ConditionedDependency): boolean {
+    if (!usesTypes(dependency)) return false;
+    const atRuntime = this.#resolveAliasIn(dependency.projects, dependency.specifier, true);
     return atRuntime !== null && atRuntime.files.length > 0;
   }
 
@@ -3962,11 +3979,13 @@ export class ModuleResolver {
 
   /** Only types depend on `customConditions`: a runtime takes its conditions from elsewhere. */
   async #resolveInEveryProject(dependency: ResolutionRequest, sourceFile: string, owner: PackageRecord, sourceDir: string): Promise<Resolution> {
-    const conditionSets = usesTypes(dependency) ? this.#customConditionSetsOf(sourceFile) : [NO_CUSTOM_CONDITIONS];
-    if (conditionSets.length === 1) return this.#resolve({ ...dependency, customConditions: conditionSets[0]! }, sourceFile, owner, new Set(), 0, null, sourceDir);
-    return mergeConditionSets(await Promise.all(conditionSets.map((customConditions) => (
-      this.#resolve({ ...dependency, customConditions }, sourceFile, owner, new Set(), 0, null, sourceDir)
-    ))));
+    const groups = usesTypes(dependency)
+      ? this.#conditionedProjectsOf(sourceFile)
+      : [{ customConditions: NO_CUSTOM_CONDITIONS, projects: this.#projectsOf(path.resolve(sourceFile)) }];
+    const outcomes = await Promise.all(groups.map((group) => (
+      this.#resolve({ ...dependency, ...group }, sourceFile, owner, new Set(), 0, null, sourceDir)
+    )));
+    return outcomes.length === 1 ? outcomes[0]! : mergeConditionSets(outcomes);
   }
 
   async #resolve(
@@ -4035,7 +4054,7 @@ export class ModuleResolver {
         unlocated: NO_UNLOCATED_TARGETS,
       };
     }
-    const aliases = missedAlias !== null ? null : this.#resolveAlias(specifier, sourceFile, !useTypesCondition);
+    const aliases = missedAlias !== null ? null : this.#resolveAliasIn(dependency.projects, specifier, !useTypesCondition);
     const resolveWithoutAliases = async (): Promise<OrdinaryResolution> => {
       const resolution = await this.#resolve(dependency, sourceFile, owner, seen, depth, aliases, bareLookupDirectory);
       const isLocated = leadsToFileOrBuiltin(resolution)
@@ -4048,7 +4067,7 @@ export class ModuleResolver {
       if (isLocated) return fallback;
       const ofAlias = this.#unlocatedTargetsOfAlias(owner, aliases.missedBases, useTypesCondition);
       return {
-        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(specifier, sourceFile, useTypesCondition) ? UNTYPED_ASSET : fallback),
+        ...(!leadsToListedPackage(fallback) && this.#hasUntypedAliasFile(dependency) ? UNTYPED_ASSET : fallback),
         unlocated: mergeUnlocatedTargets([ofAlias, fallback.unlocated ?? UNKNOWN_TARGETS]),
       };
     }

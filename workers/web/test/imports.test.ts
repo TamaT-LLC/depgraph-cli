@@ -898,6 +898,8 @@ test("the custom conditions of a tsconfig select the exports for types", async (
         "./*": { "@w/source": "./src/*.ts", types: "./dist/*.d.ts" },
         "./mode": { require: "./src/index.ts", types: "./dist/index.d.ts" },
         "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
+        "./invalid": { browser: "../invalid.js", node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
+        "./blocked": { browser: null, node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
       },
     }),
     "packages/lib/src/index.ts": "export const v = 1;\n",
@@ -955,12 +957,17 @@ test("the custom conditions of a tsconfig select the exports for types", async (
   assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
   assert.equal(await built.outcomeOf("lacks", "@w/lib/mode", true), `resolved exact ${declaration}`);
   assert.equal(await built.outcomeOf("mode", "@w/lib/mode", true), `resolved exact ${source}`);
+  for (const specifier of ["@w/lib/invalid", "@w/lib/blocked"]) assert.equal(await built.outcomeOf("lacks", specifier, false), "unresolved heuristic", specifier);
   for (const name of ["partly", "unread"]) {
     assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates overapprox ${declaration} ${source}`, name);
     assert.equal(await built.outcomeOf(name, "#lib", true), `candidates overapprox ${source}`, name);
     assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
     assert.equal(await built.outcomeOf(name, "#published", true), `candidates overapprox external_package packages/${name}/main.ts`, name);
   }
+
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { paths: { "@w/lib": ["./mock.ts"] } }, files: ["main.ts"] });
+  const aliased = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts"]);
+  assert.equal(await aliased.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} packages/partly/mock.ts`, "the project with the condition has the alias");
 });
 
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {
