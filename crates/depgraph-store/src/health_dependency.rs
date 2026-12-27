@@ -177,9 +177,7 @@ pub fn health_package_name<'a>(
 struct NodeObservation {
     rowid: i64,
     id: String,
-    manifest_path: Option<String>,
-    path: Option<String>,
-    content_hash: Option<String>,
+    observed: Observed,
     package_name: Option<String>,
     crate_name: Option<String>,
 }
@@ -192,6 +190,7 @@ impl NodeObservation {
         let content_hash = text("content_hash").or_else(|| text("content_digest"));
         let path = text("path").filter(|_| content_hash.is_some());
         let crate_name = external_crate_name(text);
+        let is_python_manifest = path.is_some() && is_python_manifest_node(row.text(2)?, text);
         if package_name.is_none()
             && crate_name.is_none()
             && manifest_path.is_none()
@@ -202,9 +201,12 @@ impl NodeObservation {
         Ok(Some(Self {
             rowid: row.get(0)?,
             id: row.get(1)?,
-            manifest_path: manifest_path.map(Into::into),
-            path: path.map(Into::into),
-            content_hash: content_hash.map(Into::into),
+            observed: Observed {
+                manifest_path: manifest_path.map(Into::into),
+                content_hash: content_hash.map(Into::into),
+                path: path.map(Into::into),
+                is_python_manifest,
+            },
             package_name: package_name.map(Into::into),
             crate_name,
         }))
@@ -224,25 +226,51 @@ pub(crate) struct HealthNodeFacts {
     /// The nodes by the external crate that they stand for.
     crates: NamedRows,
     observers: FirstObservers,
-    /// The paths of the files that may be Python manifests. One without a
-    /// declaration can get its first one after the scan.
-    python_manifests: BTreeSet<String>,
 }
 
-/// The names that the Python worker takes for manifests, and a few more paths
-/// that hold `requirements`.
-fn may_be_python_manifest(path: &str) -> bool {
-    let path = format!("/{path}");
-    path.ends_with("/pyproject.toml")
-        || path.ends_with("/setup.cfg")
-        || (path.strip_suffix(".txt")).is_some_and(|stem| stem.contains("/requirements"))
+/// Whether the Python worker takes a file of this name for a list of requirements.
+#[must_use]
+pub fn is_requirements_file(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.starts_with("requirements") && file_name.ends_with(".txt")
 }
 
-/// The first node by its `manifest_path`, content hash, and `path`.
-type FirstObservers = BTreeMap<[Option<String>; 3], String>;
+/// Whether the Python worker takes a file of this name for a manifest.
+#[must_use]
+pub fn is_python_manifest(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("pyproject.toml" | "setup.cfg")
+    ) || is_requirements_file(path)
+}
 
-fn add_observer(observers: &mut FirstObservers, facts: [Option<String>; 3], id: String) {
-    match observers.entry(facts) {
+/// Whether a node is the file node of a manifest that the Python worker read.
+pub fn is_python_manifest_node<'a>(
+    kind: &str,
+    property: impl Fn(&str) -> Option<Cow<'a, str>>,
+) -> bool {
+    kind == "file"
+        && property("path").is_some_and(|path| is_python_manifest(&path))
+        && property("language").as_deref() == Some("python")
+}
+
+/// What a node says about a manifest.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Observed {
+    manifest_path: Option<String>,
+    content_hash: Option<String>,
+    path: Option<String>,
+    /// Whether it is the file node of a Python manifest. One without a
+    /// declaration can get its first one after the scan, and only this node
+    /// tells that the worker of Python read the file.
+    is_python_manifest: bool,
+}
+
+/// The first node by what it says about a manifest.
+type FirstObservers = BTreeMap<Observed, String>;
+
+fn add_observer(observers: &mut FirstObservers, observed: Observed, id: String) {
+    match observers.entry(observed) {
         Entry::Vacant(entry) => {
             entry.insert(id);
         }
@@ -259,21 +287,33 @@ fn add_observer(observers: &mut FirstObservers, facts: [Option<String>; 3], id: 
 /// declaration, one of Python, or a default one.
 fn manifest_observers(facts: &HealthNodeFacts, declared: Vec<String>) -> BTreeSet<String> {
     let observers = &facts.observers;
+    let of_python = |observed: &&Observed| observed.is_python_manifest;
     let manifest_paths = observers
         .keys()
-        .filter_map(|[manifest_path, ..]| manifest_path.as_deref())
+        .filter_map(|observed| observed.manifest_path.as_deref())
         .chain(DEFAULT_MANIFEST_PATHS)
         .chain(declared.iter().map(String::as_str))
-        .chain(facts.python_manifests.iter().map(String::as_str))
+        .chain(
+            observers
+                .keys()
+                .filter(of_python)
+                .filter_map(|observed| observed.path.as_deref()),
+        )
         .collect::<HashSet<_>>();
     let mut of_manifests = FirstObservers::new();
-    for ([manifest_path, content_hash, path], id) in observers {
-        let path = path
+    for (observed, id) in observers {
+        let path = observed
+            .path
             .as_ref()
             .filter(|path| manifest_paths.contains(path.as_str()));
-        if manifest_path.is_some() || path.is_some() {
-            let facts = [manifest_path.clone(), content_hash.clone(), path.cloned()];
-            add_observer(&mut of_manifests, facts, id.clone());
+        if observed.manifest_path.is_some() || path.is_some() {
+            let observed = Observed {
+                manifest_path: observed.manifest_path.clone(),
+                content_hash: observed.content_hash.clone(),
+                path: path.cloned(),
+                is_python_manifest: observed.is_python_manifest,
+            };
+            add_observer(&mut of_manifests, observed, id.clone());
         }
     }
     of_manifests.into_values().collect()
@@ -292,7 +332,6 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
         |batch| {
             let mut tape = JsonTape::default();
             let mut subject_languages = BTreeSet::new();
-            let mut python_manifests = BTreeSet::new();
             let mut observations = Vec::new();
             for row in batch.rows() {
                 let mut parsed = Value::Null;
@@ -301,20 +340,13 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
                     let language = properties.get("language").and_then(JsonView::as_str);
                     subject_languages.insert(language.map(Into::into));
                 }
-                if row.text(2)? == "file"
-                    && let Some(path) = properties.get("path").and_then(JsonView::as_str)
-                    && may_be_python_manifest(&path)
-                {
-                    python_manifests.insert(path.into());
-                }
                 observations.extend(NodeObservation::of(row, properties)?);
             }
-            Ok((subject_languages, python_manifests, observations))
+            Ok((subject_languages, observations))
         },
         (BTreeSet::new(), HealthNodeFacts::default()),
-        |(languages, facts), (mut found_languages, mut python_manifests, observations)| {
+        |(languages, facts), (mut found_languages, observations)| {
             languages.append(&mut found_languages);
-            facts.python_manifests.append(&mut python_manifests);
             for node in observations {
                 if let Some(name) = &node.package_name {
                     facts.packages.add(node.rowid, name)?;
@@ -322,9 +354,8 @@ fn load_node_facts(connection: &Connection, scan_id: &str) -> Result<HealthNodeF
                 if let Some(name) = &node.crate_name {
                     facts.crates.add(node.rowid, name)?;
                 }
-                if node.manifest_path.is_some() || node.path.is_some() {
-                    let observed = [node.manifest_path, node.content_hash, node.path];
-                    add_observer(&mut facts.observers, observed, node.id);
+                if node.observed.manifest_path.is_some() || node.observed.path.is_some() {
+                    add_observer(&mut facts.observers, node.observed, node.id);
                 }
             }
             Ok(())
@@ -774,38 +805,29 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::is_python_manifest;
 
     #[test]
-    fn python_manifests_are_recognized_like_by_their_glob_patterns() -> Result<()> {
-        let connection = Connection::open_in_memory()?;
-        let mut matching = Vec::new();
+    fn only_the_file_name_tells_a_python_manifest() {
         for path in [
-            "pyproject.toml",
+            "setup.cfg",
             "tools/pyproject.toml",
-            "my-pyproject.toml",
-            "Pyproject.toml",
-            "a/setup.cfg",
-            "setup.cfg/a",
-            "requirements.txt",
             "a/requirements-dev.txt",
-            "requirements/dev.txt",
-            "dev-requirements.txt",
-            "requirements.txt/a",
-            "requirements.in",
-            ".txt",
-            "",
         ] {
-            let is_match = connection.query_row(
-                "SELECT '/' || ?1 GLOB '*/pyproject.toml' OR '/' || ?1 GLOB '*/setup.cfg'
-                     OR '/' || ?1 GLOB '*/requirements*.txt'",
-                [path],
-                |row| row.get::<_, bool>(0),
-            )?;
-            assert_eq!(may_be_python_manifest(path), is_match, "{path}");
-            matching.extend(is_match.then_some(path));
+            assert!(is_python_manifest(path), "{path}");
         }
-        assert_eq!(matching.len(), 6, "{matching:?}");
-        Ok(())
+        for path in [
+            "",
+            ".txt",
+            "Pyproject.toml",
+            "dev-requirements.txt",
+            "my-pyproject.toml",
+            "requirements.in",
+            "requirements.txt/a",
+            "requirements/notes.txt",
+            "setup.cfg/a",
+        ] {
+            assert!(!is_python_manifest(path), "{path}");
+        }
     }
 }
