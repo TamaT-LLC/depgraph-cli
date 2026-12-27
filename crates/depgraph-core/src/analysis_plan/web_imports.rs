@@ -75,28 +75,29 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
 
 /// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
 fn continues_name(before: &str) -> bool {
-    let code = before_comments(before);
     before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
-        || (code.ends_with('.') && !code.ends_with("..."))
+        || ends_with_member_access(before)
 }
 
-/// The text up to the last code, without the spaces and the comments after it.
-fn before_comments(text: &str) -> &str {
-    let mut code = text;
-    loop {
-        let trimmed = code.trim_end();
-        let line = trimmed.rfind('\n').map_or(0, |index| index + 1);
-        let comment = if trimmed.ends_with("*/") {
-            trimmed.rfind("/*")
-        } else if code[trimmed.len()..].contains('\n') {
-            trimmed[line..].find("//").map(|index| line + index)
-        } else {
-            None
-        };
-        match comment {
-            Some(start) => code = &trimmed[..start],
-            None => return trimmed,
-        }
+/// Reads the code from the nearest `{`, so that a period in a comment or a string
+/// does not count. Without a `{` nearby, the call stays a candidate.
+fn ends_with_member_access(before: &str) -> bool {
+    const NEARBY_BYTES: usize = 1024;
+    let mut start = before.len().saturating_sub(NEARBY_BYTES);
+    while !before.is_char_boundary(start) {
+        start += 1;
+    }
+    let Some(brace) = before[start..].rfind('{') else {
+        return false;
+    };
+    let code = &before[start + brace..];
+    let mut tokens = Vec::new();
+    if code_tokens(code, &mut 0, false, 0, &mut tokens, &mut Vec::new()).is_err() {
+        return false;
+    }
+    match tokens.as_slice() {
+        [.., previous, last] => last.punct(b'.') && !previous.punct(b'.'),
+        _ => false,
     }
 }
 
@@ -653,9 +654,23 @@ import Card from "./Card.astro";
   import("./k")}{ready && /* now. */ import("./block")}{ready && (
   // Load it lazily.
   import.defer("./real")
-)}"#,
+)}{client("https://example.com").
+  import("./l")}{/* Loads ./*.astro */ import("./glob")}{ready && (
+  // Load it. /* chunk */
+  import("./chunk")
+)}{load(".//a.js", import("./argument"))}"#,
         )?;
-        assert_eq!(imports, ["./block", "./real", "./spread"]);
+        assert_eq!(
+            imports,
+            [
+                "./argument",
+                "./block",
+                "./chunk",
+                "./glob",
+                "./real",
+                "./spread"
+            ]
+        );
         Ok(())
     }
 
