@@ -24,9 +24,10 @@ const OBJECT_CONTINUATIONS: Kinds = new Set([
 ]);
 /** The tokens that end a statement, also one without a semicolon. */
 const STATEMENT_ENDS: Kinds = new Set([
-  SyntaxKind.SemicolonToken, SyntaxKind.CommaToken, SyntaxKind.EqualsToken, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword,
+  SyntaxKind.SemicolonToken, SyntaxKind.EqualsToken, SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword,
   SyntaxKind.VarKeyword, SyntaxKind.FunctionKeyword, SyntaxKind.ExportKeyword, SyntaxKind.ImportKeyword,
 ]);
+const VALUE_ENDS: Kinds = new Set([...STATEMENT_ENDS, SyntaxKind.CommaToken]);
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
 const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
@@ -104,10 +105,15 @@ function pluginCalls(tokens: Tokens): PluginCall[] {
 
 const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
 
+/** Whether a property can start at an index. The scanner can read a quote in a regular expression as a string that hides the comma. */
+const canStartProperty = (tokens: Tokens, index: number): boolean => (
+  PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) || tokens[index - 1]?.unterminated === true
+);
+
 /** The indexes of the names in `{ name: value }` and `{ name }`. `name: string` in a type states no value. */
 function propertyIndexes(tokens: Tokens, name: string): number[] {
   return tokens
-    .flatMap((_, index) => (isNamed(tokens, index, name) && PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
+    .flatMap((_, index) => (isNamed(tokens, index, name) && canStartProperty(tokens, index) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
     .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword);
 }
 
@@ -155,41 +161,40 @@ function plainExpression(expression: Tokens): Tokens {
 
 /** Whether an expression starts with `function`, `async` or the parameters of an arrow function. */
 function startsFunction(expression: Tokens): boolean {
+  if (kindAt(expression, 1) === SyntaxKind.EqualsGreaterThanToken) return true;
   if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return FUNCTION_STARTS.has(kindAt(expression, 0));
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
 
-/** Whether an expression is a function or the name of one in the file. */
-function isFunction(tokens: Tokens, expression: Tokens): boolean {
-  if (expression.length !== 1) return startsFunction(expression);
-  const { text } = expression[0]!;
-  const value = declaredValue(tokens, text);
-  if (value) return startsFunction(value);
-  return tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === text);
+/** Whether an expression names a function that the file declares with `function`. */
+function namesFunction(tokens: Tokens, expression: Tokens): boolean {
+  return expression.length === 1 && tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === expression[0]!.text);
 }
 
-/** The result of `() => options`, which the plugin of Router takes in place of `options`. */
+/** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
 function functionResult(argument: Tokens): Tokens {
-  const [arrow] = startsFunction(argument) ? outerIndexes(argument, ARROW) : [];
+  if (!startsFunction(argument)) return argument;
+  const [arrow] = outerIndexes(argument, ARROW);
   // Braces after the arrow are a function body.
   return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
 }
 
-/** The index of the `=` in `const name = value`. Null when the declaration has no value. */
-function equalsIndexOf(tokens: Tokens, name: string): number | null {
-  const declaration = declarationIndexOf(tokens, name);
-  if (declaration === null) return null;
-  const [end = 0] = outerIndexes(tokens.slice(declaration), STATEMENT_ENDS);
-  return kindAt(tokens, declaration + end) === SyntaxKind.EqualsToken ? declaration + end : null;
+/** The tokens behind the `=` of a declaration, from those behind its name. None when the declaration has no value. */
+function tokensAfterEquals(declaration: Tokens): Tokens {
+  // Only a type can be before the `=`, and that can have commas.
+  const ends = kindAt(declaration, 0) === SyntaxKind.ColonToken ? STATEMENT_ENDS : VALUE_ENDS;
+  const [end = 0] = outerIndexes(declaration, ends);
+  return kindAt(declaration, end) === SyntaxKind.EqualsToken ? argumentTokens(declaration, end) : [];
 }
 
 /** The tokens of the value in `const name = value`. */
 function declaredValue(tokens: Tokens, name: string): Tokens | null {
-  const equals = equalsIndexOf(tokens, name);
-  if (equals === null) return null;
-  const value = argumentTokens(tokens, equals);
-  // The value itself can start with `function`.
-  return value.slice(0, outerIndexes(value, STATEMENT_ENDS).find((index) => index > 0));
+  const declaration = declarationIndexOf(tokens, name);
+  if (declaration === null) return null;
+  const value = tokensAfterEquals(tokens.slice(declaration + 1));
+  // The value itself can start with `function`, and a type in front of it can have commas.
+  const start = indexAfterAssertion(value);
+  return value.length === 0 ? null : value.slice(0, outerIndexes(value, VALUE_ENDS).find((index) => index > start));
 }
 
 type ValueLookup = (name: string) => Tokens | null;
@@ -204,18 +209,18 @@ function valueLookup(tokens: Tokens): ValueLookup {
   };
 }
 
-/** The object at the start of a value. Null when only a part of it is used, or when the scanner misread it. */
+/** The value of an expression that is a variable of the file, or else the expression itself. */
+function resolvedValue(lookup: ValueLookup, source: Tokens): Tokens {
+  const expression = plainExpression(source);
+  const value = expression.length === 1 ? lookup(expression[0]!.text) : null;
+  return value ? plainExpression(value) : expression;
+}
+
+/** The object at the start of a value. Null when there is none, or only a part of it is used. */
 function objectAtStart(value: Tokens): Tokens | null {
   if (kindAt(value, 0) !== SyntaxKind.OpenBraceToken) return null;
   const object = value.slice(0, argumentTokens(value, 0).length + 2);
-  return !OBJECT_CONTINUATIONS.has(kindAt(value, object.length)) && hasMatchingBrackets(object) ? object : null;
-}
-
-/** The object that an expression states or names. Null for any other one, such as an import, a call or a condition. */
-function objectOf(lookup: ValueLookup, expression: Tokens): Tokens | null {
-  const value = expression.length === 1 ? lookup(expression[0]!.text) : null;
-  if (value) return objectAtStart(plainExpression(value));
-  return kindAt(expression, 0) === SyntaxKind.OpenBraceToken && isEnclosed(expression) ? expression : null;
+  return OBJECT_CONTINUATIONS.has(kindAt(value, object.length)) ? null : object;
 }
 
 /** The value of `{ name: value }`, and the name itself in `{ name }`. Null for other members, such as a method. */
@@ -258,8 +263,8 @@ function bothReadings(earlier: SettingReading, later: SettingReading): SettingRe
   };
 }
 
-/** Whether an expression or a variable that it leads to shows a setting. */
-function showsSetting(lookup: ValueLookup, expression: Tokens, name: string): boolean {
+/** Whether an expression or a variable that it leads to shows one of some settings. */
+function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
   const names = new Set(expression.map(({ text }) => text));
   const shown = [expression];
   // The loop also visits the names that it adds.
@@ -268,11 +273,17 @@ function showsSetting(lookup: ValueLookup, expression: Tokens, name: string): bo
     shown.push(value);
     for (const token of value) names.add(token.text);
   }
-  return shown.some((part) => propertyIndexes(part, name).length > 0);
+  return shown.some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
 }
 
 function stringOf(expression: Tokens): string | null {
   return expression.length === 1 ? literalOf(expression[0])?.value ?? null : null;
+}
+
+/** What misread tokens say about a setting. */
+function looseReading(tokens: Tokens, name: string): SettingReading {
+  const value = looseSettings(tokens).stringOf(name);
+  return { isStated: value !== undefined, value, hasUnread: true, isPossible: false };
 }
 
 /** Reads one setting from the options of a call, as running them would do. `holder` is the option whose object holds it. */
@@ -289,8 +300,10 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     return read;
   };
   const readExpression = (source: Tokens, depth: number): SettingReading => {
-    const object = depth < MAX_OBJECT_DEPTH ? objectOf(lookup, plainExpression(source)) : null;
-    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, source, name) };
+    const value = depth < MAX_OBJECT_DEPTH ? resolvedValue(lookup, source) : [];
+    if (!hasMatchingBrackets(value)) return looseReading(value, name);
+    const object = objectAtStart(value);
+    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, source, [name, holder]) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === holder) return { ...readSetting(lookup, value, name, null, depth), isStated: true };
@@ -332,9 +345,10 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const lookup = valueLookup(tokens);
   const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
-  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(tokens, argument) };
+  const value = resolvedValue(lookup, argument);
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: startsFunction(value) || namesFunction(tokens, argument) };
   if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
-  const options = functionResult(argument);
+  const options = functionResult(value);
   const read = (name: string): SettingReading[] => (
     options.length === 0 ? [] : [null, ...NESTED_OPTIONS].map((holder) => readSetting(lookup, options, name, holder))
   );
