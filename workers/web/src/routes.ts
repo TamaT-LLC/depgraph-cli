@@ -542,7 +542,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     }
     if (isConfigOf(name, TANSTACK_CONFIG_TOOLS)) {
       const plugin = readPluginSettings(rawSource);
-      virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource) });
+      virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource, plugin.reaches) });
       plugins.push(plugin);
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {

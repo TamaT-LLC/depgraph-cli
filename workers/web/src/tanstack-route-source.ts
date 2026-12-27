@@ -218,14 +218,14 @@ function configuredValue(tokens: Tokens, clauses: readonly ImportClause[], prope
 /** The property name, which can have quotes. */
 const VIRTUAL_ROUTE_CONFIG = /^(["']?)virtualRouteConfig\1$/u;
 
-/** Finds the values of `virtualRouteConfig` in a config file from its tokens. */
-export function readVirtualRouteConfigs(source: string): VirtualRouteConfigReference[] {
+/** Finds the values of `virtualRouteConfig` in a config file from its tokens. `reaches` tells by its offset whether a property can belong to the plugin. */
+export function readVirtualRouteConfigs(source: string, reaches: (startOffset: number) => boolean): VirtualRouteConfigReference[] {
   if (!source.includes("virtualRouteConfig")) return [];
   const tokens = scanTypeScriptSyntaxTokens(source);
   const clauses = importClauses(tokens);
   const isImported = (index: number): boolean => clauses.some(({ start, end }) => index >= start && index < end);
   return tokens
-    .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
+    .flatMap(({ text, start }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) && reaches(start) ? [index] : []))
     .filter((property) => canNameProperty(tokens, property))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)

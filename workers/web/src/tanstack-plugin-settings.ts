@@ -13,6 +13,8 @@ export interface PluginSettings {
   hasUnread: boolean;
   /** Null for a value that is no string literal, and undefined for one that the plugin does not get. */
   stringOf: (name: string) => string | null | undefined;
+  /** Whether a call of the plugin leads to the token at an offset of the source. Without a call, any token can belong to it. */
+  reaches: (startOffset: number) => boolean;
   /** Whether the options, or the config without a call, state the property. */
   has: (name: string) => boolean;
 }
@@ -66,7 +68,6 @@ const TYPE_CONTINUATIONS: Kinds = new Set([
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
 const KEYWORD_PREFIXES: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.AsyncKeyword]);
-const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
 const ARROW: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken]);
 const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 /** Parentheses and objects that nest, or objects that name each other, deeper than this are not read. */
@@ -225,10 +226,14 @@ function plainExpression(expression: Tokens): Tokens {
   return plain;
 }
 
-/** Whether an expression starts with `function`, `async` or the parameters of an arrow function. */
+/** Whether an expression starts with `function` or `async function`. */
+const isDeclaredFunction = (expression: Tokens): boolean => expression.slice(0, 2).some(({ kind }) => kind === SyntaxKind.FunctionKeyword);
+
+/** Whether an expression is a function, and not the result of calling one. */
 function startsFunction(expression: Tokens): boolean {
   if (kindAt(expression, 1) === SyntaxKind.EqualsGreaterThanToken) return true;
-  if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return FUNCTION_STARTS.has(kindAt(expression, 0));
+  if (isDeclaredFunction(expression)) return wholeFunction(expression).length === expression.length;
+  if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return kindAt(expression, 0) === SyntaxKind.AsyncKeyword;
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
 
@@ -261,8 +266,7 @@ function returnedValue(body: Tokens): Tokens {
 
 /** The body of a function expression. */
 function functionBody(expression: Tokens): Tokens {
-  const isDeclared = expression.slice(0, 2).some(({ kind }) => kind === SyntaxKind.FunctionKeyword);
-  return isDeclared ? wholeFunction(expression).slice(bodyIndex(expression)) : expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
+  return isDeclaredFunction(expression) ? wholeFunction(expression).slice(bodyIndex(expression)) : expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
 }
 
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
@@ -425,17 +429,22 @@ function withoutCondition(expression: Tokens): Tokens {
   return inner.slice(end + 1);
 }
 
-/** Whether an expression or a variable that it leads to shows one of some settings. */
-function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
+/** The tokens of an expression and of the variables that it leads to. */
+function reachedTokens(lookup: ValueLookup, expression: Tokens): Tokens[] {
   const names = new Set(referencedNames(expression));
-  const shown = [expression];
+  const reached = [expression];
   // The loop also visits the names that it adds.
   for (const text of names) {
     const value = withoutCondition(lookup(text) ?? []);
-    shown.push(value);
+    reached.push(value);
     for (const reference of referencedNames(value)) names.add(reference);
   }
-  return shown.some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
+  return reached;
+}
+
+/** Whether an expression or a variable that it leads to shows one of some settings. */
+function showsSetting(lookup: ValueLookup, expression: Tokens, settings: ReadonlyArray<string | null>): boolean {
+  return reachedTokens(lookup, expression).some((part) => settings.some((name) => name !== null && propertyIndexes(part, name).length > 0));
 }
 
 function stringOf(expression: Tokens): string | null {
@@ -494,6 +503,7 @@ function looseSettings(tokens: Tokens): PluginSettings {
     isStart: false,
     isFunction: false,
     hasUnread: false,
+    reaches: () => true,
     has: (name) => propertyIndexes(others, name).length > 0,
     stringOf: (name) => onlyValue(propertyIndexes(others, name).map((index) => stringOfProperty(others, index))),
   };
@@ -505,7 +515,12 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
   return different.length > 0 ? null : value;
 }
 
-function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
+/** Finds also the functions that a file declares. */
+const lookupWithFunctions = (tokens: Tokens, lookup: ValueLookup): ValueLookup => (
+  (name) => lookup(name) ?? namedFunction(tokens, tokens.filter(({ text }) => text === name).slice(0, 1))
+);
+
+function calledSettings(tokens: Tokens, calls: readonly PluginCall[], call: PluginCall): PluginSettings {
   const lookup = valueLookup(tokens);
   const argument = plainExpression(commaParts(call.options.slice(indexAfterAssertion(call.options)))[0] ?? []);
   const variable = resolvedValue(lookup, argument);
@@ -517,8 +532,10 @@ function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const read = (name: string): SettingReading[] => (
     options.length === 0 ? [] : holdersOf(name).map((holder) => readSetting(lookup, options, name, holder))
   );
+  const starts = new Set(calls.flatMap(({ options: stated }) => reachedTokens(lookupWithFunctions(tokens, lookup), stated)).flatMap((part) => part.map(({ start }) => start)));
   return {
     ...facts,
+    reaches: (startOffset) => calls.some(({ isMisread }) => isMisread) || starts.has(startOffset),
     hasUnread: read("srcDirectory").some(({ hasUnread }) => hasUnread),
     has: (name) => read(name).some(({ isStated, value }) => isStated && value !== undefined),
     stringOf: (name) => onlyValue(read(name).map(({ value }) => value).filter((value) => value !== undefined)),
@@ -532,6 +549,7 @@ function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
 export function readPluginSettings(source: string): PluginSettings {
   const tokens = scanTypeScriptSyntaxTokens(source);
   // The settings of one router belong together, so those of a second one are left out. Start brings its own router.
-  const [call] = pluginCalls(tokens).toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
-  return call ? calledSettings(tokens, call) : looseSettings(tokens);
+  const calls = pluginCalls(tokens);
+  const [call] = calls.toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
+  return call ? calledSettings(tokens, calls, call) : looseSettings(tokens);
 }
