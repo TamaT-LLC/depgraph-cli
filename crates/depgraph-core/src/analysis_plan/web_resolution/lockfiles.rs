@@ -92,19 +92,12 @@ fn yarn_entry_packages(line: &str) -> Option<Vec<String>> {
         .or_else(|| line.trim_end().strip_suffix(':'))
         .filter(|key| !key.is_empty())?
         .replace('"', "");
-    let descriptors = key
+    let names = key
         .split(", ")
         .filter_map(name_and_version)
-        .collect::<Vec<_>>();
-    if descriptors.iter().any(|(_, range)| yarn_local_range(range)) {
-        return Some(Vec::new());
-    }
-    Some(
-        descriptors
-            .iter()
-            .map(|(name, _)| (*name).to_owned())
-            .collect(),
-    )
+        .map(|(name, range)| (!yarn_local_range(range)).then(|| name.to_owned()))
+        .collect::<Option<Vec<_>>>();
+    Some(names.unwrap_or_default())
 }
 
 /// Whether a field of an entry says that a local directory is installed, which
@@ -145,7 +138,8 @@ fn bun_packages(lock: &Value) -> BTreeSet<String> {
 
 /// Bun writes a local archive as a bare path, such as `vendor/a.tgz`.
 fn bun_local_version(version: &str) -> bool {
-    let is_path = version.contains('/') || version.ends_with(".tgz");
+    let is_path =
+        version.contains('/') || [".tgz", ".tar.gz"].iter().any(|end| version.ends_with(end));
     local_version(version) || (is_path && !version.contains(':'))
 }
 
@@ -236,6 +230,7 @@ mod tests {
             "@fx/app/below": ["below@1.0.0", "", {}, "sha512-x"],
             "linked": ["linked@link:linked", {}],
             "archive": ["archive@vendor/archive.tgz", {}],
+            "root-archive": ["root-archive@root-archive.tar.gz", {}],
             "remote": ["remote@github:owner/remote#0123456", {}, "owner-remote-0123456"],
             "folder": ["folder@file:vendor/folder", {}],
           },
