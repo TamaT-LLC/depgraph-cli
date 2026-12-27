@@ -75,19 +75,21 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
 
 /// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
 fn continues_name(before: &str) -> bool {
+    let line = before.trim_end_matches([' ', '\t']);
     before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
-        || ends_with_member_access(before)
+        || (line.ends_with('.') && !line.ends_with("..."))
+        || (line.ends_with(['\n', '/']) && ends_with_member_access(before))
 }
 
-/// Reads the code from the nearest `{`, so that a period in a comment or a string
-/// does not count. Without a `{` nearby, the call stays a candidate.
+/// Reads the code before a line break or a comment, so that a period in a comment
+/// does not count. Where the start of the code is unclear, the call stays a candidate.
 fn ends_with_member_access(before: &str) -> bool {
     const NEARBY_BYTES: usize = 1024;
     let mut start = before.len().saturating_sub(NEARBY_BYTES);
     while !before.is_char_boundary(start) {
         start += 1;
     }
-    let Some(brace) = before[start..].rfind('{') else {
+    let Some(brace) = before[start..].find('{') else {
         return false;
     };
     let code = &before[start + brace..];
@@ -646,31 +648,31 @@ import Card from "./Card.astro";
 
     #[test]
     fn a_method_in_an_astro_template_loads_nothing() -> Result<()> {
-        let imports = extract_astro(
-            r#"{api.import.defer("./a")}{api?.import.source("./b")}{api
-  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{api. import("./h")}{api.
-  import("./i")}{api. /* a note. */ require("./j")}{api. // One.
-  // Two.
-  import("./k")}{ready && /* now. */ import("./block")}{ready && (
-  // Load it lazily.
-  import.defer("./real")
-)}{client("https://example.com").
-  import("./l")}{/* Loads ./*.astro */ import("./glob")}{ready && (
-  // Load it. /* chunk */
-  import("./chunk")
-)}{load(".//a.js", import("./argument"))}"#,
-        )?;
-        assert_eq!(
-            imports,
-            [
-                "./argument",
-                "./block",
-                "./chunk",
-                "./glob",
-                "./real",
-                "./spread"
-            ]
-        );
+        for method in [
+            r#"{api.import.defer("./a")}"#,
+            r#"{api?.import.source("./a")}"#,
+            "{api\n  .import(\"./a\")}",
+            "{api.\n  import(\"./a\")}",
+            r#"{api. /* a note. */ require("./a")}"#,
+            "{api. // One.\n  // Two.\n  import(\"./a\")}",
+            "{client(\"https://example.com\").\n  import(\"./a\")}",
+            r#"{client(`/api/${id}`).import("./a")}"#,
+            r#"{ready ? <p>it's</p> : api.import("./a")}"#,
+            r#"{/* Use api.import("./a") here. */ ready}"#,
+            r#"{reimport("./a")}{$require("./a")}"#,
+        ] {
+            assert_eq!(extract_astro(method)?, Vec::<String>::new(), "{method}");
+        }
+        for loader in [
+            r#"{[...import("./a")]}"#,
+            r#"<p>it's</p>{ready && /* now. */ import("./a")}"#,
+            r#"<p>it's</p>{/* Loads ./*.astro */ import("./a")}"#,
+            "<p>it's</p>{ready && (\n  // Load {name}.\n  import.defer(\"./a\")\n)}",
+            "<p>it's</p>{ready && (\n  // Load it. /* chunk */\n  import(\"./a\")\n)}",
+            r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
+        ] {
+            assert_eq!(extract_astro(loader)?, ["./a"], "{loader}");
+        }
         Ok(())
     }
 
