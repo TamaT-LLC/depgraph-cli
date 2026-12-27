@@ -90,7 +90,7 @@ await build({
 
 `existingVitePlugins` takes the plugins as a Vite configuration lists them, but
 a plugin given as a promise must be awaited first, and
-only their names, which must be unique, are read. Each listed plugin must come before the observer in
+only their names, which must be unique, are read. Each listed plugin must be there once, before the observer, in
 the resolved Vite configuration. Plugins that `apply` limits to the development
 server, or that decide with an `apply` function, are not checked. The order in
 the list is free, because Vite sorts plugins by `enforce`. `tanstack-router` needs `tanstack:router-generator` in this list, and
@@ -98,9 +98,11 @@ stops with `web.tanstack_router_build_generator_plugin_missing` without it. It
 also reads `src/routeTree.gen.ts` before the build, so the file must be in the
 repository. `tanstack-start` works without the list, as `observer.default()`.
 
-A chunk can import modules from outside the bundle, such as `react` in a server
-build. They are recorded as external modules. When a hook of the observer
-fails, the build shows the reason of the first failure.
+A chunk can import from outside the bundle, such as `react` in a server build.
+Such an import is not an edge between output files. A module outside the bundle
+is recorded as an external module when it is in the module graph of the bundler.
+When a hook of the observer fails, the build shows the reason of the first
+failure.
 
 The relative entrypoint must integrate the release-provided
 observer named by `DEPGRAPH_OBSERVER` (and `NEXT_ADAPTER_PATH` for Next) into

@@ -466,6 +466,18 @@ test("reads the modules that Vite adds with a null character", async () => {
   assert.deepEqual(build.outputs[0]?.imported_outputs, []);
 });
 
+test("counts the modules that only the bundle has toward the limit, each once", async () => {
+  const plugin = createTanStackRouterBuildObserverPlugin({ routerVersion: "1.172.1", repoRoot: "/repo", generatedRouteTree: null, sink: { write() {} } });
+  await plugin.configResolved({ root: "/repo", mode: "production", base: "/", plugins: [plugin] });
+  const ids = Object.fromEntries(Array.from({ length: 99_999 }, (_, index) => [`\0module-${index}`, {}]));
+  const current = clientContext(ids);
+  plugin.buildStart.call(current);
+  const chunk = (fileName: string, id: string) => ({ type: "chunk", fileName, code: "", isEntry: false, modules: { [id]: {} }, imports: [], dynamicImports: [] });
+  const generate = (second: string) => plugin.generateBundle.call(current, {}, { "a.js": chunk("a.js", "\0runtime"), "b.js": chunk("b.js", second) });
+  generate("\0runtime");
+  assert.equal(errorCode(() => generate("\0other")), "web.tanstack_router_build_module_limit_exceeded");
+});
+
 test("shows the first failure of the hooks, and keeps the error of a build that failed", async () => {
   const create = () => createTanStackRouterBuildObserverPlugin({
     routerVersion: "1.172.1", repoRoot: "/repo", generatedRouteTree: null, sink: { write() { assert.fail("wrote an observation"); } },
@@ -488,7 +500,11 @@ test("gives a virtual module the same ID in every checkout", async () => {
       routerVersion: "1.172.1", repoRoot, generatedRouteTree: null, sink: { write(value) { observations.push(value); } },
     });
     const source = `${repoRoot}/src/main.tsx`;
-    const current = clientContext({ [`\0${repoRoot}/node_modules/react/index.js?commonjs-module`]: {}, [source]: { isEntry: true } });
+    const current = clientContext({
+      [`\0${repoRoot}/node_modules/repo-utils/modules/repo/index.js?commonjs-module`]: {},
+      [`virtual:style:/@fs${repoRoot}/src/repo/main.css`]: {},
+      [source]: { isEntry: true },
+    });
     await plugin.configResolved({ root: repoRoot, mode: "production", base: "/", plugins: [plugin] });
     plugin.buildStart.call(current);
     plugin.transform.call(current, CODE_ROUTES, source);
@@ -497,6 +513,8 @@ test("gives a virtual module the same ID in every checkout", async () => {
     return observations[0]?.builds[0]?.modules;
   };
   const modules = await modulesIn("/tmp/first");
-  assert.equal(modules?.length, 2);
+  assert.equal(modules?.length, 3);
   assert.deepEqual(modules, await modulesIn("/tmp/second"));
+  // The names of these places are also in the relative part of an ID.
+  for (const repoRoot of ["/repo", "/modules", "/repo+utils"]) assert.deepEqual(modules, await modulesIn(repoRoot), repoRoot);
 });

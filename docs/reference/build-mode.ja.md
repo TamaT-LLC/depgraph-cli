@@ -85,9 +85,9 @@ await build({
 });
 ```
 
-`existingVitePlugins`には、プラグインをViteの設定と同じ書き方で渡す。Promiseで書いたプラグインは、先に`await`する。読むのは名前だけで、同じ名前は2つ渡せない。一覧のプラグインは、Viteが解決した設定で観測モジュールより前になければならない。`apply`で開発サーバーに限ったものと、`apply`が関数のものは確かめない。Viteが`enforce`で並べ替えるため、一覧の中の順序は問わない。`tanstack-router`は一覧に`tanstack:router-generator`を必要とし、無ければ`web.tanstack_router_build_generator_plugin_missing`で止まる。ビルドの前に`src/routeTree.gen.ts`も読むので、このファイルはリポジトリに入れておく。`tanstack-start`は一覧なしの`observer.default()`で動く。
+`existingVitePlugins`には、プラグインをViteの設定と同じ書き方で渡す。Promiseで書いたプラグインは、先に`await`する。読むのは名前だけで、同じ名前は2つ渡せない。一覧のプラグインは、Viteが解決した設定で、観測モジュールより前に、1回だけ現れなければならない。`apply`で開発サーバーに限ったものと、`apply`が関数のものは確かめない。Viteが`enforce`で並べ替えるため、一覧の中の順序は問わない。`tanstack-router`は一覧に`tanstack:router-generator`を必要とし、無ければ`web.tanstack_router_build_generator_plugin_missing`で止まる。ビルドの前に`src/routeTree.gen.ts`も読むので、このファイルはリポジトリに入れておく。`tanstack-start`は一覧なしの`observer.default()`で動く。
 
-サーバー側のビルドの`react`のように、チャンクが出力の外から読み込むモジュールは、外部のモジュールとして記録する。観測モジュールのフックが失敗したときは、最初の理由を表示する。
+サーバー側のビルドの`react`のように、チャンクは出力の外からも読み込む。この読み込みは、出力どうしの関係には入れない。出力の外のモジュールは、バンドラーのモジュールグラフにあるときに、外部のモジュールとして記録する。観測モジュールのフックが失敗したときは、最初の理由を表示する。
 
 ビルド監督、隔離、監査記録、フレームワーク観測の完全な契約は[英語版](build-mode.md)を参照する。
 コンパイラー精密モードは[コンパイラーパックとリリース検証](compiler-pack-and-release-verification.md)を参照する。
