@@ -313,10 +313,12 @@ test("an option that later code can replace has no known target", async (context
 test("options that the source does not show can add an origin or a target", async (context) => {
   const model = await scanApp(context, {
     "src/nav.tsx": `
-      import { getRouteApi, redirect, useNavigate } from ${ROUTER};
+      import { getRouteApi, Link, redirect, useNavigate } from ${ROUTER};
       const api = getRouteApi("/posts/$id");
       export function spread(overrides: any) { const go = useNavigate({ from: "/posts/$id" }); go({ ...overrides, to: ".." }); go({ ...overrides, to: "/login" }); }
       export function known() { const go = useNavigate({ from: "/posts/$id" }); go({ ...{ replace: true }, to: ".." }); }
+      export function own(overrides: any) { useNavigate()({ ...overrides, from: "/posts/$id", to: ".." }); }
+      export function Attributes({ id }: any) { const attrs: any = {}; attrs["data-" + id] = true; return <Link to="/login" {...attrs} />; }
       export function hook(options: any) { useNavigate(options)({ to: ".." }); }
       export function ApiLink(props: any) { return <api.Link {...props} to=".." />; }
       export function masked(overrides: any) { throw redirect({ to: "/login", mask: { ...overrides } }); }
@@ -326,7 +328,7 @@ test("options that the source does not show can add an origin or a target", asyn
     `,
   });
   assert.deepEqual(navigations(model), [
-    "ApiLink -> /posts", "hook -> ?", "keyed -> ?", "known -> /posts", "maskOrigin -> /login", "masked -> /login", "spread -> /login", "spread -> ?",
+    "ApiLink -> /posts", "Attributes -> /login", "hook -> ?", "keyed -> ?", "known -> /posts", "maskOrigin -> /login", "masked -> /login", "own -> /posts", "spread -> /login", "spread -> ?",
   ]);
   assert.deepEqual(navigations(model, "masks_to"), ["maskOrigin -> ?", "masked -> ?"]);
 });

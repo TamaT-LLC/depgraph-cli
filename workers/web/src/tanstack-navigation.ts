@@ -106,7 +106,8 @@ interface PropertyItem {
 }
 interface SpreadItem {
   spread: Expression;
-  isOfElement: boolean;
+  /** The first argument of a call is all of its options. */
+  place: "element" | "object" | "argument";
 }
 type OptionItem = PropertyItem | SpreadItem;
 /**
@@ -132,7 +133,7 @@ const isIntrinsic = ({ tagName }: JsxOpening): boolean => isIdentifier(tagName) 
 
 function objectItems({ properties }: ObjectLiteralExpression): OptionItem[] {
   return properties.map((item) => {
-    if (isSpreadAssignment(item)) return { spread: item.expression, isOfElement: false };
+    if (isSpreadAssignment(item)) return { spread: item.expression, place: "object" };
     const value = isPropertyAssignment(item) ? item.initializer : item.name;
     return { name: propertyName(item.name), value: value as Expression };
   });
@@ -145,12 +146,12 @@ function attributeValue({ initializer }: JsxAttribute): Expression | null {
 
 function jsxItems({ attributes }: JsxOpening): OptionItem[] {
   return attributes.properties.map((item) => (
-    isJsxSpreadAttribute(item) ? { spread: item.expression, isOfElement: true } : { name: propertyName(item.name) ?? "", value: attributeValue(item) }
+    isJsxSpreadAttribute(item) ? { spread: item.expression, place: "element" } : { name: propertyName(item.name) ?? "", value: attributeValue(item) }
   ));
 }
 
 function argumentItems(call: CallExpression): OptionItem[] {
-  return call.arguments.slice(0, 1).map((options) => ({ spread: options, isOfElement: false }));
+  return call.arguments.slice(0, 1).map((options) => ({ spread: options, place: "argument" }));
 }
 
 /** The values that a condition such as `a ? b : c` and `a ?? b` can have. Null for other expressions. */
@@ -357,7 +358,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   const fromOrigin = (from: OptionReading): NavigationOrigin => (isShown(from) ? placeOf(from) : null) ?? { kind: "unknown" };
   function statedOrigin(relativePath: string, items: readonly OptionItem[]): NavigationOrigin | null {
     // The router then starts from the URL in the browser.
-    if (statedOption(relativePath, items, "unsafeRelative")) return { kind: "unknown" };
+    if (isStated(statedOption(relativePath, items, "unsafeRelative"))) return { kind: "unknown" };
     const from = statedOption(relativePath, items, "from");
     return from && fromOrigin(from);
   }
@@ -384,14 +385,13 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
       .map(({ property }) => property);
   };
 
-  /** An option of `linkOptions` or of `options[key] = value`, which the source does not show. Such options lead somewhere, but nothing says that they have a mask. */
+  /** An option that `linkOptions` or `options[key] = value` can set, but that the source does not show. Such options lead somewhere, but nothing says that they have a mask. */
   const unseenOption = (name: string): OptionReading => (name === "mask" ? "open" : "hidden");
   const declaredOption = (relativePath: string, identifier: Identifier, value: Located, name: string): OptionReading => {
     const written = writtenOptions(relativePath, identifier);
     if (written.includes(name)) return "hidden";
     const stated = objectOption(value, name);
-    if (written.includes(null)) return changedOption(stated, unseenOption(name));
-    return isConstant(value.expression) ? stated : changedOption(stated, "open");
+    return isConstant(value.expression) && !written.includes(null) ? stated : changedOption(stated, "open");
   };
   const variableOption = (relativePath: string, identifier: Identifier, name: string): OptionReading => {
     const value = variableValue(relativePath, identifier);
@@ -425,10 +425,16 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
     const holder = root && variableValue(relativePath, root);
     return holder !== null && holdsCall(holder.expression, (call) => hasRole(holder.relativePath, call, "options"));
   }
-  /** The properties that a component adds to an element, as in `<Link to="/posts" {...props}>`, seldom state an option. */
-  const spreadOption = (relativePath: string, { spread, isOfElement }: SpreadItem, name: string): OptionReading => {
-    const option = objectOption({ relativePath, expression: spread }, name);
-    return isOfElement && option === "open" ? null : option;
+  /** Whether the code sets `options[key]` of a variable. */
+  const hasSetKeys = (relativePath: string, value: Expression): boolean => isIdentifier(value) && writtenOptions(relativePath, value).includes(null);
+  const openOption = (relativePath: string, { spread, place }: SpreadItem, name: string): OptionReading => {
+    // The properties that a component adds to an element, as in `<Link to="/posts" {...props}>`, seldom state an option.
+    if (place === "element") return null;
+    return place === "argument" && hasSetKeys(relativePath, withoutTypes(spread)) ? unseenOption(name) : "open";
+  };
+  const spreadOption = (relativePath: string, item: SpreadItem, name: string): OptionReading => {
+    const option = objectOption({ relativePath, expression: item.spread }, name);
+    return option === "open" ? openOption(relativePath, item, name) : option;
   };
   const propertyOption = (relativePath: string, item: PropertyItem, name: string): OptionReading => {
     if (item.name === null) return "open";
@@ -451,7 +457,7 @@ export function navigationReader(input: NavigationInput): (relativePath: string)
   };
   const maskTarget = (mask: OptionReading): OptionReading => (isShown(mask) ? maskOption(mask) : mask);
   const maskOrigin = (mask: OptionReading): NavigationOrigin | null => (
-    isShown(mask) ? statedOrigin(mask.relativePath, [{ spread: mask.expression, isOfElement: false }]) : null
+    isShown(mask) ? statedOrigin(mask.relativePath, [{ spread: mask.expression, place: "argument" }]) : null
   );
   const navigations = (relativePath: string, node: Node, items: readonly OptionItem[], tool: Tool, occurrences: readonly [string, string]): Navigation[] => {
     const origin = originOf(relativePath, items, tool);
