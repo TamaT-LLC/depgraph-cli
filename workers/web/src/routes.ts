@@ -555,7 +555,8 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   }
   // The virtual tree that the plugin itself gets replaces that of the file.
   const isTreeOfPlugin = plugins.some(({ isCalled, has }) => isCalled && has("virtualRouteConfig"));
-  const tsr = plugins.some(({ isFunction }) => isFunction) ? null : stated;
+  const called = plugins.filter(({ isCalled }) => isCalled);
+  const tsr = called.length > 0 && called.every(({ isFunction }) => isFunction) ? null : stated;
   const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);
   const tanstackRouteRoots = places.routes ? [places.routes] : [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
   const tanstackGeneratedFiles = places.generated

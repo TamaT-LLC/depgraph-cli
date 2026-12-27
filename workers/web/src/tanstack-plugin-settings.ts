@@ -17,6 +17,15 @@ export interface PluginSettings {
   has: (name: string) => boolean;
 }
 
+/** The tokens that take a part of the object before them, or choose another value. */
+const OBJECT_CONTINUATIONS: Kinds = new Set([
+  SyntaxKind.OpenBracketToken, SyntaxKind.DotToken, SyntaxKind.QuestionDotToken, SyntaxKind.QuestionToken,
+  SyntaxKind.BarBarToken, SyntaxKind.AmpersandAmpersandToken, SyntaxKind.QuestionQuestionToken,
+]);
+/** The tokens after the parameters of an arrow function. */
+const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
+const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
+const ARROW: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken]);
 const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 const COMMA: Kinds = new Set([SyntaxKind.CommaToken]);
 const CLOSER_OF: ReadonlyMap<SyntaxKind | undefined, SyntaxKind> = new Map([
@@ -121,9 +130,15 @@ function commaParts(tokens: Tokens): Tokens[] {
 /** Whether the brackets that open an expression also end it. */
 const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0).length + 2 === expression.length;
 
-/** An expression without the casts and the `!` behind it. */
+/** The index behind `<Options>` in front of an expression. */
+function indexAfterAssertion(expression: Tokens): number {
+  if (kindAt(expression, 0) !== SyntaxKind.LessThanToken) return 0;
+  return expression.findIndex(({ kind }, index) => kind === SyntaxKind.GreaterThanToken && kindAt(expression, index + 1) !== kind) + 1;
+}
+
+/** An expression without the casts around it and the `!` behind it. */
 function withoutCasts(expression: Tokens): Tokens {
-  const uncast = expression.slice(0, outerIndexes(expression, CASTS)[0]);
+  const uncast = expression.slice(indexAfterAssertion(expression), outerIndexes(expression, CASTS)[0]);
   return kindAt(uncast, uncast.length - 1) === SyntaxKind.ExclamationToken ? uncast.slice(0, -1) : uncast;
 }
 
@@ -133,14 +148,26 @@ function plainExpression(expression: Tokens): Tokens {
   return kindAt(plain, 0) === SyntaxKind.OpenParenToken && isEnclosed(plain) ? plainExpression(plain.slice(1, -1)) : plain;
 }
 
-const isFunction = (argument: Tokens): boolean => (
-  [SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken, SyntaxKind.EqualsGreaterThanToken].every((kind, index) => kindAt(argument, index) === kind)
-);
+/** Whether an expression starts with `function`, `async` or the parameters of an arrow function. */
+function startsFunction(expression: Tokens): boolean {
+  if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return FUNCTION_STARTS.has(kindAt(expression, 0));
+  return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
+}
+
+/** Whether an expression is a function or the name of one in the file. */
+function isFunction(tokens: Tokens, expression: Tokens): boolean {
+  if (expression.length !== 1) return startsFunction(expression);
+  const { text } = expression[0]!;
+  const declaration = declarationIndexOf(tokens, text);
+  if (declaration !== null) return startsFunction(tokens.slice(indexAfter(tokens, declaration, SyntaxKind.EqualsToken)));
+  return tokens.some(({ kind }, index) => kind === SyntaxKind.FunctionKeyword && tokens[index + 1]?.text === text);
+}
 
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. */
 function functionResult(argument: Tokens): Tokens {
+  const [arrow] = startsFunction(argument) ? outerIndexes(argument, ARROW) : [];
   // Braces after the arrow are a function body.
-  return isFunction(argument) && kindAt(argument, 3) !== SyntaxKind.OpenBraceToken ? argument.slice(3) : argument;
+  return arrow === undefined || kindAt(argument, arrow + 1) === SyntaxKind.OpenBraceToken ? argument : argument.slice(arrow + 1);
 }
 
 /** The tokens of the object in `const name = { ... }`. */
@@ -148,7 +175,9 @@ function declaredObject(tokens: Tokens, name: string): Tokens | null {
   const declaration = declarationIndexOf(tokens, name);
   if (declaration === null) return null;
   const start = indexAfter(tokens, declaration, SyntaxKind.EqualsToken);
-  return kindAt(tokens, start) === SyntaxKind.OpenBraceToken ? tokens.slice(start, start + 2 + argumentTokens(tokens, start).length) : null;
+  if (kindAt(tokens, start) !== SyntaxKind.OpenBraceToken) return null;
+  const end = start + 2 + argumentTokens(tokens, start).length;
+  return OBJECT_CONTINUATIONS.has(kindAt(tokens, end)) ? null : tokens.slice(start, end);
 }
 
 type ObjectLookup = (name: string) => Tokens | null;
@@ -256,7 +285,7 @@ function readSetting(lookup: ObjectLookup, options: Tokens, name: string): Setti
     return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
   };
   const [argument] = commaParts(options);
-  return argument ? readExpression(functionResult(argument), 0) : NO_READING;
+  return argument ? readExpression(functionResult(plainExpression(argument)), 0) : NO_READING;
 }
 
 /** The tokens outside of the import clauses, whose names state no property. */
@@ -287,8 +316,8 @@ function onlyValue(values: ReadonlyArray<string | null>): string | null | undefi
 function calledSettings(tokens: Tokens, call: PluginCall): PluginSettings {
   const lookup = objectLookup(tokens);
   const read = (name: string): SettingReading => readSetting(lookup, call.options, name);
-  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(call.options) };
-  if (call.isMisread) return { ...looseSettings(call.options), ...facts };
+  const facts = { isCalled: true, isStart: isStartCall(call), isFunction: isFunction(tokens, plainExpression(commaParts(call.options)[0] ?? [])) };
+  if (call.isMisread) return { ...looseSettings(call.options), ...facts, hasUnread: true };
   return {
     ...facts,
     hasUnread: read("").hasUnread,
