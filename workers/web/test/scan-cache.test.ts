@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -62,8 +62,20 @@ test("an entry is returned as written, and an unreadable one is missing", async 
   assert.equal(cache("diagnostics", ["a.ts", "text"]).read(), undefined);
   const names = await readdir(directory);
   assert.equal(names.length, 1);
-  await writeFile(path.join(directory, names[0]!), '{"value":');
-  assert.equal(entry.read(), undefined);
+  const file = path.join(directory, names[0]!);
+  const written = await readFile(file, "utf8");
+  const other = cache<{ value: unknown[] }>("source", ["b.ts", "text"]);
+  other.write({ value: [] });
+  const [otherName] = (await readdir(directory)).filter((name) => name !== names[0]);
+  const changed = written.replace(",1,null]", ",2,null]");
+  assert.notEqual(changed, written);
+  const damaged = ['{"value":', "{}", "null", "", changed, await readFile(path.join(directory, otherName!), "utf8")];
+  for (const contents of damaged) {
+    await writeFile(file, contents);
+    assert.equal(entry.read(), undefined, contents);
+  }
+  entry.write({ value: ["é", 1, null] });
+  assert.deepEqual(entry.read(), { value: ["é", 1, null] });
   // A directory that disappears costs time, not the unit.
   await rm(directory, { recursive: true });
   cache("source", ["b.ts", "text"]).write({ value: [] });
@@ -98,8 +110,13 @@ test("units that share a cache report what they report without one", async (cont
   // one checks the types.
   assert.deepEqual(shared.hits, { source: 6, diagnostics: 2 });
 
-  for (const entry of await readdir(directory)) await writeFile(path.join(directory, entry), "{");
-  const damaged = countingHits(openScanCache(directory));
-  assert.deepEqual(await scanUnits(damaged.cache), expected);
-  assert.deepEqual(damaged.hits, { source: 0, diagnostics: 0 });
+  const entries = await readdir(directory);
+  for (const contents of ["{", "{}", "null"]) {
+    for (const entry of entries) await writeFile(path.join(directory, entry), contents);
+    const damaged = countingHits(openScanCache(directory));
+    assert.deepEqual(await scanUnits(damaged.cache), expected);
+    // The first unit that finds a damaged entry writes it again. Two units
+    // read each source.
+    assert.deepEqual(damaged.hits, { source: 3, diagnostics: 2 });
+  }
 });
