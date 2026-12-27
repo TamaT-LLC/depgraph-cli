@@ -91,12 +91,15 @@ export function compilerModuleRequests(
   ));
 }
 
-/** Splits at the comment ends, so that comments without one do not make the search start over. */
+/**
+ * Splits at the comment ends, so that comments without one do not make the search start over.
+ * No tag reads past the `@` between two comments.
+ */
 function jsdocOf(text: string): string {
   return text.split("*/").slice(0, -1).flatMap((beforeEnd) => {
     const start = beforeEnd.indexOf("/**");
     return start < 0 ? [] : beforeEnd.slice(start);
-  }).join("\n");
+  }).join("\n@\n");
 }
 
 function requestsWithComments(
