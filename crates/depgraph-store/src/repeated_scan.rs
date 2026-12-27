@@ -38,7 +38,7 @@ pub struct SealCheck {
     /// The state of the database, as the connection of the scan sees it, when
     /// the check started.
     data_version: i64,
-    checking: BackgroundWork<()>,
+    pub(super) checking: BackgroundWork<()>,
 }
 
 impl Store {
