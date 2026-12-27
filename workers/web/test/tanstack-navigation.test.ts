@@ -269,6 +269,92 @@ test("reads linkOptions where they are used", async (context) => {
   assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
 });
 
+test("an option that later code can replace has no known target", async (context) => {
+  const model = await scanApp(context, {
+    "src/options.ts": 'export const shared = { to: "/login" }; export function change(key: "to") { shared[key] = "/posts"; }',
+    "src/nav.tsx": `
+      import { Link, linkOptions, redirect, useNavigate } from ${ROUTER};
+      import { shared } from "./options";
+      declare const key: string;
+      let search: any = { page: 1 };
+      const known = { replace: true };
+      const written: any = { to: "/login", mask: { to: "/login" } };
+      written.to = "/posts";
+      written["mask"] = { to: "/posts" };
+      const added: any = {};
+      [added.to] = ["/posts"];
+      const other: any = { to: "/login" };
+      other.replace = true;
+      export function After(overrides: { to?: "/posts" }) { const opts = linkOptions({ to: "/login", ...overrides }); return <Link {...opts} />; }
+      export function Before(overrides: { to?: "/posts" }) { const opts = linkOptions({ ...overrides, to: "/login" }); return <Link {...opts} />; }
+      export function from(overrides: any) { useNavigate()({ to: "..", from: "/posts/$id", ...overrides }); }
+      export function computed() { throw redirect({ to: "/login", [key]: "/posts" }); }
+      export function changing() { throw redirect({ to: "/login", ...search }); }
+      export function readable(ok: boolean) { throw redirect({ to: "/login", ...known, ...(ok && { replace: true }), ...(ok ? { search: {} } : undefined), ...(ok ? known : null), ...(ok ? known : false) }); }
+      const anyKey: any = {};
+      anyKey[key] = "/posts";
+      export function writesAny() { throw redirect({ to: "/login", ...anyKey }); }
+      export function writes() { throw redirect(written); }
+      export function adds() { throw redirect(added); }
+      export function sets() { throw redirect(other); }
+      export function imported() { throw redirect(shared); }
+      export function local() { const opts: any = { to: "/login" }; opts.to = "/posts"; throw redirect(opts); }
+      export function sameName() { const opts = { to: "/login" }; return () => { const opts: any = {}; opts.to = "/posts"; throw redirect(opts); }; }
+      export function outer() { const opts = { to: "/login" }; (() => { const opts: any = {}; opts.to = "/posts"; })(); throw redirect(opts); }
+    `,
+  });
+  assert.deepEqual(navigations(model), [
+    "After -> ?", "Before -> /login", "adds -> ?", "anonymous function -> ?", "changing -> ?", "computed -> ?", "from -> ?", "imported -> ?",
+    "local -> ?", "outer -> /login", "readable -> /login", "sets -> /login", "writes -> ?", "writesAny -> ?",
+  ]);
+  assert.deepEqual(navigations(model, "masks_to"), ["writes -> ?"]);
+});
+
+test("a condition leads to known routes only when each branch does", async (context) => {
+  const model = await scanApp(context, {
+    "src/nav.tsx": `
+      import { redirect } from ${ROUTER};
+      export function dynamic(ok: boolean, next: string) { throw redirect({ to: ok ? "/login" : next }); }
+      export function missing(ok: boolean) { throw redirect({ to: ok ? "/login" : "/elsewhere" }); }
+      export function both(ok: boolean) { throw redirect({ to: ok ? "/login" : "/posts" }); }
+      export function nested(ok: boolean, isNew: boolean) { throw redirect({ to: ok ? "/login" : (isNew ? "/posts" : "/team") }); }
+    `,
+  });
+  assert.deepEqual(navigations(model), [
+    "both -> /login", "both -> /posts", "dynamic -> ?", "missing -> ?", "nested -> /login", "nested -> /posts", "nested -> /team",
+  ]);
+  const unresolved = model.sites.filter(({ kind, resolution_status: status }) => kind === "navigates_to" && status === "unresolved");
+  assert.deepEqual(unresolved.map(({ specifier }) => specifier).sort(), ["/login | /elsewhere", "/login | <dynamic-route>"]);
+});
+
+test("a relative target of a route mask starts from an unknown place", async (context) => {
+  const model = await scanApp(context, {
+    "src/routes/posts/$id.tsx": fileRoute("/posts/$id", "", `import { createRouteMask } from ${ROUTER}; export const up = createRouteMask({ routeTree: {} as any, from: "/posts/$id", to: ".." });`),
+  });
+  assert.deepEqual(navigations(model, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> ?"]);
+});
+
+test("reads options that many objects and components share only once", { timeout: 60_000 }, async (context) => {
+  const levels = Array.from({ length: 40 }, (_, index) => index + 1);
+  const model = await scanApp(context, {
+    "src/nav.tsx": `
+      import { Link, linkOptions, redirect } from ${ROUTER};
+      const a0 = { to: "/login" };
+      ${levels.map((level) => `const a${level} = { ...a${level - 1}, ...a${level - 1} };`).join("\n")}
+      const b0 = linkOptions({ replace: true });
+      ${levels.map((level) => `const b${level} = linkOptions({ ...b${level - 1}, ...b${level - 1} });`).join("\n")}
+      export function shared() { throw redirect(a40); }
+      export function readable() { throw redirect({ to: "/posts", ...b40 }); }
+      export function Local() {
+        const L0 = (props: any) => <Link {...props} />;
+        ${levels.map((level) => `const L${level} = (props: any) => <><L${level - 1} {...props} /><L${level - 1} {...props} /></>;`).join("\n")}
+        return <L40 to="/login" />;
+      }
+    `,
+  });
+  assert.deepEqual(navigations(model), ["Local -> /login", "readable -> /posts", "shared -> /login"]);
+});
+
 test("a variable navigates only in the function that has it", async (context) => {
   const model = await scanApp(context, {
     "src/nav.tsx": `

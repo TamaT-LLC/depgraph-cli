@@ -553,16 +553,15 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
 
-/** The strings that a target can be: one, or the literals of a condition. */
-function literalTargets(expression: Expression): string[] {
+/** The strings that a target can be: one, or those of the branches of a condition. Null for a branch that is not a literal. */
+function literalTargets(expression: Expression): Array<string | null> {
   const value = withoutTypes(expression);
-  const branches = isConditionalExpression(value) ? [value.whenTrue, value.whenFalse] : [value];
-  return branches.map(typedLiteral).filter((candidate) => candidate !== null);
+  return isConditionalExpression(value) ? [value.whenTrue, value.whenFalse].flatMap(literalTargets) : [typedLiteral(value)];
 }
 
 /** An empty target stays on its origin, as `.` does. A site cannot have an empty specifier. */
-function navigationSpecifier(targets: readonly string[]): string {
-  return targets.length === 0 ? "<dynamic-route>" : targets.map((target) => target || ".").join(" | ");
+function navigationSpecifier(targets: ReadonlyArray<string | null>): string {
+  return targets.map((target) => (target === null ? "<dynamic-route>" : target || ".")).join(" | ");
 }
 
 /** Two trees of one package can use the same route ID for different URLs. Such an ID gets null. */
@@ -1240,13 +1239,14 @@ export function collectTanStackRouterSemanticDelta(
     const sourceText = input.sources.get(relativePath) ?? "";
     // As the hooks that throw a redirect, such as `beforeLoad`.
     const environment = occurrence.startsWith("tanstack_redirect") ? "server" : "browser";
-    const values = target ? literalTargets(target) : [];
-    const paths = values.flatMap((value) => resolveNavigationPath(origin, value) ?? []);
-    // A branch without a known origin can lead anywhere.
-    const knownPaths = paths.length === values.length ? new Set(paths) : [];
-    const targets = [...new Map([...knownPaths]
-      .flatMap((value) => routeTargets(value, relativePath))
-      .map((target) => [target.node.id, target.node])).values()];
+    const values = target ? literalTargets(target) : [null];
+    const branches = values.map((value) => {
+      const path = value === null ? null : resolveNavigationPath(origin, value);
+      return path === null ? [] : routeTargets(path, relativePath);
+    });
+    // A branch without a known route can lead anywhere.
+    const known = branches.every((routes) => routes.length > 0) ? branches.flat() : [];
+    const targets = [...new Map(known.map((route) => [route.node.id, route.node])).values()];
     if (targets.length === 0) addRelation(
       source,
       [input.unknownTarget()],
@@ -1258,7 +1258,7 @@ export function collectTanStackRouterSemanticDelta(
       environment,
       occurrence,
       "unresolved",
-      values.length === 0 ? "tanstack_navigation_non_literal" : "tanstack_navigation_target_not_found",
+      values.includes(null) ? "tanstack_navigation_non_literal" : "tanstack_navigation_target_not_found",
     );
     else addRelation(
       source,
@@ -1281,6 +1281,7 @@ export function collectTanStackRouterSemanticDelta(
     const named = routes.length === 1 ? routes : routes.filter(({ pattern }) => pattern === joinRoutePath(packageBaseFor(relativePath), from));
     return named.length === 1 ? named[0]! : null;
   };
+  // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
   for (const mask of maskCalls) {
     const from = literal(propertyExpression(mask.options, "from"));
     const to = propertyExpression(mask.options, "to");
