@@ -131,10 +131,12 @@ test("a root file that the names leave out is no route in code", async (context)
   const model = await scanFiles(context, { ...files, "src/routes/__root.tsx": oldRoot });
   assert.deepEqual(entriesOf(model), ["src/routes/~__root.tsx", "src/routes/~about.tsx"]);
   assert.deepEqual(model.edges.filter(({ kind }) => kind === "navigates_to").map(({ resolution_status }) => resolution_status), ["resolved"]);
-  // With children, it is the root of a tree in code.
+  // Any other file and a root with children can be a tree in code.
+  const preview = 'import { createRootRoute, createRouter } from "@tanstack/react-router"; const Route = createRootRoute(); export const router = createRouter({ routeTree: Route });';
+  assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/preview.tsx": preview })), ["src/routes/preview.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
   const code = `import { createRootRoute, createRoute } from "@tanstack/react-router"; export const Route = createRootRoute();
     const page = createRoute({ getParentRoute: () => Route, path: "/page" }); export const tree = Route.addChildren([page]);`;
-  assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/tree.tsx": code })), ["src/routes/tree.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
+  assert.deepEqual(entriesOf(await scanFiles(context, { ...files, "src/routes/__root.tsx": code })), ["src/routes/__root.tsx", "src/routes/~__root.tsx", "src/routes/~about.tsx"]);
 });
 
 test("a virtual tree can name a file without the prefix", async (context) => {
@@ -183,14 +185,16 @@ test("an export that the scanner misses or does not know still makes a route", a
     "misread list": `${misread}\nconst ServerRoute = createServerFileRoute("/users").methods({});\nexport { ServerRoute };`,
     "misread list with another name": `${misread}\nconst size = 1, users = declare();\nexport { size, users as Route, };`,
     "misread list with comments": `${misread}\nconst Route = declare();\nexport {\n  // The route.\n  Route, // Not a, b.\n};`,
+    // `tsr generate` of @tanstack/router-generator 1.169.3 puts these two in its tree.
+    "exported type": "type Route = { id: string };\nexport { type Route };",
+    "exported type with another name": "type Page = { id: string };\nexport { type Page as Route };",
     "second variable": "export const size = 20, Route = declare();",
   };
   for (const [name, source] of Object.entries(cases)) {
     assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), ["src/routes/users.ts -> /users"], name);
   }
   for (const source of ["/*\nexport const Route = declare();\n*/ export const size = 20;", "export const size = 20; const Route = 1;", "export const RouteList = [];", 'export { Route } from "./other";',
-    'export const PostList = () => {\n  const Route = getRouteApi("/posts");\n  return null; };', "export const isSame = (a) => a.Route === 1;", "export const size = 20; // , Route = 1",
-    "type Route = { id: string };\nexport { type Route };", "const Route = 1;\nexport { Route as helper };", "const size = 1; type Route = 1;\nexport { size, type Route };", "type Page = 1;\nexport { type Page as Route };"]) {
+    'export const PostList = () => {\n  const Route = getRouteApi("/posts");\n  return null; };', "export const isSame = (a) => a.Route === 1;", "export const size = 20; // , Route = 1", "const Route = 1;\nexport { Route as helper };", "const Route = 1, size = 2;\nexport { size, Route as helper, };"]) {
     assert.deepEqual(routeUrls(await scanFiles(context, { ...router, "src/routes/users.ts": source })), [], source);
   }
 });

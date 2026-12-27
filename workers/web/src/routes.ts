@@ -863,8 +863,8 @@ function exportedRouteId(route: ExportedTanStackRoute, pathRouteId: string): str
 /** A file that the generator fills when it is empty. The other split files stay as they are. */
 const isScaffolded = (routePath: string): boolean => !isTanStackRoutePieceFile(routePath) || isLazyFile(routePath);
 
-/** The scanner can misread a regular expression and miss this export. Only simple values can come before it in the declaration, and in a list it can be a new name, but no type. */
-const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])|^export\s*\{(?:[^}]*[,/\n])?\s*(?:[\w$]+\s+as\s+)?(?:Server|API)?Route\s*(?:[,/][^}]*)?\}(?!\s*from)/gmu;
+/** The scanner can misread a regular expression and miss this export. Only simple values can come before it in the declaration, and in a list it can be the old name of another export. The generator counts a type too. */
+const ROUTE_EXPORT = /^export\s+(?:const|let|var)\s+(?:[^;(){}"'`/\n]*,\s*)?(?:Server|API)?Route\s*(?::[^=;]*)?=(?![=>])|^export\s*\{[^}]*\b(?:Server|API)?Route\b(?!\s+as\b)[^}]*\}(?!\s*from)/gmu;
 
 function mentionsRouteExport(source: string, relativeFile: string): boolean {
   return outsideComments([...source.matchAll(ROUTE_EXPORT)].map(({ index }) => ({ startOffset: index })), source, relativeFile).length > 0;

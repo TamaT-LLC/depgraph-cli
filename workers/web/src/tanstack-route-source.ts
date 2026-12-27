@@ -21,7 +21,7 @@ interface ExportedVariable {
 }
 
 // Earlier TanStack Start versions export the server half of a route as `ServerRoute`, or an API route as `APIRoute`.
-export const ROUTE_EXPORT_NAMES: readonly string[] = ["Route", "ServerRoute", "APIRoute"];
+const ROUTE_EXPORT_NAMES = ["Route", "ServerRoute", "APIRoute"];
 const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   "createFileRoute", "createLazyFileRoute", "createServerFileRoute", "createAPIFileRoute",
   "createRoute", "createRootRoute", "createRootRouteWithContext",

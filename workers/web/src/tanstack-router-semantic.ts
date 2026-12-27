@@ -38,7 +38,6 @@ import { declarationFinder, fileNameKey, type ModuleFile } from "./tanstack-modu
 import { navigationReader, resolveNavigationPath, type Navigation, type NavigationOrigin } from "./tanstack-navigation";
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
-import { ROUTE_EXPORT_NAMES } from "./tanstack-route-source";
 import {
   brokenOutLayouts,
   isGeneratedParent,
@@ -711,14 +710,13 @@ export function collectTanStackRouterSemanticDelta(
 
   const registered = new Map<string, "resolved" | "candidates">();
   const parentDeclarations = new Set(registrations.map(({ relativePath, parentName }) => declarationNamed(relativePath, parentName)));
-  const virtualPackages = new Set(input.virtualRouteSources.map(({ relativePath }) => input.ownerForPath(relativePath)));
-  /** The files that the settings for names leave out. A virtual tree can still name one. */
-  const leftOutFiles = new Set(input.routeHelpers.map(({ relativeFile }) => relativeFile).filter((file) => !virtualPackages.has(input.ownerForPath(file))));
-  /** Whether a declaration is the root of the file routes in a file that is left out. One with children in code is the root of those. */
-  const isLeftOutRoot = (declaration: RouteDeclaration): boolean => (
-    declaration.kind === "root" && ROUTE_EXPORT_NAMES.includes(declaration.name)
-    && leftOutFiles.has(declaration.relativePath) && !parentDeclarations.has(declaration)
-  );
+  const rootedPackages = new Set(input.repositoryEntries.filter(isTanStackRootEntry).map(({ relativeFile }) => input.ownerForPath(relativeFile)));
+  /** The `__root` files that the settings for names leave out, in packages with another root file. */
+  const leftOutRootFiles = new Set(input.routeHelpers
+    .map(({ relativeFile }) => relativeFile)
+    .filter((file) => isTanStackRootFile(file) && rootedPackages.has(input.ownerForPath(file))));
+  /** Whether a declaration is an unused root of the file routes. One with children in code is the root of those. */
+  const isLeftOutRoot = (declaration: RouteDeclaration): boolean => leftOutRootFiles.has(declaration.relativePath) && !parentDeclarations.has(declaration);
   for (const declaration of declarations.values()) if (declaration.kind !== "code" && !isLeftOutRoot(declaration)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
