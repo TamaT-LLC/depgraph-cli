@@ -173,15 +173,37 @@ function onlyToken(tokens: Tokens, start: number): number | null {
   return isClosed && VALUE_ENDS.has(kindAt(tokens, end)) ? index : null;
 }
 
-/** Whether the innermost brackets around a token are braces. */
-function isInBraces(tokens: Tokens, index: number): boolean {
+/** The indexes of the brackets that open around a token, from the inside out. */
+function enclosingIndexes(tokens: Tokens, index: number): number[] {
+  const openers: number[] = [];
   let depth = 0;
   for (let position = index - 1; position >= 0; position -= 1) {
     depth += BRACKET_DEPTH.get(kindAt(tokens, position)) ?? 0;
-    if (depth > 0) return kindAt(tokens, position) === SyntaxKind.OpenBraceToken;
+    if (depth > openers.length) openers.push(position);
   }
-  return false;
+  return openers;
 }
+
+/** Whether a brace opens the object in `const name = { ... }`, and nothing else in the file has that name. */
+function isUnusedObject(tokens: Tokens, opener: number): boolean {
+  const isDeclared = kindAt(tokens, opener - 1) === SyntaxKind.EqualsToken && DECLARATION_KEYWORDS.has(kindAt(tokens, opener - 3));
+  return isDeclared && kindAt(tokens, opener - 4) !== SyntaxKind.ExportKeyword && tokens.filter(({ text }) => text === tokens[opener - 2]!.text).length === 1;
+}
+
+/** Whether the scanner surely misread a regular expression such as `/\{/`. It can then hide the use of a variable or the end of an object. */
+const isMisread = (tokens: Tokens): boolean => (
+  tokens.some(({ unterminated }) => unterminated) || tokens.reduce((depth, { kind }) => depth + (BRACKET_DEPTH.get(kind) ?? 0), 0) !== 0
+);
+
+/** Whether a property is in an object that nothing uses. One inside of a call or a list can still reach the plugin. */
+function isInUnusedObject(tokens: Tokens, property: number): boolean {
+  const openers = enclosingIndexes(tokens, property);
+  const other = openers.findIndex((opener) => kindAt(tokens, opener) !== SyntaxKind.OpenBraceToken);
+  return openers.slice(0, other < 0 ? openers.length : other).some((opener) => isUnusedObject(tokens, opener));
+}
+
+/** Whether the innermost brackets around a token are braces. */
+const isInBraces = (tokens: Tokens, index: number): boolean => kindAt(tokens, enclosingIndexes(tokens, index)[0] ?? -1) === SyntaxKind.OpenBraceToken;
 
 /** Whether a name can be that of a property. A string can only be one in front of a colon. */
 function canNameProperty(tokens: Tokens, index: number): boolean {
@@ -227,6 +249,7 @@ export function readVirtualRouteConfigs(source: string): VirtualRouteConfigRefer
   return tokens
     .flatMap(({ text }, index) => (VIRTUAL_ROUTE_CONFIG.test(text) && !isImported(index) ? [index] : []))
     .filter((property) => canNameProperty(tokens, property))
+    .filter((property) => isMisread(tokens) || !isInUnusedObject(tokens, property))
     // In `virtualRouteConfig: virtualRouteConfig`, the second name is the value of the first one.
     .filter((property) => kindAt(tokens, property - 1) !== SyntaxKind.ColonToken)
     // A file that is being edited can end before the value.

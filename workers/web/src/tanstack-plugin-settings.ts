@@ -66,7 +66,6 @@ const TYPE_CONTINUATIONS: Kinds = new Set([
 /** The tokens after the parameters of an arrow function. */
 const PARAMETER_ENDS: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken, SyntaxKind.ColonToken]);
 const KEYWORD_PREFIXES: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.AsyncKeyword]);
-const FUNCTION_STARTS: Kinds = new Set([SyntaxKind.FunctionKeyword, SyntaxKind.AsyncKeyword]);
 const ARROW: Kinds = new Set([SyntaxKind.EqualsGreaterThanToken]);
 const CASTS: Kinds = new Set([SyntaxKind.AsKeyword, SyntaxKind.SatisfiesKeyword]);
 /** Parentheses and objects that nest, or objects that name each other, deeper than this are not read. */
@@ -225,10 +224,16 @@ function plainExpression(expression: Tokens): Tokens {
   return plain;
 }
 
-/** Whether an expression starts with `function`, `async` or the parameters of an arrow function. */
+/** Whether an expression starts with `function` or `async function`. */
+const isDeclaredFunction = (expression: Tokens): boolean => (
+  kindAt(expression, kindAt(expression, 0) === SyntaxKind.AsyncKeyword ? 1 : 0) === SyntaxKind.FunctionKeyword
+);
+
+/** Whether an expression is a function, and not the result of calling one. */
 function startsFunction(expression: Tokens): boolean {
   if (kindAt(expression, 1) === SyntaxKind.EqualsGreaterThanToken) return true;
-  if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return FUNCTION_STARTS.has(kindAt(expression, 0));
+  if (isDeclaredFunction(expression)) return kindAt(expression, wholeFunction(expression).length) !== SyntaxKind.OpenParenToken;
+  if (kindAt(expression, 0) !== SyntaxKind.OpenParenToken) return kindAt(expression, 0) === SyntaxKind.AsyncKeyword;
   return PARAMETER_ENDS.has(kindAt(expression, argumentTokens(expression, 0).length + 2));
 }
 
@@ -261,8 +266,7 @@ function returnedValue(body: Tokens): Tokens {
 
 /** The body of a function expression. */
 function functionBody(expression: Tokens): Tokens {
-  const isDeclared = expression.slice(0, 2).some(({ kind }) => kind === SyntaxKind.FunctionKeyword);
-  return isDeclared ? wholeFunction(expression).slice(bodyIndex(expression)) : expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
+  return isDeclaredFunction(expression) ? wholeFunction(expression).slice(bodyIndex(expression)) : expression.slice((outerIndexes(expression, ARROW)[0] ?? 0) + 1);
 }
 
 /** The result of `() => options`, which the plugin of Router takes in place of `options`. Another argument is the options. */
