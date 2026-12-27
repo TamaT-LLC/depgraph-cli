@@ -75,6 +75,22 @@ test("a workspace package tells its version, if it has one", async (context) => 
   assert.deepEqual(await scanVersion(context, "workspace:*", vendored({})), [1, [UNRESOLVED]]);
 });
 
+test("the range for development selects the version, not the open peer range beside it", async (context) => {
+  const manifest = { name: "app", private: true, type: "module", dependencies: { "@tanstack/react-router": "1.172.1" }, peerDependencies: { "@tanstack/react-start": "*" } };
+  const files = (developed: string): Record<string, string> => ({
+    "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+    "package.json": JSON.stringify({ ...manifest, devDependencies: { "@tanstack/react-start": developed } }),
+    "packages/start/package.json": JSON.stringify({ name: "@tanstack/react-start", private: true, version: "2.0.0" }),
+    // Another package of the workspace uses the published version.
+    "pnpm-lock.yaml": pnpmLock("^1.170.0", "1.170.3").replace("  .:\n", "  packages/other:\n"),
+    "packages/other/package.json": JSON.stringify({ name: "other", private: true, dependencies: { "@tanstack/react-start": "^1.170.0" } }),
+  });
+  assert.deepEqual(await scanVersion(context, "", files("workspace:*")), [0, [UNSUPPORTED]]);
+  assert.deepEqual(await scanVersion(context, "", files("^1.0.0 || ^3.0.0")), [1, []]);
+  // The archive can have another version than the packages of the same name.
+  assert.deepEqual(await scanVersion(context, "", files("file:./start.tgz")), [1, [UNRESOLVED]]);
+});
+
 test("the range decides, and the locked versions where it is open", () => {
   const support = (range: string, versions: string[], installRange = range): string => {
     const dependencies = new Map([["@tanstack/start", { range, section: "dependencies" as DependencySection, installRange }]]);
@@ -86,6 +102,7 @@ test("the range decides, and the locked versions where it is open", () => {
     ["npm:@tanstack/react-start@^2.0.0", [], "unsupported"], ["npm:@tanstack/react-start@^1.0.0", [], "supported"], ["npm:^2.0.0", [], "unsupported"], ["workspace:@tanstack/react-start@^2.0.0", [], "unsupported"], ["workspace:~1.2.0", [], "supported"], ["1.170.3+build.2", [], "supported"], ["~ 1.2", [], "supported"], ["workspace:*", ["1.170.3"], "supported"],
     ["^1.0.0 || ^2.0.0", [], "assumed"], [">=2", [], "unsupported"], [">=1.0.0", [], "assumed"], [">=1.0.0", ["2.1.0"], "unsupported"], [">=1.0.0 <3.0.0", ["1.170.3"], "supported"], ["1.0.0 - 2.5.0", [], "assumed"], ["10.0.0", [], "unsupported"],
     ["<2.0.0", [], "assumed"], ["<2", ["0.9.1"], "unsupported"], [">=0.5.0 <1.0.0", [], "unsupported"], ["<1", [], "unsupported"], [">1", [], "unsupported"], [">1.x <3", [], "unsupported"], [">1.2.0 <2", [], "supported"], [">=0.5.0", ["1.170.3"], "supported"], ["<=1.5", [], "assumed"], [">=1.2 <2.1", [], "assumed"],
+    [">=1.0.0-beta.1 <1.0.0", [], "supported"], [">=1.0.0-0 <1.0.0", [], "supported"], ["<1.0.0", [], "unsupported"], ["<1.0.0-rc.1", [], "unsupported"], [">=1.0.0-beta.1 <1.0.0-rc.1", [], "supported"], [">=0.9.0-beta.1 <1.0.0", [], "unsupported"], [">=1.0.0 <2.0.0-0", [], "supported"], [">=1.0.0-beta.1 <2.0.0", [], "supported"], [">=2.0.0-beta.1 <2.0.0", [], "unsupported"], [">=1.0.0 <2.0.0-rc.1", [], "supported"],
     ["", [], "assumed"], ["^1.0.0 || *", [], "assumed"], ["beta", [], "assumed"], ["https://example.com/start.tgz", ["https://example.com/start.tgz"], "assumed"],
     ["^1.0.0 || ^2.0.0", ["1.170.3"], "supported"], ["^1.0.0 || ^2.0.0", ["2.1.0"], "unsupported"], ["latest", ["1.170.3", "2.1.0"], "assumed"],
   ];
