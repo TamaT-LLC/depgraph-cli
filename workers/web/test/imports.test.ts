@@ -982,6 +982,11 @@ test("the custom conditions of a tsconfig select the exports for types", async (
   contents["packages/partly/tsconfig.unread.json"] = JSON.stringify({ extends: ["./tsconfig.base.json", "@company/tsconfig"], files: ["main.ts"] });
   const uncertain = await load([...Object.keys(contents), "packages/partly/mock.ts"]);
   assert.equal(await uncertain.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "an unread config may replace the alias");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.unread.json" }] });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { customConditions: ["@w/source"], paths: { "@w/lib": ["./mock.ts"] } } });
+  const replaceable = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts"]);
+  assert.equal(await replaceable.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} ${source} packages/partly/mock.ts`, "without the alias, the condition applies");
 });
 
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {

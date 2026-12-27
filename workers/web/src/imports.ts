@@ -2068,8 +2068,7 @@ async function searchPackageTargets(
   if (targets.length === outcomes.length && targets.length > 0) return { targets, searchComplete, reason: null };
   const failure = [...SEARCH_FAILURE_REASONS[targetKind]]
     .find(([state]) => outcomes.some((outcome) => outcome.state === state));
-  const mayApplyDropped = dependsOnUnknownCondition(targets) && !outcomes.some(failsInAnyCondition);
-  return { targets: [], droppedTargets: targets, mayApplyDropped, searchComplete, reason: failure![1] };
+  return { targets: [], droppedTargets: targets, mayApplyDropped: mayStillApply(targets, outcomes), searchComplete, reason: failure![1] };
 }
 
 async function packageEntrySelection(
@@ -2420,6 +2419,10 @@ function dependsOnUnknownCondition(branches: ReadonlyArray<{ guards: readonly Co
 function failsInAnyCondition(branch: ConditionalSearchResult): boolean {
   if (branch.state === "blocked" || branch.state === "invalid") return !dependsOnUnknownCondition([branch]);
   return branch.state !== "target" && branch.state !== "missing";
+}
+
+function mayStillApply(targets: readonly ConditionalStringTarget[], outcomes: readonly ConditionalSearchResult[]): boolean {
+  return dependsOnUnknownCondition(targets) && !outcomes.some(failsInAnyCondition);
 }
 
 /**
@@ -3016,11 +3019,11 @@ export class ModuleResolver {
 
   /**
    * Every distinct set of conditions that may apply to the types of a specifier.
-   * A project whose path alias finds a file reads no conditions.
+   * A project whose path alias certainly finds a file reads no conditions.
    */
   #customConditionSetsFor(specifier: string, sourceFile: string): ReadonlySet<string>[] {
     const sets = this.#projectsOf(path.resolve(sourceFile))
-      .filter(({ rules }) => !this.#resolveAliasRules(specifier, rules, false)?.files.length)
+      .filter(({ rules, knowsRules }) => !knowsRules || !this.#resolveAliasRules(specifier, rules, false)?.files.length)
       .flatMap(({ customConditionSets }) => customConditionSets);
     return sets.length === 0 ? [NO_CUSTOM_CONDITIONS] : [...new Map(sets.map((set) => [conditionsKey(set), set])).values()];
   }
