@@ -15,6 +15,7 @@ import {
   isSpreadAssignment,
   isStringLiteral,
   SyntaxKind,
+  type BinaryExpression,
   type Expression,
   type Node,
   type ObjectLiteralElementLike,
@@ -49,7 +50,7 @@ export function literal(expression: Expression | null | undefined): string | nul
 }
 
 export function propertyName(node: Node): string | null {
-  if (isComputedPropertyName(node)) return literal(node.expression);
+  if (isComputedPropertyName(node)) return literal(withoutTypes(node.expression));
   return isIdentifier(node) ? node.text : literal(node as Expression);
 }
 
@@ -82,18 +83,25 @@ function setsName(item: ObjectLiteralElementLike, name: string): item is NamedIt
   return !isSpreadAssignment(item) && propertyName(item.name) === name;
 }
 
-/** The values that `a ? b : c` or `a && b` can have, without the `a` that a spread leaves out. */
-function branches(value: Expression): Expression[] {
+const addsNothing = (value: Expression): boolean => (
+  value.kind === SyntaxKind.NullKeyword || value.kind === SyntaxKind.FalseKeyword || (isIdentifier(value) && value.text === "undefined")
+);
+
+const isAnd = (value: Expression): value is BinaryExpression => isBinaryExpression(value) && value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken;
+
+/** The values that `a ? b : c` or `a && b` can have, without the `a` that a spread leaves out. Null for other expressions. */
+function branches(value: Expression): Expression[] | null {
   if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
-  return isBinaryExpression(value) && value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken ? [value.right] : [];
+  if (isAnd(value)) return [value.right];
+  return addsNothing(value) ? [] : null;
 }
 
 /** The objects that a spread adds: both sides of `...(dev ? { ssr: false } : {})`. Null where one of them is not written in place. */
 function spreadObjects(expression: Expression): ObjectLiteralExpression[] | null {
   const value = withoutTypes(expression);
   if (isObjectLiteralExpression(value)) return [value];
-  const objects = branches(value).map(spreadObjects);
-  return objects.length > 0 && objects.every((found) => found !== null) ? objects.flat() : null;
+  const objects = branches(value)?.map(spreadObjects) ?? [null];
+  return objects.every((found) => found !== null) ? objects.flat() : null;
 }
 
 /** Whether an item can set a name, though the code does not state that it does. */

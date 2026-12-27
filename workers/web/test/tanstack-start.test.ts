@@ -574,7 +574,7 @@ test("options that a later item can replace are not taken as stated", async (con
     ["{ requestMiddleware: [auth], [key]: [] }", [], 1],
     ["{ requestMiddleware: [auth], requestMiddleware: [log] }", ["log"], 0],
     ["{ ...overrides, requestMiddleware: [log], functionMiddleware: [] }", ["log"], 0],
-    ["{ requestMiddleware: [log], ...(key ? { defaultSsr: false } : {}), ...(key && { other: 1 }) }", ["log"], 0],
+    ["{ requestMiddleware: [log], ...(key ? { defaultSsr: false } : {}), ...(key && { other: 1 }), ...(key ? { third: 1 } : undefined) }", ["log"], 0],
     ["{ requestMiddleware: [log], ...(key ? { requestMiddleware: [] } : {}) }", [], 1],
   ] as const) {
     const model = await scanApp(context, start(options));
@@ -589,11 +589,11 @@ test("options that a later item can replace are not taken as stated", async (con
     ...route("key", imports, "server: { handlers: { GET: list, [key]: list } }"),
     ...route("inner", imports, "server: { handlers: { GET: { handler: list, middleware: [auth], ...overrides } } }"),
     ...route("getter", imports, "server: { handlers: { GET: { get handler() { return list; } } } }"),
-    ...route("beside", imports, "server: { handlers: { POST: list } }, ...(key ? { ssr: false } : {})"),
+    ...route("beside", imports, "server: { handlers: { POST: list, [\"PATCH\" as const]: list } }, ...(key ? { ssr: false } : {})"),
     ...route("list", imports, "server: { middleware: [auth], ...overrides }"),
     ...route("server", imports, "server: { middleware: [auth], handlers: { GET: list } }, ...overrides"),
   });
-  assert.deepEqual(handledMethods(routes), ["/beside POST -> list", "/inner GET -> ?", "/spread PUT -> list"]);
+  assert.deepEqual(handledMethods(routes), ["/beside PATCH -> list", "/beside POST -> list", "/inner GET -> ?", "/spread PUT -> list"]);
   assert.deepEqual(middlewareScopes(routes), []);
   assert.deepEqual(startWarnings(routes).map(([, file]) => file).sort(), ["inner", "key", "list", "server", "spread"].map((name) => `src/routes/${name}.tsx`));
 });
@@ -619,10 +619,12 @@ test("only the createHandlers that the router gives makes handlers", async (cont
     ...route("imported", imports, "server: { handlers: () => createHandlers({ GET: list }) }"),
     ...route("other", imports, "server: { handlers: ({ create: createHandlers }) => createHandlers({ GET: list }) }"),
     ...route("renamed", imports, "server: { handlers: ({ createHandlers: make }) => make({ GET: list }) }"),
+    ...route("body", imports, "server: { handlers: (tools) => { const { createHandlers } = tools; return createHandlers({ GET: list }); } }"),
+    ...route("elsewhere", imports, "server: { handlers: (tools) => { const { createHandlers } = custom; return createHandlers({ GET: list }); } }"),
     ...route("context", imports, "server: { handlers: (tools) => tools.createHandlers({ GET: list }) }"),
   });
-  assert.deepEqual(handledMethods(model), ["/context GET -> list", "/renamed GET -> list"]);
-  assert.deepEqual(startWarnings(model).map(([, file]) => file).sort(), ["imported", "member", "other"].map((name) => `src/routes/${name}.tsx`));
+  assert.deepEqual(handledMethods(model), ["/body GET -> list", "/context GET -> list", "/renamed GET -> list"]);
+  assert.deepEqual(startWarnings(model).map(([, file]) => file).sort(), ["elsewhere", "imported", "member", "other"].map((name) => `src/routes/${name}.tsx`));
 });
 
 test("a long line of builders is followed, also when it does not start with a server function", async (context) => {

@@ -161,16 +161,29 @@ const isMemberCreateHandlers = (callee: Expression, object: string): boolean => 
   isPropertyAccessExpression(callee) && isNamed(callee.name, "createHandlers") && isNamed(callee.expression, object)
 );
 
-/** Whether a call uses the `createHandlers` that the router gives to a function in this parameter. */
+/** Whether a call uses the `createHandlers` that the router gives to a function in this parameter or pattern. */
 function isCreateHandlers(callee: Expression, parameter: BindingName): boolean {
   if (isIdentifier(parameter)) return isMemberCreateHandlers(callee, parameter.text);
   return isIdentifier(callee) && parameter.elements.filter(isBindingElement).some((element) => bindsCreateHandlers(element, callee.text));
 }
 
+/** The parameter of a function, and the patterns that its body reads from it: `const { createHandlers } = tools`. */
+function parameterBindings(node: Node): BindingName[] {
+  if (!isFunctionLikeDeclaration(node) || !node.parameters[0]) return [];
+  const { name } = node.parameters[0];
+  return isIdentifier(name) ? [name, ...patternsOf(node.body, name.text)] : [name];
+}
+
+function patternsOf(body: Node | undefined, parameter: string): BindingName[] {
+  const statements = body && isBlock(body) ? body.statements.filter(isVariableStatement) : [];
+  return statements.flatMap(({ declarationList }) => [...declarationList.declarations])
+    .filter(({ name, initializer }) => !isIdentifier(name) && isNamed(initializer, parameter))
+    .map(({ name }) => name);
+}
+
 /** The object that a function gives to the `createHandlers` of its parameter. */
 function createdHandlers(node: Node, { expression, arguments: [object] }: CallExpression): ObjectLiteralExpression | null {
-  const [parameter] = isFunctionLikeDeclaration(node) ? node.parameters : [];
-  return parameter && isCreateHandlers(expression, parameter.name) ? asObject(object) : null;
+  return parameterBindings(node).some((binding) => isCreateHandlers(expression, binding)) ? asObject(object) : null;
 }
 
 /** The object of `{ GET }` or of `({ createHandlers }) => createHandlers({ GET })`. */
