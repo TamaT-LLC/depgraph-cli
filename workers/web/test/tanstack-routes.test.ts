@@ -213,6 +213,8 @@ test("a file whose exported route cannot be read is still a route", async (conte
     const misread = `function f(x) { if (x) ${expression}.test(x) }\n${fileRoute("/posts")}${rest}`;
     assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": misread }))], false), parents);
   }
+  const oneLine = `function f(x) { if (x) /[ /*]/.test(x) } ${fileRoute("/posts")} /** The page. */`;
+  assert.deepEqual(parentFiles([await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": oneLine }))], false), parents);
 
   const otherVariable = `${fileRoute("/posts").replace("export const Route", "const route")} export const Route = route;`;
   const model = await scanWhole(await project(context, { ...base, "src/routes/screens/list.tsx": otherVariable }));
