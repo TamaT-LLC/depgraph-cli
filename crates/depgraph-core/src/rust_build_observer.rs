@@ -179,7 +179,7 @@ fn relative_path(root: &Path, value: &Path, field: &str) -> Result<String> {
 fn package_identity(
     package_id: &str,
     target_name: &str,
-    source_path: &str,
+    manifest_path: &str,
 ) -> (String, Option<String>, String) {
     let fragment = package_id.rsplit_once('#').map(|(_, fragment)| fragment);
     let (name, version) = match fragment.and_then(|fragment| fragment.rsplit_once('@')) {
@@ -200,7 +200,7 @@ fn package_identity(
         }
     };
     let key = format!(
-        "{name}@{}#{source_path}",
+        "{name}@{}#{manifest_path}",
         version.as_deref().unwrap_or("unknown")
     );
     (name, version, key)
@@ -260,7 +260,7 @@ fn parse_target(
         .map(|value| safe_string(value, "compiler-artifact.filenames[]").map(PathBuf::from))
         .collect::<Result<Vec<_>>>()?;
     let (package_name, package_version, package_key) =
-        package_identity(&package_id, &target_name, &source_path);
+        package_identity(&package_id, &target_name, &manifest_path);
     Ok((
         CargoTarget {
             package_id,
@@ -1068,7 +1068,8 @@ pub fn rust_build_protocol_events(
                 source: &source.id,
                 target: &run.id,
                 kind: "executes_build_script",
-                specifier: &script.source_path,
+                // Several packages can run the same file.
+                specifier: &script.manifest_path,
                 condition: Condition::default(),
                 evidence: common_observation(),
             },
@@ -1950,7 +1951,7 @@ mod tests {
             build_finished: true,
             root_in_scan: String::new(),
             build_scripts: vec![RustObservedBuildScript {
-                package_key: "app@0.1.0#build.rs".to_owned(),
+                package_key: "app@0.1.0#Cargo.toml".to_owned(),
                 package_name: "app".to_owned(),
                 package_version: Some("0.1.0".to_owned()),
                 manifest_path: "Cargo.toml".to_owned(),
@@ -1977,7 +1978,7 @@ mod tests {
                 }],
             }],
             proc_macros: vec![RustObservedProcMacro {
-                package_key: "fixture-macro@0.1.0#macro/src/lib.rs".to_owned(),
+                package_key: "fixture-macro@0.1.0#macro/Cargo.toml".to_owned(),
                 package_name: "fixture-macro".to_owned(),
                 package_version: Some("0.1.0".to_owned()),
                 manifest_path: "macro/Cargo.toml".to_owned(),
@@ -2023,7 +2024,7 @@ mod tests {
         let script = &app.build_scripts[0];
         assert_eq!(script.manifest_path, "apps/app/Cargo.toml");
         assert_eq!(script.source_path, "apps/app/build.rs");
-        assert_eq!(script.package_key, "app@0.1.0#apps/app/build.rs");
+        assert_eq!(script.package_key, "app@0.1.0#apps/app/Cargo.toml");
         assert_eq!(app.proc_macros[0].source_path, "apps/app/macro/src/lib.rs");
         // Two packages with the same content have artifacts of their own.
         assert_ne!(
@@ -2119,6 +2120,65 @@ mod tests {
         observation.build_scripts[0].source_path = "common/build.rs".to_owned();
         let edges = edge_sources(&safe_snapshot(), &observation)?;
         assert_eq!(edges["executes_build_script"], "package:macro");
+        Ok(())
+    }
+
+    #[test]
+    fn packages_that_share_a_build_script_have_runs_of_their_own() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("workspace");
+        let output = root.path().join("output");
+        fs::create_dir_all(workspace.join("macro"))?;
+        for file in ["build.rs", "Cargo.toml", "macro/Cargo.toml"] {
+            fs::write(workspace.join(file), "")?;
+        }
+        // Cargo leaves the name out of the ID of a package named after its directory.
+        let mut messages = Vec::new();
+        for directory in ["", "macro/"] {
+            let package_id = format!("path+file:///workspace/{directory}#0.1.0");
+            let out_dir = output.join(format!("{directory}out"));
+            fs::create_dir_all(&out_dir)?;
+            fs::write(out_dir.join("generated.rs"), "// same content\n")?;
+            messages.push(json!({
+                "reason":"compiler-artifact", "package_id":package_id,
+                "manifest_path":workspace.join(format!("{directory}Cargo.toml")),
+                "target":{"kind":["custom-build"], "name":"build-script-build", "src_path":workspace.join("build.rs")},
+                "filenames":[]
+            }));
+            messages.push(json!({
+                "reason":"build-script-executed", "package_id":package_id,
+                "linked_libs":["dylib=shared"], "linked_paths":[], "cfgs":["shared_cfg"],
+                "env":[["SHARED_ENV", "1"]], "out_dir":out_dir
+            }));
+        }
+        messages.push(json!({"reason":"build-finished", "success":true}));
+        let stdout = messages
+            .iter()
+            .map(|message| format!("{message}\n"))
+            .collect::<String>();
+        let observation =
+            collect_rust_build_observation(stdout.as_bytes(), &workspace, "", &output)?;
+
+        let ndjson =
+            rust_build_protocol_ndjson(&safe_snapshot(), &completed_audit(), &observation)?;
+        let protocol = depgraph_protocol::validate_build_ndjson(Cursor::new(ndjson))?;
+        let runs = protocol
+            .edges
+            .values()
+            .filter(|edge| edge.kind == "executes_build_script")
+            .map(|edge| (edge.source.as_str(), edge.target.as_str()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|(source, _)| *source == "file:build"));
+        for kind in ["generates_out_dir", "enables_cfg", "links_native_library"] {
+            let sources = protocol
+                .edges
+                .values()
+                .filter(|edge| edge.kind == kind)
+                .map(|edge| edge.source.as_str())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(sources.len(), 2, "{kind}");
+        }
         Ok(())
     }
 
