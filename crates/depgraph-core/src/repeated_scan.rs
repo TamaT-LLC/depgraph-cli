@@ -42,8 +42,10 @@ const CONTRACT: &str = "depgraph-completed-scan-v2";
 const MAX_READERS: usize = 4;
 /// How long a scan waits before it looks again whether the graph is copied.
 const COPY_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-/// Results held back may take this much memory. Further ones go to files.
+/// Results held back may take this much memory.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+/// The events of further ones go to files, so the rest is left for their logs.
+const MAX_WHOLE_BYTES: usize = MAX_HELD_BYTES / 4 * 3;
 /// A copy of the graph saves nothing once more than one record has changed for
 /// this many events of the scan before.
 const EVENTS_PER_CHANGED_RECORD: u64 = 4;
@@ -395,13 +397,21 @@ impl RepeatedScan {
         }
         let result = match output {
             UnitOutput::Read(output, staged) => {
-                let held_bytes = self.held_bytes.saturating_add(output.memory_bytes());
-                let fits_memory = held_bytes <= MAX_HELD_BYTES;
-                if fits_memory {
-                    self.held_bytes = held_bytes;
+                let whole_bytes = self.held_bytes.saturating_add(output.memory_bytes());
+                let fits_memory = whole_bytes <= MAX_WHOLE_BYTES;
+                let held_bytes = if fits_memory {
+                    whole_bytes
+                } else {
+                    self.held_bytes.saturating_add(output.log_bytes())
+                };
+                if held_bytes > MAX_HELD_BYTES {
+                    return Some(UnitOutput::Read(output, staged));
                 }
                 match HeldResult::of(unit_id, output, staged, fits_memory) {
-                    Ok(held) => held,
+                    Ok(held) => {
+                        self.held_bytes = held_bytes;
+                        held
+                    }
                     Err(output) => return Some(UnitOutput::Read(output, None)),
                 }
             }
@@ -844,7 +854,7 @@ mod tests {
             let before = scan_before(directory.path(), StoredResults::new())?;
             let mut scan = RepeatedScan::new(before, true, None);
             // Nothing fits in memory.
-            scan.held_bytes = MAX_HELD_BYTES;
+            scan.held_bytes = MAX_WHOLE_BYTES;
             Ok(scan)
         };
         let stream = json!([{"event": "scan_started"}, {"event": "scan_completed"}]);
@@ -901,7 +911,7 @@ mod tests {
 
         assert!(hold(&mut scan, "b", Some("digest")));
         // The rest goes through a file.
-        scan.held_bytes = MAX_HELD_BYTES;
+        scan.held_bytes = MAX_WHOLE_BYTES;
         assert!(hold(&mut scan, "a", Some("new")));
         let is_spilled = |unit: &HeldUnit| matches!(unit.result, HeldResult::File(..));
         assert_eq!(
@@ -923,6 +933,24 @@ mod tests {
                 ("a".to_owned(), small, "log".to_owned()),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_logs_of_results_in_files_are_held_in_memory_too() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let before = scan_before(directory.path(), StoredResults::new())?;
+        let mut scan = RepeatedScan::new(before, true, None);
+        // Two more logs fit, whatever the events take.
+        scan.held_bytes = MAX_HELD_BYTES - 2 * "log".len();
+        let held = ["b", "a", "c"].map(|unit| {
+            let result = UnitOutput::Read(output(events("scan", "node", "3")), None);
+            scan.hold(unit, result, Some("digest"), None).is_none()
+        });
+        assert_eq!(held, [true, true, false]);
+        assert_eq!(scan.held_bytes, MAX_HELD_BYTES);
+        let is_spilled = |unit: &HeldUnit| matches!(unit.result, HeldResult::File(..));
+        assert!(scan.held.iter().all(is_spilled));
         Ok(())
     }
 }
