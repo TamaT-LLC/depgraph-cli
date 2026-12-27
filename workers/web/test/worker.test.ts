@@ -3388,6 +3388,50 @@ test("quoted star and equals exports and binding-scheme modules survive semantic
   assert.equal(bindingScheme?.resolution_status, "external");
 });
 
+test("calls on long expressions keep the TypeScript semantic graph and separate bounded targets", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-long-calls-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const maxChars = 2_048;
+  const prefix = "typescript:stdlib:";
+  const digestLength = "…sha256:".length + 64;
+  const emoji = "\u{1f600}";
+  const joinOf = (length: number): string => `["${"x".repeat(length - '[""].join'.length)}"].join`;
+  const longestUncut = joinOf(maxChars - prefix.length);
+  const oneCharOver = joinOf(maxChars - prefix.length + 1);
+  const sameStart = `${oneCharOver.slice(0, -".join".length)}.concat`;
+  // The limits fall inside the emoji: for the specifier here, and for the target of the next one.
+  const cutInSpecifier = `["${"x".repeat(maxChars - 3)}${emoji}"].join`;
+  const cutInTarget = `["${"x".repeat(maxChars - digestLength - prefix.length - 3)}${emoji}${"x".repeat(digestLength)}"].join`;
+  const callees = [longestUncut, oneCharOver, sameStart, cutInSpecifier, cutInTarget];
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "long-calls", version: "1.0.0" })),
+    writeFile(path.join(root, "text.ts"), callees
+      .map((callee, index) => `export const text${index} = ${callee}("");\n`).join("")),
+  ]);
+
+  const { events } = await run("long-calls", root);
+  assert.deepEqual(events.flatMap((event) => event.diagnostic?.code ?? []).filter((code) => code.endsWith("_discarded")), []);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  const calls = events.filter((event) => event.site?.kind === "call").map((event) => event.site)
+    .sort((left, right) => left.evidence[0].start_line - right.evidence[0].start_line);
+  assert.deepEqual(calls.map((site) => site.specifier), [
+    longestUncut,
+    oneCharOver,
+    sameStart,
+    `${cutInSpecifier.slice(0, maxChars - 1)}\ufffd`,
+    cutInTarget.slice(0, maxChars),
+  ]);
+
+  const targets: string[] = calls.map((site) => names.get(site.target_ids[0]));
+  assert.equal(new Set(targets).size, callees.length);
+  assert.equal(targets[0], `${prefix}${longestUncut}`);
+  for (const target of targets.slice(1)) {
+    assert.equal(target.length, maxChars);
+    assert.match(target.slice(-digestLength), /^…sha256:[0-9a-f]{64}$/u);
+  }
+  assert.ok(targets[4]!.slice(0, -digestLength).endsWith("x\ufffd"));
+});
+
 test("qualified namespace and import-type references resolve the same canonical nested type", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-qualified-types-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
