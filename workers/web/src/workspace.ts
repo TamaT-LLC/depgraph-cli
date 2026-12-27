@@ -3,7 +3,7 @@ import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
-import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallsOf, type YarnResolutions } from "./yarn-installs";
+import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 
 export interface PackageRecord {
@@ -1211,17 +1211,31 @@ function yarnInstanceLookup(
   catalogs: Record<string, unknown>,
   resolutions: YarnResolutions,
 ): PlacedInstanceLookup {
-  return (_, importer, name) => {
+  return (directory, importer, name) => {
     const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
     // A resolution applies to what the manifest spells, so before the catalog.
-    const resolved = resolvedYarnRange(resolutions, { owner: importer.name, name, declared: installRange });
-    const range = resolved === null ? null : catalogRangeOf(catalogs, name, resolved);
-    return isPeerOnly || range === null ? null : yarnInstance(installs, name, range);
+    const resolved = resolvedYarnRange(resolutions, { owner: importer.name, name, declared: installRange, directory });
+    return isPeerOnly || resolved === null ? null : admittedInstall(installs, catalogs, name, resolved);
   };
 }
 
-function yarnInstance(installs: YarnInstalls, name: string, range: string): LockInstance | null {
-  return yarnDescriptors(name, range).flatMap((key) => installs.get(key) ?? [])[0] ?? null;
+/** An edit by hand can leave a version that the range rejects. */
+function admittedInstall(installs: YarnInstalls, catalogs: Record<string, unknown>, name: string, { range: spelled, origin }: ResolvedRange): LockInstance | null {
+  const range = catalogRangeOf(catalogs, name, spelled) ?? spelled;
+  const instance = firstInstall(installs, yarnInstallDescriptors(name, { range, origin }));
+  return instance !== null && admits(range, instance.version) ? instance : null;
+}
+
+/** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
+function yarnClassicInstanceLookup(installs: YarnInstalls): PlacedInstanceLookup {
+  return (_, importer, name) => {
+    const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
+    return isPeerOnly ? null : firstInstall(installs, yarnDescriptors(name, installRange));
+  };
+}
+
+function firstInstall(installs: YarnInstalls, descriptors: readonly string[]): LockInstance | null {
+  return descriptors.flatMap((descriptor) => installs.get(descriptor) ?? [])[0] ?? null;
 }
 
 /** Reads `catalog:` and `catalog:group`, or gives `null` when the catalog lacks the package. Any other range stays as it is. */
@@ -1468,8 +1482,11 @@ function yarnEntryDescriptors(entryKey: string): string[] {
 }
 
 /** An entry of a directory or a local archive holds no published package, whatever else its key lists. */
+function isLocalYarnEntry(entryKey: string): boolean {
+  return /@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey);
+}
+
 function yarnEntryInstalls(entryKey: string, version: string, identity: string): [string, LockInstance][] {
-  if (/@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey)) return [];
   return yarnEntryDescriptors(entryKey).map((key) => [key, { version, locator: yarnLocator(descriptorName(key), version, identity) }]);
 }
 
@@ -1928,7 +1945,7 @@ async function loadLockInstances(
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
       for (const name of names) addLockInstance(result, name, version, yarnLocator(name, version, nativeIdentity));
-      yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
+      if (!isLocalYarnEntry(descriptor)) yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
     };
     for (const line of source.split(/\r?\n/u)) {
       const entryKey = yarnEntryKey(line);
@@ -1938,10 +1955,9 @@ async function loadLockInstances(
         version = "";
         resolution = "";
         resolved = "";
-        // Workspace/link descriptors describe local packages, not registry
-        // install instances. The manifest-level selector handles them using
-        // the owning package's declaration.
-        names = /@(?:workspace|link):/u.test(entryKey)
+        // The manifest-level selector handles local packages using the
+        // owning package's declaration.
+        names = isLocalYarnEntry(entryKey)
           ? []
           : [...entryKey.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
       } else {
@@ -1974,9 +1990,8 @@ async function yarnPlacedInstalls(root: string, settings: string | null, { yarnI
   return placedInstalls(lockedImporters(yarnManifests(manifests)), catalogs, lookup);
 }
 
-/** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
 function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests): PlacedInstalls {
-  const placed = placedInstalls(lockedImporters([...manifests]), {}, yarnInstanceLookup(installs, {}, { entries: [], isRangeVerbatim: true }));
+  const placed = placedInstalls(lockedImporters([...manifests]), {}, yarnClassicInstanceLookup(installs));
   return explainedInstalls(placed, "yarn", manifests);
 }
 

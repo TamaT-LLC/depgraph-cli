@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
-import { yarnInstallsOf } from "../src/yarn-installs";
+import { yarnInstallDescriptors, yarnInstallsOf } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -574,6 +574,45 @@ test("Yarn applies a resolution for the importer, and the first one that matches
   }
 });
 
+test("a resolution that is not read concerns only the packages that it can be for", async (context) => {
+  for (const pattern of ["@fx/app@workspace:packages/app/is-odd-x", "@fx/app@workspace:packages/is-odd/other", "x-is-odd@patch:x-is-odd@npm%3A1.0.0#~/a/b.patch", "@fx/app@workspace:packages/app/@fx/is-odd"]) {
+    const selection = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
+    assert.deepEqual(selection, placed("yarn:is-odd@3.0.0#resolution:is-odd@npm:3.0.0", OVERRIDDEN), pattern);
+  }
+  for (const pattern of ["@fx/app@workspace:packages/app/is-odd@npm:^3.0.1", "is-odd@patch:is-odd@npm%3A3.0.1#~/a/b.patch"]) {
+    const { reason } = await selectYarn(context, "is-odd", { root: { resolutions: { [pattern]: "2.0.0", "is-odd": "3.0.0" } } });
+    assert.doesNotMatch(reason ?? "", /from_lockfile/u, pattern);
+  }
+});
+
+test("Yarn takes no entry with a version that the range rejects", async (context) => {
+  const lock = YARN_4_LOCK.replace("version: 3.0.0\n", "version: 4.0.0\n");
+  const cases: YarnCase[] = [
+    { app: { dependencies: { "is-odd": "3.0.0" } }, root: {} }, { root: YARN_ROOT },
+    { app: { dependencies: { "is-odd": "catalog:" } }, root: {}, settings: "catalog:\n  is-odd: 3.0.0\n" },
+  ];
+  for (const change of cases) {
+    assert.match((await selectYarn(context, "is-odd", change)).reason ?? "", /from_lockfile/u);
+    assert.notEqual((await selectYarn(context, "is-odd", { ...change, lock })).precision, "exact", JSON.stringify(change));
+  }
+});
+
+test("Yarn starts the path of a patch from the package that declares it", async (context) => {
+  const patch = "patch:ms@npm%3A2.1.3#./ms.patch";
+  const locked = (origin: string) => (
+    `${YARN_4_LOCK}\n"ms@${patch}::locator=${origin}":\n  version: 2.1.3\n  resolution: "ms@${patch}::version=2.1.3&hash=fcccb7&locator=${origin}"\n`
+  );
+  const [app, other, root] = ["%40fx%2Fapp%40workspace%3Apackages%2Fapp", "other%40workspace%3Apackages%2Fother", "root-workspace-0b6124%40workspace%3A."];
+  const declaring = { root: {}, app: { dependencies: { ms: patch } } };
+  const resolving = { root: { resolutions: { ms: patch } } };
+  for (const [change, origin, isInstalled] of [
+    [declaring, app, true], [declaring, other, false], [declaring, root, false], [resolving, root, true], [resolving, app, false],
+  ] as const) {
+    const { reason } = await selectYarn(context, "ms", { ...change, lock: locked(origin!) });
+    assert.equal(/from_lockfile/u.test(reason ?? ""), isInstalled, `${JSON.stringify(change)} ${origin}`);
+  }
+});
+
 test("Yarn 1 takes the entry of the declared range", async (context) => {
   const lock = '# yarn lockfile v1\n\n\n"@fx/ext@^1.0.0", "@fx/ext@~1.2.0":\n  version "1.2.0"\n  resolved "https://registry.example/ext-1.2.0.tgz"\n\n"@fx/ext@^1.1.0":\n  version "1.3.0"\n  resolved "https://registry.example/ext-1.3.0.tgz"\n';
   const selection = await selectYarn(context, "@fx/ext", { lock, app: { dependencies: { "@fx/ext": "^1.0.0" } } });
@@ -608,8 +647,9 @@ test("Yarn takes no entry of a directory", async (context) => {
     { lock: portal, root: {}, app: { dependencies: { "is-odd": "catalog:" } }, settings: "catalog:\n  is-odd: portal:./vendor/is-odd\n" },
   ];
   for (const fixture of cases) {
-    const { reason } = await selectYarn(context, "is-odd", fixture);
-    assert.doesNotMatch(reason ?? "", /^package_instance_from_lockfile/u, JSON.stringify(fixture));
+    const { precision, externalInstances } = await selectYarn(context, "is-odd", fixture);
+    assert.notEqual(precision, "exact", JSON.stringify(fixture));
+    assert.doesNotMatch(externalInstances.join(), /3\.0\.1#|use\.local/u, JSON.stringify(fixture));
   }
 });
 
@@ -630,15 +670,22 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     ["resolve@patch:resolve@patch%3Aresolve@npm%253A1.22.14%23./r.patch%3A%3Alocator=root%2540workspace%253A.#optional!builtin<compat/resolve>", "patched r.patch"],
     // Yarn 4.19.0, with a file of the same name in two packages
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=a%40workspace%3Aa", "a"],
-    ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%40workspace%3Ab", "b"],
+    ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%20%C3%A9-2bb8c6%40workspace%3Ab%20%C3%A9", "b"],
   ] as const;
   const installs = yarnInstallsOf(entries.map(([descriptor, locator]) => [descriptor, { locator }]));
-  assert.equal(installs.get("resolve@npm:^1.22.0")?.locator, "patched resolve");
-  assert.equal(installs.get("fsevents@npm:^2.3.0")?.locator, "patched fsevents");
-  assert.equal(installs.get("typescript@npm:5.4.5")?.locator, "typescript");
-  assert.equal(installs.get("typescript@patch:typescript@npm%3A5.4.5#./p.patch")?.locator, "patched p.patch");
-  assert.equal(installs.get("resolve@patch:resolve@npm%3A1.22.14#./r.patch")?.locator, "patched r.patch");
-  assert.equal(installs.get("ms@patch:ms@npm%3A2.1.3#./ms.patch")?.locator, undefined);
+  const found = (name: string, range: string, origin: string) => (
+    yarnInstallDescriptors(name, { range, origin }).map((descriptor) => installs.get(descriptor)?.locator).find((locator) => locator !== undefined)
+  );
+  assert.equal(found("resolve", "^1.22.0", "."), "patched resolve");
+  assert.equal(found("fsevents", "^2.3.0", "."), "patched fsevents");
+  assert.equal(found("typescript", "5.4.5", "."), "typescript");
+  // For every package, Yarn starts the path of a patch below its own one from the root.
+  for (const origin of [".", "a"]) assert.equal(found("typescript", "patch:typescript@npm%3A5.4.5#./p.patch", origin), "patched p.patch");
+  assert.equal(found("resolve", "patch:resolve@npm%3A1.22.14#./r.patch", "."), "patched r.patch");
+  // Yarn 4.19.0 names a package without a name after its directory.
+  for (const [origin, locator] of [["a", "a"], ["b \u00E9", "b"], ["c", undefined], [".", undefined]] as const) {
+    assert.equal(found("ms", "patch:ms@npm%3A2.1.3#./ms.patch", origin), locator, origin);
+  }
 });
 
 test("an override for one importer follows its manifest, not the lockfile", async (context) => {
