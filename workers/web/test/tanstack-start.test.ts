@@ -648,15 +648,17 @@ test("a createHandlers that the function replaces does not make handlers", async
     ...handlers("member", "tools", "(tools as any).createHandlers = custom.make; return tools.createHandlers({ GET: list });"),
     ...handlers("present", "tools", "tools!.createHandlers = custom.make; return tools.createHandlers({ GET: list });"),
     ...handlers("key", "tools", "tools[custom.key] = custom.make; return tools.createHandlers({ GET: list });"),
+    ...handlers("twice", "tools", "var { createHandlers: make } = tools; if (custom.on) { var make = custom.make; } return make({ GET: list });"),
+    ...handlers("single", "tools", "var { createHandlers: make } = tools; custom.run(() => { var make = 1; return make; }); return make({ GET: list });"),
     ...handlers("kept", "tools", "let count = 0; count = 1; let { createHandlers: make } = tools; return make({ GET: list });"),
     ...handlers("inside", "tools", "return tools.createHandlers({ async GET() { const tools = custom; let count = tools; count = 1; return tools; } });"),
     ...handlers("property", "tools", 'custom.tools = tools; (tools as any).count = 1; tools["last"] = 1; ({ tools: custom.last } = custom); return tools.createHandlers({ GET: list });'),
     ...handlers("used", "{ createHandlers: make }", "custom[make] = custom.get(make).last = [make]; ({ last: custom.last = make } = custom); return make({ GET: list });"),
   });
-  assert.deepEqual(handledMethods(model), ["/inside GET -> GET", "/kept GET -> list", "/property GET -> list", "/used GET -> list"]);
+  assert.deepEqual(handledMethods(model), ["/inside GET -> GET", "/kept GET -> list", "/property GET -> list", "/single GET -> list", "/used GET -> list"]);
   assert.deepEqual(
     startWarnings(model).map(([, file]) => file).sort(),
-    ["again", "alias", "hoisted", "item", "key", "loop", "member", "object", "parameter", "pattern", "present", "unpacked"].map((name) => `src/routes/${name}.tsx`),
+    ["again", "alias", "hoisted", "item", "key", "loop", "member", "object", "parameter", "pattern", "present", "twice", "unpacked"].map((name) => `src/routes/${name}.tsx`),
   );
 });
 
