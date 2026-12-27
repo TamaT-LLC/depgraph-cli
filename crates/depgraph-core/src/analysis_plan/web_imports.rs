@@ -74,8 +74,9 @@ fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
 }
 
 /// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
+/// A period at the end of the line before can end a comment, so it does not count.
 fn continues_name(before: &str) -> bool {
-    let member = before.trim_end();
+    let member = before.trim_end_matches([' ', '\t']);
     before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
         || (member.ends_with('.') && !member.ends_with("..."))
 }
@@ -627,7 +628,10 @@ import Card from "./Card.astro";
     fn a_method_in_an_astro_template_loads_nothing() -> Result<()> {
         let imports = extract_astro(
             r#"{api.import.defer("./a")}{api?.import.source("./b")}{api
-  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{import.defer("./real")}{api.import("./h")}"#,
+  .import("./c")}{api.require("./d")}{reimport("./e")}{$require("./f")}{[...import("./spread")]}<p>it's</p>{api.import.defer("./g")}{api. import("./h")}{ready && (
+  // Load it lazily.
+  import.defer("./real")
+)}"#,
         )?;
         assert_eq!(imports, ["./real", "./spread"]);
         Ok(())
