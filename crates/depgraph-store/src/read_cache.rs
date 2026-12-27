@@ -345,10 +345,13 @@ pub(crate) fn open_same_file<T>(
     connection: &Connection,
     open: impl FnOnce(&str) -> anyhow::Result<T>,
 ) -> Option<T> {
-    let path = connection.path().filter(|path| !path.is_empty())?;
+    let is_named_by_path = || has_moved(connection) == Some(false);
+    let path = connection
+        .path()
+        .filter(|path| !path.is_empty() && is_named_by_path())?;
     let opened = open(path).ok()?;
     // Only a check after the opening shows which file was opened.
-    (has_moved(connection) == Some(false)).then_some(opened)
+    is_named_by_path().then_some(opened)
 }
 
 /// The store path of a connection that may use the cache, or `None` when the
