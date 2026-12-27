@@ -476,9 +476,11 @@ function linkedDirectory(root: string, { owner, name }: InstallRequest, imported
 
 /** `workspace:lib@^1.0.0` asks for a package like `npm:`. A range after `workspace:` also admits prereleases. */
 function contradictsLink(alias: string, specifier: string, { name, version }: PackageRecord): boolean {
-  const asked = specifier.replace(/^workspace:(?=[^.].*@)/u, "npm:").replace(/^workspace:/u, "");
-  const readsPrerelease = asked === specifier || /\d-/u.test(rangeOfSpecifier(asked));
-  return contradictsSpecifier(alias, asked, name, readsPrerelease ? version : version.replace(/-.*$/u, ""));
+  if (!specifier.startsWith("workspace:")) return contradictsSpecifier(alias, specifier, name, version);
+  const reference = specifier.slice("workspace:".length);
+  const asked = /^[^.].*@/u.test(reference) ? `npm:${reference}` : reference;
+  const compared = /\d-/u.test(rangeOfSpecifier(asked)) ? version : version.split("-", 1)[0]!;
+  return contradictsSpecifier(alias, asked, name, compared);
 }
 
 /**
