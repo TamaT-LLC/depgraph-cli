@@ -34,12 +34,18 @@ function statedValue(item: Node): Node | null {
   return isMethodDeclaration(item) ? item : null;
 }
 
-/** The value that a name of an object has in the end. A later item that can replace a stated value stands for itself, because it does not say which one. */
+/** The item that can replace the value of a name, as a node that is no value: the spread, or the key of `[key]() {}`. */
+function replacementOf(object: ObjectLiteralExpression, name: string): Node | null {
+  const item = replacementsOf(object, name).at(-1);
+  return item && !isSpreadAssignment(item) ? item.name : item ?? null;
+}
+
+/** The value that a name of an object has in the end. A later item that can replace a stated value stands in its place, and leads to no definition. */
 function member(object: ObjectLiteralExpression, name: string): Node | null {
   const effective = effectiveItem(object, name);
   if (effective) return statedValue(effective);
   const isStated = object.properties.some((item) => !isSpreadAssignment(item) && propertyName(item.name) === name);
-  return isStated ? replacementsOf(object, name).at(-1) ?? null : null;
+  return isStated ? replacementOf(object, name) : null;
 }
 
 /** An object that does not state its `handler` stands for itself, because a spread can hold the handler. */

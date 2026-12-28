@@ -165,6 +165,8 @@ test("an option that a later item can replace is recorded as unresolved", async 
   for (const [options, target] of [
     ["errorComponent: Hero, ...shared", unresolved],
     ["errorComponent: Hero, [key]: List", unresolved],
+    ["errorComponent: Hero, [key]() { return <List />; }", unresolved],
+    ["errorComponent: Hero, get [key]() { return null; }", unresolved],
     ["errorComponent: Hero, ...{ errorComponent: List }", unresolved],
     ["errorComponent() { return null; }, ...shared", unresolved],
     ["errorComponent: Hero, ...{ ssr: false }", "Hero"],
