@@ -382,10 +382,21 @@ impl AnalysisInputProof {
 
     /// Whether the external modules still are what the key of a Go unit says.
     /// The repository's content can't tell: the module cache is outside of it.
-    fn matches_go_modules(&self, modules: &str) -> bool {
+    fn matches_go_modules(&self, modules: &str, validation: AnalysisInputValidation) -> bool {
         self.module_cache
             .get()
-            .is_some_and(|module_cache| module_cache.still_holds(modules))
+            .is_some_and(|module_cache| match validation {
+                AnalysisInputValidation::Reuse => module_cache.held_lately(modules),
+                AnalysisInputValidation::CheckpointWrite => module_cache.still_holds(modules),
+            })
+    }
+
+    /// Whether the external modules still are what the results that were used
+    /// again were made from. Checked before the scan is published.
+    pub(crate) fn reused_go_modules_still_match(&self) -> bool {
+        self.module_cache
+            .get()
+            .is_none_or(GoModuleCache::reused_still_hold)
     }
 
     /// Validate a newly produced checkpoint against a fresh repository
@@ -1036,8 +1047,8 @@ fn prepare_source_batch_context_indexed(
     // Compiler inputs outside the repository need their own content proof.
     // Go's conservative witness permits local and workspace dependencies
     // and declines reuse for unproved module-cache inputs. Those are proved
-    // by their bytes, for the unit's own closure and its workspace: no other
-    // module takes part in its load, whether it can be proved or not.
+    // by their bytes, for the unit's own closure: no other module takes part
+    // in its load, whether it can be proved or not.
     // Web's compiler host
     // resolves from the repository inventory and its bundled standard library.
     let (context_fingerprint, semantic_reusable, go_modules) = if unit.adapter.as_str() == "go" {
@@ -1049,9 +1060,9 @@ fn prepare_source_batch_context_indexed(
         let go_modules = file_cache
             .module_cache
             .as_mut()
-            .filter(|_| !witness.is_cacheable())
+            .filter(|_| !witness.is_cacheable() && !has_go_workspace(root))
             .map(|modules| {
-                let paths = go_module_witness_paths(plan, unit, inventory, owner_index);
+                let paths = go_module_witness_paths(unit, inventory, owner_index);
                 compute_go_module_witness(root, &paths, modules)
             })
             .filter(GoDependencyWitness::is_cacheable)
@@ -1473,32 +1484,19 @@ fn worker_closure_ids<'a>(
 }
 
 /// The manifests that decide which external modules a Go unit is loaded with:
-/// those of its closure, or of its whole Go workspace, over which Go picks one
-/// version of each module. The worker loads with `-mod=readonly`, so files in
+/// those of its closure. The worker loads with `-mod=readonly`, so files in
 /// `vendor` directories take no part.
 fn go_module_witness_paths(
-    plan: &AnalysisPlan,
     unit: &AnalysisUnit,
     inventory: &[String],
     owner_index: &UnitOwnerIndex<'_>,
 ) -> Vec<String> {
-    let is_workspace_member =
-        |unit: &AnalysisUnit| unit.manifest_paths.iter().any(|path| path == "go.work");
-    let mut closure = worker_closure_ids(unit, owner_index);
-    if is_workspace_member(unit) {
-        closure.extend(
-            (plan.units.iter())
-                .filter(|unit| is_workspace_member(unit))
-                .flat_map(|unit| worker_closure_ids(unit, owner_index)),
-        );
-    }
+    let closure = worker_closure_ids(unit, owner_index);
     inventory
         .iter()
         .filter(|path| {
-            matches!(
-                path.rsplit('/').next(),
-                Some("go.mod" | "go.sum" | "go.work")
-            ) && !path.split('/').any(|part| part == "vendor")
+            matches!(path.rsplit('/').next(), Some("go.mod" | "go.sum"))
+                && !path.split('/').any(|part| part == "vendor")
                 && (unit.manifest_paths.binary_search(path).is_ok()
                     || unit.config_paths.binary_search(path).is_ok()
                     || (owner_index.owner(path))
@@ -1506,6 +1504,13 @@ fn go_module_witness_paths(
         })
         .cloned()
         .collect()
+}
+
+/// Whether the worker may load modules of `root` as a Go workspace. Go also
+/// loads modules there that no checksum file lists, so nothing names all that
+/// it may read. The worker finds the file whether the inventory has it or not.
+fn has_go_workspace(root: &Path) -> bool {
+    !matches!(root.join("go.work").try_exists(), Ok(false))
 }
 
 /// Bind syntax reuse to the logical unit and its dependency context, including
@@ -1730,8 +1735,8 @@ fn validate_work_inputs_with_execution_digest(
         return request_matches
             && input_proof.is_some_and(|proof| {
                 proof.matches(context.root, store_path, validation)
-                    && (validation == AnalysisInputValidation::Reuse
-                        || go_modules.is_none_or(|modules| proof.matches_go_modules(modules)))
+                    && go_modules
+                        .is_none_or(|modules| proof.matches_go_modules(modules, validation))
             });
     }
     if item.spec.adapter == AdapterKind::Go
@@ -2252,42 +2257,72 @@ mod tests {
         Ok(())
     }
 
+    /// In a workspace Go also loads modules without a checksum of their source.
     #[test]
-    fn cached_modules_prove_the_members_of_a_go_workspace() -> Result<()> {
+    fn cached_modules_prove_nothing_beside_a_go_workspace() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         let root = temp.path();
         crate::go_module_cache::tests::install_module(cache.path());
-        for name in ["a", "b"] {
-            write_go_module(root, name, "example.test/Dep")?;
+        write_go_module(root, "member", "example.test/Dep")?;
+        let context = || go_context(root, "member", Some(cache.path()));
+        assert!(context()?.go_modules.is_some());
+        // The worker reads the file even if the inventory leaves it out.
+        for ignored in ["", "go.work\n"] {
+            std::fs::write(root.join(".gitignore"), ignored)?;
+            std::fs::write(root.join("go.work"), "go 1.26\n\nuse \"./member\"\n")?;
+            let beside = context()?;
+            assert_eq!(beside.go_modules, None, "{ignored:?}");
+            assert!(!beside.semantic_reusable, "{ignored:?}");
+            std::fs::remove_file(root.join("go.work"))?;
+            assert!(context()?.go_modules.is_some(), "{ignored:?}");
         }
-        write_go_module(root, "outside", "example.test/missing")?;
-        std::fs::write(root.join("go.work"), "go 1.26\n\nuse (\n\t./a\n\t./b\n)\n")?;
-        let modules =
-            |unit| Ok::<_, anyhow::Error>(go_context(root, unit, Some(cache.path()))?.go_modules);
-        let proved = modules("a")?;
-        assert!(proved.is_some());
-        assert!(modules("b")?.is_some());
-        assert_eq!(modules("outside")?, None);
+        Ok(())
+    }
 
-        // The versions Go picks for one member depend on the others.
-        let manifest = root.join("b/go.mod");
-        let changed = std::fs::read_to_string(&manifest)? + "// changed\n";
-        std::fs::write(manifest, changed)?;
-        assert!(modules("a")?.is_some());
-        assert_ne!(modules("a")?, proved);
+    #[test]
+    fn a_module_that_changes_after_the_plan_stops_reuse_and_storing() -> Result<()> {
+        use AnalysisInputValidation::{CheckpointWrite, Reuse};
+        let cache = tempfile::tempdir()?;
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let listed = crate::go_module_cache::tests::listed();
+        let proof = || {
+            let mut modules = GoModuleCache::at(cache.path());
+            modules.states(&listed);
+            modules.note_witness("modules", &listed);
+            let proof = AnalysisInputProof::new(String::new());
+            proof.module_cache.get_or_init(|| modules);
+            proof
+        };
+        let [reused, stored] = [proof(), proof()];
+        // The next result to store is checked however late the last check was.
+        assert!(stored.matches_go_modules("modules", Reuse));
+        assert!(stored.matches_go_modules("modules", CheckpointWrite));
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        assert!(!stored.matches_go_modules("modules", CheckpointWrite));
+        assert!(!reused.matches_go_modules("modules", Reuse));
+        Ok(())
+    }
 
-        // A local module that only the other member uses belongs to them too.
-        std::fs::create_dir(root.join("local"))?;
-        std::fs::write(root.join("local/go.mod"), "module example.test/local\n")?;
-        std::fs::write(root.join("local/file.go"), "package local\n")?;
-        std::fs::write(
-            root.join("b/go.mod"),
-            "module example.test/b\n\nrequire example.test/local v0.0.0\nreplace example.test/local => ../local\n",
-        )?;
-        assert!(modules("a")?.is_some());
-        write_go_module(root, "b", "example.test/missing")?;
-        assert_eq!(modules("a")?, None);
+    #[test]
+    fn a_module_that_changes_after_a_result_was_reused_is_noticed() -> Result<()> {
+        use AnalysisInputValidation::Reuse;
+        let cache = tempfile::tempdir()?;
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let listed = crate::go_module_cache::tests::listed();
+        let mut modules = GoModuleCache::at(cache.path());
+        modules.states(&listed);
+        modules.note_witness("modules", &listed);
+        let proof = AnalysisInputProof::new(String::new());
+        assert!(proof.reused_go_modules_still_match());
+        proof.module_cache.get_or_init(|| modules);
+        assert!(proof.matches_go_modules("modules", Reuse));
+        assert!(proof.reused_go_modules_still_match());
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        // The next reuse may share the check of the first. The scan is not
+        // published with either.
+        let _ = proof.matches_go_modules("modules", Reuse);
+        assert!(!proof.reused_go_modules_still_match());
         Ok(())
     }
 
