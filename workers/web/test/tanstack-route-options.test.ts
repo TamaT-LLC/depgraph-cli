@@ -107,6 +107,10 @@ test("a loader can be an object or a method", async (context) => {
     ["loader: () => fetchHome()", "anonymous function"],
     ["loader: { ...shared }", "tanstack_route_hook_definition_unresolved"],
     ["loader: (fetchHome as () => unknown)", "fetchHome"],
+    ["loader: { handler: fetchHome, ...shared }", "tanstack_route_hook_definition_unresolved"],
+    ["loader: { handler() { return 1; }, [key]: fetchHome }", "tanstack_route_hook_definition_unresolved"],
+    ["loader: { handler: fetchHome, ...{ gcTime: 0 } }", "fetchHome"],
+    ["loader: { ...shared, handler: fetchHome }", "fetchHome"],
   ] as const) {
     const model = await scanWhole(await project(context, { ...parts, "src/routes/about.tsx": route('import { fetchHome } from "../api";', loader) }));
     assert.deepEqual(optionRelations(model), [`loader loads -> ${target}`], loader);
@@ -122,6 +126,8 @@ test("a function without a name stands for the components that it renders", asyn
     ["() => <main />", []],
     ["() => <Theme.Provider><Hero /></Theme.Provider>", ["Hero"]],
     ["() => <Pages.Hero />", ["tanstack_route_component_definition_unresolved"]],
+    ["() => <>{icons.map((Hero) => <Hero />)}<Hero /><Hero /></>", ["Hero", "tanstack_route_component_definition_unresolved"]],
+    ["() => <><Hero /><Hero />{icons.map((Hero) => <><Hero /><Hero /></>)}</>", ["Hero", "tanstack_route_component_definition_unresolved"]],
     ["() => <Gone />", ["tanstack_route_component_definition_unresolved"]],
   ] as const) {
     const model = await scanWhole(await project(context, {
@@ -152,6 +158,23 @@ test("an option without one definition is recorded as unresolved, and never lead
     "route_pending_component renders -> tanstack_route_component_definition_unresolved",
     "route_shell_component renders -> tanstack_route_component_definition_unresolved",
   ]);
+});
+
+test("an option that a later item can replace is recorded as unresolved", async (context) => {
+  const unresolved = "tanstack_route_component_definition_unresolved";
+  for (const [options, target] of [
+    ["errorComponent: Hero, ...shared", unresolved],
+    ["errorComponent: Hero, [key]: List", unresolved],
+    ["errorComponent: Hero, ...{ errorComponent: List }", unresolved],
+    ["errorComponent() { return null; }, ...shared", unresolved],
+    ["errorComponent: Hero, ...{ ssr: false }", "Hero"],
+    ["...shared, errorComponent: Hero", "Hero"],
+    ["errorComponent: Hero, ...shared, errorComponent: List", "List"],
+    ["...shared", null],
+  ] as const) {
+    const model = await scanWhole(await project(context, { ...parts, "src/routes/about.tsx": route('import { Hero, List } from "../hero"; import { key, shared } from "../shared";', options) }));
+    assert.deepEqual(optionRelations(model), target === null ? [] : [`route_error_component renders -> ${target}`], options);
+  }
 });
 
 test("a name of the route file wins over a method with the same name", async (context) => {

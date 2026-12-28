@@ -4,13 +4,17 @@ import {
   isMethodDeclaration,
   isObjectLiteralExpression,
   isPropertyAccessExpression,
+  isPropertyAssignment,
+  isShorthandPropertyAssignment,
+  isSpreadAssignment,
   type Expression,
   type Identifier,
   type Node,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
-import { propertyExpression, propertyName, visit, withoutTypes } from "./tanstack-ast";
+import { effectiveItem, propertyName, replacementsOf, visit, withoutTypes } from "./tanstack-ast";
 import { isIntrinsic, isJsxOpening } from "./tanstack-navigation";
+import { bindingScope } from "./tanstack-scope";
 
 /** The options of a route that name a component. Only a root route has `shellComponent`. */
 export const COMPONENT_OPTIONS = ["component", "errorComponent", "pendingComponent", "notFoundComponent", "shellComponent"] as const;
@@ -23,11 +27,19 @@ const isTurnedOff = (value: Node): boolean => (
   value.kind === SyntaxKind.FalseKeyword || value.kind === SyntaxKind.NullKeyword || (isIdentifier(value) && value.text === "undefined")
 );
 
-/** The value of `{ name: value }`, or the method of `{ name() {} }`. A spread after it can hold another one, but no diagnostic says so. */
+/** The value that an item gives to its name. A method is its own value, and a getter does not state one. */
+function statedValue(item: Node): Node | null {
+  if (isPropertyAssignment(item)) return withoutTypes(item.initializer);
+  if (isShorthandPropertyAssignment(item)) return item.name;
+  return isMethodDeclaration(item) ? item : null;
+}
+
+/** The value that a name of an object has in the end. A later item that can replace a stated value stands for itself, because it does not say which one. */
 function member(object: ObjectLiteralExpression, name: string): Node | null {
-  const value = propertyExpression(object, name);
-  if (value) return withoutTypes(value);
-  return object.properties.find((item) => isMethodDeclaration(item) && propertyName(item.name) === name) ?? null;
+  const effective = effectiveItem(object, name);
+  if (effective) return statedValue(effective);
+  const isStated = object.properties.some((item) => !isSpreadAssignment(item) && propertyName(item.name) === name);
+  return isStated ? replacementsOf(object, name).at(-1) ?? null : null;
 }
 
 /** An object that does not state its `handler` stands for itself, because a spread can hold the handler. */
@@ -48,13 +60,12 @@ export function memberRootName(tag: Node): Identifier | null {
   return isIdentifier(tag) ? tag : null;
 }
 
-/** The first tag of each component in the code of a function. HTML elements are left out. */
+/** The first tag of each component in the code of a function. A parameter can have the name of another component. HTML elements are left out. */
 export function componentTags(code: Node): Expression[] {
-  const tags = new Map<string, Expression>();
+  const tags: Expression[] = [];
   visit(code, (node) => {
-    if (!isJsxOpening(node) || isIntrinsic(node)) return;
-    const name = node.tagName.getText();
-    if (!tags.has(name)) tags.set(name, node.tagName);
+    if (isJsxOpening(node) && !isIntrinsic(node)) tags.push(node.tagName);
   });
-  return [...tags.values()];
+  const byScope = Map.groupBy(tags, (tag) => bindingScope(tag, memberRootName(tag)?.text ?? ""));
+  return [...byScope.values()].flatMap((inScope) => [...Map.groupBy(inScope, (tag) => tag.getText()).values()].map(([first]) => first!));
 }
