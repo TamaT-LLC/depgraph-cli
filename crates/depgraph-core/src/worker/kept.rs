@@ -36,6 +36,8 @@ pub(super) struct WorkerProcess {
     pub child: Child,
     pub guard: ProcessTreeGuard,
     pub requests: Option<ChildStdin>,
+    /// What asks a waiting worker for its next unit, until it is sent.
+    pub next_request: Vec<u8>,
     pub stdout: ChildStdout,
     pub stderr: ChildStderr,
     /// Kept for as long as the process runs in it.
@@ -50,6 +52,16 @@ pub(crate) struct KeptWorker {
     program: OsString,
     leading_args: Vec<OsString>,
     process: Option<WorkerProcess>,
+}
+
+/// Sends what [`KeptWorker::for_unit`] prepared. That is nothing for a new
+/// worker, which knows its unit.
+pub(super) async fn send_request(stdin: Option<&mut ChildStdin>, request: &[u8]) -> io::Result<()> {
+    if let Some(stdin) = stdin {
+        stdin.write_all(request).await?;
+        stdin.flush().await?;
+    }
+    Ok(())
 }
 
 impl KeptWorker {
@@ -70,8 +82,10 @@ impl KeptWorker {
         (self.process.as_ref().and_then(memory)).is_some_and(|held| held < bytes)
     }
 
-    /// Asks for the next unit.
-    pub(super) async fn request(
+    /// Its process with the request for the next unit. The request is not sent
+    /// yet: a worker that does not read would block that, so it counts as a part
+    /// of the unit.
+    pub(super) fn for_unit(
         mut self,
         unit: Option<&Path>,
         inventory: &Path,
@@ -82,15 +96,10 @@ impl KeptWorker {
             "inventory_file": inventory.to_str().context("the inventory path is not UTF-8")?,
         }))?;
         request.push(b'\n');
-        let process = self.process.as_mut().context("the worker has ended")?;
-        let requests = process
-            .requests
-            .as_mut()
-            .context("the worker takes no requests")?;
-        requests.write_all(&request).await?;
-        requests.flush().await?;
+        let mut process = self.process.take().context("the worker has ended")?;
+        process.next_request = request;
         process.guard.forget_peak_memory();
-        self.process.take().context("the worker has ended")
+        Ok(process)
     }
 }
 
@@ -259,6 +268,16 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    #[cfg(unix)]
+    use {
+        super::super::{
+            AdapterKind, ProfileConfig, WorkerFailureKind, WorkerUnitInput, execute_worker_unit,
+            execute_worker_unit_in, neutral_working_directory, worker_spec_from_path,
+        },
+        crate::cancellation::CancellationToken,
+        std::{process::Stdio, time::Duration},
+        tokio::time::timeout,
+    };
 
     #[tokio::test]
     async fn output_ends_with_the_finished_unit_and_the_stream_goes_on() -> Result<()> {
@@ -321,44 +340,121 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn web_worker(path: &str) -> WorkerSpec {
+        worker_spec_from_path(AdapterKind::Web, path.into(), None)
+    }
+
+    /// `command` in the place of a worker that finished a unit.
+    #[cfg(unix)]
+    fn waiting_worker(spec: &WorkerSpec, command: &[&str]) -> Result<KeptWorker> {
+        let mut child = tokio::process::Command::new(command[0])
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let process = WorkerProcess {
+            guard: ProcessTreeGuard::attach(&child)?,
+            requests: child.stdin.take(),
+            next_request: Vec::new(),
+            stdout: child.stdout.take().context("stdout")?,
+            stderr: child.stderr.take().context("stderr")?,
+            _working_directory: neutral_working_directory(Path::new("/tmp"))?,
+            _request_files: Vec::new(),
+            child,
+        };
+        Ok(KeptWorker::new(spec, process))
+    }
+
+    /// A worker that never reads its requests, when they no longer fit the pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_that_cannot_be_asked_for_ends_like_one_that_runs() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let input_with = |seconds: u64| WorkerUnitInput {
+            root: files.path().to_owned(),
+            scan_id: "blocked".into(),
+            config: ScanConfig {
+                worker_timeout_seconds: seconds,
+                ..ScanConfig::default()
+            },
+            profiles: ProfileConfig::default(),
+            cancellation: CancellationToken::new(),
+            inventory: files.path().join("inventory"),
+            unit_request: Some(files.path().join("request")),
+            more_units: true,
+            scan_cache: None,
+            runtime_versions: None,
+        };
+        let spec = web_worker("no such worker");
+        let blocked = async || -> Result<(KeptWorker, i32)> {
+            let mut worker = waiting_worker(&spec, &["sleep", "600"])?;
+            let process = worker.process.as_mut().context("no process")?;
+            let requests = process.requests.as_mut().context("no requests")?;
+            let fill = async { while requests.write_all(&[b'\n'; 4_096]).await.is_ok() {} };
+            assert!(timeout(Duration::from_millis(200), fill).await.is_err());
+            let id = process.child.id().context("no process ID")?;
+            Ok((worker, i32::try_from(id)?))
+        };
+        let has_ended = |process: i32| unsafe { libc::kill(process, 0) } != 0;
+
+        let (worker, process) = blocked().await?;
+        let run = execute_worker_unit_in(&spec, &input_with(1), Some(worker)).await;
+        assert_eq!(run.output.failure_kind, Some(WorkerFailureKind::Timeout));
+        assert!(run.kept_worker.is_none());
+        assert!(has_ended(process));
+
+        // A cancelled unit does not run again.
+        let (worker, process) = blocked().await?;
+        let input = input_with(600);
+        let cancellation = input.cancellation.clone();
+        let ((output, kept_worker), ()) = tokio::join!(
+            execute_worker_unit(&spec, input, Some(worker), |_| Ok(())),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancellation.cancel();
+            }
+        );
+        assert_eq!(output.failure_kind, Some(WorkerFailureKind::Cancelled));
+        assert!(kept_worker.is_none());
+        assert!(has_ended(process));
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn waiting_workers_only_take_free_slots() -> Result<()> {
-        use std::process::Stdio;
-
-        use super::super::{AdapterKind, neutral_working_directory, worker_spec_from_path};
-
-        let spec = |worker: &str| worker_spec_from_path(AdapterKind::Web, worker.into(), None);
-        let waiting = |worker: &str| -> Result<KeptWorker> {
-            let mut child = tokio::process::Command::new("cat")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()?;
-            let process = WorkerProcess {
-                guard: ProcessTreeGuard::attach(&child)?,
-                requests: child.stdin.take(),
-                stdout: child.stdout.take().context("stdout")?,
-                stderr: child.stderr.take().context("stderr")?,
-                _working_directory: neutral_working_directory(Path::new("/tmp"))?,
-                _request_files: Vec::new(),
-                child,
-            };
-            Ok(KeptWorker::new(&spec(worker), process))
-        };
+        let waiting = |worker: &str| waiting_worker(&web_worker(worker), &["cat"]);
         let workers = KeptWorkers::new(&ScanConfig::default());
         for _ in 0..3 {
             workers.keep("syntax", waiting("web")?);
         }
-        assert!(workers.take(&spec("other"), Some("syntax"), 3).is_none());
-        assert!(workers.take(&spec("web"), Some("semantic"), 3).is_none());
-        assert!(workers.take(&spec("web"), None, 2).is_none());
+        assert!(
+            workers
+                .take(&web_worker("other"), Some("syntax"), 3)
+                .is_none()
+        );
+        assert!(
+            workers
+                .take(&web_worker("web"), Some("semantic"), 3)
+                .is_none()
+        );
+        assert!(workers.take(&web_worker("web"), None, 2).is_none());
         assert_eq!(workers.waiting().len(), 2);
-        assert!(workers.take(&spec("web"), Some("syntax"), 1).is_some());
+        assert!(
+            workers
+                .take(&web_worker("web"), Some("syntax"), 1)
+                .is_some()
+        );
         assert_eq!(workers.waiting().len(), 1);
         // The one that waits the longest ends first.
         workers.keep("semantic", waiting("web")?);
-        assert!(workers.take(&spec("other"), Some("syntax"), 1).is_none());
+        assert!(
+            workers
+                .take(&web_worker("other"), Some("syntax"), 1)
+                .is_none()
+        );
         assert_eq!(workers.waiting()[0].0, "semantic");
         // The ones that no unit is left for end.
         for worker in ["web", "last"] {
@@ -366,7 +462,7 @@ mod tests {
         }
         workers.end_idle(|stage, workers| stage == "syntax" && workers < 1);
         assert_eq!(workers.waiting().len(), 1);
-        assert!(workers.waiting()[0].1.runs(&spec("last")));
+        assert!(workers.waiting()[0].1.runs(&web_worker("last")));
         workers.end_idle(|_, _| false);
         assert!(workers.waiting().is_empty());
         // A worker that holds too much memory runs no other unit.
@@ -375,7 +471,11 @@ mod tests {
             ..workers
         };
         workers.keep("syntax", waiting("web")?);
-        assert!(workers.take(&spec("web"), Some("syntax"), 1).is_none());
+        assert!(
+            workers
+                .take(&web_worker("web"), Some("syntax"), 1)
+                .is_none()
+        );
         assert!(workers.waiting().is_empty());
         Ok(())
     }

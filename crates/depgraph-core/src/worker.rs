@@ -39,7 +39,7 @@ pub use events::WorkerEvents;
 use events::{AcceptedEvents, EventPreparation, PreparedEvent};
 pub(crate) use events::{EncodedEvent, encoded_event_name};
 pub(crate) use kept::{KeptWorker, KeptWorkers};
-use kept::{UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN, UnitOutput, WorkerProcess};
+use kept::{UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN, UnitOutput, WorkerProcess, send_request};
 
 use crate::{
     BOUNDED_QUERY_RELEASE_SMOKE_FIXTURE_PATH, BOUNDED_QUERY_RELEASE_SMOKE_QUERY,
@@ -348,6 +348,8 @@ struct WorkerExecution {
     failure_kind: Option<WorkerFailureKind>,
     security_violation: bool,
     peak_memory_bytes: Option<u64>,
+    /// `failure_kind` may name another failure that comes first.
+    exceeded_output_limit: bool,
     /// The worker, when it waits for another unit.
     kept_worker: Option<KeptWorker>,
 }
@@ -2087,23 +2089,49 @@ pub(crate) struct WorkerUnitInput {
     pub runtime_versions: Option<Arc<RuntimeVersionCache>>,
 }
 
+/// What one run of a unit came to.
+struct UnitRun {
+    output: WorkerOutput,
+    exceeded_output_limit: bool,
+    kept_worker: Option<KeptWorker>,
+}
+
 /// Runs one unit, in `kept_worker` if there is one. Returns the worker too when
-/// it waits for another unit.
+/// it waits for another unit. `check` tells whether the output of a run is what
+/// was asked for.
 pub(crate) async fn execute_worker_unit(
     spec: &WorkerSpec,
     input: WorkerUnitInput,
     kept_worker: Option<KeptWorker>,
+    check: impl Fn(&WorkerOutput) -> Result<()>,
 ) -> (WorkerOutput, Option<KeptWorker>) {
+    // Each run is checked, so that no other run hides a violation.
+    let run_in = async |kept_worker| {
+        let mut run = execute_worker_unit_in(spec, &input, kept_worker).await;
+        if let Err(error) = check(&run.output) {
+            run.output.error = Some(format!("security policy violation: {error}"));
+            run.output.failure_kind = Some(WorkerFailureKind::MalformedProtocol);
+            run.output.security_violation = true;
+            run.output.events.clear();
+        }
+        run
+    };
     if let Some(worker) = kept_worker {
-        let (output, worker) = execute_worker_unit_in(spec, &input, Some(worker)).await;
+        let UnitRun {
+            mut output,
+            exceeded_output_limit,
+            kept_worker,
+        } = run_in(Some(worker)).await;
+        if exceeded_output_limit && output.failure_kind == Some(WorkerFailureKind::NonzeroExit) {
+            // It is this that a smaller unit can avoid.
+            output.failure_kind = Some(WorkerFailureKind::OutputLimit);
+        }
         let is_final = output.error.is_none()
             || output.security_violation
-            || matches!(
-                output.failure_kind,
-                Some(WorkerFailureKind::Cancelled | WorkerFailureKind::OutputLimit)
-            );
+            || exceeded_output_limit
+            || output.failure_kind == Some(WorkerFailureKind::Cancelled);
         if is_final {
-            return (output, worker);
+            return (output, kept_worker);
         }
         // Whatever the earlier units left behind may be the cause.
         tracing::warn!(
@@ -2112,14 +2140,15 @@ pub(crate) async fn execute_worker_unit(
             "a worker failed after it finished other units; the unit runs again in a new worker"
         );
     }
-    execute_worker_unit_in(spec, &input, None).await
+    let run = run_in(None).await;
+    (run.output, run.kept_worker)
 }
 
 async fn execute_worker_unit_in(
     spec: &WorkerSpec,
     input: &WorkerUnitInput,
     kept_worker: Option<KeptWorker>,
-) -> (WorkerOutput, Option<KeptWorker>) {
+) -> UnitRun {
     let WorkerUnitInput {
         root,
         scan_id,
@@ -2140,7 +2169,7 @@ async fn execute_worker_unit_in(
         Ok(())
     });
     let process = match kept_worker {
-        Some(worker) => worker.request(files.unit_request, &input.inventory).await,
+        Some(worker) => worker.for_unit(files.unit_request, &input.inventory),
         None => {
             let cancellation = cancellation.as_mut();
             launch_worker(spec, root, scan_id, config, profiles, &files, cancellation).await
@@ -2153,7 +2182,11 @@ async fn execute_worker_unit_in(
         Err(error) => Err(error),
     };
     let kept_worker = (result.as_mut().ok()).and_then(|execution| execution.kept_worker.take());
-    (worker_output(spec.adapter, result), kept_worker)
+    UnitRun {
+        exceeded_output_limit: result.as_ref().is_ok_and(|it| it.exceeded_output_limit),
+        output: worker_output(spec.adapter, result),
+        kept_worker,
+    }
 }
 
 pub(crate) async fn execute_worker_delta_with_cancellation(
@@ -2470,6 +2503,7 @@ where
         child,
         guard,
         requests,
+        next_request: Vec::new(),
         stdout,
         stderr,
         _working_directory: working_directory,
@@ -2482,6 +2516,8 @@ enum UnitEnd {
     Exited(std::io::Result<std::process::ExitStatus>),
     /// The worker waits for the next unit.
     Finished(ChildStdout, ChildStderr),
+    /// The worker did not take its request.
+    NotAsked(std::io::Error),
 }
 
 async fn execute_worker_inner_with_request<F>(
@@ -2544,6 +2580,8 @@ where
         config.max_protocol_bytes,
         blocks,
     ));
+    let request = std::mem::take(&mut process.next_request);
+    let requests = process.requests.as_mut();
     let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
     let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
     let stderr_task = if observe_progress {
@@ -2574,6 +2612,9 @@ where
                 }
             };
             let end = async {
+                if let Err(error) = send_request(requests, &request).await {
+                    return UnitEnd::NotAsked(error);
+                }
                 tokio::select! {
                     status = child.wait() => UnitEnd::Exited(status),
                     finished = given_back => finished,
@@ -2609,6 +2650,14 @@ where
         WaitResult::Unit(Ok(UnitEnd::Exited(Err(error)))) => {
             errors.push(format!("failed to wait for {}: {error}", spec.display));
             failure_kinds.push(WorkerFailureKind::Other);
+        }
+        WaitResult::Unit(Ok(UnitEnd::NotAsked(error))) => {
+            errors.push(format!(
+                "{} did not take its next unit: {error}",
+                spec.display
+            ));
+            failure_kinds.push(WorkerFailureKind::Other);
+            terminate_worker(child, process_guard).await;
         }
         WaitResult::Unit(Err(())) => {
             errors.push(format!(
@@ -2718,6 +2767,9 @@ where
         failure_kind,
         security_violation,
         peak_memory_bytes,
+        // A stream that never ended counts as truncated, too.
+        exceeded_output_limit: (stdout_truncated && !stdout_abandoned)
+            || parsed_failure_kind == Some(WorkerFailureKind::OutputLimit),
         kept_worker,
     })
 }
