@@ -140,6 +140,8 @@ A unit with a framework route or configuration still builds all of them, because
 A worker that does not know the variable exits after its unit, and core starts another one.
 Timeouts, output limits, and the memory limit apply to each unit as they do in a worker of its own; on Windows the measured peak covers all units of the worker.
 A unit that fails in a worker that already finished another one runs again in a new worker, except after a cancellation, a security policy violation, or an exceeded output limit.
+Core checks the output and the inventory after each of the two runs, before it decides whether the unit runs again.
+Sending the next request counts as a part of the unit, so its time limit and a cancellation end that as well.
 A waiting worker takes the place of a running one: both together are at most `max_concurrent_units`.
 Core ends the longest-waiting workers of a stage when more of them wait than units of that stage, and ends a worker instead of giving it a unit while it holds a quarter of `max_worker_memory_bytes`.
 In the progress, a finished unit stays `running`, and a reused one `queued`, until the Store takes its result.
