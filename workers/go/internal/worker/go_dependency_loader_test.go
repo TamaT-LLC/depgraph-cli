@@ -28,7 +28,7 @@ func dependencyLoadConfig(root string) *packages.Config {
 
 func loadWithDependencies(t *testing.T, root string) *goSSAInput {
 	t.Helper()
-	load, useDependencies := goDependencyLoader(true)
+	load, useDependencies := goDependencyLoader(true, nil)
 	roots, err := load(dependencyLoadConfig(root), "./...")
 	if err != nil {
 		t.Fatalf("goDependencyLoader() error = %v", err)
@@ -58,6 +58,30 @@ func describeLoad(roots []*packages.Package) map[string]string {
 		described[pkg.ID] = facts.String()
 	})
 	return described
+}
+
+func TestGoDependencyLoaderKeepsImportedWorkspaceMembers(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "go.work")
+	writeTestFile(t, work, "go 1.26.1\n\nuse (\n\t./app\n\t./lib\n)\n")
+	t.Setenv("GOWORK", work)
+	for _, name := range []string{"app", "lib"} {
+		writeTestFile(t, filepath.Join(root, name, "go.mod"), "module example.com/"+name+"\n\ngo 1.26.1\n")
+	}
+	writeTestFile(t, filepath.Join(root, "app", "app.go"), "package app\nimport \"example.com/lib\"\nvar X = lib.X\n")
+	writeTestFile(t, filepath.Join(root, "lib", "lib.go"), "// Package lib is a workspace member.\npackage lib\nconst X = 1\n")
+	for _, buildsSSA := range []bool{false, true} {
+		load, useDependencies := goDependencyLoader(buildsSSA, map[string]bool{filepath.Join(root, "lib"): true})
+		roots, err := load(dependencyLoadConfig(filepath.Join(root, "app")), "./...")
+		useDependencies(nil)
+		if err != nil || len(roots) != 1 || roots[0].IllTyped {
+			t.Fatalf("workspace load: roots = %v, err = %v", roots, err)
+		}
+		lib := roots[0].Imports["example.com/lib"]
+		if lib == nil || lib.TypesInfo == nil || len(lib.Syntax) != 1 || lib.Syntax[0].Doc == nil {
+			t.Errorf("missing workspace source or type information (buildsSSA=%v)", buildsSSA)
+		}
+	}
 }
 
 func TestGoDependencyLoaderReturnsWhatPackagesLoadReturns(t *testing.T) {
@@ -185,7 +209,7 @@ func TestGoDependencyLoaderStopsAtTheDeadline(t *testing.T) {
 	}
 	config := dependencyLoadConfig(root)
 	config.Context = ctx
-	load, _ := goDependencyLoader(true)
+	load, _ := goDependencyLoader(true, nil)
 	if loaded, err := load(config, "./..."); err == nil {
 		t.Errorf("load() = %d packages, %v", len(loaded), err)
 	}
@@ -211,7 +235,7 @@ func TestDropGoSSASyntaxKeepsWhatInstancesAreBuiltFrom(t *testing.T) {
 }
 
 func TestGoSSADependenciesOfUnusedModulesAreAbandoned(t *testing.T) {
-	load, useDependencies := goDependencyLoader(true)
+	load, useDependencies := goDependencyLoader(true, nil)
 	var inputs []*goSSAInput
 	for range 3 {
 		roots, err := load(dependencyLoadConfig(ssaTestModule(t, "example.com/calls", callProgramFiles)), "./...")

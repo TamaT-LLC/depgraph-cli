@@ -129,7 +129,14 @@ func loadGoPackagesInventoryForModules(root string, modules, inventoryModules []
 	if keeps == goDependencySyntax {
 		return loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, packages.Load, goPackagesLoadTimeout, files, progress)
 	}
-	loader, useDependencies := goDependencyLoader(keeps == goDependencyCallFacts)
+	keepMembers := make(map[string]bool, len(inventoryModules))
+	for _, module := range inventoryModules {
+		keepMembers[module.Dir] = true
+	}
+	for _, module := range modules {
+		delete(keepMembers, module.Dir)
+	}
+	loader, useDependencies := goDependencyLoader(keeps == goDependencyCallFacts, keepMembers)
 	inventory := loadGoPackagesInventoryWithModulesProgress(root, modules, inventoryModules, work, tags, loader, goPackagesLoadTimeout, files, progress)
 	var inputs []*goSSAInput
 	for _, typed := range inventory.TypedPackages {

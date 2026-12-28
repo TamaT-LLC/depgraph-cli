@@ -34,7 +34,8 @@ const (
 )
 
 // goDependencyLoader is packages.Load for a module and its dependencies, except
-// that a dependency comes without its syntax and type information.
+// that it releases dependency syntax and type information unless the workspace
+// inventory needs them for a member without a load of its own.
 // packages.Load can only return them for all packages at once, and for a large
 // module that is most of the memory of the worker.
 //
@@ -45,7 +46,7 @@ const (
 // The packages, their types and their errors are the ones of packages.Load. When
 // the package list alone does not tell what packages.Load would do, it is called
 // instead.
-func goDependencyLoader(buildsSSA bool) (load goPackagesLoadFunc, useDependencies func(inputs []*goSSAInput)) {
+func goDependencyLoader(buildsSSA bool, keepMembers map[string]bool) (load goPackagesLoadFunc, useDependencies func(inputs []*goSSAInput)) {
 	dependenciesByRoot := map[*packages.Package]*goSSADependencies{}
 	goCommand := ""
 	building := newGoSSABuilding()
@@ -73,7 +74,16 @@ func goDependencyLoader(buildsSSA bool) (load goPackagesLoadFunc, useDependencie
 			dependencies = startGoSSADependencies(fileSet, len(dependenciesFirst), building)
 			defer dependencies.finish()
 		}
-		isSame := checkGoPackages(config.Context, fileSet, language, roots, dependenciesFirst, dependencies)
+		// A go.work member can be reached even without a require directive.
+		// Keep its declarations like a root, without adding it to the load's
+		// actual roots or retaining members that will be loaded separately.
+		keep := slices.Clip(roots)
+		for _, pkg := range dependenciesFirst {
+			if pkg.Module != nil && pkg.Module.Main && keepMembers[pkg.Module.Dir] {
+				keep = append(keep, pkg)
+			}
+		}
+		isSame := checkGoPackages(config.Context, fileSet, language, keep, dependenciesFirst, dependencies)
 		if err := config.Context.Err(); err != nil {
 			dependencies.abandon()
 			return nil, err
