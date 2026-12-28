@@ -41,13 +41,13 @@ pub struct RepeatedSnapshot {
 /// The state of the database as one connection sees it. SQLite counts the
 /// changes for each connection, so the counts of two cannot be compared.
 #[derive(Debug)]
-pub(super) struct SeenState {
+struct SeenState {
     connection_id: Arc<()>,
     data_version: i64,
 }
 
 impl SeenState {
-    pub(super) fn of(connection_id: &Arc<()>, connection: &Connection) -> Result<Self> {
+    fn of(connection_id: &Arc<()>, connection: &Connection) -> Result<Self> {
         Ok(Self {
             connection_id: Arc::clone(connection_id),
             data_version: data_version(connection)?,
@@ -66,7 +66,7 @@ pub struct SealCheck {
     snapshot_id: String,
     /// The state of the database when the check started.
     started_at: SeenState,
-    pub(super) checking: BackgroundWork<()>,
+    checking: BackgroundWork<()>,
 }
 
 impl SealCheck {
@@ -126,7 +126,13 @@ impl Store {
         let source_scan_id = source_if_still_current(&self.connection, scan_id, snapshot_id)?
             .context("the snapshot that the scan repeats is not the current one")?;
         let checked_at = SeenState::of(&self.connection_id, &self.connection)?;
-        self.verify_stored_graph(snapshot_id, check, &checked_at)?;
+        // A check of something else, or of what has changed since, stops here.
+        let check = check.filter(|check| check.covers(snapshot_id, &checked_at));
+        let is_intact = check.is_some_and(|mut check| check.checking.finish().is_ok());
+        if !is_intact {
+            // The check may have failed for a reason of its own connection.
+            verify_completed_snapshot_seal(&self.connection, snapshot_id)?;
+        }
         Ok(RepeatedSnapshot {
             snapshot_id: snapshot_id.to_owned(),
             checked_at,
@@ -139,21 +145,18 @@ impl Store {
         })
     }
 
-    /// Checks that the stored graph of the snapshot is intact, or takes the
-    /// outcome of `check` if that saw the same `state` of it.
-    pub(super) fn verify_stored_graph(
+    /// A check of the stored graph as it is now, while nothing can write to the
+    /// Store: `check` if that saw it so, or else a new one.
+    pub(super) fn check_seal_of_now(
         &self,
         snapshot_id: &str,
         check: Option<SealCheck>,
-        state: &SeenState,
-    ) -> Result<()> {
-        // A check of something else, or of another state, stops here.
-        let check = check.filter(|check| check.covers(snapshot_id, state));
-        if check.is_some_and(|mut check| check.checking.finish().is_ok()) {
-            return Ok(());
-        }
-        // The check may have failed for a reason of its own connection.
-        verify_completed_snapshot_seal(&self.connection, snapshot_id)
+    ) -> Option<BackgroundWork<()>> {
+        let state = SeenState::of(&self.connection_id, &self.connection).ok()?;
+        check
+            .filter(|check| check.covers(snapshot_id, &state))
+            .or_else(|| self.start_seal_check(snapshot_id))
+            .map(|check| check.checking)
     }
 
     /// Completes the staging scan with the snapshot that it repeats, which
@@ -318,7 +321,7 @@ fn source_if_still_current(
 /// somebody has added to the database may. The Store has triggers of its own
 /// only on the names of snapshots, and these write nothing. The number of
 /// changes tells nothing here, because the ledger and the logs change it.
-fn may_trigger_other_writes(connection: &Connection) -> Result<bool> {
+pub(super) fn may_trigger_other_writes(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name<>'snapshot_names'
