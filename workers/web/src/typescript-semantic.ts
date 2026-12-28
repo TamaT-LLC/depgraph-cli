@@ -525,7 +525,8 @@ function declarationCandidate(
   skipped: SkippedDeclaration[],
 ): Declaration | null {
   const skip = (code: string, message: string): null => {
-    skipped.push({ code, message, declarationsBefore: declarations.length });
+    // Of more than this, the issues tell only that there were more.
+    if (skipped.length <= MAX_ISSUES) skipped.push({ code, message, declarationsBefore: declarations.length });
     return null;
   };
   const common = {
