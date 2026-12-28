@@ -1736,6 +1736,8 @@ pub(crate) mod tests {
                 .is_empty()
         );
         assert!(store.scan("old")?.is_none());
+        assert!(store.scan_attempt_summary("old").is_err());
+        assert!(crate::snapshot::load_scan_record(&store.connection, "old").is_err());
         assert_eq!(scan_ids(&store)?, ["current", "old", "stopped"]);
         let rows_of_others = |store: &Store| {
             GRAPH_TABLES

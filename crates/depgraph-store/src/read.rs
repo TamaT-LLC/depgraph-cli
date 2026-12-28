@@ -26,6 +26,7 @@ use crate::{
     FileCoverageRecord, FileCoverageSummaryRecord, GraphSnapshot, GraphTopology, GraphTopologyEdge,
     GraphTopologyNode, NodeRecord, ProfileRecord, ScanAttemptSummaryRecord, ScanRecord, SiteRecord,
     required_str,
+    retention::REMOVED_SCAN_ERROR,
     row_scan::{RecordTable, RowCells, load_records},
     runtime, union_coverage,
 };
@@ -40,8 +41,8 @@ pub(crate) fn load_scan_attempt_summary(
                     project_code_executed, error, parent_snapshot_id, source_revision
                     , health_policy_config_digest, health_analyzer_version,
                     health_finding_contract_version
-               FROM scans WHERE id=?1",
-            [scan_id],
+               FROM scans WHERE id=?1 AND error IS NOT ?2",
+            [scan_id, REMOVED_SCAN_ERROR],
             |row| {
                 Ok(ScanRecord {
                     id: row.get(0)?,
