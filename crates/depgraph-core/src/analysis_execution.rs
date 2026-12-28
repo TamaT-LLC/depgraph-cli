@@ -1409,11 +1409,18 @@ where
                 .transpose();
             let files = inventory_file
                 .and_then(|inventory| request_file.map(|request| (inventory, request)));
-            let (mut output, worker) = match files {
+            let (output, worker) = match files {
                 Ok((inventory_file, request_file)) => {
                     let inventory = inventory_file.path().to_path_buf();
                     let unit_request = request_file.as_ref().map(|file| file.path().to_path_buf());
-                    let (mut output, worker) = execute_worker_unit(
+                    let check = |output: &WorkerOutput| {
+                        anyhow::ensure!(
+                            inventory_unchanged(inventory_file.path(), &inventory_bytes),
+                            "worker changed its repository inventory"
+                        );
+                        validate_unit_output(&item, output, false)
+                    };
+                    let (output, worker) = execute_worker_unit(
                         &item.spec,
                         WorkerUnitInput {
                             root,
@@ -1428,18 +1435,9 @@ where
                             runtime_versions: Some(runtime_versions),
                         },
                         kept_worker,
+                        check,
                     )
                     .await;
-                    if !inventory_unchanged(inventory_file.path(), &inventory_bytes) {
-                        output.error = Some(
-                            "security policy violation: worker changed its repository inventory"
-                                .into(),
-                        );
-                        output.failure_kind =
-                            Some(crate::worker::WorkerFailureKind::MalformedProtocol);
-                        output.security_violation = true;
-                        output.events.clear();
-                    }
                     drop(request_file);
                     (output, worker)
                 }
@@ -1454,12 +1452,6 @@ where
                     (output, None)
                 }
             };
-            if let Err(error) = validate_unit_output(&item, &output, false) {
-                output.error = Some(format!("security policy violation: {error}"));
-                output.failure_kind = Some(crate::worker::WorkerFailureKind::MalformedProtocol);
-                output.security_violation = true;
-                output.events.clear();
-            }
             if let Some(worker) = worker.filter(|_| output.error.is_none())
                 && let Some(stage) = &stage
             {
@@ -3091,11 +3083,14 @@ console.log(events.map(event => JSON.stringify({...common, ...event})).join('\n'
     }
 
     /// A worker that takes further requests runs the Web units of a stage one
-    /// after another. A unit that fails there runs again in a worker of its own, one
-    /// that violates the security policy does not, and no worker outlives the
-    /// scan.
+    /// after another. A unit that fails there runs again in a worker of its own. One
+    /// that violates the security policy, returns another unit, changes its inventory or returns too much does
+    /// not, also when its worker fails as well. No worker outlives the scan.
     #[tokio::test]
     async fn web_units_share_a_worker_that_ends_with_the_scan() -> Result<()> {
+        use crate::worker::WorkerFailureKind;
+
+        const MOST_BYTES: usize = 64 * 1024;
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("project");
         std::fs::create_dir(&root)?;
@@ -3111,32 +3106,59 @@ const TYPESCRIPT = { typescript_analysis_mode:'semantic-definition-graph', types
 // The last unit of a stage has no other after it, so its new worker is not asked to stay.
 const finished = process.env.DEPGRAPH_ANALYSIS_UNIT_REQUESTS === 'stdin' ? '{"analysis_unit_finished":true}\n' : '';
 let earlier = 0;
-const run = file => {
+const run = async (file, inventory) => {
   const request = JSON.parse(fs.readFileSync(file, 'utf8'));
   const name = request.unit_id;
   fs.appendFileSync(LOG, `${process.pid} ${name}\n`);
   if (name === 'fails-later' && earlier > 0) process.exit(1);
+  const fails = earlier > 0 && ['strays-later', 'floods-later', 'tampers-later'].includes(name);
+  if (fails && name === 'tampers-later') {
+    fs.chmodSync(inventory, 0o600);
+    fs.appendFileSync(inventory, ' ');
+  }
   const common = { protocol_version:'1.0', scan_id:arg('--scan-id'), adapter:'web', adapter_version:'0.1.0' };
   const coverage = { profiles:1, files_discovered:0, files_analyzed:0, files_skipped:0, dependency_sites:0, resolved:0, candidates:0, external:0, unresolved:0, unsupported_syntax:0, project_code_executed:false, completeness:['syntax-complete'], reasons:[] };
-  const profile = { id:'web:'+name, language:'web', features:[], environment:{}, properties:{ analysis_unit_contract:request.contract_version, analysis_unit_id:name, analysis_unit_root:request.unit_root, analysis_stage:request.stage, ...TYPESCRIPT } };
+  const profile = { id:'web:'+name, language:'web', features:[], environment:{}, properties:{ analysis_unit_contract:request.contract_version, analysis_unit_id:name === 'strays-later' && earlier > 0 ? 'a' : name, analysis_unit_root:request.unit_root, analysis_stage:request.stage, ...TYPESCRIPT } };
   const events = [
     { event:'scan_started', seq:1, root:arg('--root'), project_code_executed:name === 'violates-later' && earlier > 0, safe_mode:true },
     { event:'profile_declared', seq:2, profile },
     { event:'profile_completed', seq:3, profile_id:profile.id, coverage },
     { event:'scan_completed', seq:4, coverage },
   ];
-  process.stdout.write(events.map(event => JSON.stringify({...common, ...event}) + '\n').join('') + finished);
-  process.stderr.write(`log of ${name}\n` + finished);
+  const flood = name === 'floods-later' ? ' '.repeat(MOST_BYTES) : '';
+  process.stdout.write(events.map(event => JSON.stringify({...common, ...event}) + '\n').join('') + (fails ? flood : finished));
+  process.stderr.write(`log of ${name}\n` + (fails ? '' : finished));
+  // What a pipe has not taken yet is lost when the process exits.
+  if (fails) for (const stream of [process.stdout, process.stderr]) await new Promise(written => stream.write('', written));
+  if (fails) process.exit(1);
   earlier += 1;
 };
-run(arg('--analysis-unit'));
-for await (const line of readline.createInterface({ input: process.stdin })) run(JSON.parse(line).analysis_unit);
+await run(arg('--analysis-unit'), arg('--inventory-file'));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const next = JSON.parse(line);
+  await run(next.analysis_unit, next.inventory_file);
+}
 "#;
         std::fs::write(
             &worker,
-            script.replace("LOG", &serde_json::to_string(&log)?),
+            script
+                .replace("LOG", &serde_json::to_string(&log)?)
+                .replace("MOST_BYTES", &MOST_BYTES.to_string()),
         )?;
-        let units = ["a", "b", "fails-later", "violates-later", "c", "semantic"];
+        let units = [
+            "a",
+            "b",
+            "fails-later",
+            "violates-later",
+            "c",
+            "strays-later",
+            "d",
+            "floods-later",
+            "e",
+            "tampers-later",
+            "f",
+            "semantic",
+        ];
         let work = units.map(|unit| AnalysisWorkItem {
             read_witness: None,
             key_parts: BTreeMap::new(),
@@ -3163,6 +3185,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
         });
         let mut config = Config::default();
         config.scan.max_concurrent_units = 1;
+        config.scan.max_protocol_bytes = MOST_BYTES;
         let mut store = Store::open(temp.path().join("store.sqlite"))?;
         let context = AnalysisExecutionContext {
             root: &root,
@@ -3180,23 +3203,30 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
             |_, unit, output| {
                 outputs.push((
                     unit.to_owned(),
+                    output.failure_kind,
                     output.security_violation,
                     output.stderr.clone(),
                 ));
-                assert_eq!(
-                    output.error.is_some(),
-                    output.security_violation,
-                    "{unit}: {:?}",
-                    output.error
-                );
                 Ok(output.error.is_none())
             },
             |_, _| true,
         )
         .await?;
         let expected = units.map(|unit| {
-            let violates = unit == "violates-later";
-            (unit.to_owned(), violates, format!("log of {unit}\n"))
+            let failure = match unit {
+                "violates-later" | "strays-later" | "tampers-later" => {
+                    Some(WorkerFailureKind::MalformedProtocol)
+                }
+                "floods-later" => Some(WorkerFailureKind::OutputLimit),
+                _ => None,
+            };
+            let violates = failure == Some(WorkerFailureKind::MalformedProtocol);
+            (
+                unit.to_owned(),
+                failure,
+                violates,
+                format!("log of {unit}\n"),
+            )
         });
         assert_eq!(outputs, expected);
         let recorded = std::fs::read_to_string(&log)?;
@@ -3216,13 +3246,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) run
                 "fails-later",
                 "violates-later",
                 "c",
+                "strays-later",
+                "d",
+                "floods-later",
+                "e",
+                "tampers-later",
+                "f",
                 "semantic"
             ]
         );
         let processes = runs.iter().map(|(process, _)| *process).collect::<Vec<_>>();
         assert_eq!(processes[..3], [processes[0]; 3]);
-        assert_eq!(processes[3..5], [processes[3]; 2]);
-        assert_eq!(BTreeSet::from_iter(&processes).len(), 4);
+        for start in [3, 5, 7, 9] {
+            assert_eq!(processes[start], processes[start + 1]);
+        }
+        assert_eq!(BTreeSet::from_iter(&processes).len(), 7);
         #[cfg(unix)]
         for process in processes {
             let process = process.parse::<i32>()?;
