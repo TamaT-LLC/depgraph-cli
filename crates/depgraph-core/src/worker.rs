@@ -2807,8 +2807,12 @@ fn protocol_validation(
     let release_attested = spec.release_attested;
     move |blocks| {
         if let Some(request) = delta_request.as_ref() {
+            let mut output = Vec::new();
+            for block in blocks {
+                output.extend_from_slice(&block);
+            }
             let parsed = parse_delta_events(
-                &blocks.iter().collect::<Vec<_>>().concat(),
+                &output,
                 request,
                 max_line_bytes,
                 expected_version.as_deref(),
