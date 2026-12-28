@@ -839,36 +839,38 @@ test("semantic AST depth limits are reported for the bounded source", async () =
   assert.equal(delta.typeCheckerQueries, 0);
 });
 
+const syntheticNode = (kind: SyntaxKind, properties: Readonly<Record<string, unknown>> = {}): Node => ({
+  kind,
+  modifierFlags: 0,
+  getStart: () => 0,
+  getEnd: () => 0,
+  forEachChild: () => undefined,
+  ...properties,
+}) as unknown as Node;
+
+function syntheticSource(relativePath: string, children: readonly Node[]): TypeScriptSemanticSource {
+  const compilerPath = path.join(path.parse(process.execPath).root, "__depgraph_ts_semantic_limit__", relativePath);
+  const sourceFile = syntheticNode(SyntaxKind.SourceFile, {
+    path: compilerPath,
+    fileName: compilerPath,
+    text: "",
+    forEachChild: (visitor: (node: Node) => unknown): unknown => children.forEach(visitor),
+  }) as unknown as TypeScriptSemanticSource["sourceFile"];
+  return { relativePath, compilerPath, expectedText: "", sourceFile, syntacticallyValid: true };
+}
+
+const computedMember = { name: { kind: SyntaxKind.ComputedPropertyName } };
+
 test("the definition limit counts over all sources and nothing skipped after it is reported", async () => {
-  const leaf = (kind: SyntaxKind, properties: Readonly<Record<string, unknown>> = {}): Node => ({
-    kind,
-    modifierFlags: 0,
-    getStart: () => 0,
-    getEnd: () => 0,
-    forEachChild: () => undefined,
-    ...properties,
-  }) as unknown as Node;
-  const source = (relativePath: string, children: readonly Node[]): TypeScriptSemanticSource => {
-    const compilerPath = path.join(path.parse(process.execPath).root, "__depgraph_ts_semantic_limit__", relativePath);
-    const sourceFile = {
-      ...leaf(SyntaxKind.SourceFile),
-      path: compilerPath,
-      fileName: compilerPath,
-      text: "",
-      forEachChild: (visitor: (node: Node) => unknown): unknown => children.forEach(visitor),
-    } as unknown as TypeScriptSemanticSource["sourceFile"];
-    return { relativePath, compilerPath, expectedText: "", sourceFile, syntacticallyValid: true };
-  };
-  const computed = { name: { kind: SyntaxKind.ComputedPropertyName } };
   const delta = await extractTypeScriptRawDefinitionDelta({} as Checker, [
-    source("src/a.ts", Array.from({ length: 99_999 }, () => leaf(SyntaxKind.ArrowFunction))),
-    source("src/b.ts", [
-      leaf(SyntaxKind.ArrowFunction),
-      leaf(SyntaxKind.MethodDeclaration, computed),
-      leaf(SyntaxKind.ArrowFunction),
-      leaf(SyntaxKind.MethodSignature, computed),
+    syntheticSource("src/a.ts", Array.from({ length: 99_999 }, () => syntheticNode(SyntaxKind.ArrowFunction))),
+    syntheticSource("src/b.ts", [
+      syntheticNode(SyntaxKind.ArrowFunction),
+      syntheticNode(SyntaxKind.MethodDeclaration, computedMember),
+      syntheticNode(SyntaxKind.ArrowFunction),
+      syntheticNode(SyntaxKind.MethodSignature, computedMember),
     ]),
-    source("src/c.ts", [leaf(SyntaxKind.MethodSignature, computed)]),
+    syntheticSource("src/c.ts", [syntheticNode(SyntaxKind.MethodSignature, computedMember)]),
   ]);
   assert.deepEqual(delta.definitions, []);
   assert.deepEqual(delta.issues, [
@@ -885,6 +887,19 @@ test("the definition limit counts over all sources and nothing skipped after it 
       fatal: true,
     },
   ]);
+});
+
+test("skipped declarations are reported as truncated only beyond the issue limit", async () => {
+  const issueCodes = async (count: number): Promise<string[]> => {
+    const skipped = Array.from({ length: count }, () => syntheticNode(SyntaxKind.MethodSignature, computedMember));
+    const delta = await extractTypeScriptRawDefinitionDelta({} as Checker, [syntheticSource("src/a.ts", skipped)]);
+    return delta.issues.map(({ code }) => code);
+  };
+  const reported = ["typescript_semantic_computed_member_skipped"];
+  assert.deepEqual(await issueCodes(1_000), reported);
+  for (const count of [1_001, 1_002, 5_000]) {
+    assert.deepEqual(await issueCodes(count), ["typescript_semantic_issues_truncated", ...reported]);
+  }
 });
 
 test("semantic AST limits discard one source and continue with the shared checker", async () => {
