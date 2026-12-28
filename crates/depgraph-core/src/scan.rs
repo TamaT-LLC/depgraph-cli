@@ -1830,7 +1830,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     }
     let is_updated = updated.is_some();
     let mut ingested = updated.unwrap_or(ingested);
-    // A cancelled scan stores none of what is still held back.
+    // A cancelled scan stores none of what is still held back, nor what the
+    // Python worker returned, which waits outside `repeated`.
+    let drops_python = repeated.is_some() && cancellation.is_cancelled();
     if let Some(mut scan) = repeated.take() {
         scan.drop_copy_of_cancelled(store);
         let dropped = scan.into_unit_ids();
@@ -1903,16 +1905,20 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 && !cancellation.is_cancelled()
                 && failures.is_empty()
                 && analysis.units.iter().any(|unit| unit.status == "completed");
+            // A failure of its own is reported as ever.
+            let is_dropped = drops_python
+                && !security
+                && (output.error.is_none() || kind == WorkerFailureKind::Cancelled);
             let result = if is_updated {
                 Ok(())
-            } else if is_repeated || optional_failure {
+            } else if is_repeated || optional_failure || is_dropped {
                 store.save_adapter_log(
                     &scan_id,
                     spec.adapter.name(),
                     &output.stderr,
                     output.stderr_truncated,
                 )?;
-                if is_repeated {
+                if is_repeated || is_dropped {
                     Ok(())
                 } else {
                     Err(anyhow::anyhow!("python worker failed: {}", kind.as_str()))
@@ -1934,6 +1940,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             ingest_ms += elapsed_ms(ingest_started);
             progress.duration_ms = run_ms + elapsed_ms(ingest_started);
             match result {
+                Ok(()) if is_dropped => {}
                 Ok(()) => progress.status = "completed".into(),
                 Err(error) => {
                     let detail = format!("{error:#}");
@@ -6020,6 +6027,37 @@ mod tests {
             checkpoint_scan(&mut fresh, root, config, ScanCacheMode::Enabled).await?;
         assert_same_graph(&graph, &expected);
         Ok(is_updated)
+    }
+
+    #[tokio::test]
+    async fn a_scan_cancelled_before_it_updates_the_copy_stores_no_result() -> Result<()> {
+        if !checkpoint_worker_available(AdapterKind::Web)? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (root, mut store) = chain_project(temp.path())?;
+        let config = Config::default();
+        checkpoint_scan(&mut store, &root, &config, ScanCacheMode::Enabled).await?;
+        let snapshot = store.current_snapshot_id()?;
+        std::fs::write(root.join("tool.py"), "def run():\n    return 2\n")?;
+
+        crate::repeated_scan::cancel_next_update();
+        let mode = ScanCacheMode::Enabled;
+        let outcome =
+            run_scan_with_cache_mode(&mut store, root.clone(), &config, false, mode).await?;
+        assert_eq!(outcome.status, "cancelled");
+        let units = outcome.analysis.context("analysis progress")?.units;
+        assert!(units.iter().any(|unit| unit.adapter == "python"));
+        assert!(units.iter().all(|unit| unit.status == "cancelled"));
+        let ledger = store.analysis_units(&outcome.scan_id)?;
+        assert_eq!(ledger.len(), units.len());
+        assert!(ledger.iter().all(|unit| unit.status == "cancelled"));
+        let graph = store.load_snapshot(&outcome.scan_id)?;
+        assert_eq!((graph.nodes.len(), graph.sites.len()), (0, 0));
+        assert_eq!(store.current_snapshot_id()?, snapshot);
+
+        assert!(scan_as_if_first(&mut store, &root, &config).await?);
+        Ok(())
     }
 
     #[tokio::test]

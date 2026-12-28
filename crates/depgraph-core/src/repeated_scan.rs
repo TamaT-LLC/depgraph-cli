@@ -278,7 +278,8 @@ pub(crate) struct RepeatedScan {
     /// Whether the scan gets the snapshot of the scan before if it gets its
     /// results.
     is_repeat: bool,
-    /// Runs while the scan does, and stops when the stored graph is of no use.
+    /// Runs while the scan does, and stops when the stored graph is of no use. A
+    /// copy takes it over.
     seal_check: Option<SealCheck>,
     /// The stored graph with the ID of this scan, once this scan needs its own.
     copy: Option<GraphCopy>,
@@ -342,7 +343,7 @@ impl RepeatedScan {
             return true;
         }
         self.copy = store
-            .start_graph_copy(scan_id, &self.record.snapshot_id)
+            .start_graph_copy(scan_id, &self.record.snapshot_id, self.seal_check.take())
             .unwrap_or_else(|error| {
                 tracing::warn!(scan_id, %error, "the stored graph cannot be copied");
                 None
@@ -488,6 +489,10 @@ impl RepeatedScan {
             return Ok(false);
         };
         yield_now().await;
+        #[cfg(test)]
+        if CANCELS_UPDATE.take() {
+            cancellation.cancel();
+        }
         let copy = self.copy.as_mut().context("there is no copy")?;
         while !copy.is_finished() && !cancellation.is_cancelled() {
             sleep(COPY_CHECK_INTERVAL).await;
@@ -495,7 +500,6 @@ impl RepeatedScan {
         if cancellation.is_cancelled() {
             return Ok(false);
         }
-        copy.finish()?;
         let mut update = store.update_graph_copy(copy)?;
         update.remove(changed.sorted())?;
         for result in selected {
@@ -505,7 +509,7 @@ impl RepeatedScan {
                 return Ok(false);
             }
         }
-        update.commit(self.seal_check.take())?;
+        update.commit()?;
         tracing::info!(
             scan_id,
             changed = changed.len(),
@@ -694,6 +698,14 @@ pub(crate) fn write_record(
 #[cfg(test)]
 thread_local! {
     static UPDATED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANCELS_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Has the next scan of this thread cancelled when it updates a copied graph,
+/// after its last unit.
+#[cfg(test)]
+pub(crate) fn cancel_next_update() {
+    CANCELS_UPDATE.set(true);
 }
 
 /// How often a scan of this thread kept a copied graph.
