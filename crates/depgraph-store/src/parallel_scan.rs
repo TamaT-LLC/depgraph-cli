@@ -259,23 +259,31 @@ fn open_reader(connection: &Connection, must_stop: &Arc<AtomicBool>) -> Option<C
             .as_ref()
             .filter(|(key, _)| *key == connection_key(connection))?;
         open_same_file(connection, |path| {
-            let reader = begin_reading(path)?;
-            stop_statements_when(&reader, must_stop);
+            let reader = open_read_only(path)?;
             reader.busy_timeout(TIME_TO_WAIT_FOR_HELP)?;
-            reader
-                .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-                .context("the state of the second connection is not fixed")?;
+            stop_statements_when(&reader, must_stop);
+            fix_state(&reader)?;
             ensure!(watch.has_seen_no_commit());
             Ok(reader)
         })
     })
 }
 
-/// Another connection to the database at `path`, with a read transaction.
+/// Another connection to the database at `path`, with a read transaction that
+/// sees what is stored now.
 pub(crate) fn begin_reading(path: &str) -> Result<Connection> {
     let reader = open_read_only(path)?;
-    reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+    fix_state(&reader)?;
     Ok(reader)
+}
+
+/// Begins a transaction, and reads, because only the first read fixes what the
+/// transaction sees.
+fn fix_state(reader: &Connection) -> Result<()> {
+    reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+    reader
+        .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .context("the state of the second connection is not fixed")
 }
 
 /// Makes the statements of `connection` fail once `must_stop` is set.
