@@ -335,7 +335,8 @@ The scan removes the copy and stores every result when:
 - what a changed or removed unit returned before is no longer stored, for one
   because a new checkpoint has the same key;
 - more than one record in 4 events has changed;
-- the stored graph of the current snapshot is damaged.
+- the stored graph of the current snapshot was damaged when it was copied, or
+  the check of it did not finish.
 
 It stores every result from the start when:
 
@@ -343,6 +344,7 @@ It stores every result from the start when:
   the current snapshot;
 - the current snapshot holds build or runtime data;
 - no second connection to the Store can be opened, as on Windows;
+- the database has a trigger that depgraph did not create;
 - `depgraph-mcp` runs the scan, or `--no-cache` is given;
 - `completed-scan` is absent or larger than 64 MiB, or its content does not match
   the digest in it.
