@@ -135,7 +135,7 @@ It never goes on to another stage, because the configured worker may be a script
 Core sets `DEPGRAPH_ANALYSIS_UNIT_REQUESTS=stdin` for the first while other Web units of the stage wait; a worker that knows the variable ends the output of each unit with the line `{"analysis_unit_finished":true}` on stdout and stderr, and reads the next request from stdin.
 It keeps its TypeScript compiler open, which reuses the unchanged files of the next compiler context, and the checked program when the context is the same.
 What it derives from the syntax tree of a file alone, it derives once for as long as the compiler keeps that tree.
-A unit extracts and validates the definitions of its whole compiler context, and builds graph records only for those it can emit: the ones in its files, the ones that its dependency sites name, and their owners.
+A unit extracts and validates the definitions of its whole compiler context, and builds graph records only for the ones in its files, the ones that its dependency sites name, the generic instances, and the owners of all these.
 A unit with a framework route or configuration still builds all of them, because the framework collectors look definitions up across the context.
 A worker that does not know the variable exits after its unit, and core starts another one.
 Timeouts, output limits, and the memory limit apply to each unit as they do in a worker of its own; on Windows the measured peak covers all units of the worker.
