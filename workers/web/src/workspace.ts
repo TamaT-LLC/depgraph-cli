@@ -253,12 +253,12 @@ function decodedReference(reference: string): string {
  */
 export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
   if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
-  const reference = workspaceProtocolPath(declared) ?? urlPath(declared);
+  const reference = workspaceRelativePath(declared) ?? urlPath(declared);
   return reference === undefined ? undefined : path.resolve(owner.absolutePath, reference);
 }
 
 /** The relative path after `workspace:`. It is no URL, so `%20` stays as it is. */
-function workspaceProtocolPath(declared: string): string | undefined {
+function workspaceRelativePath(declared: string): string | undefined {
   return declared.match(/^workspace:(?!\.\/*$)(\.\.?(?:\/.*)?)$/u)?.[1];
 }
 
