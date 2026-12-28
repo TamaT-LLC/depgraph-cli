@@ -2177,7 +2177,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             Some(Ok(inventory)) => inventory.all == proof.expected_content_digest(),
             _ => proof.matches_postflight(&root, checkpoint_store_path.as_deref()),
         };
-        if !proof_unchanged {
+        if !proof_unchanged || !proof.reused_go_modules_still_match() {
             let mut outcome =
                 finish_changed_input_scan(store, &scan_id, &mut graph, &cancellation)?;
             outcome.analysis = Some(analysis);
