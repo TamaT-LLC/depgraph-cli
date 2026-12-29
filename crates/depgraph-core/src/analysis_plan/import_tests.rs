@@ -460,6 +460,16 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         "import tool from 'tool';\nimport transitive from 'transitive';",
     )?;
     let combined = format!("{ENVIRONMENT}{APPLICATION}");
+    // A key without a value reads the same with a comment or in quotes.
+    let rewritten_keys = [
+        ("importers:", "importers: # all"),
+        ("  .:", "  .: # root"),
+        ("  .:", "  packages/a: {} # none\n\n  .:"),
+        ("  .:", "  'a # b':"),
+        ("  .:", "  'it''s':"),
+        ("  .:", r#"  "a\"b" : # quoted"#),
+    ]
+    .map(|(key, rewritten)| (combined.replacen(key, rewritten, 1), [Unknown, External]));
     for (lockfile, expected) in [
         // Only the application's own document locks its imports.
         (combined.clone(), [Unknown, External]),
@@ -479,10 +489,22 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
+        (
+            ENVIRONMENT.replace("  .:\n", "  .: # root\n"),
+            [Unknown, Unknown],
+        ),
         // A leading application document is kept, also in front of another one.
         (APPLICATION.to_owned(), [Unknown, External]),
         (
             APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "dependencies :"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "\"dependencies\" :"),
             [Unknown, External],
         ),
         (
@@ -496,6 +518,20 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             APPLICATION.replace(
                 DEPENDENCIES,
                 "  .: {dependencies:\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .: {dependencies: # locked\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  'a: # b': {dependencies: {direct: {version: 1.0.0}}}\n",
             ),
             [Unknown, External],
         ),
@@ -519,7 +555,10 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),
-    ] {
+    ]
+    .into_iter()
+    .chain(rewritten_keys)
+    {
         write(temp.path(), "pnpm-lock.yaml", &lockfile)?;
         let plan = plan(temp.path())?;
         let resolutions = ["tool", "transitive"].map(|specifier| {

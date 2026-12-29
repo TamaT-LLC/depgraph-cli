@@ -2063,7 +2063,22 @@ snapshots:
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
+    ["space before the colon of an application section", `---\n${peer1.replace("dependencies:", "dependencies :")}`],
+    ["space before the colon of a quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies" :')}`],
   ]) assert.deepEqual(await select(lock!), single, label);
+
+  // A key without a value reads the same with a comment or in quotes.
+  for (const [key, rewritten] of [
+    ["importers:", "importers: # all"],
+    ["  .:", "  .: # root"],
+    ["  .:", "  packages/empty: {} # none\n\n  .:"],
+    ["  .:", "  'a # b':"],
+    ["  .:", "  'it''s':"],
+    ["  .:", '  "a\\"b" : # quoted'],
+  ] as const) {
+    const lock = `---\n${environment.replace(key, rewritten)}\n---\n${peer1}`;
+    assert.deepEqual(await select(lock), single, rewritten);
+  }
 
   // A reformatted application document keeps its locked instances.
   const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
@@ -2074,6 +2089,8 @@ snapshots:
   for (const importer of [
     `  .: {dependencies: ${lib}}\n`,
     `  .: {dependencies:\n      ${lib}}\n`,
+    `  .: {dependencies: # locked\n      ${lib}}\n`,
+    `  'a: # b': {dependencies: ${lib}}\n`,
     `  .:\n    {\n      dependencies:\n        ${lib},\n    }\n`,
     `  .:\n    dependenciesMeta: {}\n  packages/a:\n      dependencies:\n        ${lib}\n`,
   ]) {
@@ -2090,7 +2107,7 @@ snapshots:
 
   // An environment document alone locks nothing for the application.
   // pnpm ends that document with a marker even when nothing follows.
-  for (const lock of [beforeApplication, `---\n${environment}`]) {
+  for (const lock of [beforeApplication, `---\n${environment}`, `---\n${environment.replace("  .:", "  .: # root")}`]) {
     const environmentOnly = await select(lock);
     assert.deepEqual(environmentOnly.instances, []);
     assert.deepEqual(environmentOnly.issues, []);

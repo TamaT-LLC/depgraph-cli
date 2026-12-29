@@ -52,3 +52,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `pages/api` を除く Next.js のルートの既定エクスポートがクラスのとき、メソッドではなくクラスをコンポーネントとして結びます。
 - `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、`app` か `pages` と同じディレクトリからしか読み込みません。`middleware` も同じです。`src/app` を使うプロジェクトのルートに残った `proxy.ts` は、使用中と数えません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。`src/` とプロジェクトのルートの両方にあるときは、バンドラーによって読み込む側が違うので、両方を使用中と数えます。`instrumentation-client` への `loads` の辺は、環境を `browser` にします。
 - `app` や `pages` という名前のディレクトリに Next.js のプロジェクトがあるときも、ルートグループと並列ルートを正しく区別し、Pages Router のページを App Router に数えません。
+
+## コメントの付いた `pnpm-lock.yaml` で、pnpm 自身の依存を混ぜない
+
+- `pnpm-lock.yaml` の先頭にある環境用文書で、`importers:` や importer の行の後ろにコメント（`.: # root` など）があると、pnpm 本体や config dependency をアプリの依存として扱っていました。コメントがない場合と同じく、環境用文書を除きます。
+- 先頭の文書がアプリの文書のとき、`dependencies :` のように節の名前とコロンの間に空白があっても、環境用文書とみなして捨てることがなくなります。
