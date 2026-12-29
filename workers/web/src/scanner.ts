@@ -34,7 +34,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
-import { collectNextSemanticDelta } from "./next-semantic";
+import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import {
@@ -95,6 +95,7 @@ import {
   type PackageRecord,
   type Workspace,
 } from "./workspace";
+import { workerEntryFiles } from "./worker-entries";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
@@ -182,9 +183,11 @@ class GraphBuilder {
   readonly #fileNodesByPath = new Map<string, GraphNode>();
   readonly #typeScriptNodesByDefinitionKey = new Map<string, GraphNode>();
   readonly #workspace: Workspace;
+  readonly #entryFiles: ReadonlySet<string>;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, entryFiles: ReadonlySet<string>) {
     this.#workspace = workspace;
+    this.#entryFiles = entryFiles;
   }
 
   addNode(node: GraphNode): GraphNode {
@@ -1158,6 +1161,7 @@ class GraphBuilder {
         package_id: owner.id,
         package_locator: owner.locator,
         generated,
+        ...(this.#entryFiles.has(absolute) ? { entry_point: true } : {}),
       },
     };
     this.#fileNodesByPath.set(absolute, node);
@@ -2496,18 +2500,31 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** Static configs that can declare virtual routes. */
+const ROUTE_CONFIG_PATH = /(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
-  return new Set(unit.auxiliary_paths.filter((relative) => {
-    if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
+  return new Set([...unit.context_paths, ...unit.auxiliary_paths].filter((relative) => {
+    if (!ROUTE_CONFIG_PATH.test(relative)) return false;
     return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
 }
 
-function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
-  return entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint")
-    ? ASTRO_HTTP_METHODS.map((method) => [method])
-    : [];
+/** The sources one batch compiles. Of the route configs, only those of Router packages count. */
+function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySet<string>): Set<string> {
+  if (unit.stage === "syntax") return new Set(unit.source_paths);
+  const otherContextPaths = unit.context_paths.filter((relative) => !ROUTE_CONFIG_PATH.test(relative));
+  return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
+}
+
+/** Exports that the framework calls, so no import in the project has to name them. */
+function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+  const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
+  const nextExportNames = entries
+    .filter((entry) => entry.framework === "next")
+    .flatMap(nextEntryExportNames);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -2554,9 +2571,10 @@ function projectAnalysisUnitModel(
   };
 }
 
-/** Whether the package reads a lockfile or TypeScript config that could not be interpreted. */
+/** Whether the package reads a manifest, lockfile or TypeScript config that could not be interpreted. */
 function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
   return resolver.hasUnresolvedConfig(record)
+    || workspace.possibleMemberPaths.has(record.relativePath)
     || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
 }
 
@@ -2904,7 +2922,7 @@ export async function scan(
     inventory_files: allFiles.length,
     workspace_packages: workspace.packages.length,
   });
-  const graph = new GraphBuilder(workspace);
+  const graph = new GraphBuilder(workspace, await workerEntryFiles(workspace, allFiles));
   if (process.versions.node !== "24.18.0") {
     graph.addDiagnostic({
       severity: "warning",
@@ -2993,10 +3011,13 @@ export async function scan(
     });
   }
   for (const manifestPath of workspace.standaloneManifestPaths) {
+    const cause = workspace.possibleMemberPaths.has(path.posix.dirname(manifestPath))
+      ? "is not selected by the workspace patterns that were read"
+      : "is excluded by the nearest workspace patterns";
     graph.addDiagnostic({
       severity: "info",
       code: "web.package_manifest_standalone",
-      message: `${manifestPath} is excluded by the nearest workspace patterns and is analyzed in its own package scope`,
+      message: `${manifestPath} ${cause} and is analyzed in its own package scope`,
       path: manifestPath,
       profile_id: PROFILE_ID,
     });
@@ -3062,10 +3083,12 @@ export async function scan(
     routeEntriesByFile.set(absolute, entries);
   }
   const routeFiles = new Set(routeEntriesByFile.keys());
-  const analysisContextPaths = analysisUnit === null ? null : new Set(analysisUnit.context_paths);
   const analysisSourcePaths = analysisUnit === null ? null : new Set(analysisUnit.source_paths);
   const analysisAuxiliaryPaths = analysisUnit === null ? null : new Set(analysisUnit.auxiliary_paths);
-  const frameworkConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  // Every batch of a unit compiles the same configs, because the core joins only
+  // batches that agree on the project. One of them emits the configs.
+  const contextConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  const frameworkConfigPaths = new Set([...contextConfigPaths].filter((relative) => analysisAuxiliaryPaths?.has(relative)));
   const discoveredSourceFiles = allFiles
     .filter((file) => PARSED_EXTENSIONS.has(path.extname(file).toLowerCase()) || routeFiles.has(path.resolve(file)));
   const requestedSourceFiles = analysisUnit === null
@@ -3104,7 +3127,7 @@ export async function scan(
   const sourceCache = new Map<string, string | null>();
   const compilerSources = new Map<string, string>();
   const astroSources = new Map<string, string>();
-  const compilerScopePaths = analysisUnit?.stage === "syntax" ? analysisSourcePaths : analysisContextPaths;
+  const compilerScopePaths = analysisUnit === null ? null : compilerScope(analysisUnit, contextConfigPaths);
   const compilerFiles = sourceFiles.filter((file) => {
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
     if (compilerScopePaths === null) return true;
@@ -3282,7 +3305,7 @@ export async function scan(
     progress,
     {
       externalDeclarations: externalDeclarations.files,
-      moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
+      moduleExportPaths: routeExportPaths(outputRouteEntries),
       frameworkContextPaths,
       deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {
@@ -3597,6 +3620,7 @@ export async function scan(
       try {
         const result = collectNextSemanticDelta({
           entries: nextEntries,
+          repositoryEntries: routeDiscovery.entries,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
@@ -3757,6 +3781,11 @@ export async function scan(
         properties: { framework_semantic_issue: true },
       });
     }
+  }
+  // Apart from the parents of file routes, a batch builds route nodes only for its
+  // own routes, so it cannot relate a link to the route of another batch.
+  if (analysisUnit !== null && analysisUnit.chunk_count > 1) {
+    for (const framework of detectedFrameworks) markFrameworkIssue(framework, "relations_between_source_batches_not_emitted");
   }
   const emitted = [...emittedFrameworks].sort(compareUtf8);
   const typeScriptPrerequisiteReady = semanticGraphEmitted
