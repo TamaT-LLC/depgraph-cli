@@ -79,7 +79,7 @@ function isRelevantFileName(name: string): boolean {
     || /^(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json)$/u.test(name)
     || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(name)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\./u.test(name)
-    || /^routeTree\.gen\./u.test(name);
+    || /^(?:wrangler\.(?:jsonc|toml)|routeTree\.gen\..*)$/u.test(name);
 }
 
 export function normalizeRelative(value: string): string {

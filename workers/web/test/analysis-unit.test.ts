@@ -106,7 +106,7 @@ test("assigned TanStack configuration retains virtual routes without native depe
   const config = "apps/router/vite.config.ts";
   const request = parseAnalysisUnitRequest({
     contract_version: "depgraph-analysis-unit-v2", unit_id: "web:router", adapter: "web",
-    unit_root: "apps/router", source_paths: [source], context_paths: [source],
+    unit_root: "apps/router", source_paths: [source], context_paths: [source, config],
     auxiliary_paths: ["apps/router/package.json", config, "package.json"],
     stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
     context_fingerprint: "c".repeat(64),
@@ -120,10 +120,72 @@ test("assigned TanStack configuration retains virtual routes without native depe
   assert.ok(registration?.evidence.some((item) => item.path === config));
   assert.equal(model.sites.some((site) => site.evidence.some((item) => item.path === config
     && item.extractor === "typescript-native-typechecker")), false);
-  const sibling = await scan(root, files, [], undefined, parseAnalysisUnitRequest({
-    ...request, chunk_id: "chunk-1", chunk_index: 1, auxiliary_paths: [],
-  }));
+  const siblingRequest = { ...request, chunk_id: "chunk-1", chunk_index: 1, auxiliary_paths: [] };
+  const sibling = await scan(root, files, [], undefined, parseAnalysisUnitRequest(siblingRequest));
   assert.equal(sibling.nodes.some((node) => node.properties.route_kind === "tanstack-virtual-route"), false);
+  // The core joins the batches of a unit only when they compiled the same project.
+  assert.deepEqual([model, sibling].map((batch) => batch.typeScriptProject.rootFiles), [2, 2]);
+  assert.equal(sibling.files.some((file) => file.path === config), false);
+  const missingRelations = "relations_between_source_batches_not_emitted";
+  const whole = await scan(root, files, [], undefined, parseAnalysisUnitRequest({ ...request, chunk_count: 1 }));
+  assert.deepEqual([model, whole].map((batch) => batch.frameworkSemantic.completionLedger
+    .map((entry) => [entry.framework, entry.reasons.includes(missingRelations)])), [[["tanstack-router", true]], [["tanstack-router", false]]]);
+});
+
+test("a Router package without route files names the Router in each batch that uses it", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-router-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const sources = {
+    "link.tsx": 'import { Link } from "@tanstack/react-router";\nexport const Nav = () => <Link to="/about" />;\n',
+    "plain.ts": "export const plain = 1;\n",
+    "router.ts": 'import { createRootRoute, createRoute } from "@tanstack/react-router";\n'
+      + "const root = createRootRoute();\n"
+      + 'const about = createRoute({ getParentRoute: () => root, path: "/about" });\n'
+      + "export const tree = root.addChildren([about]);\n",
+  };
+  const config = 'export default { virtualRouteConfig: { type: "root", children: [] } };\n';
+  await writeFile(path.join(root, "package.json"), '{"name":"app","dependencies":{"@tanstack/react-router":"1.0.0"}}');
+  await writeFile(path.join(root, "vite.config.ts"), config);
+  for (const [name, source] of Object.entries(sources)) await writeFile(path.join(root, name), source);
+  const files = await walkFiles(root);
+  const batch = async (sourcePaths: string[], chunkIndex: number, chunkCount: number) => {
+    const model = await scan(root, files, [], undefined, parseAnalysisUnitRequest({
+      contract_version: "depgraph-analysis-unit-v2", unit_id: "web:app", adapter: "web",
+      unit_root: ".", source_paths: sourcePaths, context_paths: [...Object.keys(sources), "vite.config.ts"],
+      auxiliary_paths: chunkIndex === 0 ? ["vite.config.ts"] : [],
+      stage: "semantic", chunk_id: `chunk-${chunkIndex}`, chunk_index: chunkIndex, chunk_count: chunkCount,
+      context_fingerprint: "c".repeat(64),
+    }));
+    return {
+      frameworks: model.detectedFrameworks,
+      status: model.frameworkSemantic.status,
+      reported: model.coverage.reasons.includes("framework_semantic_incomplete"),
+      routes: model.nodes.filter((node) => node.kind === "route").map((node) => node.properties.route_kind).sort(),
+      links: model.sites.filter((site) => site.kind === "navigates_to").map((site) => site.resolution_status),
+    };
+  };
+  const router = { frameworks: ["tanstack-router"], status: "emitted", reported: true };
+  const codeRoutes = ["tanstack-code-root-route", "tanstack-code-route"];
+  const virtualRoutes = ["tanstack-virtual-root-route"];
+  assert.deepEqual(await batch(Object.keys(sources), 0, 1), { ...router, routes: [...codeRoutes, ...virtualRoutes], links: ["resolved"] });
+  assert.deepEqual(await batch(["link.tsx"], 0, 3), { ...router, routes: virtualRoutes, links: ["unresolved"] });
+  assert.deepEqual(await batch(["plain.ts"], 1, 3), { frameworks: [], status: "not-emitted", reported: false, routes: [], links: [] });
+  assert.deepEqual(await batch(["router.ts"], 2, 3), { ...router, routes: codeRoutes, links: [] });
+});
+
+test("a context config that cannot declare Router routes stays out of the project", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-config-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "package.json"), '{"name":"app","dependencies":{"react":"19.0.0"}}');
+  await writeFile(path.join(root, "vite.config.ts"), "export default {};\n");
+  await writeFile(path.join(root, "a.ts"), "export const a = 1;\n");
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:app", adapter: "web",
+    unit_root: ".", source_paths: ["a.ts"], context_paths: ["a.ts", "vite.config.ts"], auxiliary_paths: ["vite.config.ts"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
+    context_fingerprint: "c".repeat(64),
+  }));
+  assert.equal(model.typeScriptProject.rootFiles, 1);
 });
 
 test("an isolated Astro endpoint obtains its own export proof without another import site", async () => {
@@ -689,6 +751,41 @@ test("unsupported README inventory remains a skipped file in both stages, not sy
   }
 });
 
+test("a Next page that loads a component of another package with next/dynamic keeps its graph", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-dynamic-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const page = "apps/web/app/page.tsx";
+  const heavy = "packages/ui/src/heavy.tsx";
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["apps/*", "packages/*"] }),
+    "apps/web/package.json": JSON.stringify({ name: "web", private: true, dependencies: { next: "16.5.3" } }),
+    "packages/ui/package.json": JSON.stringify({ name: "ui", version: "1.0.0" }),
+    [page]: 'import dynamic from "next/dynamic";\nconst Heavy = dynamic(() => import("../../../packages/ui/src/heavy"));\nexport default function Page() { return <Heavy />; }\n',
+    [heavy]: "export default function Heavy() { return null; }\n",
+  };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-dynamic", adapter: "web",
+    unit_root: "apps/web", source_paths: [page], context_paths: [page, heavy],
+    auxiliary_paths: ["apps/web/package.json", "package.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
+    context_fingerprint: "d".repeat(64),
+  }));
+  assert.deepEqual(
+    model.diagnostics.map(({ code }) => code).filter((code) => code.startsWith("web.next_")),
+    ["web.next_dynamic_import_unresolved"],
+  );
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  assert.deepEqual(
+    model.edges.filter(({ kind }) => kind === "renders")
+      .map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)} ${edge.resolution_status}`).sort(),
+    ["Page -> Unresolved web dependency unresolved", "next:app:page:/ -> Page resolved"],
+  );
+});
+
 test("isolated TypeScript diagnostics identify their environment and omitted count", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-diagnostic-environment-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -704,4 +801,113 @@ test("isolated TypeScript diagnostics identify their environment and omitted cou
   assert.equal(truncated?.properties?.omitted_diagnostics, 14);
   assert.match(truncated?.message ?? "", /omitted 14/u);
   assert.ok(!model.coverage.completeness.includes("semantic-complete"));
+});
+
+test("Next source batches keep the wrappers and shared routes that other batches own", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const component = (name: string): string => `export default function ${name}() { return null; }\n`;
+  const sources: Record<string, string> = {
+    "app/dash/page.jsx": component("Dash"),
+    "app/layout.jsx": component("Root"),
+    "pages/_app.jsx": component("OldApp"),
+    "pages/_app.tsx": component("NewApp"),
+    "pages/_document.jsx": component("Doc"),
+    "pages/report.jsx": component("Report"),
+  };
+  const contents = { "package.json": JSON.stringify({ name: "next-batches", dependencies: { next: "16.5.3" } }), ...sources };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const files = await walkFiles(root);
+  const sourcePaths = Object.keys(sources);
+  const scanBatch = (paths: string[], index: number, count: number) => scan(root, files, [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-batches", adapter: "web",
+    unit_root: ".", source_paths: paths, context_paths: sourcePaths, auxiliary_paths: ["package.json"],
+    stage: "semantic", chunk_id: `chunk-${index}`, chunk_index: index, chunk_count: count,
+    context_fingerprint: "d".repeat(64),
+  }));
+  const frameworkGraph = (models: Array<Awaited<ReturnType<typeof scan>>>): { routes: string[]; parents: string[] } => {
+    const nodes = models.flatMap((model) => model.nodes);
+    const names = new Map(nodes.map((node) => [node.id, node.display_name]));
+    return {
+      routes: [...new Set(nodes
+        .filter((node) => node.kind === "route" && node.properties.route_kind !== undefined)
+        .map((node) => `${node.display_name} ${node.properties.source_path}`))].sort(),
+      parents: models.flatMap((model) => model.edges)
+        .filter((edge) => edge.kind === "parent_route" && edge.phase === "semantic")
+        .map((edge) => `${names.get(edge.source)} -> ${names.get(edge.target)}`)
+        .sort(),
+    };
+  };
+
+  const batches = [];
+  for (const [index, source] of sourcePaths.entries()) batches.push(await scanBatch([source], index, sourcePaths.length));
+  const whole = frameworkGraph([await scanBatch(sourcePaths, 0, 1)]);
+  const split = frameworkGraph(batches);
+  assert.deepEqual(split.routes, whole.routes);
+  assert.deepEqual([...new Set(split.parents)], [...new Set(whole.parents)]);
+  assert.deepEqual([...new Set(whole.parents)], [
+    "next:app:page:/dash -> next:app:layout:/",
+    "next:pages:_app:/_next/special/_app -> next:pages:_document:/_next/special/_document",
+    "next:pages:page:/report -> next:pages:_app:/_next/special/_app",
+  ]);
+});
+
+test("a Next API route that re-exports a handler of another batch keeps the results of its batch", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-analysis-unit-next-api-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
+    "package.json": JSON.stringify({ name: "next-api-batch", dependencies: { next: "16.5.3" } }),
+    "pages/api/own.ts": "export default function own() {}\n",
+    "pages/api/shared.ts": 'export { default } from "../../server/shared";\n',
+    "app/api/mixed/route.ts": 'export { GET } from "../../../server/shared";\nexport function POST() {}\n',
+    "pages/api/mail.tsx": 'import Welcome from "@/server/welcome";\nexport default function mail() { return <Welcome />; }\n',
+    // This page uses the component of the other batch, but does not render it.
+    "pages/member.tsx": 'import ui from "@/server/welcome";\nexport default function Member() { return <ui.Card />; }\n',
+    "pages/label.tsx": 'import Welcome, { label, type Text } from "@/server/welcome";\nexport default function Label() { const text: Text = label(); return <label>{Welcome.name}{text}<svg:rect /></label>; }\n',
+    "server/shared.ts": "export default function shared() {}\nexport function GET() {}\n",
+    "server/welcome.tsx": "export default function Welcome() { return null; }\nWelcome.Card = Welcome;\nexport interface Text {}\nexport function label() { return 1; }\n",
+  };
+  for (const [relative, content] of Object.entries(contents)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), content);
+  }
+  const model = await scan(root, await walkFiles(root), [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:next-api-batch", adapter: "web",
+    unit_root: ".", source_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx", "pages/member.tsx"],
+    context_paths: ["app/api/mixed/route.ts", "pages/api/mail.tsx", "pages/api/own.ts", "pages/api/shared.ts", "pages/label.tsx", "pages/member.tsx", "server/shared.ts", "server/welcome.tsx"], auxiliary_paths: ["package.json", "tsconfig.json"],
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 2,
+    context_fingerprint: "d".repeat(64),
+  }));
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  // The directives of the other file are unknown here, so the batch reports these routes as incomplete.
+  assert.deepEqual(
+    model.diagnostics.filter((diagnostic) => diagnostic.code.startsWith("web.next_")).map((diagnostic) => [diagnostic.code, diagnostic.path]).sort(),
+    [
+      ["web.next_component_export_unresolved", "app/api/mixed/route.ts"],
+      ["web.next_component_export_unresolved", "pages/api/shared.ts"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
+      ["web.next_component_import_unresolved", "pages/member.tsx"],
+    ],
+  );
+  assert.deepEqual(
+    model.edges.filter((edge) => edge.phase === "semantic" && ["renders", "route_entry"].includes(edge.kind))
+      .map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(),
+    [
+      "renders next:app:route:/api/mixed -> POST",
+      "renders next:pages:api-route:/api/mail -> mail",
+      "renders next:pages:api-route:/api/own -> own",
+      "renders next:pages:page:/label -> Label",
+      "renders next:pages:page:/member -> Member",
+      "route_entry Label -> next:pages:page:/label",
+      "route_entry Member -> next:pages:page:/member",
+      "route_entry POST -> next:app:route:/api/mixed",
+      "route_entry mail -> next:pages:api-route:/api/mail",
+      "route_entry own -> next:pages:api-route:/api/own",
+      "route_entry pages/api/shared.ts -> next:pages:api-route:/api/shared",
+    ],
+  );
 });
