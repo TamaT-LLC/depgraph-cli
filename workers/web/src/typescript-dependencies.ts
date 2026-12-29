@@ -44,12 +44,15 @@ import type {
 import { isRuntimeProvidedModule, scanTypeScriptSyntaxTokens } from "./imports";
 import { nodeBuiltinLocator } from "./node-builtins";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
+import { contentHash } from "./ids";
 import {
   isTypeUseTargetKind,
   basisForTargets,
   beginQuery,
   bindingScopeSpan,
+  boundedSpecifier,
   callCallee,
+  calleeText,
   callOccurrenceKind,
   callSpecifier,
   childTraversalKey,
@@ -1016,6 +1019,20 @@ function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDe
   };
 }
 
+/**
+ * The standard library boundary of a call. A name over the limit ends in a digest of the whole name instead,
+ * so that calls on long expressions that start alike, such as `[…].join` and `[…].map`, keep separate targets.
+ */
+function stdlibCallTarget(
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  sourceFile: SourceFile,
+): TypeScriptRawDependencyTarget {
+  const name = `typescript:stdlib:${calleeText(node, sourceFile)}`;
+  if (name.length <= MAX_SPECIFIER_CHARS) return externalTarget(name);
+  const digest = `…${contentHash(name)}`;
+  return externalTarget(`${boundedSpecifier(name, MAX_SPECIFIER_CHARS - digest.length)}${digest}`);
+}
+
 async function externalSymbolBoundary(
   symbol: CompilerSymbol,
   context: CollectionContext,
@@ -1654,7 +1671,7 @@ function createSite(
     kind,
     edgeKind,
     source,
-    specifier: protocolSpecifier.slice(0, MAX_SPECIFIER_CHARS),
+    specifier: boundedSpecifier(protocolSpecifier),
     moduleSpecifier,
     importedName,
     localName,
@@ -3604,7 +3621,7 @@ async function collectSemanticCall(
   }
   const resolved = await resolvedSignatureDeclaration(signature, counter, index, sourcesByPath);
   if (resolved.external) {
-    const target = externalFromBinding ?? externalTarget(`typescript:stdlib:${callSpecifier(node, context.source.sourceFile)}`);
+    const target = externalFromBinding ?? stdlibCallTarget(node, context.source.sourceFile);
     const canonical = target.kind === "external" && (
       canonicalExternalLocator(target.locator)
     );
@@ -3648,7 +3665,7 @@ async function collectSemanticCall(
       node,
       defaultCallKind(node),
       "external",
-      [externalTarget(`typescript:stdlib:${callSpecifier(node, context.source.sourceFile)}`)],
+      [stdlibCallTarget(node, context.source.sourceFile)],
       "external",
       "exact",
       null,
