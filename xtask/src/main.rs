@@ -1192,6 +1192,7 @@ fn test() -> Result<()> {
         "scripts/tests/homebrew-tap.test.mjs",
         "scripts/tests/ci-affected-scope.test.mjs",
         "scripts/tests/pr-impact.test.mjs",
+        "scripts/tests/dependabot-auto-merge.test.mjs",
     ]))?;
     let gofmt = Command::new("gofmt")
         .arg("-l")
@@ -6273,14 +6274,10 @@ mod tests {
         let auto_merge =
             fs::read_to_string(root.join(".github/workflows/dependabot-auto-merge.yml"))?;
         for widening in [
+            auto_merge.replacen(".from[0] == .to[0]", "true", 1),
             auto_merge.replacen(
-                "needs.classify.outputs.update_type == 'version-update:semver-patch' || needs.classify.outputs.update_type == 'version-update:semver-minor'",
-                "needs.classify.outputs.update_type == 'version-update:semver-patch' || needs.classify.outputs.update_type == 'version-update:semver-minor' || needs.classify.outputs.update_type == 'version-update:semver-major'",
-                1,
-            ),
-            auto_merge.replacen(
-                "-f context=dependabot-auto-merge",
-                "-f context=go",
+                " and .commit.verification.verified == true",
+                "",
                 1,
             ),
             auto_merge.replacen(
@@ -6304,7 +6301,11 @@ mod tests {
                 "      checks: read\n      actions: write\n",
                 1,
             ),
-            auto_merge.replacen("github.actor == 'dependabot[bot]' && ", "", 1),
+            auto_merge.replacen(
+                "github.event.workflow_run.actor.login == 'dependabot[bot]' && ",
+                "",
+                1,
+            ),
         ] {
             assert_ne!(widening, auto_merge);
             assert!(
@@ -6325,6 +6326,19 @@ mod tests {
                 &mut BTreeSet::new()
             )
             .is_err()
+        );
+
+        // Every privileged workflow also fails a check of its own, so only a
+        // read-only workflow under an unlisted name shows that the trigger
+        // itself is rejected.
+        let read_only = "name: Example\n\non:\n  pull_request:\n\npermissions:\n  contents: read\n";
+        let verify_read_only = |workflow: &str| {
+            verify_workflow_policy_text("example.yml", workflow, &pins, &mut BTreeSet::new())
+        };
+        verify_read_only(read_only)?;
+        assert!(
+            verify_read_only(&read_only.replacen("pull_request", "pull_request_target", 1))
+                .is_err()
         );
 
         let mutable = ci.replacen(
