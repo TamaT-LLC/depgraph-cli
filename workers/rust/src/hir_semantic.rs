@@ -8,7 +8,7 @@
 use crate::{
     ADAPTER_VERSION, EXTRACTOR as SOURCE_EXTRACTOR, RUST_ANALYZER_CRATE_VERSION,
     RUST_ANALYZER_REVISION, RUST_SYSROOT_COMPONENT_VERSION,
-    hir_project::SafeProjectModel,
+    hir_project::{ExternalCrateKind, SafeProjectModel},
     scanner::OccurrenceIndex,
     source::{
         CallOccurrenceKey, CallSyntaxKind, Occurrence, SourceSpan, TypeUseContext,
@@ -539,6 +539,9 @@ pub(crate) fn extract_semantic_delta(
         .collect();
     let mut external_crates: HashMap<String, HashMap<String, String>> = HashMap::new();
     for external in &model.snapshot().externals {
+        if external.kind == ExternalCrateKind::LeftOutPackage {
+            continue;
+        }
         let kind = serde_json::to_value(external.kind)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
