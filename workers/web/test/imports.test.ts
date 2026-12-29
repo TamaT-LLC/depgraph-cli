@@ -1774,6 +1774,47 @@ const computed = import(name, { with: { type: "json" } });
   assert.equal(result.parseErrors.length, 0);
 });
 
+test("JavaScript files are read with the JSX lexical rules", () => {
+  const jsx = 'import { c } from "./c.js";\nexport const App = () => <p>Don\'t {c} it`s</p>; export const later = () => import("./d.js");\n';
+  const read = (file: string, source: string) => {
+    const { dependencies, parseErrors } = extractDependencies(`/repo/${file}`, file, source);
+    return { specifiers: dependencies.map((dependency) => dependency.specifier), errors: parseErrors.map((error) => error.message) };
+  };
+  for (const file of ["App.js", "App.mjs", "App.cjs", "App.jsx", "App.JS"]) {
+    assert.deepEqual(read(file, jsx), { specifiers: ["./c.js", "./d.js"], errors: [] }, file);
+    assert.ok(extractPotentialTypeScriptModuleSpecifiers(`/repo/${file}`, jsx).includes("./d.js"), file);
+  }
+  // `.ts` has no JSX: there `<T>value` is a type assertion.
+  assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
+
+  // A comparison is not an element, even when text later looks like its closing tag.
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n", "'a'\n<n", "'a'\u2028<n", "a.type\nb = 'a'\n<n", "type\nb = 'a'\n<n", "of <n", "typeof of <n", "0 || of <n", "(of <n)", "list.of <n"]) {
+    const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
+    assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
+  }
+  // After the binding of a `for`, `of` puts an element on its right side.
+  for (const binding of ["const x", "const [x]", "const { x }", "x.y", "x[0]", "const of", "of", "x!", "x.default", "const package", "const type"]) {
+    const source = `for (${binding} of <p>it's</p>) {} import("./d.js");\n`;
+    assert.deepEqual(read("loop.js", source), { specifiers: ["./d.js"], errors: [] }, binding);
+  }
+  for (const newline of ["\n", "\r\n", "\u2028", "\u2029"]) {
+    for (const declaration of ['import "./c.js"', 'export * from "./c.js"']) {
+      const source = `${declaration}${newline}<p>it's</p>; import("./d.js")\n`;
+      assert.deepEqual(read("statement.js", source), { specifiers: ["./c.js", "./d.js"], errors: [] }, JSON.stringify([declaration, newline]));
+    }
+  }
+});
+
+test("an element after a type alias that ends with a string is not a comparison", () => {
+  for (const alias of ['type Status = "ok"', "export type Status = 'ok' | 'ng'", 'type Status = | Other.Name | "ok"', 'type Status = null | -1 | true | undefined | "ok"']) {
+    for (const newline of ["\n", "\u2028"]) {
+      const { dependencies, parseErrors } = extractDependencies("/repo/alias.tsx", "alias.tsx", `${alias}${newline}<p>it's</p>; import("./d.js");\n`);
+      assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./d.js"], alias);
+      assert.deepEqual(parseErrors, [], alias);
+    }
+  }
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
