@@ -35,6 +35,7 @@ import { stableId } from "./ids";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { hasModifier } from "./typescript-dependency-contract";
 import {
   compareUtf8,
   preferredWebEnvironment,
@@ -225,11 +226,6 @@ function identifierText(expression: Expression | null): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
   return isIdentifier(value) ? value.text : null;
-}
-
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 
