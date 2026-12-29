@@ -83,6 +83,22 @@ test("an unreadable TypeScript config chain is reported and leaves the unit inco
   }
 });
 
+test("a package that an ignored workspace pattern may select is incomplete", async (context) => {
+  const project = await writeProject(context, {
+    "pnpm-workspace.yaml": "packages:\n  - 'packages/@(a|b)'\n",
+    "packages/a/package.json": MANIFEST,
+    "packages/a/main.ts": "export const x = 1;\n",
+  });
+  const result = await scanUnit(project, {
+    unitRoot: "packages/a",
+    source: "packages/a/main.ts",
+    auxiliary: ["packages/a/package.json", "pnpm-workspace.yaml"],
+  });
+  assert.ok(result.diagnostics.some((line) => line.startsWith("web.workspace_pattern_unsupported pnpm-workspace.yaml:")));
+  assert.deepEqual(result.completeness, []);
+  assert.ok(result.reasons.includes("project_metadata_unresolved"));
+});
+
 test("shared metadata problems are reported by their owner and keep every reader incomplete", async (context) => {
   const project = await writeProject(context, {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),

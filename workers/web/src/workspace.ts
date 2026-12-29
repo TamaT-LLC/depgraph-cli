@@ -3,6 +3,7 @@ import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
+import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 
 export interface PackageRecord {
   absolutePath: string;
@@ -78,7 +79,8 @@ export interface WorkspaceIssue {
     | "web.package_manifest_invalid"
     | "web.lockfile_unsupported"
     | "web.lockfile_invalid"
-    | "web.package_manager_ambiguous";
+    | "web.package_manager_ambiguous"
+    | "web.workspace_pattern_unsupported";
   path: string;
   reason: string;
 }
@@ -100,6 +102,8 @@ export interface Workspace {
   issues: WorkspaceIssue[];
   /** Valid manifests excluded by a workspace glob, retained as standalone scopes. */
   standaloneManifestPaths: string[];
+  /** Packages that a workspace pattern which was not applied may select. */
+  readonly possibleMemberPaths: ReadonlySet<string>;
   ignoredManifestPaths: string[];
 }
 
@@ -538,21 +542,25 @@ function decodePnpmPattern(trimmed: string): string | null {
   return parsePnpmPlainPattern(trimmed);
 }
 
-function hasPnpmPatternBounds(value: string): boolean {
-  return value.length > 0
-    && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES
-    && !hasPnpmControlCharacter(value);
+function isPnpmPatternText(value: string): boolean {
+  return value.length > 0 && !hasPnpmControlCharacter(value);
 }
 
 function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
   return !/^[&*[{]/u.test(value) || /^['"]/u.test(trimmed);
 }
 
-function parsePnpmPattern(text: string): string | null {
+/** Of any length, because `workspaceGlobs` reports a pattern that is too long and keeps the others. */
+function parsePnpmWorkspacePattern(text: string): string | null {
   const trimmed = text.trim();
   const value = decodePnpmPattern(trimmed);
-  if (value === null || !hasPnpmPatternBounds(value)) return null;
+  if (value === null || !isPnpmPatternText(value)) return null;
   return isPnpmPatternPrefixAllowed(value, trimmed) ? value : null;
+}
+
+function parsePnpmPattern(text: string): string | null {
+  const value = parsePnpmWorkspacePattern(text);
+  return value !== null && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES ? value : null;
 }
 
 interface PnpmFlowScan {
@@ -625,7 +633,7 @@ function scanPnpmFlow(text: string): PnpmFlowScan | null {
 }
 
 function appendPnpmFlowPattern(patterns: string[], text: string, start: number, end: number): boolean {
-  const pattern = parsePnpmPattern(text.slice(start, end).trim());
+  const pattern = parsePnpmWorkspacePattern(text.slice(start, end));
   if (pattern === null) return false;
   patterns.push(pattern);
   return true;
@@ -707,7 +715,7 @@ function parsePnpmWorkspaceDeclaration(rest: string): string[] | null {
 }
 
 function parsePnpmWorkspaceItemPattern(line: PnpmWorkspaceLine): string | null {
-  return line.kind === "item" ? parsePnpmPattern(line.value) : null;
+  return line.kind === "item" ? parsePnpmWorkspacePattern(line.value) : null;
 }
 
 function parsePnpmWorkspaceItems(lines: string[]): string[] | null {
@@ -733,31 +741,15 @@ function parsePnpmWorkspacePatterns(source: string): string[] {
 }
 
 function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource: string | null): string[] {
-  const result: string[] = [];
   // pnpm treats pnpm-workspace.yaml as the workspace declaration for that
   // root. Do not merge package.json workspaces into it: doing so can make a
   // package selected by one declaration appear in the other manager's scope.
-  if (pnpmSource === null) {
-    const workspaces = manifest?.workspaces;
-    if (Array.isArray(workspaces)) {
-      result.push(...workspaces.filter((item): item is string => typeof item === "string"));
-    } else if (workspaces !== null && typeof workspaces === "object") {
-      const packages = (workspaces as Record<string, unknown>).packages;
-      if (Array.isArray(packages)) result.push(...packages.filter((item): item is string => typeof item === "string"));
-    }
-  } else {
-    result.push(...parsePnpmWorkspacePatterns(pnpmSource));
-  }
-  const expanded = result.flatMap((value) => {
-    const match = value.match(/^(.*?)\{([^{}]+)\}(.*)$/u);
-    return match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined
-      ? match[2].split(",").map((choice) => `${match[1]}${choice.trim()}${match[3]}`)
-      : [value];
-  });
-  // Workspace globs are an ordered rule list: a later negation must be able
-  // to exclude a path included by an earlier positive rule. Keep declaration
-  // order while removing exact duplicates.
-  return [...new Set(expanded.map((value) => normalizeRelative(value.replace(/\/$/u, ""))))];
+  if (pnpmSource !== null) return parsePnpmWorkspacePatterns(pnpmSource);
+  const workspaces = manifest?.workspaces;
+  const patterns = Array.isArray(workspaces)
+    ? workspaces
+    : (workspaces as Record<string, unknown> | null | undefined)?.packages;
+  return Array.isArray(patterns) ? patterns.filter((item): item is string => typeof item === "string") : [];
 }
 
 function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>): string | null {
@@ -767,40 +759,9 @@ function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>):
   return files.has(yml) ? yml : null;
 }
 
-function globRegex(pattern: string): RegExp {
-  let source = "";
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index]!;
-    if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else source += "[^/]*";
-    } else if (character === "?") source += "[^/]";
-    else source += character.replace(/[|\\{}()[\]^$+?.]/gu, "\\$&");
-  }
-  return new RegExp(`^${source}$`, "u");
-}
-
-function isWorkspacePath(relative: string, patterns: string[]): boolean {
-  if (relative === ".") return true;
-  if (patterns.length === 0) return false;
-  // Exclusions are absolute for ownership. This matches the planner's
-  // fail-closed interpretation: a later positive glob must not re-admit a
-  // package explicitly excluded by the workspace declaration.
-  if (patterns.some((pattern) => pattern.startsWith("!") && globRegex(pattern.slice(1)).test(relative))) {
-    return false;
-  }
-  let included = false;
-  for (const pattern of patterns) {
-    if (!pattern.startsWith("!") && globRegex(pattern).test(relative)) included = true;
-  }
-  return included;
-}
-
 interface WorkspaceRule {
   root: string;
-  patterns: string[];
+  globs: WorkspaceGlobs;
 }
 
 function normalizeRemote(value: string): string {
@@ -1450,7 +1411,13 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const yaml = workspaceRoot === "." ? pnpmSource : yamlPath === null
       ? null
       : await readUtf8(root, path.join(root, ...yamlPath.split("/")));
-    workspaceRules.push({ root: workspaceRoot, patterns: workspacePatterns(manifest, yaml) });
+    const globs = workspaceGlobs(workspacePatterns(manifest, yaml));
+    workspaceRules.push({ root: workspaceRoot, globs });
+    issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
+      code: "web.workspace_pattern_unsupported",
+      path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
+      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was not fully applied: it is too large, leaves the workspace, or is read differently by package managers`,
+    })));
   }
   const containingWorkspaceRule = (relative: string): WorkspaceRule | undefined => workspaceRules
     .filter((rule) => {
@@ -1464,6 +1431,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   // candidate for the containing workspace or a sibling workspace.
   const packageScopeRoots = new Map<string, string>();
   const standalonePackagePaths = new Set<string>();
+  const possibleMemberPaths = new Set<string>();
   for (const candidate of manifestCandidates) {
     const rule = containingWorkspaceRule(candidate.relative);
     if (rule === undefined) {
@@ -1472,9 +1440,11 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       continue;
     }
     const local = normalizeRelative(path.relative(rule.root, candidate.relative));
-    const included = local === "." || isWorkspacePath(local, rule.patterns);
+    const included = local === "." || rule.globs.includes(local);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
-    if (!included) standalonePackagePaths.add(candidate.relative);
+    if (included) continue;
+    standalonePackagePaths.add(candidate.relative);
+    if (rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
@@ -1692,6 +1662,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     workspaceNode,
     issues: issues.sort((left, right) => compareUtf8(`${left.path}\0${left.code}`, `${right.path}\0${right.code}`)),
     standaloneManifestPaths,
+    possibleMemberPaths,
     ignoredManifestPaths,
   };
 }
