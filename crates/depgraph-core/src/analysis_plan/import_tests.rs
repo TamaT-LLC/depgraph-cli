@@ -30,6 +30,128 @@ fn references<'a>(unit: &'a AnalysisUnit, specifier: &str) -> Vec<&'a AnalysisDe
 }
 
 #[test]
+fn packages_that_only_the_root_declares_are_external_with_every_lockfile() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let lockfiles = [
+        (
+            "package-lock.json",
+            r#"{"lockfileVersion":1,"dependencies":{"ms":{"version":"2.1.3"}}}"#,
+        ),
+        (
+            "yarn.lock",
+            "# yarn lockfile v1\n\n\nms@^2.1.0:\n  version \"2.1.3\"\n",
+        ),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"],}}"#,
+        ),
+    ];
+    for (name, lockfile) in lockfiles {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport other from 'not-locked';",
+        )?;
+        write(temp.path(), name, lockfile)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("not-locked", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{name}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{name}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leftover_yarn_lockfile_changes_nothing_beside_a_pnpm_one() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let leftover = "# yarn lockfile v1\n\n\nold@^1.0.0:\n  version \"1.0.0\"\n";
+    let too_large = "#".repeat(MAX_MANIFEST_BYTES + 1);
+    for (path, text) in [
+        ("yarn.lock", leftover),
+        ("packages/a/yarn.lock", leftover),
+        ("yarn.lock", &too_large),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(temp.path(), "packages/a/package.json", r#"{"name":"a"}"#)?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport old from 'old';",
+        )?;
+        write(
+            temp.path(),
+            "pnpm-lock.yaml",
+            "packages:\n  ms@2.1.3:\n    resolution: {}\n",
+        )?;
+        write(temp.path(), path, text)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("old", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{path}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{path}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_lockfile_does_not_hide_the_one_above_it() -> Result<()> {
+    for (name, lockfile) in [
+        ("yarn.lock", "ms@^2.1.0:\n  version \"2.1.3\"\n"),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"]}}"#,
+        ),
+    ] {
+        let temp = tempfile::tempdir()?;
+        for (path, text) in [
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["packages/*"]}"#,
+            ),
+            (name, lockfile),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            ("packages/a/i.js", "import ms from 'ms';"),
+            (&format!("packages/a/{name}"), "not a lockfile"),
+        ] {
+            write(temp.path(), path, text)?;
+        }
+        let plan = plan(temp.path())?;
+        let [reference] = references(executable(&plan, "packages/a"), "ms")[..] else {
+            panic!("{name}: one reference to ms");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn go_source_imports_use_the_longest_module_namespace_and_own_checkout() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for (directory, module) in [
@@ -542,6 +664,184 @@ fn cyclic_configs_and_local_lock_entries_do_not_certify_external_imports() -> Re
 }
 
 #[test]
+fn local_directory_protocols_depend_on_the_package_they_name() -> Result<()> {
+    for protocol in ["file:", "link:", "portal:", "workspace:", ""] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"ext": format!("{protocol}../../ext")}});
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )?;
+        write(temp.path(), "packages/app/package.json", &app.to_string())?;
+        write(temp.path(), "packages/app/index.ts", "import \"ext\";\n")?;
+        write(temp.path(), "ext/package.json", r#"{"name":"ext"}"#)?;
+        write(temp.path(), "ext/index.ts", "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/app");
+        let ext = executable(&plan, "ext");
+        let found: Vec<_> = references(app, "ext")
+            .into_iter()
+            .map(|reference| (reference.kind, reference.target_unit_id.as_ref()))
+            .collect();
+        // The name index covers one workspace, so the import stays unknown.
+        let expected = [
+            (AnalysisDependencyKind::LocalPath, Some(&ext.id)),
+            (AnalysisDependencyKind::SourceImport, None),
+        ];
+        assert_eq!(found.len(), expected.len(), "{protocol}: {found:?}");
+        assert!(
+            expected.iter().all(|item| found.contains(item)),
+            "{protocol}: {found:?}"
+        );
+        assert!(app.unknown_dependencies, "{protocol}");
+        // A change in the package has to reach the units that depend on it.
+        assert!(app.dependency_ids.contains(&ext.id), "{protocol}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_workspace_alias_depends_on_the_package_it_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("alias", "workspace:lib@*", Some("packages/lib")),
+        ("scoped", "workspace:@x/util@^1.0.0", Some("packages/util")),
+        ("lib", "workspace:packages/lib", Some("packages/lib")),
+        ("tool", "workspace:./packages/tool", Some("packages/tool")),
+        (
+            "versioned",
+            "workspace:lib@v2/versioned",
+            Some("lib@v2/versioned"),
+        ),
+        ("root", "workspace:./", Some(".")),
+        ("missing", "workspace:absent@*", None),
+        ("unnamed", "workspace:nameless@*", None),
+        (
+            "unnamedpath",
+            "workspace:../nameless",
+            Some("packages/nameless"),
+        ),
+        (
+            "escaped",
+            "workspace:../lib%20v2",
+            Some("packages/lib%20v2"),
+        ),
+        ("slashes", "workspace:.//own", Some("packages/app/own")),
+        ("@x/util", "workspace:absent@*", None),
+    ];
+    let dependencies = BTreeMap::from(declared.map(|(name, specifier, _)| (name, specifier)));
+    let app = json!({"name": "app", "dependencies": dependencies});
+    let root = r#"{"name":"root","workspaces":["packages/**","lib@v2/*"]}"#;
+    let versioned = r#"{"name":"versioned"}"#;
+    write(temp.path(), "package.json", root)?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    write(temp.path(), "lib@v2/versioned/package.json", versioned)?;
+    write(temp.path(), "lib@v2/versioned/index.ts", "export {};\n")?;
+    for (directory, manifest) in [
+        ("app", app.to_string()),
+        ("lib", r#"{"name":"lib"}"#.to_owned()),
+        ("util", r#"{"name":"@x/util"}"#.to_owned()),
+        ("tool", r#"{"name":"tool"}"#.to_owned()),
+        ("nameless", r#"{"private":true}"#.to_owned()),
+        ("lib%20v2", r#"{"name":"escaped-v2"}"#.to_owned()),
+        ("lib v2", r#"{"name":"spaced-v2"}"#.to_owned()),
+        ("app/own", r#"{"name":"own"}"#.to_owned()),
+    ] {
+        write(
+            temp.path(),
+            &format!("packages/{directory}/package.json"),
+            &manifest,
+        )?;
+        write(
+            temp.path(),
+            &format!("packages/{directory}/index.ts"),
+            "export {};\n",
+        )?;
+    }
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, "packages/app");
+    for (name, specifier, expected) in declared {
+        // Every member also refers to the root of its workspace as its context.
+        let mut declarations = references(app, name);
+        declarations.retain(|reference| reference.kind != AnalysisDependencyKind::Context);
+        let [reference] = declarations[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        let target = reference
+            .target_unit_id
+            .as_deref()
+            .and_then(|id| plan.unit(id))
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{name}: {specifier}");
+        let unknown = reference.resolution == AnalysisDependencyResolution::Unknown;
+        assert_eq!(unknown, expected.is_none(), "{name}: {specifier}");
+    }
+    Ok(())
+}
+
+#[test]
+fn other_paths_and_archives_are_external_dependencies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let declared = [
+        ("absolute", "/ext"),
+        ("archive", "./ext.tgz"),
+        ("home", "~/ext"),
+        ("shorthand", "user/repo"),
+    ];
+    let manifest = json!({"name": "app", "dependencies": BTreeMap::from(declared)});
+    write(temp.path(), "package.json", &manifest.to_string())?;
+    write(temp.path(), "index.ts", "export {};\n")?;
+    let plan = plan(temp.path())?;
+    let app = executable(&plan, ".");
+    for (name, specifier) in declared {
+        let [reference] = references(app, name)[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{specifier}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_path_to_a_workspace_root_does_not_lead_to_its_members() -> Result<()> {
+    for (specifier, source, expected) in [
+        ("../", "ext/index.ts", Some("ext")),
+        ("..", "ext/index.ts", Some("ext")),
+        ("file:..", "ext/other/index.ts", None),
+        ("workspace:..", "ext/other/index.ts", None),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let app = json!({"name": "app", "dependencies": {"shared": specifier}});
+        let root = r#"{"name":"ext","workspaces":["*"]}"#;
+        write(temp.path(), "ext/package.json", root)?;
+        write(temp.path(), "ext/app/package.json", &app.to_string())?;
+        write(temp.path(), "ext/app/index.ts", "export {};\n")?;
+        write(
+            temp.path(),
+            "ext/other/package.json",
+            r#"{"name":"shared"}"#,
+        )?;
+        write(temp.path(), source, "export {};\n")?;
+        let plan = plan(temp.path())?;
+        let [shared] = references(executable(&plan, "ext/app"), "shared")[..] else {
+            panic!("{specifier} has not exactly one reference");
+        };
+        let target = shared
+            .target_unit_id
+            .as_deref()
+            .and_then(|id| plan.unit(id))
+            .map(|unit| unit.unit_root.as_str());
+        assert_eq!(target, expected, "{specifier}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
     use AnalysisDependencyResolution::{External, Unknown};
 
@@ -566,6 +866,16 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         "import tool from 'tool';\nimport transitive from 'transitive';",
     )?;
     let combined = format!("{ENVIRONMENT}{APPLICATION}");
+    // A key without a value reads the same with a comment or in quotes.
+    let rewritten_keys = [
+        ("importers:", "importers: # all"),
+        ("  .:", "  .: # root"),
+        ("  .:", "  packages/a: {} # none\n\n  .:"),
+        ("  .:", "  'a # b':"),
+        ("  .:", "  'it''s':"),
+        ("  .:", r#"  "a\"b" : # quoted"#),
+    ]
+    .map(|(key, rewritten)| (combined.replacen(key, rewritten, 1), [Unknown, External]));
     for (lockfile, expected) in [
         // Only the application's own document locks its imports.
         (combined.clone(), [Unknown, External]),
@@ -585,10 +895,22 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
+        (
+            ENVIRONMENT.replace("  .:\n", "  .: # root\n"),
+            [Unknown, Unknown],
+        ),
         // A leading application document is kept, also in front of another one.
         (APPLICATION.to_owned(), [Unknown, External]),
         (
             APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "dependencies :"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "\"dependencies\" :"),
             [Unknown, External],
         ),
         (
@@ -602,6 +924,20 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             APPLICATION.replace(
                 DEPENDENCIES,
                 "  .: {dependencies:\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .: {dependencies: # locked\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  'a: # b': {dependencies: {direct: {version: 1.0.0}}}\n",
             ),
             [Unknown, External],
         ),
@@ -625,7 +961,10 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),
-    ] {
+    ]
+    .into_iter()
+    .chain(rewritten_keys)
+    {
         write(temp.path(), "pnpm-lock.yaml", &lockfile)?;
         let plan = plan(temp.path())?;
         let resolutions = ["tool", "transitive"].map(|specifier| {
@@ -635,6 +974,30 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         });
         assert_eq!(resolutions, expected, "{lockfile}");
     }
+    Ok(())
+}
+
+#[test]
+fn wrangler_toml_at_the_root_is_a_configuration_of_every_web_unit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for (path, text) in [
+        ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+        ("app/package.json", r#"{"name":"app"}"#),
+        ("app/worker.ts", "export default {};"),
+        ("wrangler.toml", "main = 'app/worker.ts'"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(path, text)?;
+    }
+    let plan = plan_analysis_units(root, &Config::default(), None)?;
+    let app = plan
+        .executable_units()
+        .into_iter()
+        .find(|unit| unit.unit_root == "app")
+        .expect("app package");
+    assert!(app.config_paths.contains(&"wrangler.toml".to_owned()));
     Ok(())
 }
 

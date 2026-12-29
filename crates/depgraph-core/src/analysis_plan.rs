@@ -22,9 +22,16 @@ use crate::{config::Config, repository_inventory::build_repository_file_inventor
 
 #[cfg(test)]
 mod import_tests;
+mod pnpm_workspace;
 mod web_imports;
 mod web_project_files;
 mod web_resolution;
+mod workspace_globs;
+
+use pnpm_workspace::pnpm_workspace_packages;
+use workspace_globs::{
+    UNREAD_WORKSPACE, workspace_globs, workspace_includes, workspace_may_include,
+};
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
 pub const ANALYSIS_UNIT_WORKER_CONTRACT_VERSION: &str = "depgraph-analysis-unit-v1";
@@ -1038,7 +1045,8 @@ fn classify_file(path: &str) -> FileKind {
         | "project.json"
         | "rush.json"
         | "turbo.json"
-        | "workspace.json" => FileKind::Config,
+        | "workspace.json"
+        | "wrangler.toml" => FileKind::Config,
         _ if name.starts_with("tsconfig.") || name.starts_with("jsconfig.") => FileKind::Config,
         _ if name.starts_with("next.config.")
             || name.starts_with("astro.config.")
@@ -1107,6 +1115,9 @@ struct RawDependency {
     version: Option<String>,
     kind: AnalysisDependencyKind,
     local_path: Option<String>,
+    /// The package that a Web `workspace:` declaration names, for example `lib`
+    /// in `workspace:lib@*`. A path comes first when a package is there.
+    workspace_name: Option<String>,
     evidence_path: String,
     external_hint: bool,
 }
@@ -1548,7 +1559,8 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
                 locator: path.clone(),
                 dependencies: Vec::new(),
                 go_replacements: Vec::new(),
-                workspace_members: parse_pnpm_workspace_members(&text)?,
+                workspace_members: pnpm_workspace_packages(&text)
+                    .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
                 workspace: true,
             },
             _ => continue,
@@ -1607,6 +1619,7 @@ fn parse_cargo_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
                     local_path,
+                    workspace_name: None,
                     evidence_path: path.to_owned(),
                     external_hint,
                 });
@@ -1666,6 +1679,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         version: fields.get(1).map(|value| (*value).to_owned()),
                         kind: AnalysisDependencyKind::ManifestDependency,
                         local_path: None,
+                        workspace_name: None,
                         evidence_path: path.to_owned(),
                         external_hint: true,
                     });
@@ -1682,6 +1696,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 version: fields.get(2).map(|value| (*value).to_owned()),
                 kind: AnalysisDependencyKind::ManifestDependency,
                 local_path: None,
+                workspace_name: None,
                 evidence_path: path.to_owned(),
                 external_hint: true,
             }),
@@ -1797,187 +1812,6 @@ pub(crate) fn parent_directory(path: &str) -> &str {
         .map_or(REPOSITORY_ROOT, |(parent, _)| parent)
 }
 
-#[derive(Clone, Copy)]
-enum PnpmQuote {
-    Single,
-    Double,
-}
-
-/// Read only the static packages list. YAML aliases, tags and executable
-/// configuration are deliberately unsupported; they must not widen scope.
-fn parse_pnpm_workspace_members(text: &str) -> Result<Vec<String>> {
-    let mut members = Vec::new();
-    let mut in_packages = false;
-    for line in text.lines() {
-        let line = line.trim_end();
-        if let Some(rest) = line.strip_prefix("packages:") {
-            if in_packages {
-                bail!("duplicate pnpm packages declaration");
-            }
-            in_packages = true;
-            let rest = rest.trim();
-            if rest.is_empty() || rest.starts_with('#') {
-                continue;
-            }
-            if !rest.starts_with('[') {
-                bail!("pnpm packages must be a static list");
-            }
-            let mut quote = None;
-            let mut escaped = false;
-            let mut end = None;
-            let mut chars = rest.char_indices().peekable();
-            let _ = chars.next();
-            while let Some((index, ch)) = chars.next() {
-                match quote {
-                    Some(PnpmQuote::Double) => {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            quote = None;
-                        }
-                    }
-                    Some(PnpmQuote::Single) => {
-                        if ch == '\'' {
-                            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                                let _ = chars.next();
-                            } else {
-                                quote = None;
-                            }
-                        }
-                    }
-                    None => match ch {
-                        '\'' => quote = Some(PnpmQuote::Single),
-                        '"' => quote = Some(PnpmQuote::Double),
-                        ']' => {
-                            end = Some(index);
-                            break;
-                        }
-                        _ => {}
-                    },
-                }
-            }
-            let end = end.context("pnpm packages must be a static list")?;
-            if quote.is_some() || escaped {
-                bail!("pnpm packages must be a static list");
-            }
-            let suffix = rest[end + 1..].trim();
-            if !suffix.is_empty() && !suffix.starts_with('#') {
-                bail!("pnpm packages must be a static list");
-            }
-
-            let values = &rest[1..end];
-            quote = None;
-            escaped = false;
-            let mut start = 0;
-            let mut chars = values.char_indices().peekable();
-            while let Some((index, ch)) = chars.next() {
-                match quote {
-                    Some(PnpmQuote::Double) => {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            quote = None;
-                        }
-                    }
-                    Some(PnpmQuote::Single) => {
-                        if ch == '\'' {
-                            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                                let _ = chars.next();
-                            } else {
-                                quote = None;
-                            }
-                        }
-                    }
-                    None => match ch {
-                        '\'' => quote = Some(PnpmQuote::Single),
-                        '"' => quote = Some(PnpmQuote::Double),
-                        ',' => {
-                            members.push(pnpm_pattern(&values[start..index])?);
-                            start = index + 1;
-                        }
-                        _ => {}
-                    },
-                }
-            }
-            if quote.is_some() || escaped {
-                bail!("pnpm packages must be a static list");
-            }
-            if !values[start..].trim().is_empty() {
-                members.push(pnpm_pattern(&values[start..])?);
-            }
-            continue;
-        }
-        if !in_packages || line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            members.push(pnpm_pattern(item)?);
-        } else if !line.starts_with(char::is_whitespace) {
-            break;
-        } else {
-            bail!("pnpm packages contains an unsupported static pattern");
-        }
-    }
-    Ok(members)
-}
-
-fn pnpm_pattern(text: &str) -> Result<String> {
-    let text = text.trim();
-    let value = if text.starts_with('"') {
-        // The deserializer also handles escaped characters without evaluating
-        // YAML tags or interpolation. Trailing comments are outside the scalar.
-        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<String>();
-        let value = stream.next().context("empty pnpm pattern")??;
-        let tail = text[stream.byte_offset()..].trim();
-        if !tail.is_empty() && !tail.starts_with('#') {
-            bail!("invalid pnpm pattern suffix");
-        }
-        value
-    } else if let Some(tail) = text.strip_prefix('\'') {
-        let mut chars = tail.char_indices().peekable();
-        let mut end = None;
-        while let Some((index, ch)) = chars.next() {
-            if ch == '\'' {
-                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                    let _ = chars.next();
-                } else {
-                    end = Some(index);
-                    break;
-                }
-            }
-        }
-        let end = end.context("unterminated pnpm pattern")?;
-        let suffix = tail[end + 1..].trim();
-        if !suffix.is_empty() && !suffix.starts_with('#') {
-            bail!("invalid pnpm pattern suffix");
-        }
-        tail[..end].replace("''", "'")
-    } else {
-        text.split(" #")
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
-    if value.starts_with(['&', '*', '[', '{']) {
-        // A leading '*' without a slash is ambiguous with a YAML alias. A
-        // quoted glob is always accepted by the branches above.
-        if !text.starts_with(['\'', '"']) {
-            bail!("pnpm pattern must be a plain or quoted path");
-        }
-    }
-    if value.is_empty() || value.len() > MAX_PLAN_PATH_CHARS || value.chars().any(char::is_control)
-    {
-        bail!("invalid pnpm pattern");
-    }
-    Ok(value)
-}
-
 /// A nearest workspace owns only its declared members. An excluded manifest
 /// remains a standalone project, with its own package-name resolution scope.
 fn attach_web_workspace_manifests(
@@ -1996,6 +1830,12 @@ fn attach_web_workspace_manifests(
             entry.0 = manifest;
         }
     }
+    let workspaces = workspaces
+        .into_iter()
+        .map(|(root, (manifest, paths))| {
+            (root, (workspace_globs(&manifest.workspace_members), paths))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeMap::new();
     for unit in units
         .iter_mut()
@@ -2005,7 +1845,7 @@ fn attach_web_workspace_manifests(
             .iter()
             .filter(|(root, _)| is_within(&unit.unit_root, root))
             .max_by_key(|(root, _)| root.len());
-        let Some((root, (workspace, paths))) = owner else {
+        let Some((root, (globs, paths))) = owner else {
             scopes.insert(unit.id.clone(), unit.unit_root.clone());
             continue;
         };
@@ -2018,47 +1858,18 @@ fn attach_web_workspace_manifests(
                 .strip_prefix(&(root.clone() + "/"))
                 .unwrap_or_default()
         };
-        if relative == REPOSITORY_ROOT
-            || web_workspace_includes(&workspace.workspace_members, relative)
-        {
-            scopes.insert(unit.id.clone(), root.clone());
+        let is_member = relative == REPOSITORY_ROOT || workspace_includes(globs, relative);
+        let scope = if is_member { root } else { &unit.unit_root };
+        scopes.insert(unit.id.clone(), scope.clone());
+        // A pattern that was not applied may select this package, so its
+        // result depends on the declaration too.
+        if is_member || workspace_may_include(globs, relative) {
             unit.manifest_paths.extend(paths.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
-        } else {
-            scopes.insert(unit.id.clone(), unit.unit_root.clone());
         }
     }
     scopes
-}
-
-fn web_workspace_includes(patterns: &[String], path: &str) -> bool {
-    let matches = |pattern: &str| {
-        if let Some(open) = pattern.find('{')
-            && let Some(close) = pattern[open..].find('}')
-        {
-            let close = open + close;
-            pattern[open + 1..close].split(',').any(|choice| {
-                glob_matches(
-                    &format!(
-                        "{}{}{}",
-                        &pattern[..open],
-                        choice.trim(),
-                        &pattern[close + 1..]
-                    ),
-                    path,
-                )
-            })
-        } else {
-            glob_matches(pattern, path)
-        }
-    };
-    patterns
-        .iter()
-        .any(|pattern| !pattern.starts_with('!') && matches(pattern))
-        && !patterns
-            .iter()
-            .any(|pattern| pattern.strip_prefix('!').is_some_and(matches))
 }
 
 fn add_web_workspace_members(
@@ -2087,6 +1898,51 @@ fn add_web_workspace_members(
                 });
         }
     }
+}
+
+fn is_package_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".tgz", ".tar", ".tar.gz"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+fn is_relative_path(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("." | ".."))
+}
+
+/// The path in a declaration of a local directory or archive. Package managers
+/// read `../lib` as `file:../lib`, while a bare `./lib.tgz` stays external.
+/// `declaredLocalPath` in the Web worker applies the same rule.
+fn web_local_path(specifier: &str) -> Option<&str> {
+    if let Some(path) = specifier.strip_prefix("workspace:") {
+        return (path.trim_end_matches('/') != "." && is_relative_path(path)).then_some(path);
+    }
+    if is_relative_path(specifier) {
+        return (!is_package_archive(specifier)).then_some(specifier);
+    }
+    ["file:", "link:", "portal:"]
+        .iter()
+        .find_map(|protocol| specifier.strip_prefix(protocol))
+}
+
+fn web_workspace_name<'a>(name: &'a str, specifier: &'a str) -> Option<&'a str> {
+    let declared = specifier.strip_prefix("workspace:")?;
+    Some(workspace_alias_target(declared).unwrap_or(name))
+}
+
+/// `lib` in the declaration `"alias": "workspace:lib@*"`.
+/// `namedWorkspacePackages` in the Web worker applies the same rule.
+fn workspace_alias_target(declared: &str) -> Option<&str> {
+    let base = if declared.starts_with('@') {
+        declared.find('/')? + 1
+    } else {
+        0
+    };
+    let end = base + declared[base..].find('@')?;
+    let is_name =
+        end > base && !declared[base..].starts_with(['.', '_']) && !declared[base..].contains('/');
+    is_name.then_some(&declared[..end])
 }
 
 fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
@@ -2129,10 +1985,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 let Some(specifier) = spec.as_str() else {
                     continue;
                 };
-                let local_path = specifier
-                    .strip_prefix("file:")
-                    .or_else(|| specifier.strip_prefix("link:"))
-                    .map(str::to_owned);
+                let local_path = web_local_path(specifier).map(str::to_owned);
                 dependencies.push(RawDependency {
                     specifier: name.clone(),
                     version: None,
@@ -2140,11 +1993,10 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                         .as_ref()
                         .map(|_| AnalysisDependencyKind::LocalPath)
                         .unwrap_or(AnalysisDependencyKind::ManifestDependency),
+                    external_hint: local_path.is_none() && !specifier.starts_with("workspace:"),
                     local_path,
+                    workspace_name: web_workspace_name(name, specifier).map(str::to_owned),
                     evidence_path: path.to_owned(),
-                    external_hint: !specifier.starts_with("workspace:")
-                        && !specifier.starts_with("file:")
-                        && !specifier.starts_with("link:"),
                 });
             }
         }
@@ -2365,19 +2217,24 @@ fn resolve_manifest_dependency(
     if let Some(local_path) = raw.local_path.as_deref()
         && let Some(manifest_path) =
             relative_manifest_path(manifest.adapter, &manifest.path, local_path)
+        // Yarn matches the name, and counts a path from the workspace root.
+        && (raw.workspace_name.is_none()
+            || units.iter().any(|unit| {
+                unit.adapter == AnalysisAdapter::Web
+                    && unit.unit_root == parent_directory(&manifest_path)
+            }))
     {
         target = match manifest.adapter {
             AnalysisAdapter::Rust => manifest_to_package_id.get(&manifest_path).cloned(),
             AnalysisAdapter::Go => manifest_to_go_module_id.get(&manifest_path).cloned(),
+            // Members of a workspace also list its root manifest, so compare
+            // the directory. A root without sources stays unknown: its exports
+            // can lead to any member.
             AnalysisAdapter::Web => units
                 .iter()
                 .find(|unit| {
-                    unit.adapter == AnalysisAdapter::Web
-                        && unit.kind == AnalysisUnitKind::WebProject
-                        && unit
-                            .manifest_paths
-                            .iter()
-                            .any(|path| path == &manifest_path)
+                    unit.kind == AnalysisUnitKind::WebProject
+                        && unit.unit_root == parent_directory(&manifest_path)
                 })
                 .map(|unit| unit.id.clone()),
         };
@@ -2390,10 +2247,8 @@ fn resolve_manifest_dependency(
         let scope = find_manifest_owner(manifest, units)
             .and_then(|id| web_resolution.scopes.get(&id).cloned())
             .unwrap_or_else(|| parent_directory(&manifest.path).to_owned());
-        if let Some(ids) = web_resolution
-            .name_index
-            .get(&(scope, raw.specifier.clone()))
-        {
+        let name = raw.workspace_name.as_ref().unwrap_or(&raw.specifier);
+        if let Some(ids) = web_resolution.name_index.get(&(scope, name.clone())) {
             if ids.len() == 1 {
                 target = ids.first().cloned();
                 resolution = AnalysisDependencyResolution::Resolved;
@@ -4394,6 +4249,41 @@ mod tests {
     }
 
     #[test]
+    fn an_ignored_workspace_pattern_keeps_the_declaration_as_an_input() -> Result<()> {
+        for (pattern, reads_declaration) in [
+            ("a' *alias '", true),
+            (&*"a".repeat(4_097), true),
+            ("!!packages/*", true),
+            ("packages/@(a|b)", true),
+            ("!packages/@(a|b)", false),
+            ("apps/*", false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let package = root.path().join("packages/a");
+            fs::create_dir_all(&package)?;
+            fs::write(package.join("package.json"), r#"{"name":"a"}"#)?;
+            fs::write(package.join("index.ts"), "export const value = 42;\n")?;
+            fs::write(
+                root.path().join("pnpm-workspace.yaml"),
+                format!("packages:\n  - '{pattern}'\n"),
+            )?;
+            let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
+            let unit = plan
+                .units
+                .iter()
+                .find(|unit| unit.unit_root == "packages/a" && unit.is_executable())
+                .context("packages/a has no unit")?;
+            assert_eq!(
+                unit.manifest_paths
+                    .contains(&"pnpm-workspace.yaml".to_owned()),
+                reads_declaration,
+                "{pattern}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nested_pnpm_scopes_bind_all_members_and_isolate_names_and_inputs() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::write(
@@ -4509,30 +4399,22 @@ mod tests {
 
     #[test]
     fn workspace_static_patterns_are_anchored_and_support_flow_lists() -> Result<()> {
-        let patterns = parse_pnpm_workspace_members(
+        let patterns = pnpm_workspace_packages(
             r#"packages: ["packages/*", "packages/with\"quote/*", 'packages/with,comma/*', "!packages/excluded"] # static [comment]
 catalog: {}
 "#,
-        )?;
-        assert!(web_workspace_includes(&patterns, "packages/shared"));
-        assert!(web_workspace_includes(
-            &patterns,
-            "packages/with\"quote/lib"
-        ));
-        assert!(web_workspace_includes(&patterns, "packages/with,comma/lib"));
-        assert!(!web_workspace_includes(&patterns, "packages/excluded"));
+        )
+        .context("packages were not read")?;
+        let globs = workspace_globs(&patterns);
+        assert!(workspace_includes(&globs, "packages/shared"));
+        assert!(workspace_includes(&globs, "packages/with\"quote/lib"));
+        assert!(workspace_includes(&globs, "packages/with,comma/lib"));
+        assert!(!workspace_includes(&globs, "packages/excluded"));
         assert!(!glob_matches("packages/shared", "packages/not-shared"));
         assert!(glob_matches(
             "packages/**/src/*",
             "packages/a/b/src/index.ts"
         ));
-        assert!(parse_pnpm_workspace_members("packages: *dynamic\n").is_err());
-        assert_eq!(
-            parse_pnpm_workspace_members(
-                "packages:\n- 'apps/*' # don't change scope\n- 'packages/it''s/*' # quoted 'comment'\n"
-            )?,
-            ["apps/*", "packages/it's/*"]
-        );
         Ok(())
     }
 
