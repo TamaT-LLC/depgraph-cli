@@ -1039,13 +1039,15 @@ safe scan では、App / Pages Router の filesystem convention、special file�
 - App / Pages Routerのpage、layout、template、loading、error、special component、route handlerをcanonical `component` / `route`へ昇格する。route identityはframework、package locator、router instance、route kind、environment、canonical route patternに加え、存在するroute group、parallel slot、intercepting segmentを含める。dynamic / catch-all / optional catch-allはcanonical patternへ正規化する。
 - TypeCheckerのmodule export proofとinventory AST上のexport declaration spanを照合し、表示名やファイル名だけではcomponent identityを作らない。component identityはTypeCheckerのportable resolver identityを使用する。
 - `route_entry`、routeからcomponentへの`renders`、最深layoutへの`parent_route`をsemantic primary evidenceと同一anchorのsource supporting evidence付きで出力する。source-phase filesystem route graphは互換性のため別に保持する。
+- Pages Routerの`_app` / `_document` / `_error`はURLを持たないため、合成pattern `/_next/special/<名前>`の`route`にする。`_app/index.tsx`のようなdirectory形式も同じfileとして扱う。高階関数で包んだexportは一般的な書き方なので、componentを証明できなくてもdiagnosticを出さず、`loads`でfileへ結ぶ。`page`と`_error`は同じpages rootの`_app`へ、`_app`は`_document`へ`parent_route`で結ぶ。`_app`がなければ`_document`へ直接結ぶ。`api-route`はどちらにも包まれないため結ばない。親のfileが別のanalysis unitにあっても、repository全体のroute entryから同じ親を選ぶ。
 - App Routerの`route`だけがHTTP method名のexportをhandlerとする。Pages Routerの`api-route`は全methodをdefault exportで受けるため、defaultだけをhandlerとし、`next.method` conditionを付けない。
-- 全componentからTypeChecker definition symbolへの`implemented_by`（`next_component_implementation`）と、宣言fileへの`declared_in`（`next_component_declaration`）を出力する。
+- entry fileがcomponentを宣言しないroute（named exportだけのproxy / instrumentation / mdx-components、再exportだけのfile、default exportを証明できないfile、static metadata file）には、routeからentry fileへの`loads`（`next_route_file_load`）を出力する。componentを宣言するentry fileへは`declared_in`で到達する。
+- 全componentから宣言fileへの`declared_in`（`next_component_declaration`）と、TypeChecker definition symbolへの`implemented_by`（`next_component_implementation`）を出力する。classはsymbolではなくtypeなので、class componentは`declared_in`だけを出力し、methodをcomponentにしない。
 - source prologueの`use client` / `use server`だけをboundary evidenceとして採用し、静的importのTypeChecker targetとJSX useが一致したときだけcross-component `client_boundary` / `server_boundary`を生成する。directiveのない既定Server/Client境界を推測しない。`use cache`とliteral `runtime` exportは`next.cache` / `next.runtime` conditionへ保持する。
 - `next/dynamic(() => import("literal"))`とstatic component importは既存TypeChecker import graphのcanonical targetへ相関する。完全かつ有限なtarget集合だけを`resolved`またはalgorithm付き`candidates`とし、computed specifier、unsupported callback shape、default exportを証明できないtargetはreason付き`unresolved`とdiagnosticへ残す。
 - collector delta全体をframework semantic graph v1 validatorへ通してからsyntax / TypeScript graphへatomic unionし、profileのstatusとnode/site/edge countを実測値で申告する。失敗時はNext.js deltaだけを`discarded`とし、既存graphを保持する。
 
-metadata / proxy / instrumentationはsource-phase filesystem graphで引き続き保持する。canonical framework componentへの昇格対象外のdata fileはfile-to-routeのsemantic `route_entry`を出力し、TypeChecker componentを捏造しない。
+metadata / proxy / instrumentation / mdx-componentsはsource-phase filesystem graphで引き続き保持する。canonical framework componentへの昇格対象外のdata fileはfile-to-routeのsemantic `route_entry`を出力し、TypeChecker componentを捏造しない。
 
 Issue #65のbuild observerはstableなNext `16.2.x`以降の16系を`next-adapter-api-16.2-v1`として許可し、prerelease、16.1以前、17以降をbuild開始前のcapability gateで拒否する。既存adapterは`name`とoptional hook shapeをpreflightで検証し、明示的にloadできる場合だけ`modifyConfig` / `onBuildComplete`を保持したcomposite adapterへchainする。load不能、hook不正、既存hook crashでは無断置換やobserver-only fallbackをせず、固定codeのbounded failureへ正規化する。
 

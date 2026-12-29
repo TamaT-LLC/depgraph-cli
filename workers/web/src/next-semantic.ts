@@ -1,3 +1,4 @@
+import { appendGroupedItem } from "./semantic-validation-utils";
 import { sourceSpan } from "./source-positions";
 import {
   SyntaxKind,
@@ -33,7 +34,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import type { RouteEntry } from "./routes";
+import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
 import { hasModifier, transparentCallExpression } from "./typescript-dependency-contract";
@@ -69,17 +70,23 @@ interface SourceMetadata {
   runtime: { value: string; span: Span; dynamic: boolean } | null;
 }
 
-interface RouteContext {
+interface RouteFile {
   entry: RouteEntry;
   owner: PackageRecord;
   routerKind: "app" | "pages" | "root";
   route: GraphNode;
+}
+
+interface RouteContext extends RouteFile {
   components: GraphNode[];
   metadata: SourceMetadata | null;
 }
 
 export interface NextSemanticInput {
+  /** Entries whose files this analysis unit owns. */
   entries: readonly RouteEntry[];
+  /** Every entry of the repository, including those that other units own. */
+  repositoryEntries: readonly RouteEntry[];
   sources: ReadonlyMap<string, string>;
   sourceFiles: ReadonlyMap<string, SourceFile>;
   definitions: TypeScriptRawDefinitionDelta;
@@ -130,22 +137,12 @@ function sourceMetadata(sourceFile: SourceFile, source: string): SourceMetadata 
   return { sourceFile, directives, runtime };
 }
 
-function routerKind(entry: RouteEntry): RouteContext["routerKind"] {
-  const portable = `/${entry.relativeFile.replaceAll("\\", "/")}`;
-  if (portable.includes("/src/app/") || portable.includes("/app/")) return "app";
-  if (portable.includes("/src/pages/") || portable.includes("/pages/")) return "pages";
-  return "root";
-}
-
-function routeSyntax(entry: RouteEntry, kind: RouteContext["routerKind"]): {
+function routeSyntax({ nextRouter }: RouteEntry): {
   groups: string[];
   slots: string[];
   intercepts: string[];
 } {
-  const portable = `/${entry.relativeFile.replaceAll("\\", "/")}`;
-  const marker = kind === "app" ? /\/(?:src\/)?app\//u : kind === "pages" ? /\/(?:src\/)?pages\//u : null;
-  const relative = marker ? portable.split(marker)[1] ?? portable : portable;
-  const segments = relative.split("/").slice(0, -1);
+  const segments = nextRouter?.directories ?? [];
   return {
     groups: segments.filter((segment) => /^\([^./][^/]*\)$/u.test(segment)),
     slots: segments.filter((segment) => segment.startsWith("@")),
@@ -265,13 +262,13 @@ function defaultEntrySpan(entry: RouteEntry): Span {
 }
 
 function frameworkComponent(
-  symbol: GraphNode,
+  definition: GraphNode,
   componentKind: string,
   metadata: SourceMetadata | null,
 ): GraphNode | null {
-  const resolverIdentity = symbol.properties.resolver_identity;
-  const packageLocator = symbol.properties.package_locator;
-  const sourcePath = symbol.properties.source_path;
+  const resolverIdentity = definition.properties.resolver_identity;
+  const packageLocator = definition.properties.package_locator;
+  const sourcePath = definition.properties.source_path;
   if (typeof resolverIdentity !== "string" || resolverIdentity.length === 0
     || typeof packageLocator !== "string" || packageLocator.length === 0
     || typeof sourcePath !== "string" || sourcePath.length === 0) return null;
@@ -288,7 +285,7 @@ function frameworkComponent(
     id,
     kind: "component",
     locator: `component://next/${encodeURIComponent(packageLocator)}/${id}`,
-    display_name: symbol.display_name,
+    display_name: definition.display_name,
     properties: {
       framework: "next",
       package_locator: packageLocator,
@@ -298,19 +295,26 @@ function frameworkComponent(
       canonical_identity: canonicalIdentity,
       resolver_identity: resolverIdentity,
       source_path: sourcePath,
-      source_span: symbol.properties.source_span ?? null,
+      source_span: definition.properties.source_span ?? null,
       directives: metadata?.directives.map((directive) => directive.value) ?? [],
       runtime: metadata?.runtime?.value ?? "default",
       runtime_dynamic: metadata?.runtime?.dynamic ?? false,
       ...(cacheDirective(metadata) ? { cache_directive: cacheDirective(metadata)! } : {}),
-      typescript_definition_id: symbol.id,
+      // The contract links a component to a symbol. A class is a type, so a
+      // class component is reached through its declaring file instead.
+      ...(definition.kind === "symbol" ? { typescript_definition_id: definition.id } : {}),
     },
   };
 }
 
+/** The environment that loads the file. A directive can move its components to another one. */
+function entryEnvironment(entry: RouteEntry): string {
+  return preferredWebEnvironment(entry.entryKind === "instrumentation-client" ? "browser" : "server");
+}
+
 function frameworkRoute(entry: RouteEntry, owner: PackageRecord, kind: RouteContext["routerKind"]): GraphNode {
-  const environment = preferredWebEnvironment("server");
-  const syntax = routeSyntax(entry, kind);
+  const environment = entryEnvironment(entry);
+  const syntax = routeSyntax(entry);
   const routeKind = routeEntryKind(entry, kind);
   const canonicalIdentity: Record<string, JsonValue> = {
     framework: "next",
@@ -347,14 +351,73 @@ function frameworkRoute(entry: RouteEntry, owner: PackageRecord, kind: RouteCont
   };
 }
 
+/**
+ * Pairs every entry with its route node. Several files can claim one route,
+ * such as `_app.js` next to `_app.tsx`. The order depends only on the entries,
+ * so every analysis unit names the node after the same file.
+ */
+function claimRoutes(entries: readonly RouteEntry[], ownerOf: (entry: RouteEntry) => PackageRecord): RouteFile[] {
+  const routes = new Map<string, GraphNode>();
+  return entries
+    .filter((entry) => entry.framework === "next")
+    .sort(compareRouteSource)
+    .map((entry) => {
+      const owner = ownerOf(entry);
+      const kind = entry.nextRouter?.kind ?? "root";
+      const claimed = frameworkRoute(entry, owner, kind);
+      const route = routes.get(claimed.id) ?? claimed;
+      routes.set(route.id, route);
+      return { entry, owner, routerKind: kind, route };
+    });
+}
+
+type RawDefinition = TypeScriptRawDefinitionDelta["definitions"][number];
+
+function isClassDefinition(definition: RawDefinition): boolean {
+  return definition.graphKind === "type" && definition.semanticKind === "class";
+}
+
+/** A module exports only what it declares itself, not class members or what a function declares. */
+function isExportableDefinition(definition: RawDefinition): boolean {
+  return definition.owner.kind === "file" && (definition.graphKind === "symbol" || isClassDefinition(definition));
+}
+
 function exportProofKey(relativePath: string, exportPath: readonly string[]): string {
   return JSON.stringify([relativePath, exportPath]);
 }
 
-function isPathAncestor(parentPath: string, childPath: string): boolean {
-  const parent = parentPath.replaceAll("\\", "/").replace(/\/[^/]+$/u, "");
-  const child = childPath.replaceAll("\\", "/").replace(/\/[^/]+$/u, "");
-  return child === parent || child.startsWith(`${parent}/`);
+/** The kinds of files that Next nests an entry in, nearest first. API routes and layouts have none. */
+const WRAPPER_KINDS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["pages:_app", ["_document"]],
+  ["pages:page", ["_app", "_document"]],
+  ["pages:_error", ["_app", "_document"]],
+]);
+
+function wrapperKinds({ entry, routerKind }: RouteFile): readonly string[] {
+  if (routerKind === "app") return entry.entryKind === "layout" ? [] : ["layout"];
+  return WRAPPER_KINDS.get(`${routerKind}:${entry.entryKind}`) ?? [];
+}
+
+function wrapperKey({ entry, owner }: RouteFile, entryKind: string, depth: number): string {
+  const { root, directories } = entry.nextRouter!;
+  return JSON.stringify([owner.locator, entryKind, root, ...directories.slice(0, depth)]);
+}
+
+/** The files that can wrap others, by kind and directory. */
+function indexWrappers(routes: readonly RouteFile[]): ReadonlyMap<string, RouteFile> {
+  return new Map(routes
+    .filter(({ entry }) => ["layout", "_app", "_document"].includes(entry.entryKind))
+    .map((route) => [wrapperKey(route, route.entry.entryKind, route.entry.nextRouter!.directories.length), route]));
+}
+
+function nearestWrapper(child: RouteFile, wrappers: ReadonlyMap<string, RouteFile>): RouteFile | null {
+  for (const entryKind of wrapperKinds(child)) {
+    for (let depth = child.entry.nextRouter!.directories.length; depth >= 0; depth -= 1) {
+      const wrapper = wrappers.get(wrapperKey(child, entryKind, depth));
+      if (wrapper !== undefined) return wrapper;
+    }
+  }
+  return null;
 }
 
 function jsxTagRoot(node: JsxTagNameExpression): string | null {
@@ -435,12 +498,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const edges = new Map<string, GraphEdge>();
   const diagnostics: Array<Omit<Diagnostic, "id">> = [];
   const definitions = new Map(input.definitions.definitions.map((definition) => [definition.key, definition]));
-  const definitionsByPath = new Map<string, TypeScriptRawDefinitionDelta["definitions"]>();
-  for (const definition of input.definitions.definitions) {
-    if (definition.graphKind !== "symbol") continue;
-    const local = definitionsByPath.get(definition.relativePath) ?? [];
-    local.push(definition);
-    definitionsByPath.set(definition.relativePath, local);
+  const definitionsByPath = new Map<string, RawDefinition[]>();
+  for (const definition of input.definitions.definitions.filter(isExportableDefinition)) {
+    appendGroupedItem(definitionsByPath, definition.relativePath, definition);
   }
   const dependencySitesByImport = new Map<string, TypeScriptRawDependencyDelta["sites"]>();
   const importKey = (relativePath: string, moduleSpecifier: string, importedName: string | null): string => (
@@ -457,20 +517,6 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     exportProofKey(proof.relativePath, proof.exportPath),
     proof.definitionKeys,
   ]));
-  const isTopLevelClass = (key: string): boolean => {
-    const definition = definitions.get(key);
-    return definition?.graphKind === "type" && definition.owner.kind === "file";
-  };
-  /**
-   * A function does not export what its body declares, nor the members of a
-   * class in there. The members of a class at the top of a module stand for the
-   * class, which is a type.
-   */
-  const isExportable = (key: string): boolean => {
-    const definition = definitions.get(key);
-    return definition?.graphKind === "symbol"
-      && (definition.owner.kind === "file" || isTopLevelClass(definition.owner.key));
-  };
   const exportedDefinitionKeys = (relativePath: string, exportName: string): string[] => {
     const proven = proofKeys.get(exportProofKey(relativePath, [exportName])) ?? [];
     return [...new Set([
@@ -480,7 +526,10 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         input.sourceFiles.get(relativePath),
         definitionsByPath.get(relativePath) ?? [],
       ),
-    ].filter(isExportable))].sort(compareUtf8);
+    ].filter((key) => {
+      const definition = definitions.get(key);
+      return definition !== undefined && isExportableDefinition(definition);
+    }))].sort(compareUtf8);
   };
   const metadata = new Map<string, SourceMetadata>();
   const metadataFor = (relativePath: string): SourceMetadata | null => {
@@ -547,17 +596,17 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const existing = componentByKey.get(cacheKey);
     if (existing) return existing;
     const definition = definitions.get(definitionKey);
-    const symbol = input.definitionNode(definitionKey);
-    if (!definition || !symbol) return null;
+    const definitionNode = input.definitionNode(definitionKey);
+    if (!definition || !definitionNode) return null;
     const component = frameworkComponent(
-      symbol,
+      definitionNode,
       componentKind,
       metadataFor(definition.relativePath),
     );
     if (!component) return null;
     componentByKey.set(cacheKey, component);
     const added = addNode(component);
-    emitFrameworkCodeLinks(codeLinks, added, symbol);
+    emitFrameworkCodeLinks(codeLinks, added, definitionNode.kind === "symbol" ? definitionNode : null);
     return added;
   };
 
@@ -568,18 +617,19 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   };
 
   const contexts: RouteContext[] = [];
-  for (const entry of input.entries.filter((candidate) => candidate.framework === "next")) {
-    const owner = input.owner(entry);
-    const kind = routerKind(entry);
+  const repositoryRoutes = claimRoutes(input.repositoryEntries, input.owner);
+  const unitEntries = new Set(input.entries);
+  for (const routeFile of repositoryRoutes.filter((candidate) => unitEntries.has(candidate.entry))) {
+    const { entry, routerKind: kind } = routeFile;
     const entryMetadata = metadataFor(entry.relativeFile);
-    const route = addNode(frameworkRoute(entry, owner, kind));
+    const route = addNode(routeFile.route);
     const exportsHttpMethods = entry.entryKind === "route";
     const components: GraphNode[] = [];
     const exportsInOtherUnits: string[] = [];
     for (const exportName of nextEntryExportNames(entry)) {
       // A page can be a class, but Next calls the default export of an API route.
       const keys = exportedDefinitionKeys(entry.relativeFile, exportName)
-        .filter((key) => entry.entryKind !== "api-route" || definitions.get(key)?.owner.kind === "file");
+        .filter((key) => entry.entryKind !== "api-route" || definitions.get(key)?.graphKind === "symbol");
       if (!keys.every(isDefinedInUnit)) exportsInOtherUnits.push(exportName);
       for (const key of keys.filter(isDefinedInUnit)) {
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
@@ -592,7 +642,24 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       .sort((left, right) => compareUtf8(left.id, right.id));
     const file = input.fileNode(entry.relativeFile);
     if (!file) throw new Error(`Next semantic route has no inventory file ${entry.relativeFile}`);
-    if (uniqueComponents.length === 1 || (exportsHttpMethods && uniqueComponents.length > 0)) {
+    const routeCondition = nextCondition(entryEnvironment(entry), entryMetadata, kind);
+    const isLinked = uniqueComponents.length === 1 || (exportsHttpMethods && uniqueComponents.length > 0);
+    // `declared_in` leads to the entry file only when that file declares the
+    // component of the route. Next loads the file even when it only re-exports or wraps one.
+    if (!isLinked || !uniqueComponents.some((component) => component.properties.source_path === entry.relativeFile)) {
+      addRelation(
+        route,
+        [file],
+        "loads",
+        entry.relativeFile,
+        entry.relativeFile,
+        defaultEntrySpan(entry),
+        routeCondition,
+        entryEnvironment(entry),
+        "next_route_file_load",
+      );
+    }
+    if (isLinked) {
       for (const component of uniqueComponents) {
         const componentSpan = entryComponentSpan(component, entry);
         const componentCondition = nextCondition(
@@ -633,7 +700,6 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         );
       }
     } else {
-      const routeCondition = nextCondition(preferredWebEnvironment("server"), entryMetadata, kind);
       addRelation(
         file,
         [route],
@@ -642,7 +708,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         entry.relativeFile,
         defaultEntrySpan(entry),
         routeCondition,
-        preferredWebEnvironment("server"),
+        entryEnvironment(entry),
         "next_filesystem_route_entry",
         "resolved",
         null,
@@ -670,7 +736,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             entry.relativeFile,
             defaultEntrySpan(entry),
             routeCondition,
-            preferredWebEnvironment("server"),
+            entryEnvironment(entry),
             "next_route_render_candidates",
             "candidates",
             "multiple_typechecker_export_targets",
@@ -736,43 +802,24 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         );
       }
     }
-    contexts.push({
-      entry,
-      owner,
-      routerKind: kind,
-      route,
-      components: uniqueComponents,
-      metadata: entryMetadata,
-    });
+    contexts.push({ ...routeFile, components: uniqueComponents, metadata: entryMetadata });
   }
 
-  const layouts = contexts.filter((context) => context.routerKind === "app" && context.entry.entryKind === "layout");
-  for (const child of contexts.filter((context) => context.routerKind === "app" && context.entry.entryKind !== "layout")) {
-    const candidates = layouts
-      .filter((layout) => layout.owner.locator === child.owner.locator
-        && layout.route.id !== child.route.id
-        && isPathAncestor(layout.entry.relativeFile, child.entry.relativeFile))
-      .sort((left, right) => right.entry.relativeFile.length - left.entry.relativeFile.length
-        || compareUtf8(left.route.id, right.route.id));
-    const deepestLength = candidates[0]?.entry.relativeFile.replace(/\/[^/]+$/u, "").length;
-    const parents = deepestLength === undefined
-      ? []
-      : candidates.filter((candidate) => candidate.entry.relativeFile.replace(/\/[^/]+$/u, "").length === deepestLength);
-    if (parents.length === 0) continue;
-    const status: ResolutionStatus = parents.length === 1 ? "resolved" : "candidates";
+  // A wrapper can belong to another analysis unit than the files it wraps.
+  const wrappers = indexWrappers(repositoryRoutes);
+  for (const child of contexts) {
+    const parent = nearestWrapper(child, wrappers);
+    if (parent === null) continue;
     addRelation(
       child.route,
-      parents.map((parent) => parent.route),
+      [addNode(parent.route)],
       "parent_route",
-      parents.map((parent) => parent.entry.pattern).join(","),
+      parent.entry.pattern,
       child.entry.relativeFile,
       defaultEntrySpan(child.entry),
       nextCondition(preferredWebEnvironment("server"), child.metadata, child.routerKind),
       preferredWebEnvironment("server"),
-      "next_parent_layout",
-      status,
-      status === "candidates" ? "parallel_layout_candidates" : null,
-      status === "candidates" ? "next-filesystem-layout-ancestry-v1" : null,
+      `next_parent_${parent.entry.entryKind.replace("_", "")}`,
     );
   }
 
