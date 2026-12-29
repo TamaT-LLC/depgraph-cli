@@ -4156,6 +4156,47 @@ test("a semantic import stays a candidate when only some projects have its alias
   assert.deepEqual(calls.map((site) => `${site.resolution_status} ${site.reason}`), ["unresolved path_alias_differs_between_projects"]);
 });
 
+test("a call through an import that needs a module suffix has no certain target", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-module-suffixes-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const sources = {
+    "package.json": '{"name":"suffixes-fixture","version":"1.0.0","type":"module"}',
+    "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.test.json"}]}',
+    "tsconfig.app.json": '{"include":["src"],"compilerOptions":{"moduleSuffixes":[".ios",""],"rootDirs":["src","generated"]}}',
+    "tsconfig.test.json": '{"include":["src"],"compilerOptions":{"moduleSuffixes":[".ios",""]}}',
+    "src/button.ts": "export function press(): void {}\n",
+    "src/button.ios.ts": "export function press(): void {}\n",
+    "src/single.ts": "export function only(): void {}\n",
+    "src/partial.ts": "export function part(): void {}\n",
+    "src/partial.ios.ts": "export const other = 1;\n",
+    "src/shadow.ios.ts": "export function shade(): void {}\n",
+    "src/shadow/index.ts": "export function shade(): void {}\n",
+    "generated/x.ts": "export const x = 1;\n",
+    "src/main.ts": 'import { press } from "./button";\nimport { only } from "./single";\nimport * as x from "./x";\nimport { part } from "./partial";\nimport { shade } from "./shadow";\npress();\nonly();\npart();\nshade();\nexport const y = x.x;\n',
+  };
+  const files = [];
+  for (const [relativePath, text] of Object.entries(sources)) {
+    const file = path.join(root, relativePath);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, text);
+    files.push(file);
+  }
+  const model = await scan(root, files);
+  const callsOf = (specifier: string) => model.sites
+    .filter((site) => site.kind === "call" && site.specifier === specifier)
+    .map(({ resolution_status, reason }) => [resolution_status, reason]);
+  for (const name of ["press", "part", "shade"]) {
+    assert.deepEqual(callsOf(name), [["unresolved", "tsconfig_module_suffix_not_followed"]], name);
+  }
+  assert.deepEqual(callsOf("only"), [["resolved", null]]);
+  // Only one of the projects finds a file for `./x`.
+  for (const specifier of ["./button", "./x"]) {
+    const semantic = model.sites.filter((site) => site.specifier === specifier && site.evidence.some(({ kind }) => kind === "semantic"));
+    assert.ok(semantic.length > 0, specifier);
+    assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates tsconfig_file_lookup_not_unique"], specifier);
+  }
+});
+
 test("a call through an import that names no package leads to no external package", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-invalid-package-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));
