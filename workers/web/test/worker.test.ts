@@ -3311,6 +3311,21 @@ test("a package-scoped TypeScript path cannot resolve imports from a different w
   }
 });
 
+test("a hyphenated name in a JSDoc tag keeps the TypeScript semantic graph", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-jsdoc-hyphen-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "jsdoc-hyphen", version: "1.0.0" })),
+    writeFile(path.join(root, "button.ts"), "/** @see aria-pressed */\nexport function press(): void {}\n"),
+    writeFile(path.join(root, "index.ts"), 'import { press } from "./button";\npress();\n'),
+  ]);
+
+  const { events } = await run("jsdoc-hyphen", root);
+  assert.deepEqual(events.flatMap((event) => event.diagnostic?.code ?? []).filter((code) => code.endsWith("_discarded")), []);
+  const calls = events.filter((event) => event.site?.kind === "call").map((event) => event.site);
+  assert.deepEqual(calls.map((site) => [site.specifier, site.resolution_status]), [["press", "resolved"]]);
+});
+
 test("quoted star and equals exports and binding-scheme modules survive semantic refinement", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-quoted-bindings-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
