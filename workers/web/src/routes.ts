@@ -2,7 +2,7 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
-import { fileBaseCandidates } from "./imports";
+import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
 import { readPluginSettings, type PluginSettings } from "./tanstack-plugin-settings";
@@ -896,7 +896,7 @@ function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: s
         relativeFile,
         entryKind: extension === ".js" || extension === ".ts" ? "endpoint" : "page",
         generated: false,
-        evidence: evidence(relativeFile, "astro-filesystem-routes", false, `${extension === ".astro" ? "frontmatter=astro-compiler-4.0.0;" : ""}base=${config.astroBasePath || "/"}`),
+        evidence: evidence(relativeFile, "astro-filesystem-routes", false, `${extension === ".astro" ? `frontmatter=astro-compiler-${ASTRO_COMPILER_VERSION};` : ""}base=${config.astroBasePath || "/"}`),
       });
     }
   }

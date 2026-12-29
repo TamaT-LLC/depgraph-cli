@@ -1,3 +1,4 @@
+import { transform as transformAstro } from "@astrojs/compiler";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -2066,14 +2067,184 @@ const afterRequire = require("./after-require")
   assert.ok(malformedResult.parseErrors.some((error) => /CloseBraceToken expected/u.test(error.message)));
 });
 
-test("Astro extraction only scans frontmatter and preserves source spans", () => {
-  const source = `---\nimport Card from "../Card.astro";\n---\n<script>import("runtime-only")</script>`;
-  const result = extractDependencies("/repo/page.astro", "page.astro", source);
-  assert.equal(result.dependencies.length, 1);
-  assert.equal(result.dependencies[0]?.specifier, "../Card.astro");
-  assert.equal(result.dependencies[0]?.evidence.start_line, 2);
-  assert.equal(result.dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
-  assert.equal(result.dependencies[0]?.evidence.extractor_version, "4.0.0");
+function astroDependencies(source: string) {
+  const { dependencies, parseErrors, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(parseErrors, []);
+  return dependencies;
+}
+
+test("Astro extraction scans frontmatter and preserves source spans", () => {
+  const dependencies = astroDependencies(`---\nimport Card from "../Card.astro";\n---\n<Card />`);
+  assert.equal(dependencies.length, 1);
+  assert.equal(dependencies[0]?.specifier, "../Card.astro");
+  assert.equal(dependencies[0]?.evidence.start_line, 2);
+  assert.equal(dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
+  assert.equal(dependencies[0]?.evidence.extractor_version, "4.0.0");
+  assert.equal(dependencies[0]?.environment, undefined);
+});
+
+test("Astro extraction reads processed scripts and template expressions with exact spans", () => {
+  const source = [
+    "---",
+    'import Card from "../Card.astro";',
+    "---",
+    '<p>日本語😀 {(await import("../lazy")).value}</p>',
+    "{items.map((item) => <li title={await import(\"./title\")}>{import('./item')}</li>)}",
+    '<Card {...await import("./spread")} label=`あ&amp;&amp;${import("./label")}` />',
+    '<script src="../scripts/card.ts"></script>',
+    "<script>",
+    '  import { track } from "../scripts/track";',
+    '  import "./effect";',
+    '  if (1 < 2) import("./on-demand");',
+    "</script>",
+    '{show && <script>import "./conditional";</script>}',
+  ].join("\r\n");
+  const lines = source.split("\r\n");
+  assert.deepEqual(astroDependencies(source).map(({ kind, edgeKind, specifier, environment, evidence }) => ({
+    kind, edgeKind, specifier, environment, extractor: evidence.extractor,
+    text: lines[evidence.start_line - 1]!.slice(evidence.start_column - 1, evidence.end_column - 1),
+  })), [
+    { kind: "import", edgeKind: "imports", specifier: "../Card.astro", environment: undefined, extractor: "astro-compiler-frontmatter", text: 'import Card from "../Card.astro"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "../lazy", environment: "server", extractor: "astro-compiler-expression", text: 'import("../lazy")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./title", environment: "server", extractor: "astro-compiler-expression", text: 'import("./title")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./item", environment: "server", extractor: "astro-compiler-expression", text: "import('./item')" },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./spread", environment: "server", extractor: "astro-compiler-expression", text: 'import("./spread")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./label", environment: "server", extractor: "astro-compiler-expression", text: 'import("./label")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "../scripts/card.ts", environment: "browser", extractor: "astro-compiler-script", text: 'src="../scripts/card.ts"' },
+    { kind: "import", edgeKind: "imports", specifier: "../scripts/track", environment: "browser", extractor: "astro-compiler-script", text: 'import { track } from "../scripts/track"' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./effect", environment: "browser", extractor: "astro-compiler-script", text: 'import "./effect"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./on-demand", environment: "browser", extractor: "astro-compiler-script", text: 'import("./on-demand")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./conditional", environment: "browser", extractor: "astro-compiler-script", text: 'import "./conditional"' },
+  ]);
+});
+
+test("Astro extraction reads an expression around the elements that it contains", () => {
+  const source = [
+    '<p>{fn(`a ${<b>1</b>} b`, import("./after-element"))}</p>',
+    '{ok ? `${n ? `<i>` : ""}` : import("./after-tag-text")}',
+    '<Card icon={<p>Don\'t {import("./in-attribute")}</p>} />',
+    '<Card icon={<p>import("./prose")</p>} />',
+    '{items.map((item) => <p>Don\'t import("./text") {import("./nested")}</p>)}',
+    '{a < b && c > d ? import("./compared") : null}',
+  ].join("\n");
+  assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), [
+    "./after-element", "./after-tag-text", "./in-attribute", "./nested", "./compared",
+  ]);
+});
+
+test("Astro extraction matches the scripts that the Astro compiler processes", async () => {
+  const body = 'import "./a";';
+  const cases: Array<[source: string, isExtracted: boolean]> = [
+    [`<script>${body}</script>`, true],
+    ['<script src="./a"></script>', true],
+    ["<script src='./a'></script>", true],
+    ["<script src=./a></script>", true],
+    ["<script src=`./a`></script>", true],
+    [`<script src="./a">import "./ignored";</script>`, true],
+    ['<script>export * from "./a";</script>', true],
+    [`<script hoist>${body}</script>`, true],
+    ['<script hoist src="./a"></script>', true],
+    ['<script hoist src="./a" defer></script>', true],
+    ['<script hoist is:inline src="./a"></script>', false],
+    [`<script hoist type="module">${body}</script>`, true],
+    ['<script hoist={true} src="./a"></script>', true],
+    ['<script hoist={false} src="./a"></script>', false],
+    ['<script hoist="{true}" src="./a"></script>', false],
+    ['<script hoist=`true` src="./a"></script>', false],
+    ['<script hoist="false" src="./a"></script>', false],
+    ['<script src="./a" src="./b"></script>', false],
+    [`<script hoist is:inline>${body}</script>`, false],
+    [`<custom-element><script>${body}</script></custom-element>`, true],
+    [`<svg><path d="M0"></svg><script>${body}</script>`, true],
+    [`<template><li>é</template><script>${body}</script>`, true],
+    [`<svg><svg><path></svg><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><svg><script>${body}</script></svg>`, false],
+    [`<svg><path><svg-icon/><svg/></svg><script>${body}</script>`, true],
+    [`<svg><svg data-x="/>"></svg><script>${body}</script></svg>`, false],
+    [`<svg><svg style={{ a: { b: 1 } }}></svg><script>${body}</script></svg>`, false],
+    [`<template>{"</template>"}<script>${body}</script></template>`, false],
+    [`<svg viewBox={"</svg>"}><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><script is:inline>"<svg>"</script><script>${body}</script>`, true],
+    [`<svg><path></svg><style>/* <svg> */</style><script>${body}</script>`, true],
+    [`<template><script is:inline>"</template>"</script><script>${body}</script></template>`, false],
+    [`<svg><path></svg><title>a <svg> b</title><script>${body}</script>`, true],
+    [`<svg><path></svg><div is:raw><svg></div><script>${body}</script>`, true],
+    [`<template><li>x</template><Template><script>${body}</script></Template>`, true],
+    [`<template data-a={f("{")}><li>x</template ><script>${body}</script>`, true],
+    [`<svg><path><script>${body}</script></svg>`, false],
+    ["<script {hoist} src=\"./a\"></script>", false],
+    [`<script {...hoist}>${body}</script>`, false],
+    [`<svg><path>{size}</svg><script>${body}</script>`, true],
+    [`<svg><g data-x="</svg>"><script>${body}</script></g></svg>`, false],
+    [`<svg><!-- </svg> --><script>${body}</script></svg>`, false],
+    [`<svg>{show && <script>${body}</script>}</svg>`, true],
+    [`<script is:inline>${body}</script>`, false],
+    [`<script type="module">${body}</script>`, false],
+    [`<script define:vars={{ show }}>${body}</script>`, false],
+    [`<script {...show}>${body}</script>`, false],
+    ['<script is:inline src="./a"></script>', false],
+    ['<script src={"./a"}></script>', false],
+    [`<svg><g><script>${body}</script></g></svg>`, false],
+    [`<noscript><script>${body}</script></noscript>`, false],
+    [`<template><script>${body}</script></template>`, false],
+    [`<div is:raw><script>${body}</script></div>`, false],
+    [`<!-- <script>${body}</script> -->`, false],
+  ];
+  for (const [source, isExtracted] of cases) {
+    const compiled = await transformAstro(source, { filename: "/repo/page.astro", resolvePath: async (specifier) => specifier });
+    assert.equal(compiled.scripts.length, isExtracted ? 1 : 0, `compiler: ${source}`);
+    assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), isExtracted ? ["./a"] : [], source);
+  }
+});
+
+test("Astro extraction reads valid scripts without parse errors", () => {
+  const scripts = [
+    "const half = (a + b) / 2, other = c.if(a) / 3; import './a'; // it's",
+    "import { from } from './a'; from([1]);",
+    "a.replace?.(/[(']/, b); import './a';",
+    "const half = { valueOf() { return 4; } }\n/ 2; import './a'; // it's",
+    "const names = { import: 'Import', export: 'Export' }.import; import './a';",
+  ];
+  for (const script of scripts) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/page.astro", "page.astro", `<script>${script}</script>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], script);
+    assert.deepEqual(parseErrors, [], script);
+  }
+});
+
+test("Astro extraction reads the frontmatter after a comment that is not ASCII", () => {
+  const source = '<!-- 日本語のコメント日本語のコメント -->\n---\nimport "./b";\n---\n<script>import "./a";</script>';
+  const { dependencies, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(dependencies.map(({ specifier }) => specifier).sort(), ["./a", "./b"]);
+});
+
+test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], JSON.stringify(separator));
+  }
+});
+
+test("Astro extraction leaves out sources that Astro does not bundle and text that only looks like code", () => {
+  assert.deepEqual(astroDependencies([
+    '<script src="/public.js"></script>',
+    '<script src="https://example.com/a.js"></script>',
+    '<script src="//example.com/a.js"></script>',
+    '<script src=""></script>',
+    '<p>import("./prose")</p>',
+    '<p title="import(\'./attribute\')">{/* import("./comment") */ "import(\'./string\')"}</p>',
+    '<style>@import "./a.css";</style>',
+  ].join("\n")), []);
+});
+
+test("Astro extraction reports syntax errors in scripts but not in expression fragments", () => {
+  const broken = extractDependencies("/repo/page.astro", "page.astro", '<script>import { a from "./a"; (</script>');
+  assert.ok(broken.parseErrors.length > 0);
+  assert.ok(broken.parseErrors.every((error) => error.evidence.extractor === "astro-compiler-script"));
+  const fragments = astroDependencies('{import("./a").then((m) => <b>{m.x}</b>)}');
+  assert.deepEqual(fragments.map(({ specifier }) => specifier), ["./a"]);
 });
 
 test("Astro compiler failures retain an explicit tokenizer fallback reason", () => {

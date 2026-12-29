@@ -19,7 +19,9 @@ import {
   type ResolutionStatus,
 } from "./types";
 
-export function frameworkEnvironmentCondition(environment: "server" | "browser", properties: Record<string, string> = {}): Condition {
+export type ExecutionEnvironment = "browser" | "server";
+
+export function frameworkEnvironmentCondition(environment: ExecutionEnvironment, properties: Record<string, string> = {}): Condition {
   return canonicalizeCondition({
     op: "all",
     conditions: [
