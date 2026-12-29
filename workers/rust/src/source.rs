@@ -3,6 +3,7 @@ use proc_macro2::Span;
 use serde_json::{Number, Value};
 use syn::{
     Attribute, Expr, ExprLit, ItemExternCrate, ItemMod, ItemUse, Lit, Macro, Meta, Token, UseTree,
+    ext::IdentExt,
     parse::Parser,
     punctuated::Punctuated,
     spanned::Spanned,
@@ -233,6 +234,10 @@ pub(crate) enum Occurrence {
         name: String,
         inline: bool,
         inline_ancestors: Vec<String>,
+        /// The `#[path]` of each module in `inline_ancestors`, which moves the
+        /// directory that the files declared inside it are searched in. A path
+        /// inside `cfg_attr` is not recorded.
+        inline_ancestor_paths: Vec<Option<String>>,
         path_override: Option<String>,
         condition: Condition,
         span: SourceSpan,
@@ -389,6 +394,7 @@ pub(crate) fn collect_occurrences(file: &syn::File) -> Vec<Occurrence> {
         occurrences: Vec::new(),
         inherited_conditions: Vec::new(),
         inline_modules: Vec::new(),
+        inline_module_paths: Vec::new(),
         type_use_frames: Vec::new(),
         dedup_by_span: HashMap::new(),
     };
@@ -423,6 +429,7 @@ struct Collector {
     occurrences: Vec<Occurrence>,
     inherited_conditions: Vec<Condition>,
     inline_modules: Vec<String>,
+    inline_module_paths: Vec<Option<String>>,
     type_use_frames: Vec<TypeUseFrame>,
     /// O(1) span-bucketed index into `occurrences` for deduplicating macro,
     /// derive, build-env, unsupported-attribute, and include occurrences.
@@ -471,13 +478,25 @@ impl Collector {
             .unwrap_or_else(|| self.inherited_condition())
     }
 
+    fn push_module(&mut self, node: &ItemMod, path_override: Option<String>, condition: Condition) {
+        self.occurrences.push(Occurrence::Module {
+            name: module_name(node),
+            inline: node.content.is_some(),
+            inline_ancestors: self.inline_modules.clone(),
+            inline_ancestor_paths: self.inline_module_paths.clone(),
+            path_override,
+            condition,
+            span: SourceSpan::from_span(node.span()),
+        });
+    }
+
     fn record_item_definition(&mut self, name: &syn::Ident, visibility: &syn::Visibility) {
         // Items inside a function body are not reachable by a module path.
         if !self.type_use_frames.is_empty() {
             return;
         }
         self.occurrences.push(Occurrence::ItemDefinition {
-            name: name.to_string().trim_start_matches("r#").to_owned(),
+            name: name.unraw().to_string(),
             visible: !matches!(visibility, syn::Visibility::Inherited),
             inline_ancestors: self.inline_modules.clone(),
         });
@@ -1321,62 +1340,44 @@ impl<'ast> Visit<'ast> for Collector {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         self.record_item_definition(&node.ident, &node.vis);
         let condition = self.condition(&node.attrs);
-        let inline = node.content.is_some();
         let direct_path = path_override(&node.attrs);
         let conditional_paths = conditional_path_overrides(&node.attrs);
-        if !inline && direct_path.is_none() && !conditional_paths.is_empty() {
+        if node.content.is_none() && direct_path.is_none() && !conditional_paths.is_empty() {
             let predicates: Vec<_> = conditional_paths
                 .iter()
                 .map(|(predicate, _)| predicate.clone())
                 .collect();
             for (predicate, path_override) in conditional_paths {
-                self.occurrences.push(Occurrence::Module {
-                    name: node.ident.to_string(),
-                    inline,
-                    inline_ancestors: self.inline_modules.clone(),
-                    path_override: Some(path_override),
-                    condition: Condition::All {
-                        conditions: vec![condition.clone(), predicate],
-                    }
-                    .canonicalize(),
-                    span: SourceSpan::from_span(node.span()),
-                });
-            }
-            self.occurrences.push(Occurrence::Module {
-                name: node.ident.to_string(),
-                inline,
-                inline_ancestors: self.inline_modules.clone(),
-                path_override: None,
-                condition: Condition::All {
-                    conditions: vec![
-                        condition.clone(),
-                        Condition::Not {
-                            condition: Box::new(Condition::Any {
-                                conditions: predicates,
-                            }),
-                        },
-                    ],
+                let condition = Condition::All {
+                    conditions: vec![condition.clone(), predicate],
                 }
-                .canonicalize(),
-                span: SourceSpan::from_span(node.span()),
-            });
+                .canonicalize();
+                self.push_module(node, Some(path_override), condition);
+            }
+            let condition = Condition::All {
+                conditions: vec![
+                    condition.clone(),
+                    Condition::Not {
+                        condition: Box::new(Condition::Any {
+                            conditions: predicates,
+                        }),
+                    },
+                ],
+            }
+            .canonicalize();
+            self.push_module(node, None, condition);
         } else {
-            self.occurrences.push(Occurrence::Module {
-                name: node.ident.to_string(),
-                inline,
-                inline_ancestors: self.inline_modules.clone(),
-                path_override: direct_path,
-                condition: condition.clone(),
-                span: SourceSpan::from_span(node.span()),
-            });
+            self.push_module(node, direct_path.clone(), condition.clone());
         }
         if let Some((_, items)) = &node.content {
-            self.inline_modules.push(node.ident.to_string());
+            self.inline_modules.push(module_name(node));
+            self.inline_module_paths.push(direct_path);
             self.inherited_conditions.push(condition);
             for item in items {
                 self.visit_item(item);
             }
             self.inherited_conditions.pop();
+            self.inline_module_paths.pop();
             self.inline_modules.pop();
         }
     }
@@ -1980,6 +1981,11 @@ fn is_primitive_path(path: &syn::Path) -> bool {
             | "f64"
             | "f128"
     )
+}
+
+/// `mod r#type;` declares the module `type` and reads `type.rs`.
+fn module_name(module: &ItemMod) -> String {
+    module.ident.unraw().to_string()
 }
 
 fn path_override(attributes: &[Attribute]) -> Option<String> {
