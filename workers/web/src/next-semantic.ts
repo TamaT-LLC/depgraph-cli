@@ -38,7 +38,7 @@ import { stableId } from "./ids";
 import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
-import { hasModifier, transparentCallExpression } from "./typescript-dependency-contract";
+import { hasModifier, isImportCallee, transparentCallExpression } from "./typescript-dependency-contract";
 import {
   canonicalizeCondition,
   compareUtf8,
@@ -454,7 +454,7 @@ function directDynamicImport(loader: Node): CallExpression | null {
     body = returned;
   }
   while (isParenthesizedExpression(body)) body = body.expression;
-  return isCallExpression(body) && body.expression.kind === SyntaxKind.ImportKeyword ? body : null;
+  return isCallExpression(body) && isImportCallee(body.expression) ? body : null;
 }
 
 function syntaxExportDefinitionKeys(

@@ -963,6 +963,41 @@ test("extractTypeScriptRawDependencyDelta pins the raw delta and stays determini
 // validateTypeScriptRawDependencyDelta
 // ---------------------------------------------------------------------------
 
+test("import.defer and import.source are module loads that keep the rest of the graph", async () => {
+  const sources = {
+    ...DELTA_SOURCES,
+    "src/phases.ts": [
+      'export const deferred = () => import.defer("./defs");',
+      'export const source = () => import.source("./defs");',
+      "export const computed = (name: string) => import.defer(name);",
+      "export const missing = () => import.defer();",
+      'import.defer("./" + "defs")',
+      "{ const block = 1; }",
+      "",
+    ].join("\n"),
+    "src/phases-broken.ts": 'export const broken = import.defer("./defs") +;\n',
+  };
+  const { dependencies, definitions, validationSources } = await extractDependencyDelta(sources, "__depgraph_ts_deps_phases__");
+  const sitesIn = (relativePath: string) => dependencies.sites
+    .filter((site) => site.evidence.relativePath === relativePath)
+    .map(({ specifier, reason, status, evidence }) => ({ specifier, reason, status, occurrenceKind: evidence.occurrenceKind }));
+
+  assert.deepStrictEqual(sitesIn("src/phases.ts"), [
+    { specifier: "name", reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: "<missing>", reason: "missing_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: '"./" + "defs"', reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: "./defs", reason: null, status: "resolved", occurrenceKind: "dynamic_import" },
+    // The bundled compiler does not resolve the module of `import.source` yet.
+    { specifier: "./defs", reason: "typechecker_target_unresolved", status: "unresolved", occurrenceKind: "dynamic_import" },
+  ]);
+  assert.deepStrictEqual(sitesIn("src/phases-broken.ts"), [
+    { specifier: "./defs", reason: "syntax_invalid", status: "unresolved", occurrenceKind: "dynamic_import" },
+  ]);
+  assert.equal(sitesIn("src/main.ts").length, 5);
+  assert.deepStrictEqual(dependencies.calls.map((call) => call.evidence.relativePath), ["src/main.ts"]);
+  assert.doesNotThrow(() => validateTypeScriptRawDependencyDelta(dependencies, definitions, validationSources));
+});
+
 test("validateTypeScriptRawDependencyDelta accepts the extracted delta and rejects mutations", async () => {
   const fixture = await extractDependencyDelta(DELTA_SOURCES, "__depgraph_ts_deps_validation__");
 

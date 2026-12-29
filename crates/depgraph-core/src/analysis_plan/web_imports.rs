@@ -60,17 +60,78 @@ fn template_of(text: &str) -> &str {
 
 /// Reads each call such as `import("./a")` on its own, up to the next one.
 fn collect_loader_calls(markup: &str, imports: &mut Vec<String>) -> Result<()> {
-    for loader in ["import", "require"] {
+    for loader in ["import", "import.defer", "import.source", "require"] {
         let mut end = markup.len();
         for (start, _) in markup.rmatch_indices(loader) {
             let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with('(') {
+            if arguments.starts_with('(') && !continues_name(&markup[..start]) {
                 collect_code(&markup[start..end], imports)?;
                 end = start;
             }
         }
     }
     Ok(())
+}
+
+/// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
+fn continues_name(before: &str) -> bool {
+    let line = before.trim_end_matches([' ', '\t']);
+    before.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$'))
+        || (line.ends_with('.') && !line.ends_with("..."))
+        || (line.ends_with(['\n', '/']) && ends_with_member_access(before))
+}
+
+/// Whether a member access goes on after a line break or a comment. A period that
+/// may belong to a comment does not count, so that the call stays a candidate.
+fn ends_with_member_access(before: &str) -> bool {
+    const NEARBY_BYTES: usize = 1024;
+    let mut start = before.len().saturating_sub(NEARBY_BYTES);
+    while !before.is_char_boundary(start) {
+        start += 1;
+    }
+    let nearby = &before[start..];
+    nearby.match_indices('.').any(|(index, _)| {
+        is_blank(&nearby[index + 1..])
+            && !nearby[..index].ends_with('.')
+            && (start == 0 || nearby[..index].contains('\n'))
+            && !may_be_in_comment(&nearby[..index])
+    })
+}
+
+/// Whether a comment is open at the end of the text. The `//` of an address in quotes opens none.
+fn may_be_in_comment(text: &str) -> bool {
+    let line = text.rsplit('\n').next().unwrap_or(text);
+    text.rfind("/*") > text.rfind("*/")
+        || line
+            .match_indices("//")
+            .any(|(index, _)| !ends_with_quoted_scheme(&line[..index]))
+}
+
+fn ends_with_quoted_scheme(text: &str) -> bool {
+    text.strip_suffix(':').is_some_and(|scheme| {
+        let before = scheme.trim_end_matches(|part: char| part.is_ascii_alphanumeric());
+        // In `"a"://`, the quote closes a string and no scheme follows it.
+        before.len() < scheme.len() && before.ends_with(['"', '\'', '`'])
+    })
+}
+
+/// Whether the text holds only spaces and comments.
+fn is_blank(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let after = if let Some(comment) = rest.strip_prefix("//") {
+            comment.split_once('\n')
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else {
+            None
+        };
+        let Some((_, after)) = after else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    true
 }
 
 /// The names and the values, without quotes, of the attributes in a tag.
@@ -143,8 +204,18 @@ fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
         if index > 0 && tokens[index - 1].punct(b'.') {
             continue;
         }
-        let rest = &tokens[index + 1..];
+        let mut rest = &tokens[index + 1..];
         let import = token.word("import");
+        // `import.defer(...)` and `import.source(...)` load a module like `import(...)`.
+        if import
+            && !jsdoc
+            && let [dot, phase, open, ..] = rest
+            && dot.punct(b'.')
+            && (phase.word("defer") || phase.word("source"))
+            && open.punct(b'(')
+        {
+            rest = &rest[2..];
+        }
         let loader = import || (!jsdoc && (token.word("require") || token.word("dynamic")));
         if loader && rest.first().is_some_and(|token| token.punct(b'(')) {
             if let Some(Token::Literal(value)) = rest.get(1)
@@ -510,6 +581,7 @@ mod tests {
         let imports = extract(
             r#"
             // import missing from 'comment-only';
+            /** @example await import.defer('jsdoc-example-only') */
             const example = "import missing from 'string-only'";
             const template = `import missing from 'template-only'`;
             const pattern = /import\("regex-only"\)/;
@@ -524,6 +596,9 @@ mod tests {
                 from './re-export';
             import './side-effect';
             const lazy = import('./lazy', { with: { type: 'json' } });
+            const deferred = import.defer('./deferred');
+            const source = import.source('./source.wasm', {});
+            const meta = import.meta('./meta-is-not-a-loader');
             const cjs = require('./commonjs');
             const nested = `${(await import('./template-expression')).value}`;
             const staticTemplate = import(`./static-template`);
@@ -535,9 +610,11 @@ mod tests {
             imports,
             [
                 "./commonjs",
+                "./deferred",
                 "./lazy",
                 "./re-export",
                 "./side-effect",
+                "./source.wasm",
                 "./static-template",
                 "./template-expression",
                 "actual-package",
@@ -588,6 +665,57 @@ import Card from "./Card.astro";
                 "/src/root.ts?a=1&b=2"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_phase_imports_after_an_apostrophe_in_an_astro_template() -> Result<()> {
+        let imports = extract_astro(
+            r#"<p>Don't</p>{import.defer("./deferred")}{import.source('./source.wasm')}"#,
+        )?;
+        assert_eq!(imports, ["./deferred", "./source.wasm"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_method_in_an_astro_template_loads_nothing() -> Result<()> {
+        for method in [
+            r#"{api.import.defer("./a")}"#,
+            r#"{api?.import.source("./a")}"#,
+            "{api\n  .import(\"./a\")}",
+            "{api.\n  import(\"./a\")}",
+            r#"{api. /* a note. */ require("./a")}"#,
+            "{api. // One.\n  // Two.\n  import(\"./a\")}",
+            "{client(\"https://example.com\").\n  import(\"./a\")}",
+            "{client(\"wss://example.com\").\n  import(\"./a\")}",
+            r#"{client(`/api/${id}`).import("./a")}"#,
+            r#"{ready ? <p>it's</p> : api.import("./a")}"#,
+            r#"{/* Use api.import("./a") here. */ ready}"#,
+            r#"{reimport("./a")}{$require("./a")}"#,
+        ] {
+            assert_eq!(extract_astro(method)?, Vec::<String>::new(), "{method}");
+        }
+        for loader in [
+            r#"{[...import("./a")]}"#,
+            r#"<p>it's</p>{ready && /* now. */ import("./a")}"#,
+            r#"<p>it's</p>{/* Loads ./*.astro */ import("./a")}"#,
+            "<p>it's</p>{ready && (\n  // Load {name}.\n  import.defer(\"./a\")\n)}",
+            "<p>it's</p>{ready && (\n  // Load it. /* chunk */\n  import(\"./a\")\n)}",
+            "<p>{name}, it's</p>{t('Saved.')}\n{ready && (\n  import(\"./a\")\n)}",
+            "<p>{name}, it's</p>{ready && (\n  // Don't block the page.\n  import(\"./a\")\n)}",
+            "<p>it's</p>{ready ? cached :// Load lazily.\n  import.defer(\"./a\")}",
+            "<p>it's</p>{ready ? cached://Load lazily.\n  import.defer(\"./a\")}",
+            "<p>it's</p>{ready ? \"cached\":// Load lazily.\n  import(\"./a\")}",
+            "{[...\n  import(\"./a\")]}",
+            r#"<p>it's</p>{load(".//b.js", import("./a"))}"#,
+        ] {
+            assert_eq!(extract_astro(loader)?, ["./a"], "{loader}");
+        }
+        let long_comment = format!(
+            "<p>it's</p>{{ready && (\n  // {}.\n  import(\"./a\")\n)}}",
+            "読み込み".repeat(200)
+        );
+        assert_eq!(extract_astro(&long_comment)?, ["./a"]);
         Ok(())
     }
 
