@@ -520,7 +520,8 @@ fn classify_control_path(path: &str) -> ControlPath {
             || name.starts_with("next.config.")
             || name.starts_with("astro.config.")
             || name.starts_with("vite.config.")
-            || name.starts_with("svelte.config.") =>
+            || name.starts_with("svelte.config.")
+            || matches!(name, "wrangler.json" | "wrangler.jsonc" | "wrangler.toml") =>
         {
             ControlPath::Config(Some("web"))
         }
@@ -1011,6 +1012,20 @@ mod tests {
             global.replacement_scope.replanned_profile_ids,
             global.affected_profile_ids
         );
+    }
+
+    #[test]
+    fn wrangler_configuration_replans_every_web_package() {
+        for path in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+            let plan = plan_incremental_invalidation(
+                "snapshot:base",
+                &snapshot(),
+                &[IncrementalFileChange::modified(path)],
+            )
+            .unwrap();
+            assert_eq!(plan.mode, IncrementalInvalidationMode::WorkspaceReplan);
+            assert_eq!(plan.affected_profile_ids, ["web:c"], "{path}");
+        }
     }
 
     #[test]
