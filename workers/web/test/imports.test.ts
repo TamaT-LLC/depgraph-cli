@@ -2120,18 +2120,83 @@ snapshots:
 
   // Duplicate keys inside one document, and more than one application
   // document, leave the selection open instead of picking the first or last.
-  const everyInstance = ["pnpm:lib@1.0.0", "pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
+  const everyInstance = ["pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
   const duplicated = application("1.0.0(peer@1.0.0)\n        version: 1.0.0(peer@2.0.0)");
-  for (const [label, lock] of [
+  for (const [label, lock, instances = everyInstance] of [
     ["duplicate version", `${beforeApplication}${duplicated}`],
     ["two application documents", `---\n${peer1}\n---\n${peer2}`],
     ["two application documents after the environment", `${beforeApplication}${peer1}\n---\n${peer2}`],
-    ["trailing environment document", `${peer1}\n---\n${environment}`],
-  ]) {
-    const ambiguous = await select(lock!);
+    ["trailing environment document", `${peer1}\n---\n${environment}`, ["pnpm:lib@1.0.0", ...everyInstance]],
+  ] as [string, string, string[]?][]) {
+    const ambiguous = await select(lock);
     assert.equal(ambiguous.status, "candidates", label);
-    assert.deepEqual(ambiguous.locators, everyInstance, label);
+    assert.deepEqual(ambiguous.locators, instances, label);
   }
+});
+
+test("pnpm snapshots, not the registry metadata in packages, are the installed instances", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-snapshots-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const packages = `packages:
+
+  react-dom@18.3.1:
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      react: ^18.3.1
+
+  '@types/react@18.3.1':
+    resolution: {integrity: sha512-b}
+
+  react@18.3.1:
+    resolution: {integrity: sha512-c}
+`;
+  const snapshots = `
+snapshots:
+
+  react-dom@18.3.1(react@18.3.1):
+    dependencies:
+      react: 18.3.1
+
+  '@types/react@18.3.1': {}
+
+  react@18.3.1: {} # no dependencies
+`;
+  const files = ["package.json", "pnpm-lock.yaml"].map((name) => path.join(root, name));
+  await writeFile(files[0]!, JSON.stringify({ name: "app", packageManager: "pnpm@12.29.0" }));
+  const instances = async (lock: string) => {
+    await writeFile(files[1]!, lock);
+    const { lockInstances } = await discoverWorkspace(root, files);
+    return [...lockInstances.values()].flat().map(({ locator }) => locator).sort();
+  };
+  const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // The value of a snapshot can be on the line of its key.
+  const reformatted = snapshots.replace(/ {2}react-dom.*:\n {4}dependencies:\n {6}react: 18.3.1\n/u, "  react-dom@18.3.1(react@18.3.1): {dependencies: {react: 18.3.1}}\n");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A description stays when no install of its version can be read.
+  const unread = snapshots.replace("react-dom@18.3.1(react@18.3.1):", "react-dom@18.3.1(react@18.3.1): &anchor");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unread}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
+  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> branch\n  '@types");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // An install without the optional peer stays beside the one that has it.
+  const both = snapshots.replace("  react-dom", "  react-dom@18.3.1: {}\n\n  react-dom");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${both}`), [others[0], "pnpm:react-dom@18.3.1", "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A patched version is named in `patchedDependencies` without its peers.
+  const patched = snapshots.replace("react-dom@18.3.1(", "react-dom@18.3.1(patch_hash=abc)(");
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\npatchedDependencies:\n  react-dom@18.3.1:\n    hash: abc\n    path: patches/react-dom.patch\n\n${packages}${patched}`),
+    [others[0], "pnpm:react-dom@18.3.1(patch_hash=abc)(react@18.3.1)", others[1]],
+  );
+  // js-yaml writes a long key as `? key`.
+  const longPeer = `(${"p".repeat(1_024)}@1.0.0)`;
+  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer} # long\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\n${packages}${long}`),
+    [others[0], `pnpm:react-dom@18.3.1${longPeer}`, "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]],
+  );
+  // Before version 9, `packages` lists the installs.
+  assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });
 
 /** Package targets of `name` from `app`, beside a sibling that locks another version. */
