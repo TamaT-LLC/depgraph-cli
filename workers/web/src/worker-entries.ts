@@ -1,7 +1,8 @@
 import path from "node:path";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { isWithinRoot, readUtf8 } from "./fs";
-import { parseStaticJsonc, scanTypeScriptSyntaxTokens } from "./imports";
+import { scanTypeScriptSyntaxTokens } from "./imports";
+import { parseStaticJsonc } from "./static-jsonc";
 import { owningPackage, type Workspace } from "./workspace";
 
 type EntryReader = (config: string) => string[];

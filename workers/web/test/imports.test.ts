@@ -7,12 +7,12 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
-  parseStaticJsonc,
   scanTypeScriptFileOnce,
   scanTypeScriptSyntaxTokens,
   scanTypeScriptSyntaxTokensWithTrivia,
   type RawDependency,
 } from "../src/imports";
+import { parseStaticJsonc } from "../src/static-jsonc";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
@@ -47,6 +47,7 @@ test("static JSONC parsing preserves string content and rejects unterminated com
     parseStaticJsonc('\uFEFF{/* leading */"compilerOptions":{"paths":{"literal":[",}",],},},}'),
     { compilerOptions: { paths: { literal: [",}"] } } },
   );
+  assert.deepEqual(parseStaticJsonc('{"quote\\",]":"\\\\",}'), { 'quote",]': "\\" });
   assert.equal(parseStaticJsonc('{"compilerOptions": {}} /* unterminated'), null);
   assert.equal(parseStaticJsonc('["top-level arrays are not configs"]'), null);
 });
