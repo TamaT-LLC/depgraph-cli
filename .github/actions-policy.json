@@ -8,7 +8,7 @@
     },
     {
       "identity": "TamaT-LLC/ai-code-review",
-      "sha": "67b65f4cdbaafb8e76b76946a51a3c0bf0cf0c61",
+      "sha": "d37901f07f9e84092f43fb573d49e8cfad731136",
       "reviewed_upstream_ref": "v1"
     },
     {
@@ -40,11 +40,6 @@
       "identity": "actions/upload-artifact",
       "sha": "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
       "reviewed_upstream_ref": "v7"
-    },
-    {
-      "identity": "dependabot/fetch-metadata",
-      "sha": "25dd0e34f4fe68f24cc83900b1fe3fe149efef98",
-      "reviewed_upstream_ref": "v3"
     },
     {
       "identity": "pnpm/action-setup",
