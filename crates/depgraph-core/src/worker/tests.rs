@@ -7597,6 +7597,7 @@ async fn adapter_internal_timeout_exit_is_retryable_but_other_exits_are_not() ->
     for (code, expected) in [
         (124, WorkerFailureKind::Timeout),
         (3, WorkerFailureKind::NonzeroExit),
+        (101, WorkerFailureKind::Crash),
     ] {
         let spec = WorkerSpec {
             adapter: AdapterKind::Web,
