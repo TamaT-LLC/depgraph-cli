@@ -1058,7 +1058,7 @@ fn is_web_framework_config_path(path: &str) -> bool {
     matches!(
         web_config_stem(path),
         Some("next" | "astro" | "vite" | "tanstack" | "router")
-    )
+    ) || path.rsplit('/').next() == Some("tsr.config.json")
 }
 
 /// Configs that can also declare virtual routes, which are semantic output.
@@ -1069,7 +1069,11 @@ fn is_web_route_config_path(path: &str) -> bool {
 fn web_config_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, extension) = name.rsplit_once(".config.")?;
-    matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs").then_some(stem)
+    matches!(
+        extension,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
+    )
+    .then_some(stem)
 }
 
 fn source_batch_auxiliary_paths(
@@ -1090,12 +1094,38 @@ fn source_batch_auxiliary_paths(
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
     // batch as well; other auxiliary dependencies remain syntax-owned.
+    web_route_config_paths(context).cloned().collect()
+}
+
+fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
     context
         .auxiliary_paths
         .iter()
         .filter(|path| is_web_route_config_path(path))
-        .cloned()
-        .collect()
+}
+
+/// The files a batch may read without emitting them. The Go typed stage
+/// currently receives its own sources; the loader scope in `split` describes
+/// the module the worker actually loads. Every Web batch also receives the
+/// route configs that one of them emits, because only batches that compiled the
+/// same project can be joined. A unit without sources keeps an empty context.
+fn source_batch_context_paths(
+    unit: &AnalysisUnit,
+    stage: AnalysisStage,
+    context: &SourceBatchContext,
+) -> Vec<String> {
+    match (unit.adapter, stage) {
+        (AnalysisAdapter::Web, _) if !unit.source_paths.is_empty() => {
+            let mut paths = context.source_context_paths.clone();
+            paths.extend(web_route_config_paths(context).cloned());
+            paths.sort();
+            paths.dedup();
+            paths
+        }
+        (AnalysisAdapter::Go, AnalysisStage::Typed) => unit.source_paths.clone(),
+        (AnalysisAdapter::Go | AnalysisAdapter::Web, _) => context.source_context_paths.clone(),
+        _ => unit.source_paths.clone(),
+    }
 }
 
 /// Turn the execution units the split plan decided for one logical unit and
@@ -1112,6 +1142,7 @@ fn source_batch_requests_for_stage(
     loader_scope_negotiated: bool,
 ) -> Vec<(String, serde_json::Value)> {
     let stage_name = stage.as_str();
+    let context_paths = source_batch_context_paths(unit, stage, context);
     split_plan
         .execution_units_for(&unit.id, stage)
         .into_iter()
@@ -1121,16 +1152,6 @@ fn source_batch_requests_for_stage(
                 "analysis-chunk",
                 &json!({"contract":SOURCE_BATCH_CONTRACT,"unit":unit.id,"stage":stage_name,"paths":paths}),
             );
-            // The Go typed stage currently receives its own sources as the
-            // context; the loader scope in `split` describes the module the
-            // worker actually loads.
-            let context_paths = if matches!(unit.adapter, AnalysisAdapter::Go | AnalysisAdapter::Web)
-                && !(unit.adapter == AnalysisAdapter::Go && stage == AnalysisStage::Typed)
-            {
-                &context.source_context_paths
-            } else {
-                &unit.source_paths
-            };
             let index = execution_unit.batch_index;
             let mut request = json!({
                 "contract_version":SOURCE_BATCH_CONTRACT,"unit_id":unit.id,"adapter":unit.adapter.as_str(),
@@ -1755,6 +1776,10 @@ mod tests {
                 .unwrap()
                 .contains(&json!("vite.config.ts"))
         }));
+        // Only batches that compiled the same project can be joined.
+        assert!(syntax.iter().chain(&semantic).all(|request| {
+            request["context_paths"] == json!(["a.ts", "b.ts", "c.ts", "vite.config.ts"])
+        }));
         Ok(())
     }
 
@@ -1786,6 +1811,8 @@ mod tests {
                 r#"{"extends":"../../tsconfig.base.json"}"#,
             ),
             ("packages/b/astro.config.ts", "export default {};\n"),
+            ("packages/b/vite.config.mts", "export default {};\n"),
+            ("packages/b/tsr.config.json", "{}"),
             ("packages/b/src/index.ts", "export const b = 1;\n"),
         ] {
             let path = root.join(path);
@@ -1819,6 +1846,8 @@ mod tests {
             ("packages/a/next.config.mjs", "packages/a"),
             ("packages/a/tsconfig.json", "packages/a"),
             ("packages/b/astro.config.ts", "packages/b"),
+            ("packages/b/vite.config.mts", "packages/b"),
+            ("packages/b/tsr.config.json", "packages/b"),
             ("packages/b/tsconfig.json", "packages/b"),
         ] {
             assert_eq!(owner_of(path), [owner], "{path}");
@@ -1830,7 +1859,13 @@ mod tests {
         ] {
             assert_eq!(owner_of(path).len(), 1, "{path}: {syntax:?}");
         }
-        assert_eq!(assigned("semantic")?, []);
+        assert_eq!(
+            assigned("semantic")?,
+            [(
+                "packages/b/vite.config.mts".to_owned(),
+                "packages/b".to_owned()
+            )]
+        );
         Ok(())
     }
 

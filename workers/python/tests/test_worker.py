@@ -357,6 +357,42 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual([self.nodes[s["source"]]["display_name"] for s in self.sites
                           if s["kind"] == "package_dependency"], ["from-cfg", "from-cfg"])
 
+    def test_entry_points_mark_the_module_file_of_each_manifest(self):
+        self.put("pyproject.toml", """
+[project.scripts]
+run = "app.cli:main"
+missing = "app.missing:main"
+[project.gui-scripts]
+window = "flat:Window.open [gui]"
+[project.entry-points."app.plugins"]
+plugin = "app.plugins [gui]"
+nameless = ":main"
+invalid = 1
+[tool.poetry.scripts]
+short = "app.poetry:main"
+long = {reference = "app.table:main", type = "console"}
+old = {callable = "app.callable:main", extras = ["cli"]}
+file = {reference = "tools/run.py", type = "file"}
+outside = {reference = "../outside.py", type = "file"}
+broken = {type = "file"}
+[tool.poetry.plugins."app.plugins"]
+poetry = "app.poetry_plugin:Plugin"
+""")
+        self.put("nested/pyproject.toml", "[project.scripts]\nrun = 'app.cli:main'")
+        self.put("broken/pyproject.toml", "[project]\nscripts = 1\ndependencies = ['lib']")
+        for path in ("src/app/cli.py", "src/app/plugins/__init__.py", "src/app/poetry.py",
+                     "src/app/table.py", "src/app/callable.py", "src/app/poetry_plugin.py",
+                     "src/app/plugins.py", "src/app/other.py", "src/__init__.py", "app/cli.py", "flat.py",
+                     "tools/run.py", "tools/other.py", "nested/app/cli.py"):
+            self.put(path)
+        self.scan()
+        self.assertEqual(
+            {n["display_name"] for n in self.nodes.values() if n["properties"].get("entry_point")},
+            {"src/app/cli.py", "app/cli.py", "src/app/plugins/__init__.py", "src/app/poetry.py",
+             "src/app/table.py", "src/app/callable.py", "src/app/poetry_plugin.py", "flat.py",
+             "tools/run.py", "nested/app/cli.py"})
+        self.assertIn("lib", {s["specifier"] for s in self.sites})
+
     def test_cli(self):
         self.assertIn(b"protocol 1.0", self.invoke("--version"))
         self.assertEqual(self.invoke("--root", "missing", "--scan-id", "test", code=2), b"")
