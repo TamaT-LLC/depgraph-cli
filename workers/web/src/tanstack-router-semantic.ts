@@ -8,6 +8,8 @@ import {
   isConditionalExpression,
   isFunctionExpression,
   isIdentifier,
+  isImportDeclaration,
+  isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -15,6 +17,7 @@ import {
   isReturnStatement,
   isShorthandPropertyAssignment,
   isSpreadAssignment,
+  isStringLiteral,
   isVariableStatement,
   type CallExpression,
   type Expression,
@@ -39,13 +42,16 @@ import { navigationReader, resolveNavigationPath, type Navigation, type Navigati
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
+  brokenOutLayouts,
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
+  isTanStackRootEntry,
   isTanStackRootFile,
   tanStackDependency,
   tanStackRouteUrl,
   type RouteEntry,
+  type RouteFile,
   type RouteTree,
   type TanStackFramework,
 } from "./routes";
@@ -67,6 +73,7 @@ import {
 import type { PackageRecord } from "./workspace";
 
 const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
+const TREE_BUILDERS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);
 const ROUTE_KIND_BY_FACTORY = new Map<string, RouteDeclaration["kind"]>([
@@ -151,6 +158,8 @@ export interface TanStackRouterSemanticInput {
   repositoryEntries: readonly RouteEntry[];
   routeTree: RouteTree;
   virtualRouteSources: readonly VirtualRouteSource[];
+  /** The files among the file routes that are none. */
+  routeHelpers: readonly RouteFile[];
   /** ASTs of the parent route files that another unit emits. */
   contextSourceFiles: ReadonlyMap<string, SourceFile>;
   sources: ReadonlyMap<string, string>;
@@ -185,6 +194,8 @@ export interface TanStackRouterSemanticResult {
   declaredRoutes: readonly DeclaredRoute[];
   /** The place of each file route in the route tree, by node ID. It is known also without a literal ID in the file. */
   treeRouteIds: ReadonlyMap<string, string>;
+  /** The pathless layouts that each file route leaves, by node ID. */
+  leftLayouts: ReadonlyMap<string, readonly string[]>;
 }
 
 function evidence(
@@ -349,6 +360,21 @@ function calledMethod(call: CallExpression): string | null {
   return isPropertyAccessExpression(call.expression) ? call.expression.name.text : null;
 }
 
+/** The names and strings of a file outside its imports. */
+function usedNames(sourceFile: SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const statement of sourceFile.statements.filter((node) => !isImportDeclaration(node))) visit(statement, (node) => {
+    if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) names.add(node.text);
+  });
+  return names;
+}
+
+/** Whether a file can make a tree in code, because it uses `addChildren` or `createRouter` in any way. An import alone is no use. */
+function canBuildTree(sourceFile: SourceFile): boolean {
+  const bindings = namedImports(sourceFile);
+  return [...usedNames(sourceFile)].some((name) => TREE_BUILDERS.has(name) || TREE_BUILDERS.has(bindings.get(name)));
+}
+
 /** Every `import()` in an expression. The expression itself stands for a loader that has none. */
 function dynamicImports(expression: Expression): Array<{ node: Node; specifier: string | null }> {
   const imports: Array<{ node: Node; specifier: string | null }> = [];
@@ -449,7 +475,7 @@ function declaresCodeRoutes(relativePath: string, sourceFile: SourceFile): boole
  * core rejects a scan in which they differ.
  */
 export function tanStackRouteFiles(
-  entries: readonly RouteEntry[],
+  entries: readonly RouteFile[],
   virtualRouteSources: readonly VirtualRouteSource[],
   sourceFiles: ReadonlyMap<string, SourceFile>,
   ownerForPath: (relativePath: string) => PackageRecord,
@@ -458,7 +484,7 @@ export function tanStackRouteFiles(
   const add = (framework: string, relativePath: string): void => {
     files.set(framework, (files.get(framework) ?? new Set<string>()).add(relativePath));
   };
-  for (const { framework, relativeFile } of entries.filter(isTanStackEntry)) add(framework, relativeFile);
+  for (const { framework, relativeFile } of entries.filter(({ framework }) => framework.startsWith("tanstack-"))) add(framework, relativeFile);
   const virtualRouteFiles = new Set(virtualRouteSources.map(({ relativePath }) => relativePath));
   const declaring = [...sourceFiles].filter(([relativePath, sourceFile]) => (
     virtualRouteFiles.has(relativePath) || declaresCodeRoutes(relativePath, sourceFile)
@@ -702,7 +728,18 @@ export function collectTanStackRouterSemanticDelta(
   }
 
   const registered = new Map<string, "resolved" | "candidates">();
-  for (const declaration of declarations.values()) if (declaration.kind === "root" || declaration.kind === "file" || declaration.kind === "lazy-file") {
+  const rootedPackages = new Set(input.repositoryEntries.filter(isTanStackRootEntry).map(({ relativeFile }) => input.ownerForPath(relativeFile)));
+  const virtualPackages = new Set(input.virtualRouteSources.map(({ relativePath }) => input.ownerForPath(relativePath)));
+  const isRootedByName = (owner: PackageRecord): boolean => rootedPackages.has(owner) && !virtualPackages.has(owner);
+  /**
+   * The `__root` files that the settings for names leave out, in packages with another root file. One that builds a tree
+   * in code is a root. The answer reads no other file, because another unit can own the file that adds the children.
+   */
+  const leftOutRootFiles = new Set(input.routeHelpers
+    .map(({ relativeFile }) => relativeFile)
+    .filter((file) => isTanStackRootFile(file) && isRootedByName(input.ownerForPath(file)))
+    .filter((file) => bindingsByPath.has(file) && !canBuildTree(input.sourceFiles.get(file)!)));
+  for (const declaration of declarations.values()) if (declaration.kind !== "code" && !leftOutRootFiles.has(declaration.relativePath)) {
     registered.set(declarationKey(declaration.relativePath, declaration.name), "resolved");
   }
   for (const registration of registrations) {
@@ -724,8 +761,7 @@ export function collectTanStackRouterSemanticDelta(
     const cached = baseByPackage.get(owner.locator);
     if (cached) return cached;
     const rootEntry = input.repositoryEntries.find((entry) => (
-      isTanStackFileRoute(entry)
-      && isTanStackRootFile(entry.relativeFile)
+      isTanStackRootEntry(entry)
       && input.ownerForPath(entry.relativeFile).locator === owner.locator
     ));
     const value = rootEntry?.pattern ?? configuredBase(owner);
@@ -737,10 +773,19 @@ export function collectTanStackRouterSemanticDelta(
     const parent = declaration.parentName === null ? undefined : declarationNamed(declaration.relativePath, declaration.parentName);
     return parent ? declarationPosition(parent, visited) : null;
   };
+  const fileRouteKey = (relativePath: string, routeId: string): string => `${relativePath}\0${routeId}`;
+  const fileUrls = new Map(input.repositoryEntries.flatMap(({ routeId, relativeFile, url }) => (
+    routeId === undefined || url === undefined ? [] : [[fileRouteKey(relativeFile, routeId), url] as const]
+  )));
+  /** The segment of a route. The name of its file can make an underscore in the ID a part of the URL. */
+  const segmentOf = ({ kind, segment, relativePath }: RouteDeclaration): RouteSegment | null => {
+    if (!segment || kind === "code") return segment;
+    return { id: segment.id, path: fileUrls.get(fileRouteKey(relativePath, segment.id)) ?? segment.path };
+  };
   const declarationPosition = (declaration: RouteDeclaration, visited: readonly RouteDeclaration[]): RoutePosition | null => {
     if (declaration.kind === "root") return ROOT_POSITION;
     if (visited.includes(declaration)) return null;
-    return childPosition(parentPosition(declaration, [...visited, declaration]), declaration.segment);
+    return childPosition(parentPosition(declaration, [...visited, declaration]), segmentOf(declaration));
   };
 
   const declarationRoutes = new Map<string, SemanticRoute>();
@@ -782,7 +827,8 @@ export function collectTanStackRouterSemanticDelta(
     appendRoute(semantic);
     if (declaration) routeForDeclaration.set(declaration, semantic);
     const file = input.fileNode(entry.relativeFile);
-    if (file) addRelation(
+    // A resolved relation is exact here, which says too much about an empty file.
+    if (file && !entry.isGuess) addRelation(
       file,
       [node],
       "route_entry",
@@ -1293,7 +1339,7 @@ export function collectTanStackRouterSemanticDelta(
   const customUrls = virtualUrls.filter(([key, url]) => normalizeUrl(tanStackRouteUrl(key.split("\0")[1]!)) !== normalizeUrl(url));
   const isIdOfUrl = ([key]: readonly [string, string]): boolean => !virtualIds.has(key) && !customUrls.some(([parent]) => key.startsWith(`${parent}/`));
   const statedUrls = withoutConflicts([
-    ...urlsByRouteId((route) => !isCodeRoute(route), ({ id }) => tanStackRouteUrl(id)).filter(isIdOfUrl),
+    ...urlsByRouteId((route) => !isCodeRoute(route), ({ url }) => url).filter(isIdOfUrl),
     ...virtualUrls,
     ...urlsByRouteId(isCodeRoute, ({ url }) => url),
   ]);
@@ -1337,5 +1383,6 @@ export function collectTanStackRouterSemanticDelta(
     options: route.options,
   }));
   const treeRouteIds = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, entry.treeRouteId ?? ""]));
-  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds };
+  const leftLayouts = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, brokenOutLayouts(entry)]));
+  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds, leftLayouts };
 }

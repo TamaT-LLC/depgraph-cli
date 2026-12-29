@@ -185,16 +185,16 @@ test("a file route without a literal takes its route ID from the path", async (c
     "src/routes/_shell/users.index.tsx": fileRoute("/_shell/users/"),
     "src/routes/users_.$id.tsx": "export const Route = declare();",
     "src/routes/users.tsx": fileRoute("/users"),
-    // This file only adds an option, and there is no main file.
-    "src/routes/terms.component.tsx": "export const component = () => null;",
+    // This is the lazy half of a route without a main file.
+    "src/routes/terms.lazy.tsx": "export const Route = declare();",
     "src/routes/terms.child.tsx": fileRoute("/terms/child"),
   });
   assert.deepEqual(parentFiles([await scanWhole(root)], true), [
     "src/routes/_shell.tsx -> src/routes/__root.tsx",
     "src/routes/_shell/users.index.tsx -> src/routes/_shell/users.route.tsx",
     "src/routes/_shell/users.route.tsx -> src/routes/_shell.tsx",
-    "src/routes/terms.child.tsx -> src/routes/terms.component.tsx",
-    "src/routes/terms.component.tsx -> src/routes/__root.tsx",
+    "src/routes/terms.child.tsx -> src/routes/terms.lazy.tsx",
+    "src/routes/terms.lazy.tsx -> src/routes/__root.tsx",
     "src/routes/users.tsx -> src/routes/__root.tsx",
     "src/routes/users_.$id.tsx -> src/routes/__root.tsx",
   ]);
@@ -244,8 +244,8 @@ test("units that share a route node do not both draw its parent edge", async (co
     "src/routes/posts/(a)/new.ts": "export const helper = 1;",
     "src/routes/posts/(b)/new.tsx": "export const Route = declare();",
     "src/routes/posts/(c)/new.tsx": "export const Route = declare();",
-    // The index comes first, and its parent is the layout with which it shares a node.
-    "src/routes/posts/_d/index.tsx": "export const Route = declare();",
+    // The inner layout comes first, and its parent is the layout with which it shares a node.
+    "src/routes/posts/_d/_e.tsx": "export const Route = declare();",
     "src/routes/posts/_d/route.tsx": "export const Route = declare();",
   });
   // The core rejects one edge with two pieces of evidence.
@@ -254,8 +254,8 @@ test("units that share a route node do not both draw its parent edge", async (co
   assert.deepEqual(edges.map((edge) => edge.evidence[0]?.path), [
     "src/routes/posts.tsx", "src/routes/posts/(b)/new.tsx", "src/routes/posts/_d/route.tsx",
   ]);
-  // A unit emits its own route and the parent of that route, and no route of another unit.
-  assert.deepEqual(units.map((unit) => unit.nodes.filter((node) => node.kind === "route").length), [1, 2, 1, 2, 1, 1, 2]);
+  // A unit emits its own route and the parent of that route, and no route of another unit. The helper has none.
+  assert.deepEqual(units.map((unit) => unit.nodes.filter((node) => node.kind === "route").length), [1, 2, 0, 2, 1, 1, 2]);
 });
 
 test("a child that shares the node of its parent has no edge to itself", async (context) => {

@@ -20,10 +20,10 @@ interface ExportedVariable {
   declarationIndex: number | null;
 }
 
-// Earlier TanStack Start versions export the server half of a route as `ServerRoute`.
-const ROUTE_EXPORT_NAMES = ["Route", "ServerRoute"];
+// Earlier TanStack Start versions export the server half of a route as `ServerRoute`, or an API route as `APIRoute`.
+const ROUTE_EXPORT_NAMES = ["Route", "ServerRoute", "APIRoute"];
 const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
-  "createFileRoute", "createLazyFileRoute", "createServerFileRoute",
+  "createFileRoute", "createLazyFileRoute", "createServerFileRoute", "createAPIFileRoute",
   "createRoute", "createRootRoute", "createRootRouteWithContext",
   // The first releases have classes: `new FileRoute("/posts").createRoute({})`.
   "FileRoute", "RootRoute", "rootRouteWithContext",

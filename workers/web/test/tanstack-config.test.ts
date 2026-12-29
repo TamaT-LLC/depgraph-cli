@@ -146,7 +146,8 @@ test("only a file route among the routes hides those outside of them", async (co
     (await scanFiles(context, { ...outside, ...files })).diagnostics.some(({ code }) => code === "web.tanstack_routes_outside_directory")
   );
   assert.equal(await isReported({ "src/routes/helper.ts": 'import { createRoute } from "@tanstack/react-router"; export const Route = createRoute({ getParentRoute: () => root, path: "/a" });' }), true);
-  assert.equal(await isReported({ "src/routes/posts.component.tsx": "export const component = () => null;" }), false);
+  assert.equal(await isReported({ "src/routes/posts.component.tsx": "export const component = () => null;", "src/routes/draft.tsx": "" }), true);
+  assert.equal(await isReported({ "src/routes/__root.tsx": "export {};" }), false);
 });
 
 test("a condition around the options leaves the places to tsr.config.json", async (context) => {

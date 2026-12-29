@@ -160,12 +160,7 @@ const lastSegment = (route: JsonValue | undefined): string => String(route ?? ""
 function pathlessSegment(routeId: JsonValue | undefined, pattern: JsonValue | undefined): string {
   const segment = lastSegment(routeId);
   // `posts_` only leaves the layout `posts`. The URL has it without the underscore.
-  return segment.replace(/_$/u, "") === lastSegment(pattern) ? "" : segment;
-}
-
-/** The pathless layouts that a route leaves: `_auth` for the ID `/_auth_/public`. */
-function brokenOutLayouts(treeRouteId: string | undefined): string[] {
-  return (treeRouteId ?? "").split("/").slice(1).filter((segment) => /^_.+_$/u.test(segment)).map((segment) => segment.slice(0, -1));
+  return [segment, segment.replace(/_$/u, "")].includes(lastSegment(pattern)) ? "" : segment;
 }
 
 /** The place of the middleware that a route takes from one above it. */
@@ -778,7 +773,7 @@ export function collectTanStackStartSemanticDelta(
     }
   }
 
-  const { declaredRoutes, treeRouteIds } = routeResult;
+  const { declaredRoutes, treeRouteIds, leftLayouts } = routeResult;
   const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
     const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
     const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
@@ -955,7 +950,7 @@ export function collectTanStackStartSemanticDelta(
     }
     const sourceFile = input.sourceFiles.get(record.relativePath);
     if (!sourceFile) continue;
-    for (const breakout of brokenOutLayouts(treeRouteIds.get(record.node.id))) addBreakout(record, sourceFile, breakout);
+    for (const breakout of leftLayouts.get(record.node.id) ?? []) addBreakout(record, sourceFile, breakout);
   }
 
   /** Whether a variable keeps the result of `createStart`. A changed one and a function can stand for other options. */

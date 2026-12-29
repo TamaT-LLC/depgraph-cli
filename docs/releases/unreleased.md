@@ -7,7 +7,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 意味解析が出すファイルルートの `parent_route` は、URL の前方一致で親を選んでいました。URL が `/` になる `_auth` や `(marketing)/index.tsx` があると、無関係なルートを確定した親として記録していました。今後は構文解析と同じくルート ID で決め、TanStack の生成器が `routeTree.gen.ts` に書く親子と一致させます。`_auth` や index のように URL が親と同じルートにも、親を出します。TanStack Start も同じです。
 - `.lazy.tsx` や `.component.tsx` などの分割ファイルは、本体のファイルと同じルートとみなし、本体と同じ親を持たせます。子の親は、本体があれば本体です。
 - 大きなパッケージを複数の解析単位に分けたときも、同じ親を出します。これまでは、親のファイルが別の単位にあると、構文解析と意味解析のどちらも親を出さないか、離れた祖先を親にしていました。構文解析では、Next.js と Astro のルートも同じです。
-- `createFileRoute` などの文字列のルート ID も、`Route`（以前の TanStack Start では `ServerRoute`）のエクスポートもないファイルと、`createRoute` で定義したルートをエクスポートするファイルは、`src/routes` の下にあってもルートの親子に加えません。`__root` と、`.lazy` や `.component` などの分割ファイルは、名前だけで加えます。`__root` 以外の名前のファイルでも、`createRootRoute` か `createRootRouteWithContext` の結果を `Route` としてエクスポートしていれば、ルート全体の親とみなします。コメントの中だけに `createFileRoute("/posts")` と書いたファイルは、`/posts` のルートにも、その下のルートの親にもしません。
+- `createFileRoute` などの文字列のルート ID も、`Route`（以前の TanStack Start では `ServerRoute`）のエクスポートもないファイルと、`createRoute` で定義したルートをエクスポートするファイルは、`src/routes` の下にあってもルートの親子に加えません。`__root` は、名前だけで加えます。`__root` 以外の名前のファイルでも、`createRootRoute` か `createRootRouteWithContext` の結果を `Route` としてエクスポートしていれば、ルート全体の親とみなします。コメントの中だけに `createFileRoute("/posts")` と書いたファイルは、`/posts` のルートにも、その下のルートの親にもしません。
 - エクスポートする `Route` の宣言が直接 `createFileRoute` などを呼ぶファイルは、そのルートだけを出します。これまでは、コメントなどに別の `createFileRoute("/old")` があると、そのルートも出し、TanStack Router の意味解析の結果をすべて捨てていました。
 - ルート全体の親になるファイルがなく親が決まらないルートは、理由 `tanstack_root_route_not_found` の未解決な `parent_route` として残します。
 - 意味解析の `parent_route` は、条件 `tanstack.parent_basis` の値が `generated-registration` から `route-id` に、根拠の `occurrence_kind` が `tanstack_generated_parent_registration` から `tanstack_file_route_parent` に変わります。このため、該当する site と edge の ID も変わります。ルートのノードの ID は、上のコメントの例のように別のルートを出していたファイルと、エクスポートする `Route` のほかに自分の `createRootRoute` も持つファイルを除いて変わりません。根拠の `generated_tree_corroborated` は、`routeTree.gen.ts` の `parentRoute` が同じ親を指すときだけ `true` です。
@@ -264,3 +264,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
 - TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
 - TanStack に依存するパッケージにファイルルートが 1 つも見つからず、同じパッケージのほかの場所のファイルが `createFileRoute` のルートをエクスポートしているときは、`web.tanstack_routes_outside_directory` の警告でそのファイルを示します。
+
+## TanStack のルートでないファイルを、ルートにしない
+
+- ルートの場所にあっても、`Route` のエクスポートも `createFileRoute` などの文字列もないファイルは、ルートとして出しません。これまでは、ファイル名から作った URL を確定したルートとして出していたため、補助のファイルの分だけ実在しない URL が増え、`web.tanstack_route_tree_drift` も出ていました。`posts.component.tsx` や `loader.ts` のような分割ファイルも同じです。`__root` だけは、これまでどおり名前だけでルートとみなします。`posts.tsx` がなく分割ファイルだけでルートを作っていた古い版の書き方も、ルートとして出しません。
+- `routeFileIgnorePrefix` (既定は `-`)、`routeFileIgnorePattern`、`routeFilePrefix` を、`tsr.config.json` とプラグインの設定から読みます。名前が `.` で始まるファイルとディレクトリも、上流と同じく読みません。正規表現として読めないか、照合に 1 秒を超えてかかる `routeFileIgnorePattern` は使わず、`web.static_config_unresolved` で報告します。仮想ルートの設定か `__virtual.ts` があるパッケージでは、この 3 つの設定を使わず、これまでどおり `-` で始まる名前だけを除きます。
+- `[_]under.tsx` の URL を `/_under` にします。角かっこで囲んだ `_` は URL の一部です。
+- 中身が空のファイルは、ひな形が書き込まれる前のルートとみなし、`precision` を `exact` ではなく `heuristic` にします。フレームワークの解析では、ファイルからルートへの `route_entry` を出しません。
+- index ルートがないだけで、生成済みツリーに `/` が足りないという `web.tanstack_route_tree_drift` は出なくなりました。
+- 文字列のルート ID がないファイルの URL は、生成器と同じ規則で決めます。index ルートの末尾には `/` が付きます。
