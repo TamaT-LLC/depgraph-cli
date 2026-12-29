@@ -699,6 +699,11 @@ export function callSpecifier(
   return boundedSpecifier(calleeText(node, sourceFile));
 }
 
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+}
+
 export async function isModuleLoaderCall(
   node: CallExpression,
   checker: Checker,
