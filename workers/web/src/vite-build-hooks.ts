@@ -78,7 +78,7 @@ const restOfPath = (root: string): string => `((?:(?!${PATH_START}${root})[^\\0:
  */
 export function portableVirtualModuleId(id: string, repoRoot: string): string {
   // Vite writes `/` in an ID on Windows too.
-  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]]/gu, "\\$&")).join("[\\\\/]") + `(?!${NAME_CHARACTER})`;
+  const root = repoRoot.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("[\\\\/]") + `(?!${NAME_CHARACTER})`;
   return id.replace(new RegExp(`${root}${restOfPath(root)}`, "gu"), "<repo>$1");
 }
 

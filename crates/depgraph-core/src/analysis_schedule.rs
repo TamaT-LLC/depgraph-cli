@@ -1090,12 +1090,38 @@ fn source_batch_auxiliary_paths(
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
     // batch as well; other auxiliary dependencies remain syntax-owned.
+    web_route_config_paths(context).cloned().collect()
+}
+
+fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
     context
         .auxiliary_paths
         .iter()
         .filter(|path| is_web_route_config_path(path))
-        .cloned()
-        .collect()
+}
+
+/// The files a batch may read without emitting them. The Go typed stage
+/// currently receives its own sources; the loader scope in `split` describes
+/// the module the worker actually loads. Every Web batch also receives the
+/// route configs that one of them emits, because only batches that compiled the
+/// same project can be joined. A unit without sources keeps an empty context.
+fn source_batch_context_paths(
+    unit: &AnalysisUnit,
+    stage: AnalysisStage,
+    context: &SourceBatchContext,
+) -> Vec<String> {
+    match (unit.adapter, stage) {
+        (AnalysisAdapter::Web, _) if !unit.source_paths.is_empty() => {
+            let mut paths = context.source_context_paths.clone();
+            paths.extend(web_route_config_paths(context).cloned());
+            paths.sort();
+            paths.dedup();
+            paths
+        }
+        (AnalysisAdapter::Go, AnalysisStage::Typed) => unit.source_paths.clone(),
+        (AnalysisAdapter::Go | AnalysisAdapter::Web, _) => context.source_context_paths.clone(),
+        _ => unit.source_paths.clone(),
+    }
 }
 
 /// Turn the execution units the split plan decided for one logical unit and
@@ -1112,6 +1138,7 @@ fn source_batch_requests_for_stage(
     loader_scope_negotiated: bool,
 ) -> Vec<(String, serde_json::Value)> {
     let stage_name = stage.as_str();
+    let context_paths = source_batch_context_paths(unit, stage, context);
     split_plan
         .execution_units_for(&unit.id, stage)
         .into_iter()
@@ -1121,16 +1148,6 @@ fn source_batch_requests_for_stage(
                 "analysis-chunk",
                 &json!({"contract":SOURCE_BATCH_CONTRACT,"unit":unit.id,"stage":stage_name,"paths":paths}),
             );
-            // The Go typed stage currently receives its own sources as the
-            // context; the loader scope in `split` describes the module the
-            // worker actually loads.
-            let context_paths = if matches!(unit.adapter, AnalysisAdapter::Go | AnalysisAdapter::Web)
-                && !(unit.adapter == AnalysisAdapter::Go && stage == AnalysisStage::Typed)
-            {
-                &context.source_context_paths
-            } else {
-                &unit.source_paths
-            };
             let index = execution_unit.batch_index;
             let mut request = json!({
                 "contract_version":SOURCE_BATCH_CONTRACT,"unit_id":unit.id,"adapter":unit.adapter.as_str(),
@@ -1754,6 +1771,10 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!("vite.config.ts"))
+        }));
+        // Only batches that compiled the same project can be joined.
+        assert!(syntax.iter().chain(&semantic).all(|request| {
+            request["context_paths"] == json!(["a.ts", "b.ts", "c.ts", "vite.config.ts"])
         }));
         Ok(())
     }
