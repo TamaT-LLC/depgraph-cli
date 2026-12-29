@@ -1,4 +1,4 @@
-import { externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
@@ -2884,11 +2884,11 @@ async function enqueueTypeScriptAstDependencies(
   const owner = owningPackage(workspace, absolutePath);
   const extraction = typeScriptAstExtraction(root, relativePath, compilerSources, extractionCache);
   const resolutions = await Promise.all(extraction.dependencies.map(async (dependency) => ({
-    resolution: await resolver.resolve(dependency, absolutePath, owner),
+    targets: await resolver.compilerTargetsOf(dependency, absolutePath, owner),
     expandDependencies: dependency.kind !== "side_effect_import",
   })));
-  for (const { resolution, expandDependencies } of resolutions) {
-    for (const target of resolution.targets) {
+  for (const { targets, expandDependencies } of resolutions) {
+    for (const target of targets) {
       enqueueTypeScriptResolutionTarget(root, pathsByPackage, compilerSources, target, state, expandDependencies);
     }
   }
@@ -3295,8 +3295,7 @@ export async function scan(
         extractedFiles += 1;
         if (analysisUnit.stage === "syntax") continue;
         for (const dependency of extraction.dependencies) {
-          const resolution = await resolver.resolve(dependency, absolute, owningPackage(workspace, file));
-          for (const target of resolution.targets) {
+          for (const target of await resolver.compilerTargetsOf(dependency, absolute, owningPackage(workspace, file))) {
             if (target.kind !== "file") continue;
             const targetRelative = normalizeRelative(path.relative(root, target.absolutePath));
             if (!availableCompilerPaths.has(targetRelative) || admitted.has(targetRelative)) continue;
@@ -3370,9 +3369,10 @@ export async function scan(
       analysis_stage: analysisUnit.stage,
     });
   }
+  const moduleRequests = analysisUnit?.stage === "syntax" ? [] : externalDeclarationRequests(root, compilerSources, precompilerExtractions);
   const externalDeclarations = analysisUnit?.stage === "syntax"
     ? { files: new Map(), paths: {}, issues: [], bytes: 0 }
-    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources, precompilerExtractions));
+    : await loadExternalDeclarations(root, resolver, moduleRequests);
   for (const issue of externalDeclarations.issues) {
     graph.addDiagnostic({
       severity: "info", code: "web.external_declaration_incomplete",
@@ -3387,7 +3387,10 @@ export async function scan(
       },
     });
   }
-  const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(
+    typeScriptPathRequests,
+    analysisUnit?.stage === "syntax" ? [] : compilerModuleRequests(root, compilerSources, precompilerExtractions),
+  );
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },

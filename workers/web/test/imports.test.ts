@@ -883,6 +883,112 @@ test("absent or falsy exports disable semantic package self-name resolution", as
   }
 });
 
+test("the custom conditions of a tsconfig select the exports for types", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-custom-conditions-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "tsconfig.base.json": JSON.stringify({ compilerOptions: { customConditions: ["@w/source"] } }),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@w/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { "@w/source": "./src/index.ts", types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./source-only": { "@w/source": "./src/index.ts" },
+        "./internal": { "@w/source": "./src/index.ts", default: null },
+        "./*": { "@w/source": "./src/*.ts", types: "./dist/*.d.ts" },
+        "./mode": { require: "./src/index.ts", types: "./dist/index.d.ts" },
+        "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
+        "./invalid": { browser: "../invalid.js", node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
+        "./blocked": { browser: null, node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
+      },
+    }),
+    "packages/lib/src/index.ts": "export const v = 1;\n",
+  };
+  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {}, partly: { files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }, mode: { compilerOptions: { customConditions: ["require"] } }, unread: { extends: ["../../tsconfig.base.json", "@company/tsconfig"] } };
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", files: ["main.ts"] });
+  for (const [name, config] of Object.entries(configs)) {
+    contents[`packages/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0", dependencies: { "@w/lib": "workspace:*", published: "1.0.0" }, imports: { "#lib": { "@w/source": "@w/lib" }, "#published": { "@w/source": "./main.ts", default: "published" } } });
+    contents[`packages/${name}/tsconfig.json`] = JSON.stringify(config);
+    contents[`packages/${name}/main.ts`] = "export {};\n";
+  }
+  const write = async (relatives: string[]): Promise<void> => {
+    for (const relative of relatives) {
+      await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+      await writeFile(path.join(root, relative), contents[relative] ?? "export {};\n");
+    }
+  };
+  const load = async (relatives: string[]) => {
+    await write(relatives);
+    const files = relatives.map((relative) => path.join(root, relative));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const main = (name: string): string => path.join(root, `packages/${name}/main.ts`);
+    const resolve = (name: string, specifier: string, useTypesCondition: boolean) => (
+      resolver.resolve(rawDependency(specifier, { useTypesCondition }), main(name), workspace.packages.find((record) => record.name === name)!)
+    );
+    const outcomeOf = async (name: string, specifier: string, useTypesCondition: boolean): Promise<string> => {
+      const { status, precision, targets } = await resolve(name, specifier, useTypesCondition);
+      const found = targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+      return [status, precision, ...found].join(" ");
+    };
+    const mappingFor = async (specifier: string, ...names: string[]): Promise<readonly string[] | undefined> => (
+      (await resolver.compilerConfigFor([], names.map((name) => ({ specifier, sourceFile: main(name) })))).paths[specifier]
+    );
+    const typesReasonOf = async (name: string, specifier: string) => (await resolve(name, specifier, true)).reason;
+    return { outcomeOf, typesReasonOf, mappingFor };
+  };
+
+  const unbuilt = await load(Object.keys(contents));
+  const source = "packages/lib/src/index.ts";
+  assert.equal(await unbuilt.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await unbuilt.outcomeOf("inherits", "#lib", true), `resolved exact ${source}`);
+  for (const name of ["resets", "lacks"]) assert.equal(await unbuilt.outcomeOf(name, "@w/lib", true), "unresolved heuristic", name);
+  for (const name of ["inherits", "lacks"]) {
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/source-only", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/internal", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/missing", false), "unresolved heuristic", name);
+  }
+  assert.deepEqual(await unbuilt.mappingFor("@w/lib", "inherits"), [source]);
+  assert.equal(await unbuilt.mappingFor("@w/lib", "inherits", "lacks"), undefined, "one table cannot serve both");
+
+  const declaration = "packages/lib/dist/index.d.ts";
+  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/generated.d.ts", "packages/lib/dist/index.js"]);
+  assert.equal(await built.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await built.outcomeOf("lacks", "@w/lib", true), `resolved exact ${declaration}`);
+  assert.deepEqual(await built.mappingFor("@w/lib", "inherits"), [source]);
+  for (const importers of [["lacks", "resets"], ["inherits", "lacks"]]) assert.deepEqual(await built.mappingFor("@w/lib", ...importers), [declaration]);
+  assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
+  assert.equal(await built.outcomeOf("lacks", "@w/lib/mode", true), `resolved exact ${declaration}`);
+  assert.equal(await built.outcomeOf("mode", "@w/lib/mode", true), `resolved exact ${source}`);
+  for (const specifier of ["@w/lib/invalid", "@w/lib/blocked"]) assert.equal(await built.outcomeOf("lacks", specifier, false), "unresolved heuristic", specifier);
+  for (const name of ["partly", "unread"]) {
+    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates overapprox ${declaration} ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates overapprox ${source}`, name);
+    assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
+    assert.equal(await built.outcomeOf(name, "#published", true), `candidates overapprox external_package packages/${name}/main.ts`, name);
+  }
+
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { paths: { "@w/lib": ["./mock.ts"], "@app/*": ["./*"] } }, files: ["main.ts"] });
+  const aliased = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts", "packages/partly/logo.png"]);
+  assert.equal(await aliased.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} packages/partly/mock.ts`, "the project with the condition has the alias");
+  assert.equal(await aliased.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "nothing lists the package that the other project means");
+  assert.equal(await aliased.typesReasonOf("partly", "@app/mock"), "path_alias_differs_between_projects");
+  assert.equal(await aliased.typesReasonOf("partly", "@app/logo.png"), "asset_type_declaration_unavailable");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }, { path: "./tsconfig.unread.json" }], compilerOptions: { customConditions: ["other"], paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.unread.json"] = JSON.stringify({ extends: ["./tsconfig.base.json", "@company/tsconfig"], files: ["main.ts"] });
+  const uncertain = await load([...Object.keys(contents), "packages/partly/mock.ts"]);
+  assert.equal(await uncertain.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "an unread config may replace the alias");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.unread.json" }] });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { customConditions: ["@w/source"], paths: { "@w/lib": ["./mock.ts"] } } });
+  const replaceable = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts"]);
+  assert.equal(await replaceable.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} ${source} packages/partly/mock.ts`, "without the alias, the condition applies");
+});
+
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-ordered-exports-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

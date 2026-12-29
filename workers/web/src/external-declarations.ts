@@ -1,6 +1,7 @@
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { extractDependencies, MAX_EXTERNAL_DECLARATION_ISSUES, MAX_ISSUE_SPECIFIER_LENGTH, type ModuleResolver, type RawDependency, type ResolverIssue, type TypeScriptPathRequest } from "./imports";
+import { jsdocModules } from "./jsdoc-modules";
 import { normalizeRelative, noteFailure, recordRead, resolveWithinRoot } from "./fs";
 import { compareUtf8 } from "./types";
 
@@ -77,11 +78,31 @@ export function externalDeclarationRequests(
   sources: ReadonlyMap<string, string>,
   preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
 ): TypeScriptPathRequest[] {
+  return requestsWithComments(root, sources, preextractedByPath, (_relative, text) => commentModuleRequests(text));
+}
+
+/** The module requests that the compiler resolves. It reads those of comments only in the JSDoc of JavaScript. */
+export function compilerModuleRequests(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
+): TypeScriptPathRequest[] {
+  return requestsWithComments(root, sources, preextractedByPath, (relative, text) => (
+    /\.[cm]?jsx?$/iu.test(relative) ? jsdocModules(relative, text) : []
+  ));
+}
+
+function requestsWithComments(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  preextractedByPath: ReadonlyMap<string, { dependencies: readonly RawDependency[] }> | undefined,
+  commentModules: (relative: string, text: string) => readonly string[],
+): TypeScriptPathRequest[] {
   return [...sources].flatMap(([relative, text]) => {
     const sourceFile = path.join(root, relative);
     const specifiers = [
       ...declarationRequests(sourceFile, relative, text, preextractedByPath?.get(relative)),
-      ...commentModuleRequests(text),
+      ...commentModules(relative, text),
     ];
     return [...new Set(specifiers)].map((specifier) => ({ sourceFile, specifier }));
   });

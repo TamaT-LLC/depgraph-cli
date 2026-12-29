@@ -7,7 +7,7 @@ import { scan } from "../src/scanner";
 import { walkFiles } from "../src/fs";
 import { ModuleResolver } from "../src/imports";
 import { discoverWorkspace } from "../src/workspace";
-import { loadExternalDeclarations } from "../src/external-declarations";
+import { compilerModuleRequests, loadExternalDeclarations } from "../src/external-declarations";
 
 async function fixture(root: string, declarations: boolean): Promise<void> {
   const sources: Record<string, string> = {
@@ -236,4 +236,51 @@ test("relative source imports and duplicate package probes do not exhaust the de
   assert.equal(loaded.files.size, 2);
   assert.deepEqual(loaded.issues, []);
   assert.deepEqual(Object.keys(loaded.paths), ["library"]);
+});
+
+test("the compiler reads only the modules that the JSDoc of JavaScript uses as types", () => {
+  const modulesOf = (text: string): string[] => compilerModuleRequests("/repo", new Map([["a.js", `${text}\nexport function run() {}\n`]])).map(({ specifier }) => specifier);
+  for (const jsdoc of [
+    '/** @type {typeof import("library").run} */',
+    '/** @type import("library").Run */',
+    '/** @param {{ of: string, run: import("library").Run }} options */',
+    '/**\n * @param options {\n *   import("library").Run\n * } */',
+    '/** @param [options={}] {import("library").Run} */',
+    '/** @typedef {import("library").Run} Run */',
+    '/** @param [items=[]] {import("library").Run} */',
+    '/** @type {{ "}}": 1, run: import("library").Run }} */',
+    '/** @type {string}@type {import("library").Run} */',
+    '/** @satisfies import("library").Run */',
+    '/** @template {object} [T=import("library").Run] */',
+    '/** @type {`id-${import("library").Id}`} */',
+    '/** @type {`${string}@latest` | import("library").Run} */',
+    '/**\n * @param {string} open The ` ``` ` marker\n * @param {import("library").Run} run\n * @param {string} close The ` ``` ` marker\n */',
+    '/** @this import("library").Run */',
+    '/** @extends Base<import("library").Run> */',
+    '/** @template [T=import("library").Run] */',
+    '/** `@example` @type {import("library").Run} */',
+    '/** Runs. @import { Run } from "library" */',
+    '/**\n * @import {\n *   Run\n * } from "library"\n */',
+  ]) assert.deepEqual(modulesOf(jsdoc), ["library"], jsdoc);
+  for (const text of [
+    '/** @example import("library") */',
+    '/** @example {import("library")} */',
+    '/**\n * @example\n * ```js\n * /** @type {import("library").Run} *\u200b/\n * ```\n */',
+    '/**\n * @param {string} name\n * ```js\n * const lib = await import("library");\n * lib.run(`${name}`);\n * ```\n */',
+    '/** Write `@type {import("library").Run}` here. */',
+    '/** import @\u017f */',
+    '/** import("library") */',
+    '/* @type {import("library").Run} */',
+    '// @import { Run } from "library"',
+    `const text = '/** @type {import("library").Run} */';`,
+  ]) assert.deepEqual(modulesOf(text), [], text);
+});
+
+test("the compiler reads the modules of JSDoc in JavaScript of any extension case", () => {
+  const text = '/** @type {typeof import("library").run} */\nexport let run;\n';
+  const requests = compilerModuleRequests("/repo", new Map(["a.js", "b.JS", "c.mjs", "d.ts"].map((name) => [name, text])));
+  assert.deepEqual(requests.map(({ sourceFile }) => path.basename(sourceFile)), ["a.js", "b.JS", "c.mjs"]);
+
+  const unclosed = compilerModuleRequests("/repo", new Map([["a.js", `${text}export const text = "${"/** ".repeat(200_000)}";\n`]]));
+  assert.deepEqual(unclosed.map(({ specifier }) => specifier), ["library"], "an unclosed comment is not JSDoc");
 });
