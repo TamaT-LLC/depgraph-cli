@@ -1,6 +1,6 @@
 //! Repository-confined TypeScript configuration and locked package witnesses.
 
-use super::web_project_files::{FileLists, ProjectFiles, referenced_configs};
+use super::web_project_files::{FileLists, ProjectFiles, declared_path, referenced_configs};
 use super::{
     AnalysisAdapter, AnalysisDependencyResolution, AnalysisUnit, FileKind, MAX_MANIFEST_BYTES,
     REPOSITORY_ROOT, WebResolutionContext, is_within, join_relative, most_specific_executable,
@@ -17,6 +17,8 @@ pub(super) struct PathOptions {
     /// The directory of the config that sets `paths`. As in TypeScript 7 and the
     /// worker, the targets start from it, and `baseUrl` has no effect.
     origin: String,
+    /// The directory of the config that the chain ends with. `load_project` sets it.
+    config_directory: String,
     /// Shared by every config that inherits it.
     patterns: Rc<BTreeMap<String, Vec<String>>>,
     patterns_defined: bool,
@@ -260,9 +262,10 @@ impl PathOptions {
             if matches.get(1).is_some_and(|(other, _, _)| other == length) {
                 return Some((None, AnalysisDependencyResolution::Unknown));
             }
-            let paths = targets
-                .iter()
-                .filter_map(|target| join_relative(&self.origin, &target.replace('*', wildcard)));
+            let paths = targets.iter().filter_map(|target| {
+                let target = target.replace('*', wildcard);
+                declared_path(&self.config_directory, &self.origin, &target)
+            });
             for path in paths.clone() {
                 if let Some(owner) = source_owner(&path, files, units) {
                     return Some((Some(owner), AnalysisDependencyResolution::Resolved));
@@ -352,6 +355,14 @@ fn is_regular_file(root: &Path, files: &BTreeMap<String, FileKind>, path: &str) 
         && std::fs::symlink_metadata(root.join(path)).is_ok_and(|metadata| metadata.is_file())
 }
 
+/// What an `extends` entry leads to.
+#[derive(Default)]
+struct ParentConfig {
+    /// Of the package that has the parent. It can decide which file is meant.
+    manifest: Option<String>,
+    path: Option<String>,
+}
+
 /// Reads configs, each once.
 struct ProjectLoader<'a> {
     root: &'a Path,
@@ -382,7 +393,10 @@ impl ProjectLoader<'_> {
         if let Some(project) = self.projects.get(path) {
             return Ok(Rc::clone(project));
         }
-        let chain = self.load_chain(path, &mut BTreeSet::new())?;
+        let mut chain = self.load_chain(path, &mut BTreeSet::new())?;
+        if let Some(paths) = &mut chain.paths {
+            paths.config_directory = parent_directory(path).to_owned();
+        }
         let files = chain.file_lists.project_files(parent_directory(path));
         let project = Rc::new(Project { chain, files });
         self.projects.insert(path.to_owned(), Rc::clone(&project));
@@ -405,33 +419,80 @@ impl ProjectLoader<'_> {
         Ok(chain)
     }
 
-    /// The repository path of a parent that the config at `path` extends.
-    fn parent_config(&self, path: &str, parent: &str) -> Option<String> {
+    /// What the config at `path` extends, with the files that decide it.
+    fn parent_config(&self, path: &str, parent: &str) -> ParentConfig {
+        let parent = &parent.replace('\\', "/");
         if parent.starts_with('.') {
-            let named = join_relative(parent_directory(path), &parent.replace('\\', "/"))?;
-            return self.first_file([named.clone(), format!("{named}.json")]);
+            let named = join_relative(parent_directory(path), parent);
+            return ParentConfig {
+                manifest: None,
+                path: named
+                    .and_then(|named| self.first_file([named.clone(), format!("{named}.json")])),
+            };
         }
-        let owner = most_specific_executable(path, AnalysisAdapter::Web, self.units)?;
         let package = web_import_package_name(parent);
+        let Some(unit) = self.config_package(path, package) else {
+            return ParentConfig::default();
+        };
+        let subpath = parent[package.len()..].trim_start_matches('/');
+        ParentConfig {
+            manifest: join_relative(&unit.unit_root, "package.json"),
+            path: self.packaged_config(&unit.unit_root, subpath),
+        }
+    }
+
+    /// The package of the same workspace as the config at `path`.
+    fn config_package(&self, path: &str, package: &str) -> Option<&AnalysisUnit> {
+        // A workspace root without sources of its own is not executable.
+        let owners = self.units.iter().filter(|unit| {
+            unit.adapter == AnalysisAdapter::Web && is_within(path, &unit.unit_root)
+        });
+        let owner =
+            owners.max_by_key(|unit| (unit.unit_root != REPOSITORY_ROOT, unit.unit_root.len()))?;
         let scope = self.web.scopes.get(&owner.id)?;
         let ids = self
             .web
             .name_index
             .get(&(scope.clone(), package.to_owned()))?;
-        let [id] = ids.as_slice() else {
-            return None;
+        // Package managers do not link the workspace root.
+        let mut members = self
+            .units
+            .iter()
+            .filter(|unit| ids.contains(&unit.id) && unit.unit_root != *scope);
+        let member = members.next()?;
+        members.next().is_none().then_some(member)
+    }
+
+    /// The file of a workspace package that `extends` names. There is none when
+    /// `exports` does not name one as a string, or names one outside the
+    /// package: its conditions and patterns are not read. `packageConfigNames`
+    /// in the worker applies the same rule.
+    fn packaged_config(&self, unit_root: &str, subpath: &str) -> Option<String> {
+        let manifest = join_relative(unit_root, "package.json")
+            .and_then(|path| read_bounded(self.root, &path, MAX_MANIFEST_BYTES).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default();
+        let names = match (&manifest["exports"], subpath) {
+            (Value::Null, _) => {
+                let declared = manifest["tsconfig"].as_str().unwrap_or_default();
+                let name = [subpath, declared, "tsconfig.json"]
+                    .into_iter()
+                    .find(|name| !name.is_empty())?;
+                vec![
+                    name.to_owned(),
+                    format!("{name}.json"),
+                    format!("{name}/tsconfig.json"),
+                ]
+            }
+            (Value::String(target), "") => vec![exported_path(target)?],
+            (exports, "") => vec![exported_path(exports["."].as_str()?)?],
+            (exports, _) => vec![exported_path(exports[format!("./{subpath}")].as_str()?)?],
         };
-        let unit = self.units.iter().find(|unit| unit.id == *id)?;
-        let subpath = match parent.strip_prefix(package)?.trim_start_matches('/') {
-            "" => "tsconfig.json",
-            subpath => subpath,
-        };
-        let named = join_relative(&unit.unit_root, subpath)?;
-        self.first_file([
-            named.clone(),
-            format!("{named}.json"),
-            format!("{named}/tsconfig.json"),
-        ])
+        self.first_file(
+            names
+                .iter()
+                .filter_map(|name| join_relative(unit_root, &name.replace('\\', "/"))),
+        )
     }
 
     fn first_file(&self, paths: impl IntoIterator<Item = String>) -> Option<String> {
@@ -470,18 +531,16 @@ impl ProjectLoader<'_> {
         let mut is_cut_short = false;
         let mut inherited_lists = FileLists::default();
         for parent in parents {
-            let Some(parent_path) = self.parent_config(path, parent) else {
+            let parent = self.parent_config(path, parent);
+            sources.extend(parent.manifest);
+            let Some(parent_path) = parent.path else {
                 interpreted = false;
                 continue;
             };
             let parent_chain = self.load_chain(&parent_path, visiting)?;
             sources.extend(parent_chain.sources);
             is_cut_short |= parent_chain.is_cut_short;
-            // The worker does not read a parent from a package, and the file
-            // lists must select the same projects on both sides.
-            if parent.starts_with('.') {
-                inherited_lists = inherited_lists.overridden_by(parent_chain.file_lists);
-            }
+            inherited_lists = inherited_lists.overridden_by(parent_chain.file_lists);
             let Some(parent_config) = parent_chain.paths else {
                 interpreted = false;
                 continue;
@@ -513,12 +572,26 @@ impl ProjectLoader<'_> {
     }
 }
 
+/// The target when `exports` may name it, which is only a path inside the package.
+fn exported_path(target: &str) -> Option<String> {
+    let decoded = target.to_ascii_lowercase().replace("%2e", ".");
+    let is_inside = !decoded.contains(['\\', '\0'])
+        && !decoded.contains("%2f")
+        && !decoded.contains("%5c")
+        && !decoded
+            .strip_prefix("./")?
+            .split('/')
+            .any(|segment| ["", ".", "..", "node_modules"].contains(&segment));
+    is_inside.then(|| target.to_owned())
+}
+
 /// The `paths` that the config itself sets.
 fn declared_patterns(config: &Value) -> Option<BTreeMap<String, Vec<String>>> {
     let paths = config["compilerOptions"]["paths"].as_object()?;
     let patterns = paths.iter().map(|(pattern, values)| {
         let targets = values.as_array().into_iter().flatten();
-        let targets = targets.filter_map(Value::as_str).map(str::to_owned);
+        let targets = targets.filter_map(Value::as_str);
+        let targets = targets.map(|target| target.replace('\\', "/"));
         (pattern.clone(), targets.collect())
     });
     Some(patterns.collect())
