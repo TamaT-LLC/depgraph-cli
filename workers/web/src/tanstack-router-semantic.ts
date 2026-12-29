@@ -187,6 +187,8 @@ export interface TanStackRouterSemanticResult {
   diagnostics: Array<Omit<Diagnostic, "id">>;
   /** The routes that a variable of a parsed file declares. */
   declaredRoutes: readonly DeclaredRoute[];
+  /** The place of each file route in the route tree, by node ID. It is known also without a literal ID in the file. */
+  treeRouteIds: ReadonlyMap<string, string>;
 }
 
 function evidence(
@@ -1316,5 +1318,6 @@ export function collectTanStackRouterSemanticDelta(
     declaration: route.node,
     options: route.options,
   }));
-  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes };
+  const treeRouteIds = new Map([...fileRoutes].map(([entry, { node }]) => [node.id, entry.treeRouteId ?? ""]));
+  return { ...frameworkSemanticResult({ nodes, sites, edges }, diagnostics), declaredRoutes, treeRouteIds };
 }

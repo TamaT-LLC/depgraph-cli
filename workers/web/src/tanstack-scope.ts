@@ -45,7 +45,7 @@ const isVarScope = (node: Node): boolean => isFunctionLikeDeclaration(node) || i
 const isVarBody = (node: Node): boolean => isBlock(node) && isVarScope(node.parent);
 
 /** The names of the `var` declarations inside a node. They leave the blocks around them, but not the function. */
-function varNames(node: Node): string[] {
+export function varNames(node: Node): string[] {
   const names = isVariableDeclarationList(node) && (node.flags & NodeFlags.BlockScoped) === 0 ? node.declarations.flatMap(({ name }) => boundNames(name)) : [];
   node.forEachChild((child) => { if (!isVarScope(child)) names.push(...varNames(child)); });
   return names;
@@ -73,7 +73,7 @@ function localNames(scope: Node): ReadonlySet<string> {
 }
 
 /** The function or the block around a node that binds the name. */
-function bindingScope(node: Node, name: string): Node | undefined {
+export function bindingScope(node: Node, name: string): Node | undefined {
   let scope: Node | undefined = node.parent;
   while (scope && !localNames(scope).has(name)) scope = scope.parent;
   return scope;

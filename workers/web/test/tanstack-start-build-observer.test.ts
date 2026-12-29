@@ -371,6 +371,10 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
     display_name: "auth",
     properties: { framework: "tanstack-start", source_path: "src/server/middleware.ts" },
   };
+  const sameName: GraphNode = { ...middleware, id: "middleware:other-auth", locator: "middleware://other/auth" };
+  const globalMiddleware: GraphNode = {
+    ...middleware, id: "middleware:global-log", display_name: "log", properties: { framework: "tanstack-start", source_path: "src/start.ts" },
+  };
   const condition: Condition = { op: "all", conditions: [] };
   const baseEdges: GraphEdge[] = [
     {
@@ -388,12 +392,24 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
       phase: "semantic", environment: "server", profile_id: provenance.profile_id, condition,
       resolution_status: "resolved", precision: "exact", generated: false, evidence: [],
     },
+    {
+      id: "edge:same-name-middleware", source: route.id, target: sameName.id, kind: "uses_middleware", site_id: null,
+      phase: "semantic", environment: "server", profile_id: provenance.profile_id, condition,
+      resolution_status: "resolved", precision: "exact", generated: false, evidence: [],
+    },
+    {
+      id: "edge:global-middleware", source: route.id, target: globalMiddleware.id, kind: "uses_middleware", site_id: null,
+      phase: "semantic", environment: "server", profile_id: provenance.profile_id,
+      condition: { op: "all", conditions: [{ op: "eq", key: "tanstack.start.middleware_scope", value: "global-request" }] },
+      resolution_status: "resolved", precision: "exact", generated: false, evidence: [],
+    },
   ];
   const delta = buildTanStackStartObservedGraph({
     observation,
     provenance,
-    baseNodes: [definition, serverFunction, handler, route, middleware],
-    baseEdges,
+    baseNodes: [definition, serverFunction, handler, route, middleware, sameName, globalMiddleware],
+    // The store keeps the evidence apart from the edges.
+    baseEdges: baseEdges.map(({ evidence: _evidence, ...edge }) => edge as GraphEdge),
   });
   const observed = delta.nodes.find((node) => node.kind === "server_function" && node.properties.production_rpc_id === "rpc");
   assert.ok(observed);
@@ -402,6 +418,12 @@ test("observed stubs correlate to safe server functions, handlers, routes, middl
   assert.ok(delta.edges.some((edge) => edge.kind === "handled_by" && edge.source === observed.id && edge.target === handler.id));
   assert.ok(delta.edges.some((edge) => edge.kind === "uses_middleware"
     && edge.source === observed.id && edge.target === middleware.id && edge.precision === "observed"));
+  assert.deepEqual(
+    delta.edges.filter((edge) => edge.kind === "uses_middleware" && edge.source === route.id).map((edge) => edge.target).sort(),
+    [middleware.id, sameName.id].sort(),
+  );
+  // The name joins them with the relations of the scan.
+  assert.deepEqual(delta.sites.filter(({ kind, source }) => kind === "uses_middleware" && source === route.id).map(({ specifier }) => specifier), ["auth", "auth"]);
   assert.ok(delta.edges.some((edge) => edge.kind === "emits" && edge.source === route.id));
   assert.ok(delta.edges.some((edge) => edge.kind === "emits" && edge.source === middleware.id));
   const generatedModuleRoles = new Set(delta.nodes

@@ -50,6 +50,17 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `authedFn({ method: "POST" }).handler(...)` のように作ったサーバー関数を出します。HTTP メソッド、バリデーター、ミドルウェアは、もとの `authedFn` のものを受け継ぎます。変数やスプレッド、`[key]` のように値の分からない名前で渡した HTTP メソッドは、`GET` とみなさず、`http_method` を `null` にします。受け継いだミドルウェアへの `uses_middleware` は、条件 `tanstack.start.middleware_scope` の値が `handler-inherited` です。`.middleware()` を続けて何度か呼んだときは、すべてのミドルウェアを出します。
 - 大きなパッケージを複数の解析単位に分けたとき、別の単位にあるサーバー関数と `authedFn` はこれまでどおりたどれません。
 
+## TanStack Start のサーバールートとミドルウェアの連鎖を読む
+
+- ルートの `server.handlers` を読み、ハンドラーへの `handled_by` を HTTP メソッドの条件 (`tanstack.start.http_method`) 付きで出します。オブジェクトと、`({ createHandlers }) => createHandlers({ ... })` の両方に対応します。メソッドごとの `middleware` も、同じ条件の付いた `uses_middleware` で出します。`...shared` や変数のように、実行しないとメソッドが決まらない部分は `web.tanstack_start_server_handlers_unresolved` で報告します。
+- `createMiddleware().middleware([logger])` を読み、ミドルウェアから別のミドルウェアへ `uses_middleware` を出します。`uses_middleware` の出どころが `middleware` のノードになるのは、この版からです。
+- `const allow = (role) => createMiddleware()...` のように、引数を取ってミドルウェアを返す関数も `middleware` のノードにします。`.middleware([allow("admin")])` は `allow` への辺になります。これまでは診断も出さずに無視していました。配列の要素が分からないときは、`web.tanstack_start_middleware_unresolved` で報告します。
+- `src/start.ts` が `startInstance` として公開する `createStart(...)` を読みます。`requestMiddleware` は、そのパッケージのすべてのルートとサーバー関数から、`functionMiddleware` は、すべてのサーバー関数から `uses_middleware` を出します。条件 `tanstack.start.middleware_scope` の値は `global-request` と `global-function` です。スプレッドなどで決まらない部分は `web.tanstack_start_instance_unresolved` で報告します。ビルドの観測では、この 2 つの辺は確かめません。`createCsrfMiddleware(...)` を代入した変数もミドルウェアとして読みます。`src/start.ts` がないときに Start が自動で足すものは出しません。パッケージの `src` の直下にないファイルは読みません。
+- 親のルートの `server.middleware` を、ルートの親子をたどって受け継ぎます。これまでは、ファイル名が `_auth.` で始まる同じディレクトリのルートだけでした。`_auth/dir.tsx` と、`posts.tsx` の下の `posts.$id.tsx` にも出ます。普通のレイアウトから受け継いだものは `route-inherited-layout` です。親子は `createFileRoute("/_auth/dir")` のルート ID で決めるので、生成器が書き直す前の古い ID のままのファイルは、その ID の親から受け継ぎます。`_auth_/apart.tsx` のように、ディレクトリの形で `_auth` を抜けたルートにも、`_auth_.apart.tsx` と同じく抜けたことを示す `uses_middleware` を出します。
+- `{ GET: list, ...overrides }` や `{ requestMiddleware: [auth], [key]: [] }` のように、後ろのスプレッドや値の分からない名前で置き換わりうるハンドラーとミドルウェアは、辺を出さずに診断で報告します。スプレッドの後ろに書いた値は、そのまま読みます。
+- ハンドラーが別のファイルから import した関数のときも、その関数への `handled_by` を出します。
+- 別の解析単位にある親のルート、ミドルウェア、`src/start.ts` は読みません。
+
 ## フレームワークを使う大きなパッケージを、複数の解析単位に分けて解析できる
 
 - Next.js、Astro、TanStack のパッケージを `max_unit_source_files` などの上限で複数の解析単位に分けると、`scan` が終了コード 3 で終わっていました。検出したフレームワークが単位ごとに違うと、後から取り込む単位の結果を `logical profile configuration changed between chunks` として捨てていたためです。今後は、単位ごとに検出したフレームワークの和をとります。
