@@ -34,7 +34,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
-import { collectNextSemanticDelta } from "./next-semantic";
+import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import {
@@ -95,6 +95,7 @@ import {
   type PackageRecord,
   type Workspace,
 } from "./workspace";
+import { workerEntryFiles } from "./worker-entries";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
@@ -182,9 +183,11 @@ class GraphBuilder {
   readonly #fileNodesByPath = new Map<string, GraphNode>();
   readonly #typeScriptNodesByDefinitionKey = new Map<string, GraphNode>();
   readonly #workspace: Workspace;
+  readonly #entryFiles: ReadonlySet<string>;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, entryFiles: ReadonlySet<string>) {
     this.#workspace = workspace;
+    this.#entryFiles = entryFiles;
   }
 
   addNode(node: GraphNode): GraphNode {
@@ -1158,6 +1161,7 @@ class GraphBuilder {
         package_id: owner.id,
         package_locator: owner.locator,
         generated,
+        ...(this.#entryFiles.has(absolute) ? { entry_point: true } : {}),
       },
     };
     this.#fileNodesByPath.set(absolute, node);
@@ -2514,10 +2518,13 @@ function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySe
   return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
 }
 
-function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
-  return entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint")
-    ? ASTRO_HTTP_METHODS.map((method) => [method])
-    : [];
+/** Exports that the framework calls, so no import in the project has to name them. */
+function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+  const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
+  const nextExportNames = entries
+    .filter((entry) => entry.framework === "next")
+    .flatMap(nextEntryExportNames);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -2564,9 +2571,10 @@ function projectAnalysisUnitModel(
   };
 }
 
-/** Whether the package reads a lockfile or TypeScript config that could not be interpreted. */
+/** Whether the package reads a manifest, lockfile or TypeScript config that could not be interpreted. */
 function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
   return resolver.hasUnresolvedConfig(record)
+    || workspace.possibleMemberPaths.has(record.relativePath)
     || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
 }
 
@@ -2914,7 +2922,7 @@ export async function scan(
     inventory_files: allFiles.length,
     workspace_packages: workspace.packages.length,
   });
-  const graph = new GraphBuilder(workspace);
+  const graph = new GraphBuilder(workspace, await workerEntryFiles(workspace, allFiles));
   if (process.versions.node !== "24.18.0") {
     graph.addDiagnostic({
       severity: "warning",
@@ -3003,10 +3011,13 @@ export async function scan(
     });
   }
   for (const manifestPath of workspace.standaloneManifestPaths) {
+    const cause = workspace.possibleMemberPaths.has(path.posix.dirname(manifestPath))
+      ? "is not selected by the workspace patterns that were read"
+      : "is excluded by the nearest workspace patterns";
     graph.addDiagnostic({
       severity: "info",
       code: "web.package_manifest_standalone",
-      message: `${manifestPath} is excluded by the nearest workspace patterns and is analyzed in its own package scope`,
+      message: `${manifestPath} ${cause} and is analyzed in its own package scope`,
       path: manifestPath,
       profile_id: PROFILE_ID,
     });
@@ -3294,7 +3305,7 @@ export async function scan(
     progress,
     {
       externalDeclarations: externalDeclarations.files,
-      moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
+      moduleExportPaths: routeExportPaths(outputRouteEntries),
       frameworkContextPaths,
       deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {
@@ -3609,6 +3620,7 @@ export async function scan(
       try {
         const result = collectNextSemanticDelta({
           entries: nextEntries,
+          repositoryEntries: routeDiscovery.entries,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,

@@ -3684,6 +3684,44 @@ fn write_buildable_crate(directory: &Path) {
     fs::write(directory.join("src/lib.rs"), "").unwrap();
 }
 
+fn write_generating_build_script(directory: &Path) {
+    fs::write(
+        directory.join("build.rs"),
+        r#"fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/generated.rs"), "").unwrap();
+}
+"#,
+    )
+    .unwrap();
+}
+
+/// ビルドスクリプトを実行したパッケージ。ビルドするたびに 1 つ増える。
+fn build_script_sources(store_path: &Path) -> Vec<String> {
+    let store = depgraph_store::Store::open_read_only(store_path).unwrap();
+    let current = store.current_snapshot_id().unwrap().unwrap();
+    let snapshot = store.load_completed_snapshot(&current).unwrap();
+    let mut sources = snapshot
+        .edges
+        .into_iter()
+        .filter(|edge| edge.kind == "executes_build_script")
+        .map(|edge| edge.source)
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    sources
+}
+
+fn resolve_build(store_path: &Path, root: &Path) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(store_path)
+        .args(["resolve", "--build"])
+        .arg(root)
+        .args(["--allow-project-code", "--json"])
+        .assert()
+}
+
 #[test]
 fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     let temporary = tempfile::tempdir().unwrap();
@@ -3694,24 +3732,13 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     for directory in [&monorepo, &package, &sibling] {
         write_buildable_crate(directory);
     }
-    let resolve = |store_path: &Path, root: &Path| {
-        Command::cargo_bin("depgraph")
-            .unwrap()
-            .arg("--store")
-            .arg(store_path)
-            .args(["resolve", "--build"])
-            .arg(root)
-            .args(["--allow-project-code", "--json"])
-            .assert()
-    };
-
     let store_path = temporary.path().join("monorepo.sqlite");
     seed_safe_rust_scan(
         &store_path,
         &monorepo.canonicalize().unwrap(),
         "apps/app/Cargo.toml",
     );
-    let inside = resolve(&store_path, &package).code(0);
+    let inside = resolve_build(&store_path, &package).code(0);
     let report: serde_json::Value = serde_json::from_slice(&inside.get_output().stdout).unwrap();
     assert_eq!(report["data"]["status"], "completed", "{report}");
     assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
@@ -3735,12 +3762,84 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
         let current = |store: &depgraph_store::Store| store.current_snapshot_id().unwrap();
         let before = current(&depgraph_store::Store::open_read_only(&store_path).unwrap());
         assert!(before.is_some());
-        resolve(&store_path, target)
+        resolve_build(&store_path, target)
             .code(2)
             .stderr(predicate::str::contains("not found"));
         let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
         assert_eq!(current(&store), before, "{name}");
         assert!(store.latest_build_audit().unwrap().is_none(), "{name}");
+    }
+}
+
+#[test]
+fn build_below_the_scanned_root_is_linked_to_the_built_package() {
+    let temporary = tempfile::tempdir().unwrap();
+    let monorepo = temporary.path().join("monorepo");
+    let store_path = temporary.path().join("monorepo.sqlite");
+    // 中身がまったく同じパッケージでも、互いの結果を使い回さない。
+    for directory in ["apps/app", "macro"] {
+        let directory = monorepo.join(directory);
+        write_buildable_crate(&directory);
+        write_generating_build_script(&directory);
+    }
+    seed_safe_rust_scan(
+        &store_path,
+        &monorepo.canonicalize().unwrap(),
+        "apps/app/Cargo.toml",
+    );
+    // 最初のパッケージに戻っても、スキャンし直さずにビルドできる。ビルドの結果は
+    // 置き換わらず、重なっていく。
+    for (directory, expected) in [
+        ("apps/app", ["package:app"].as_slice()),
+        ("macro", &["package:app", "package:macro"]),
+        ("apps/app", &["package:app", "package:app", "package:macro"]),
+    ] {
+        resolve_build(&store_path, &monorepo.join(directory)).code(0);
+        assert_eq!(build_script_sources(&store_path), expected, "{directory}");
+    }
+}
+
+#[test]
+fn a_workspace_and_its_member_can_be_built_from_one_scan() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let store_path = temporary.path().join("workspace.sqlite");
+    let member = workspace.join("member");
+    write_buildable_crate(&workspace);
+    write_buildable_crate(&member);
+    write_generating_build_script(&member);
+    // 名前をディレクトリと変えると、Cargo はどちらのビルドでも同じ名前を報告する。
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='app-core'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\n\n[package]\nname='supervisor-fixture'\nversion='0.1.0'\nedition='2024'\n\n[dependencies]\napp-core={path='member'}\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"supervisor-fixture\"\nversion = \"0.1.0\"\ndependencies = [\n \"app-core\",\n]\n",
+    )
+    .unwrap();
+    seed_safe_rust_scan(
+        &store_path,
+        &workspace.canonicalize().unwrap(),
+        "member/Cargo.toml",
+    );
+    for (index, root) in [&workspace, &member, &workspace].into_iter().enumerate() {
+        resolve_build(&store_path, root).code(0);
+        assert_eq!(
+            build_script_sources(&store_path),
+            vec!["package:app"; index + 1]
+        );
     }
 }
 

@@ -296,6 +296,8 @@ pub(crate) enum WorkerFailureKind {
     MalformedProtocol,
     OutputLimit,
     NonzeroExit,
+    /// A Rust panic or an abort. It is reported as a nonzero exit.
+    Crash,
     IncompleteProtocol,
     TaskPanic,
     Launch,
@@ -310,7 +312,7 @@ impl WorkerFailureKind {
             Self::Cancelled => "cancelled",
             Self::MalformedProtocol => "malformed-protocol",
             Self::OutputLimit => "output-limit",
-            Self::NonzeroExit => "nonzero-exit",
+            Self::NonzeroExit | Self::Crash => "nonzero-exit",
             Self::IncompleteProtocol => "incomplete-protocol",
             Self::TaskPanic => "task-panic",
             Self::Launch => "launch",
@@ -319,12 +321,36 @@ impl WorkerFailureKind {
     }
 }
 
+/// Whether a process ended with a Rust panic or, as a stack overflow does,
+/// with an abort. A kill from outside, such as an out-of-memory kill, is not a
+/// crash of the program.
+fn is_crash(status: std::process::ExitStatus) -> bool {
+    const PANIC_EXIT_CODE: i32 = 101;
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGABRT) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW};
+        // `abort` ends a process with the fast-fail status.
+        if [STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW]
+            .map(Some)
+            .contains(&status.code())
+        {
+            return true;
+        }
+    }
+    status.code() == Some(PANIC_EXIT_CODE)
+}
+
 fn select_worker_failure_kind(kinds: &[WorkerFailureKind]) -> Option<WorkerFailureKind> {
     const PRECEDENCE: &[WorkerFailureKind] = &[
         WorkerFailureKind::Timeout,
         WorkerFailureKind::MemoryLimit,
         WorkerFailureKind::Cancelled,
         WorkerFailureKind::NonzeroExit,
+        WorkerFailureKind::Crash,
         WorkerFailureKind::OutputLimit,
         WorkerFailureKind::MalformedProtocol,
         WorkerFailureKind::IncompleteProtocol,
@@ -2387,6 +2413,8 @@ where
             // budget, so the scheduler can retry a smaller analysis unit.
             failure_kinds.push(if status.code() == Some(124) {
                 WorkerFailureKind::Timeout
+            } else if is_crash(status) {
+                WorkerFailureKind::Crash
             } else {
                 WorkerFailureKind::NonzeroExit
             });
