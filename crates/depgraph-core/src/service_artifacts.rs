@@ -2026,7 +2026,8 @@ impl BoundedOutput {
 impl Write for BoundedOutput {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.cancellation.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // Not `Interrupted`: `write_all` retries that kind, here forever.
+            return Err(io::Error::other("cancelled"));
         }
         if buffer.len() > self.maximum.saturating_sub(self.bytes.len()) {
             self.exceeded = true;
@@ -2262,5 +2263,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cancelled_output_stops_and_is_reported_as_cancelled() {
+        let temporary = tempfile::tempdir().unwrap();
+        let service = DepgraphService::new(
+            crate::DepgraphServiceConfig::new(
+                temporary.path(),
+                temporary.path().join("graph.db"),
+                crate::DepgraphCapabilitySet::read_only(),
+                crate::DepgraphServiceLimits::default(),
+            )
+            .unwrap(),
+        );
+        let export = GraphExportResult {
+            schema_version: GRAPH_EXPORT_SERVICE_SCHEMA_VERSION.to_owned(),
+            snapshot_id: "snapshot".to_owned(),
+            format: GraphExportFormat::Json,
+            media_type: GraphExportFormat::Json.media_type().to_owned(),
+            output_bytes: 0,
+            node_count: 0,
+            edge_count: 0,
+            content: String::new(),
+            content_sha256: String::new(),
+        };
+        let cancellation = CancellationToken::new();
+        let mut output = BoundedOutput::new(64, cancellation.clone());
+        output.write_all(b"[").unwrap();
+        cancellation.cancel();
+        // First, so that a retried kind fails here instead of hanging below.
+        let error = output.write(b"]").unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!output.exceeded);
+        assert_eq!(output.into_bytes(), b"[");
+        for bounded in [
+            enforce_output_bound(&service, &export, &cancellation),
+            enforce_graph_export_output_bound(&service, &export, &cancellation),
+        ] {
+            assert!(matches!(bounded, Err(DepgraphServiceError::Cancelled)));
+        }
     }
 }
