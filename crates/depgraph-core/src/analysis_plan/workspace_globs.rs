@@ -27,6 +27,10 @@ impl Default for ExpansionBudget {
     }
 }
 
+/// Stands for the patterns of a declaration that was not read. It is never
+/// applied, so any package below the workspace may be a member.
+pub(super) const UNREAD_WORKSPACE: &str = "\\";
+
 /// The patterns of one workspace, with their braces expanded into the segments
 /// of each path.
 pub(super) struct WorkspaceGlobs {
