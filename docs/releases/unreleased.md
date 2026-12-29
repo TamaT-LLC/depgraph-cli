@@ -282,3 +282,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `component: () => <Hero />` のように名前のない関数を直接書いたルートは、その中に書いた部品への `renders` を出します。HTML の要素と、`<Theme.Provider>` のようなオブジェクトの中の部品は記録しません。
 - 定義が 1 つに決まらない値は、`unresolved` の関係として残します。理由は、部品が `tanstack_route_component_definition_unresolved`、関数が `tanstack_route_hook_definition_unresolved` です。`memo(Hero)` のような呼び出しの結果と、`errorComponent: Old, ...overrides` のように、後ろのスプレッドや値の分からない名前で置き換わりうる値も含みます。`node_modules` がなく型を決められない `export const getPosts = createServerFn()...` のような定数も同じです。`errorComponent: false` のように使わないことを示す値と、`component: Outlet` のようにパッケージから直接 import した値は記録しません。
 - 別のパッケージなど、別の解析単位にあるファイルの部品は、理由 `tanstack_route_component_in_another_unit` の `unresolved` にします。`unresolved` があるため、その解析単位のフレームワークの解析は `incomplete` になります。`loads` と `before_load` は、別の解析単位の関数にも結びます。ただし、宣言ファイル (`.d.ts`) の隣の JavaScript と、拡張子を省いて import した `.mjs` などは、同じ解析単位にあるときだけ結び、それ以外は `unresolved` にします。
+
+## 名前の多い import を取りこぼさない
+
+- 名前をいくつ並べた `import { … } from` と `export { … } from` でも、ファイル間の辺を出します（#745）。これまでは `import` や `export` から 128 トークン以内に `from` がないと、63 個ほどの名前で辺が消え、診断も出ませんでした。
