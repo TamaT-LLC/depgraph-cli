@@ -2013,10 +2013,10 @@ async function readAnalysisFileWitnesses(
   // need the same content identity as their owning batch, but no target AST,
   // transitive import closure, or file coverage is needed for this witness.
   const paths = [...nodes]
-    .filter((node) => node.kind === "file")
+    .filter(isUnhashedFileNode)
     .map((node) => node.properties.path)
     .filter((value): value is string => typeof value === "string"
-      && TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(value).toLowerCase())
+      && PARSED_EXTENSIONS.has(path.extname(value).toLowerCase())
       && !sources.has(value));
   for (let offset = 0; offset < paths.length; offset += SOURCE_READ_CONCURRENCY) {
     const batch = paths.slice(offset, offset + SOURCE_READ_CONCURRENCY);
@@ -3760,6 +3760,7 @@ export async function scan(
         dependencies: nativeTypeScript.dependencyGraph,
         definitionNode: (key) => graph.typeScriptDefinitionNode(key),
         fileNode: (relativePath) => graph.fileNode(path.resolve(root, relativePath)),
+        isFileCovered: (relativePath) => graph.files.has(relativePath),
         owner: (entry) => owningPackage(workspace, entry.absoluteFile),
         ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
         resolveImport: async (relativePath, dependency) => {

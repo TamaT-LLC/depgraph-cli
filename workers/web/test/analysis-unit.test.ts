@@ -207,6 +207,71 @@ test("an isolated Astro endpoint obtains its own export proof without another im
     && handler?.target_ids.includes(node.id)));
 });
 
+test("an Astro page keeps its graph when it renders components of another analysis unit", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-cross-unit-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const page = "apps/web/src/pages/index.astro";
+  const local = "apps/web/src/Local.astro";
+  const card = "packages/ui/src/Card.astro";
+  const button = "packages/ui/src/button.tsx";
+  const sources: Record<string, string> = {
+    "package.json": '{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}',
+    "apps/web/package.json": '{"name":"web","private":true,"dependencies":{"astro":"5.0.0"}}',
+    "packages/ui/package.json": '{"name":"ui","version":"1.0.0"}',
+    [page]: `---
+import Card from "../../../../packages/ui/src/Card.astro";
+import Guide from "../../../../packages/ui/src/guide.md";
+import Local from "../Local.astro";
+import { Button } from "../button";
+import { Button as Direct } from "../../../../packages/ui/src/button";
+---
+<Local /><Card client:load /><Guide /><Button /><Direct />
+`,
+    [local]: "<p>local</p>\n",
+    "apps/web/src/button.ts": 'export { Button } from "../../../packages/ui/src/button";\n',
+    [card]: "<p>card</p>\n",
+    "packages/ui/src/guide.md": "# guide\n",
+    [button]: "export function Button() { return null; }\n",
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+  const files = await walkFiles(root);
+  const scanUnit = (unitRoot: string, sourcePaths: string[], contextPaths: string[], stage: "syntax" | "semantic") => (
+    scan(root, files, [], undefined, parseAnalysisUnitRequest({
+      contract_version: "depgraph-analysis-unit-v2", unit_id: `web:${unitRoot}`, adapter: "web", unit_root: unitRoot,
+      source_paths: sourcePaths, context_paths: contextPaths,
+      auxiliary_paths: [`${unitRoot}/package.json`, "package.json"].sort(),
+      stage, chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "d".repeat(64),
+    }))
+  );
+  const webPaths = [local, "apps/web/src/button.ts", page];
+  // Both units emit the imported file, and the scan joins only equal records.
+  const [webCard, uiCard] = (await Promise.all([
+    scanUnit("apps/web", webPaths, webPaths, "syntax"),
+    scanUnit("packages/ui", [card, button], [card, button], "syntax"),
+  ])).map(({ nodes }) => nodes.find((node) => node.kind === "file" && node.properties.path === card));
+  assert.ok(webCard && uiCard?.properties.content_hash);
+  assert.deepEqual({ ...webCard.properties, profile_id: null }, { ...uiCard.properties, profile_id: null });
+
+  const web = await scanUnit("apps/web", webPaths, [...webPaths, button], "semantic");
+  assert.deepEqual(web.diagnostics.filter(({ code }) => code === "web.astro_semantic_delta_discarded"), []);
+  const names = new Map(web.nodes.map((node) => [node.id, node.display_name]));
+  const rendered = web.sites
+    .filter((site) => ["renders", "hydrates", "client_boundary"].includes(site.kind))
+    .map((site) => `${site.kind} ${site.specifier} -> ${site.reason ?? site.target_ids.map((id) => names.get(id)).join()}`)
+    .sort();
+  assert.deepEqual(rendered, [
+    "renders / -> index.astro",
+    "renders Button -> astro_component_file_not_covered",
+    "renders Card -> astro_component_file_not_covered",
+    "renders Direct -> astro_component_file_not_covered",
+    "renders Guide -> astro_component_file_not_covered",
+    "renders Local -> Local.astro",
+  ]);
+});
+
 test("framework analysis profiles declare exactly their projected completeness ledger", async () => {
   const root = fileURLToPath(new URL("./fixtures/polyglot", import.meta.url));
   const files = await walkFiles(root);
