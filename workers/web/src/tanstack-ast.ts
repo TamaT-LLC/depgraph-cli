@@ -1,10 +1,13 @@
 import {
+  isComputedPropertyName,
+  isAsExpression,
   isIdentifier,
   isImportDeclaration,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
   isParenthesizedExpression,
   isPropertyAssignment,
+  isSatisfiesExpression,
   isShorthandPropertyAssignment,
   isStringLiteral,
   type Expression,
@@ -26,6 +29,12 @@ export function unwrap(expression: Expression): Expression {
   return current;
 }
 
+/** Leaves out `as` and `satisfies` too. */
+export function withoutTypes(expression: Expression): Expression {
+  const value = unwrap(expression);
+  return isAsExpression(value) || isSatisfiesExpression(value) ? withoutTypes(value.expression) : value;
+}
+
 export function literal(expression: Expression | null | undefined): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
@@ -33,8 +42,8 @@ export function literal(expression: Expression | null | undefined): string | nul
 }
 
 export function propertyName(node: Node): string | null {
-  if (isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) return node.text;
-  return null;
+  if (isComputedPropertyName(node)) return literal(node.expression);
+  return isIdentifier(node) ? node.text : literal(node as Expression);
 }
 
 type NamedProperty = PropertyAssignment | ShorthandPropertyAssignment;

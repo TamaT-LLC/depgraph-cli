@@ -39,6 +39,17 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `physical` と `__virtual.ts` の中のルートは、仮想ルートとしては出しません。中のファイルが自分のルート ID を書いているので、ファイルルートとして出ます。`physical` のディレクトリが `routesDirectory` の外にあるときと、名前が `-` で始まるときは、中のルートを出さず、`web.static_config_unresolved` で報告します。
 - 別のパッケージにあるツリーのファイルは読まず、`web.static_config_unresolved` で報告します。下のディレクトリにある設定と、`tsr.config.json`、TanStack Start の設定の `virtualRouteConfig` は読みません。
 
+## TanStack Start のサーバー関数の呼び出しを、公式の書き方でたどる
+
+- `~/fn/posts` のような別名の import と、`export { getPosts as listPosts } from "./posts"` や `export *` を通したサーバー関数の呼び出しからも、`rpc_call` を出します。これまでは、`./` や `../` で始まり、宣言のあるファイルを直接指す import だけを読み、ほかは診断も出さずに無視していました。ミドルウェアの import も同じです。拡張子を省いて `.mts`、`.mjs`、`.cts`、`.cjs` のファイルを指すときは、`./` や `../` で始まる import だけを読みます。
+- `loader: getPosts`、`loader: { handler: getPosts }`、`beforeLoad: getPosts` のように関数をそのまま渡したルートと、`useServerFn(getPosts)` を使う部品からも、`rpc_call` を出します。`useQuery({ queryFn: getPosts })` のように、ほかの関数へ渡しただけのものは、呼ぶかどうか分からないので `rpc_call` にしません。
+- 1 つのファイルに `createRoute` のルートがいくつもあるとき、`rpc_call` と `uses_middleware` は、その呼び出しやオプションを書いたルートから出します。これまでは、ファイルのうち 1 つのルートにまとめて付けていました。`__root` 以外のファイルで宣言したルート全体の親のミドルウェアも、同じファイルにある下のルートへ受け継ぎます。1 つのパッケージにルート全体の親がいくつもあるとき、`createRoute` のルートは、`getParentRoute` がたどり着く親のミドルウェアだけを受け継ぎます。`() => roots.appRoot` のように親をたどれない書き方のときは、パッケージにあるルート全体の親すべてから受け継ぎます。
+- `getParentRoute: () => roots.appRoot` のように、変数の名前でない式を返すルートがあっても、TanStack のグラフ全体が消えなくなりました。
+- 引数や内側の変数が、import したサーバー関数や `useServerFn` と同じ名前のとき、その呼び出しから `rpc_call` を出しません。
+- `const authedFn = createServerFn().middleware([auth])` のように `handler` のない宣言は、サーバー関数を作るための関数として扱い、`server_function` のノードを出しません。これまでは、呼び出せるサーバー関数として出していました。
+- `authedFn({ method: "POST" }).handler(...)` のように作ったサーバー関数を出します。HTTP メソッド、バリデーター、ミドルウェアは、もとの `authedFn` のものを受け継ぎます。変数やスプレッド、`[key]` のように値の分からない名前で渡した HTTP メソッドは、`GET` とみなさず、`http_method` を `null` にします。受け継いだミドルウェアへの `uses_middleware` は、条件 `tanstack.start.middleware_scope` の値が `handler-inherited` です。`.middleware()` を続けて何度か呼んだときは、すべてのミドルウェアを出します。
+- 大きなパッケージを複数の解析単位に分けたとき、別の単位にあるサーバー関数と `authedFn` はこれまでどおりたどれません。
+
 ## フレームワークを使う大きなパッケージを、複数の解析単位に分けて解析できる
 
 - Next.js、Astro、TanStack のパッケージを `max_unit_source_files` などの上限で複数の解析単位に分けると、`scan` が終了コード 3 で終わっていました。検出したフレームワークが単位ごとに違うと、後から取り込む単位の結果を `logical profile configuration changed between chunks` として捨てていたためです。今後は、単位ごとに検出したフレームワークの和をとります。
