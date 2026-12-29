@@ -4558,3 +4558,66 @@ fn issue_794_paths_through_a_raw_module_name_reach_its_file() {
         "file:src/match/arm.rs"
     );
 }
+
+/// Workspace of `a`, whose `u` calls `dep::f`, and `b`, whose manifest and
+/// root source the caller chooses.
+fn write_workspace_with_sibling(root: &Path, sibling_manifest: &str, sibling_source: &str) {
+    for directory in ["a/src", "b/src"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\n",
+        ),
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("a/src/lib.rs", "mod dep;\npub fn u() { dep::f(); }\n"),
+        ("a/src/dep.rs", "pub fn f() {}\n"),
+        ("b/Cargo.toml", sibling_manifest),
+        ("b/src/lib.rs", sibling_source),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+}
+
+/// Paths and specifiers of the calls that HIR resolved to one symbol.
+fn resolved_calls(result: &depgraph_rust_worker::ScanResult) -> Vec<(&str, &str)> {
+    let mut calls: Vec<_> = result
+        .sites
+        .iter()
+        .filter(|site| site.kind == "call" && site.resolution_status == ResolutionStatus::Resolved)
+        .map(|site| {
+            (
+                site.evidence[0].path.as_deref().unwrap(),
+                site.specifier.as_str(),
+            )
+        })
+        .collect();
+    calls.sort_unstable();
+    calls
+}
+
+const SIBLING_MANIFEST: &str = "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+#[test]
+fn issue_798_unlinkable_libraries_emit_the_same_calls_as_a_library() {
+    for crate_type in ["lib", "cdylib", "staticlib"] {
+        let temp = tempfile::tempdir().unwrap();
+        write_workspace_with_sibling(
+            temp.path(),
+            &format!(
+                "{SIBLING_MANIFEST}[lib]\ncrate-type = [\"{crate_type}\"]\n[dependencies]\na = {{ path = \"../a\" }}\n"
+            ),
+            "#[unsafe(no_mangle)] pub extern \"C\" fn start() { a::u(); }\n",
+        );
+        let result = scan(temp.path()).unwrap();
+        assert_eq!(
+            resolved_calls(&result),
+            [("a/src/lib.rs", "dep::f"), ("b/src/lib.rs", "a::u")],
+            "{crate_type}"
+        );
+    }
+}

@@ -10,7 +10,9 @@
 use crate::{
     RUST_TOOLCHAIN_BASELINE,
     hir_sysroot::AttestedSysroot,
-    manifest::{Dependency, DependencyKind, Package, Target, expanded_named_features},
+    manifest::{
+        Dependency, DependencyKind, Package, Target, expanded_named_features, is_library_kind,
+    },
 };
 use proc_macro2::TokenStream;
 use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Symbol};
@@ -459,6 +461,9 @@ pub(crate) struct ExternalCrateSnapshot {
     pub kind: ExternalCrateKind,
 }
 
+/// Issue code of a target left out of the model because of its kind.
+pub(crate) const TARGET_KIND_UNSUPPORTED: &str = "RUST_HIR_TARGET_KIND_UNSUPPORTED";
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) struct ProjectModelIssue {
     pub code: String,
@@ -819,13 +824,15 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             }
             if !supported_target_kind(&target.kind) {
-                return Err(ProjectModelError::unsupported(
-                    Some(&target.src_path),
-                    format!(
-                        "Cargo target kind {} is not supported by the safe project model",
+                issues.push(ProjectModelIssue {
+                    code: TARGET_KIND_UNSUPPORTED.into(),
+                    path: Some(target.src_path.clone()),
+                    reason: format!(
+                        "Cargo target kind {} was not loaded by the safe project model",
                         target.kind
                     ),
-                ));
+                });
+                continue;
             }
             if !target_selected_for_profile(package, target, profile) {
                 continue;
@@ -854,10 +861,10 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 })?;
             let test = profile.mode == HirProjectMode::Test
                 && target.test
-                && matches!(target.kind.as_str(), "example" | "test" | "bench");
+                && is_test_unit_kind(&target.kind);
             let dev_dependencies = profile.mode == HirProjectMode::Test
                 && package.workspace_member
-                && matches!(target.kind.as_str(), "example" | "test" | "bench");
+                && is_test_unit_kind(&target.kind);
             let key = crate_key(package, target);
             let root_file_index = root_file_id.index() as usize;
             let inventory_index = admitted_inventory_indices[root_file_index];
@@ -887,7 +894,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
             });
             if profile.mode == HirProjectMode::Test
                 && package.workspace_member
-                && matches!(target.kind.as_str(), "lib" | "bin")
+                && has_unit_test_harness(&target.kind)
                 && target.test
             {
                 let sysroot_dependencies = crate_sysroot_dependencies(
@@ -1123,25 +1130,20 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 continue;
             };
             let Some(dependency_key) = lib_crates.get(&dependency_package) else {
-                if packages[dependency_package]
+                let proc_macro = packages[dependency_package]
                     .targets
                     .iter()
-                    .any(|target| target.proc_macro)
-                {
-                    externals.push(ExternalCrateSnapshot {
-                        from_crate: krate.key.clone(),
-                        name: dependency.alias.clone(),
-                        kind: ExternalCrateKind::ProcMacro,
-                    });
-                    continue;
-                }
-                return Err(ProjectModelError::incomplete(
-                    Some(&package.manifest_path),
-                    format!(
-                        "local path dependency {} has no supported library crate",
-                        dependency.alias
-                    ),
-                ));
+                    .any(|target| target.proc_macro);
+                externals.push(ExternalCrateSnapshot {
+                    from_crate: krate.key.clone(),
+                    name: dependency.alias.clone(),
+                    kind: if proc_macro {
+                        ExternalCrateKind::ProcMacro
+                    } else {
+                        ExternalCrateKind::OutsideOrUnmodeledPath
+                    },
+                });
+                continue;
             };
             dependencies.insert(CrateDependencySnapshot {
                 name: dependency.alias.replace('-', "_"),
@@ -1635,7 +1637,16 @@ fn sorted_dependencies(package: &Package) -> Vec<&Dependency> {
 }
 
 fn supported_target_kind(kind: &str) -> bool {
-    matches!(kind, "lib" | "bin" | "example" | "test" | "bench")
+    has_unit_test_harness(kind) || is_test_unit_kind(kind)
+}
+
+/// Whether Cargo builds the target a second time to run its unit tests.
+fn has_unit_test_harness(kind: &str) -> bool {
+    kind == "bin" || is_library_kind(kind)
+}
+
+fn is_test_unit_kind(kind: &str) -> bool {
+    matches!(kind, "example" | "test" | "bench")
 }
 
 fn target_selected_for_profile(
@@ -1647,9 +1658,7 @@ fn target_selected_for_profile(
         return false;
     }
     match profile.mode {
-        HirProjectMode::Check | HirProjectMode::Build => {
-            !matches!(target.kind.as_str(), "example" | "test" | "bench")
-        }
+        HirProjectMode::Check | HirProjectMode::Build => !is_test_unit_kind(&target.kind),
         HirProjectMode::Test => !matches!(target.kind.as_str(), "test" | "bench") || target.test,
     }
 }
@@ -1687,8 +1696,8 @@ fn workspace_package_uses_dev_dependencies(
                 && !target.proc_macro
                 && target_selected_for_profile(package, target, profile)
                 && target_required_features_are_enabled(target, features)
-                && (matches!(target.kind.as_str(), "example" | "test" | "bench")
-                    || (matches!(target.kind.as_str(), "lib" | "bin") && target.test))
+                && (is_test_unit_kind(&target.kind)
+                    || (has_unit_test_harness(&target.kind) && target.test))
         })
 }
 
@@ -3624,5 +3633,113 @@ mod tests {
         .expect("custom cfg! must fail closed with pre-extracted facts");
         assert_eq!(err.kind, ProjectModelErrorKind::UnsupportedInput);
         assert!(err.reason.contains("pre_extracted_custom"));
+    }
+
+    fn check_profile() -> HirProjectProfile {
+        HirProjectProfile {
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            mode: HirProjectMode::Check,
+            requested_features: Vec::new(),
+        }
+    }
+
+    fn build_model(
+        packages: &[Package],
+        inventory: &[InventorySource],
+        profile: &HirProjectProfile,
+    ) -> std::result::Result<SafeProjectModel, ProjectModelError> {
+        build_safe_project_model(packages, inventory, profile, Path::new(""))
+    }
+
+    fn loaded_packages(model: &SafeProjectModel) -> BTreeSet<&str> {
+        model
+            .snapshot()
+            .crates
+            .iter()
+            .map(|krate| krate.package.as_str())
+            .collect()
+    }
+
+    /// `user` depends on `provided`; neither has a build script.
+    fn user_and_provided(
+        user_source: &str,
+        provided_kind: &str,
+    ) -> (Vec<Package>, Vec<InventorySource>) {
+        let mut user = package(
+            "user",
+            "2024",
+            "user",
+            vec![target("user", "lib", "user/src/lib.rs")],
+        );
+        user.dependencies = vec![dependency(
+            "provided",
+            Some("provided"),
+            DependencyKind::Normal,
+            None,
+        )];
+        let provided = package(
+            "provided",
+            "2024",
+            "provided",
+            vec![target("provided", provided_kind, "provided/src/lib.rs")],
+        );
+        let inventory = vec![
+            source(Some(0), "user/src/lib.rs", user_source),
+            source(Some(1), "provided/src/lib.rs", "pub fn f() {}\n"),
+        ];
+        (vec![user, provided], inventory)
+    }
+
+    #[test]
+    fn issue_798_unlinkable_libraries_are_loaded_without_dependents() {
+        for kind in ["cdylib", "staticlib"] {
+            let (packages, inventory) = user_and_provided("pub fn u() {}\n", kind);
+            for (mode, crate_count) in [(HirProjectMode::Check, 2), (HirProjectMode::Test, 4)] {
+                let profile = HirProjectProfile {
+                    mode,
+                    ..check_profile()
+                };
+                let mut packages = packages.clone();
+                packages[1].targets[0].test = true;
+                let model = build_model(&packages, &inventory, &profile).unwrap();
+                assert_eq!(model.snapshot().crates.len(), crate_count, "{kind}");
+                assert_eq!(
+                    model
+                        .snapshot()
+                        .crates
+                        .iter()
+                        .filter(|krate| krate.target_kind == kind)
+                        .count(),
+                    crate_count / 2
+                );
+                assert!(
+                    model
+                        .snapshot()
+                        .crates
+                        .iter()
+                        .all(|krate| krate.dependencies.is_empty())
+                );
+                assert!(model.snapshot().externals.iter().any(|external| {
+                    external.name == "provided"
+                        && external.kind == ExternalCrateKind::OutsideOrUnmodeledPath
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_798_an_unknown_target_kind_leaves_out_only_that_target() {
+        let (packages, inventory) = user_and_provided("pub fn u() {}\n", "future-kind");
+        let model = build_model(&packages, &inventory, &check_profile()).unwrap();
+        assert_eq!(loaded_packages(&model), BTreeSet::from(["user"]));
+        let left_out: Vec<_> = model
+            .snapshot()
+            .issues
+            .iter()
+            .filter(|issue| issue.code == TARGET_KIND_UNSUPPORTED)
+            .collect();
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].path.as_deref(), Some("provided/src/lib.rs"));
+        assert!(left_out[0].reason.contains("future-kind"));
     }
 }
