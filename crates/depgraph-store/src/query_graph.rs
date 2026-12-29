@@ -22,19 +22,22 @@ use rusqlite::{Connection, Row};
 use serde_json::Value;
 
 use crate::{
-    EdgeRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ScanRecord, SiteRecord, Store,
+    EdgeRecord, EvidenceRecord, GraphSnapshot, NodeRecord, ProfileMatrixRecord, ScanRecord,
+    SiteRecord, Store,
+    diff::is_declaration,
     plain_scan_of_snapshot,
     profile_matrix::{
         EffectiveProfile, FirstEvidence, PhaseTally, ProfileTallies, correlate_sites,
         correlated_fields, effective_profiles, phase_index, profile_matrix_without_correlations,
     },
     read::{
-        EDGES, EVIDENCE, NODES, SITES, edge_record, evidence_record, load_file_coverage,
-        node_record, site_record, sort_evidence,
+        EDGES, EVIDENCE, NODES, SITES, edge_record, edge_record_with, evidence_record,
+        load_file_coverage, load_nodes, node_record, site_record, sort_evidence,
     },
     read_cache,
     row_scan::{
-        RecordTable, RowBatch, RowCells, load_some_records, select_many_records, visit_rows,
+        RecordTable, RowBatch, RowCells, load_records, load_some_records, select_many_records,
+        visit_rows,
     },
     snapshot::{load_empty_graph, load_scan_record},
 };
@@ -346,8 +349,8 @@ pub struct NodeColumns<'a> {
 
 /// A plain scan snapshot whose records can be read selectively.
 pub struct QueryGraphSource<'a> {
-    connection: &'a Connection,
-    scan_id: String,
+    pub(crate) connection: &'a Connection,
+    pub(crate) scan_id: String,
 }
 
 /// Whether one of the strings in the JSON text `properties` can be in `paths`.
@@ -463,6 +466,11 @@ impl QueryGraphSource<'_> {
         Ok(nodes)
     }
 
+    /// Every node, by ID.
+    pub fn all_nodes(&self) -> Result<Vec<NodeRecord>> {
+        load_nodes(self.connection, &self.scan_id)
+    }
+
     /// The nodes with these IDs, in the order of `ids`.
     pub fn nodes_by_id<'b>(
         &self,
@@ -563,12 +571,35 @@ impl QueryGraphSource<'_> {
         })
     }
 
+    /// Every node and every edge. The edges come without their conditions, and
+    /// the graph without sites, evidence and profile matrix.
+    pub fn nodes_and_edges(&self) -> Result<GraphSnapshot> {
+        let mut edges = load_records(self.connection, &EDGES, &self.scan_id, |row| {
+            edge_record_with(row, Value::Null)
+        })?;
+        edges.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        Ok(GraphSnapshot {
+            edges,
+            ..self.graph_of_nodes(self.all_nodes()?)?
+        })
+    }
+
     /// The IDs of the nodes of one kind.
     pub fn node_ids(&self, kind: &str) -> Result<Vec<String>> {
         let ids = self
             .connection
             .prepare_cached("SELECT id FROM nodes WHERE scan_id=?1 AND kind=?2")?
             .query_map([self.scan_id.as_str(), kind], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// The IDs of all nodes, sorted.
+    pub fn all_node_ids(&self) -> Result<Vec<String>> {
+        let ids = self
+            .connection
+            .prepare_cached("SELECT id FROM nodes WHERE scan_id=?1 ORDER BY id")?
+            .query_map([self.scan_id.as_str()], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(ids)
     }
@@ -580,6 +611,10 @@ impl QueryGraphSource<'_> {
 
     pub fn node_count(&self) -> Result<usize> {
         self.count("nodes")
+    }
+
+    pub(crate) fn site_count(&self) -> Result<usize> {
+        self.count("sites")
     }
 
     pub fn edge_count(&self) -> Result<usize> {
@@ -609,7 +644,7 @@ impl QueryGraphSource<'_> {
             })?;
         Ok(GraphSize {
             nodes: self.count("nodes")?,
-            sites: self.count("sites")?,
+            sites: self.site_count()?,
             edges: self.count("edges")?,
             evidence: usize::try_from(evidence)?,
             evidence_per_owner: usize::try_from(evidence_per_owner)?,
@@ -788,6 +823,35 @@ impl QueryGraphSource<'_> {
         }
         graph.file_coverage = load_file_coverage(self.connection, &self.scan_id)?;
         Ok(())
+    }
+
+    /// The graph of `nodes` with the edges that say where the nodes with the IDs
+    /// `declared` are declared, and the evidence of these edges.
+    pub fn graph_of_declarations(
+        &self,
+        nodes: Vec<NodeRecord>,
+        declared: &[String],
+    ) -> Result<GraphSnapshot> {
+        let mut graph = self.graph_of_nodes(nodes)?;
+        let targets = declared.iter().map(String::as_str);
+        graph.edges = self.records_with(&EDGES, "target", targets, edge_record)?;
+        graph.edges.retain(|edge| is_declaration(&edge.kind));
+        graph.edges.sort_by(|left, right| left.id.cmp(&right.id));
+        graph.evidence = self.evidence_of_edges(graph.edges.iter().map(|edge| &edge.id))?;
+        sort_evidence(&mut graph.evidence);
+        Ok(graph)
+    }
+
+    pub(crate) fn evidence_of_edges<'b>(
+        &self,
+        ids: impl IntoIterator<Item = &'b String>,
+    ) -> Result<Vec<EvidenceRecord>> {
+        self.records_with(
+            &EVIDENCE,
+            "owner_type='edge' AND owner_id",
+            ids.into_iter().map(String::as_str),
+            evidence_record,
+        )
     }
 
     /// The part of the graph with the sites that have `resolution_status` and
@@ -1058,7 +1122,7 @@ impl QueryGraphSource<'_> {
         Ok(edges)
     }
 
-    fn records_by_rowid<T: Send>(
+    pub(crate) fn records_by_rowid<T: Send>(
         &self,
         table: &RecordTable,
         rowids: impl Iterator<Item = i64>,

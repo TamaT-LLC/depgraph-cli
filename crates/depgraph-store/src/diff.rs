@@ -153,7 +153,7 @@ impl Store {
         }
         let from = self.load_completed_snapshot_shared(from_snapshot_id)?;
         let to = self.load_completed_snapshot_shared(to_snapshot_id)?;
-        diff_graph_snapshots_ref(from_snapshot_id, to_snapshot_id, &from, &to)
+        diff_graphs(from_snapshot_id, to_snapshot_id, &from, &to)
     }
 }
 
@@ -163,10 +163,11 @@ pub fn diff_graph_snapshots(
     from: GraphSnapshot,
     to: GraphSnapshot,
 ) -> Result<GraphSnapshotDiff> {
-    diff_graph_snapshots_ref(from_snapshot_id, to_snapshot_id, &from, &to)
+    diff_graphs(from_snapshot_id, to_snapshot_id, &from, &to)
 }
 
-fn diff_graph_snapshots_ref(
+/// [`diff_graph_snapshots`] of borrowed graphs.
+pub fn diff_graphs(
     from_snapshot_id: &str,
     to_snapshot_id: &str,
     from: &GraphSnapshot,
@@ -536,15 +537,20 @@ fn semantic_identity_shape(identity: &Value) -> Option<Value> {
     Some(Value::Object(shape))
 }
 
+/// Whether an edge of this kind says where its target is declared, which helps
+/// to find renamed nodes.
+#[must_use]
+pub fn is_declaration(edge_kind: &str) -> bool {
+    matches!(edge_kind, "declares" | "contains")
+}
+
 fn node_source_evidence(
     snapshot: &GraphSnapshot,
     wanted_node_ids: &HashSet<&str>,
 ) -> BTreeMap<String, Vec<EvidenceRecord>> {
     let mut owner_targets = HashMap::<(&str, &str), &str>::new();
     for edge in &snapshot.edges {
-        if matches!(edge.kind.as_str(), "declares" | "contains")
-            && wanted_node_ids.contains(edge.target.as_str())
-        {
+        if is_declaration(&edge.kind) && wanted_node_ids.contains(edge.target.as_str()) {
             owner_targets.insert(("edge", edge.id.as_str()), edge.target.as_str());
         }
     }
