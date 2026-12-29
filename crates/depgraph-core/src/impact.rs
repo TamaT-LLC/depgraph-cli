@@ -4139,7 +4139,7 @@ pub(crate) mod tests {
         snapshot
     }
 
-    fn git_change(status: &str, path: &str) -> GitChange {
+    pub(crate) fn git_change(status: &str, path: &str) -> GitChange {
         GitChange {
             status: status.to_owned(),
             similarity: None,
