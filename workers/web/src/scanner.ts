@@ -3550,8 +3550,8 @@ export async function scan(
       });
     }
     const isTanStackFile = tanStackDependency(owner) !== null;
-    for (const dependency of extraction.dependencies) {
-      const resolved = await resolver.resolve(dependency, file, owner);
+    const sites = await Promise.all(extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)));
+    for (const { dependency, resolution: resolved } of sites.flat()) {
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;
