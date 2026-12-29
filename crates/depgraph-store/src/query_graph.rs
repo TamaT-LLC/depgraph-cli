@@ -39,7 +39,7 @@ use crate::{
 
 /// Numbers strings in the order they are first added, keeping them in one
 /// allocation.
-struct IdTable {
+pub(crate) struct IdTable {
     hasher: RandomState,
     text: String,
     ends: Vec<usize>,
@@ -47,8 +47,8 @@ struct IdTable {
     slots: Vec<u32>,
 }
 
-impl IdTable {
-    fn new() -> Self {
+impl Default for IdTable {
+    fn default() -> Self {
         Self {
             hasher: RandomState::new(),
             text: String::new(),
@@ -56,12 +56,14 @@ impl IdTable {
             slots: vec![0; 1_024],
         }
     }
+}
 
-    fn len(&self) -> usize {
+impl IdTable {
+    pub(crate) fn len(&self) -> usize {
         self.ends.len()
     }
 
-    fn get(&self, number: usize) -> &str {
+    pub(crate) fn get(&self, number: usize) -> &str {
         let from = number.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.text[from..self.ends[number]]
     }
@@ -88,11 +90,11 @@ impl IdTable {
         Some(*last)
     }
 
-    fn lookup(&self, id: &str) -> Option<usize> {
+    pub(crate) fn lookup(&self, id: &str) -> Option<usize> {
         (self.slots[self.slot(id)] as usize).checked_sub(1)
     }
 
-    fn insert(&mut self, id: &str) -> Result<usize> {
+    pub(crate) fn insert(&mut self, id: &str) -> Result<usize> {
         let slot = self.slot(id);
         if let Some(number) = (self.slots[slot] as usize).checked_sub(1) {
             return Ok(number);
@@ -485,7 +487,7 @@ impl QueryGraphSource<'_> {
     }
 
     pub fn edge_endpoints(&self) -> Result<EdgeEndpoints> {
-        let mut nodes = IdTable::new();
+        let mut nodes = IdTable::default();
         let mut edges = Vec::new();
         visit_rows(
             self.connection,
@@ -505,14 +507,14 @@ impl QueryGraphSource<'_> {
 
     pub fn edge_index(&self) -> Result<EdgeIndex> {
         let mut index = EdgeIndex {
-            node_ids: IdTable::new(),
-            edge_ids: IdTable::new(),
+            node_ids: IdTable::default(),
+            edge_ids: IdTable::default(),
             axes: Vec::new(),
             edges: Vec::new(),
             site_hasher: RandomState::new(),
         };
         // A large repository has thousands of profiles, and so of axes.
-        let mut axes_keys = IdTable::new();
+        let mut axes_keys = IdTable::default();
         let mut key = String::new();
         visit_rows(
             self.connection,
@@ -723,7 +725,7 @@ impl QueryGraphSource<'_> {
 
     fn site_index(&self, effective: &BTreeMap<&str, EffectiveProfile>) -> Result<SiteIndex> {
         let mut index = SiteIndex {
-            ids: IdTable::new(),
+            ids: IdTable::default(),
             sites: Vec::new(),
         };
         let hasher = RandomState::new();

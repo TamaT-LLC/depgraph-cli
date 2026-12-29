@@ -5,9 +5,7 @@
 //! once instead, so a full read is several times faster even when the caller
 //! then has to sort the records.
 
-use std::ops::Range;
-
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, Params, Row,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
@@ -86,23 +84,50 @@ impl RecordTable {
     pub(crate) fn column_list(&self) -> String {
         self.columns.join(", ")
     }
+
+    /// The place of the column `name` in a row.
+    pub(crate) fn column(&self, name: &str) -> usize {
+        self.columns
+            .iter()
+            .position(|column| *column == name)
+            .expect("a column of the table")
+    }
+
+    /// The statement that reads the rows for which `condition` holds.
+    pub(crate) fn select(&self, condition: &str) -> String {
+        format!(
+            "SELECT {} FROM {} WHERE {condition}",
+            self.column_list(),
+            self.name
+        )
+    }
 }
 
-#[derive(Clone)]
-enum Cell {
+#[derive(Clone, Copy)]
+enum CellKind {
     Null,
-    Integer(i64),
-    Real(f64),
-    Text(Range<usize>),
-    Blob(Range<usize>),
+    Integer,
+    Real,
+    Text,
+    Blob,
+}
+
+/// A value among the bytes of its batch.
+#[derive(Clone, Copy)]
+struct Cell {
+    start: u32,
+    end: u32,
+    kind: CellKind,
 }
 
 /// Rows of a [`RecordTable`] copied out of SQLite, so that they can be decoded
-/// later or on another thread.
+/// later or on another thread. Many columns repeat the value of the row before,
+/// which is then stored once.
 pub(crate) struct RowBatch {
     columns: &'static [&'static str],
     bytes: Vec<u8>,
     cells: Vec<Cell>,
+    value_bytes: usize,
 }
 
 impl RowBatch {
@@ -111,46 +136,104 @@ impl RowBatch {
             columns: table.columns,
             bytes: Vec::new(),
             cells: Vec::new(),
+            value_bytes: 0,
         }
     }
 
     pub(crate) fn push(&mut self, row: &Row<'_>) -> Result<()> {
         for column in 0..self.columns.len() {
-            let from = self.bytes.len();
-            let cell = match row.get_ref(column)? {
-                ValueRef::Null => Cell::Null,
-                ValueRef::Integer(value) => Cell::Integer(value),
-                ValueRef::Real(value) => Cell::Real(value),
-                ValueRef::Text(value) => {
-                    self.bytes.extend_from_slice(value);
-                    Cell::Text(from..self.bytes.len())
+            let value = row.get_ref(column)?;
+            let above = self.cells.len().checked_sub(self.columns.len());
+            let cell = match above {
+                // Zeros of either sign are equal but differ in their bytes.
+                Some(above)
+                    if self.value(above) == value && !matches!(value, ValueRef::Real(_)) =>
+                {
+                    self.cells[above]
                 }
-                ValueRef::Blob(value) => {
-                    self.bytes.extend_from_slice(value);
-                    Cell::Blob(from..self.bytes.len())
-                }
+                _ => self.append(value)?,
             };
+            self.value_bytes += (cell.end - cell.start) as usize;
             self.cells.push(cell);
         }
         Ok(())
     }
 
-    /// The size of the texts and blobs.
-    pub(crate) fn byte_len(&self) -> usize {
-        self.bytes.len()
+    fn append(&mut self, value: ValueRef<'_>) -> Result<Cell> {
+        let start = self.bytes.len();
+        let kind = match value {
+            ValueRef::Null => CellKind::Null,
+            ValueRef::Integer(value) => {
+                self.bytes.extend_from_slice(&value.to_le_bytes());
+                CellKind::Integer
+            }
+            ValueRef::Real(value) => {
+                self.bytes.extend_from_slice(&value.to_le_bytes());
+                CellKind::Real
+            }
+            ValueRef::Text(value) => {
+                self.bytes.extend_from_slice(value);
+                CellKind::Text
+            }
+            ValueRef::Blob(value) => {
+                self.bytes.extend_from_slice(value);
+                CellKind::Blob
+            }
+        };
+        let offset = |bytes| u32::try_from(bytes).context("too many bytes in a row batch");
+        Ok(Cell {
+            start: offset(start)?,
+            end: offset(self.bytes.len())?,
+            kind,
+        })
     }
 
-    fn len(&self) -> usize {
+    /// Gives back the memory reserved for further rows.
+    pub(crate) fn shrink(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.cells.shrink_to_fit();
+    }
+
+    fn value(&self, cell: usize) -> ValueRef<'_> {
+        let Cell { start, end, kind } = self.cells[cell];
+        let bytes = &self.bytes[start as usize..end as usize];
+        let number = || bytes.try_into().expect("a number has eight bytes");
+        match kind {
+            CellKind::Null => ValueRef::Null,
+            CellKind::Integer => ValueRef::Integer(i64::from_le_bytes(number())),
+            CellKind::Real => ValueRef::Real(f64::from_le_bytes(number())),
+            CellKind::Text => ValueRef::Text(bytes),
+            CellKind::Blob => ValueRef::Blob(bytes),
+        }
+    }
+
+    /// The size of all values, however often one repeats.
+    pub(crate) fn value_bytes(&self) -> usize {
+        self.value_bytes
+    }
+
+    /// The memory that the rows take.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.bytes.len() + self.cells.len() * size_of::<Cell>()
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.cells.len() / self.columns.len()
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = RowCells<'_>> {
-        self.cells
-            .chunks_exact(self.columns.len())
-            .map(|cells| RowCells { batch: self, cells })
+        (0..self.cells.len())
+            .step_by(self.columns.len())
+            .map(|first_cell| RowCells {
+                batch: self,
+                first_cell,
+            })
     }
 
-    pub(crate) fn decode<T>(&self, decode: impl Fn(RowCells<'_>) -> Result<T>) -> Result<Vec<T>> {
+    pub(crate) fn decode<T>(
+        &self,
+        decode: impl FnMut(RowCells<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         self.rows().map(decode).collect()
     }
 }
@@ -159,18 +242,13 @@ impl RowBatch {
 #[derive(Clone, Copy)]
 pub(crate) struct RowCells<'a> {
     batch: &'a RowBatch,
-    cells: &'a [Cell],
+    first_cell: usize,
 }
 
 impl<'a> RowCells<'a> {
     fn value(self, column: usize) -> ValueRef<'a> {
-        match &self.cells[column] {
-            Cell::Null => ValueRef::Null,
-            Cell::Integer(value) => ValueRef::Integer(*value),
-            Cell::Real(value) => ValueRef::Real(*value),
-            Cell::Text(range) => ValueRef::Text(&self.batch.bytes[range.clone()]),
-            Cell::Blob(range) => ValueRef::Blob(&self.batch.bytes[range.clone()]),
-        }
+        assert!(column < self.batch.columns.len(), "a column of the row");
+        self.batch.value(self.first_cell + column)
     }
 
     /// Does what [`Row::get`] does with a failed conversion.
@@ -233,8 +311,32 @@ pub(crate) fn load_some_records<T: Send>(
     scan_id: &str,
     decode: impl Fn(RowCells<'_>) -> Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
+    map_rows(
+        connection,
+        table,
+        scan_id,
+        |batch| batch.decode(&decode),
+        Vec::new(),
+        |records, batch| {
+            records.extend(batch.into_iter().flatten());
+            Ok(())
+        },
+    )
+}
+
+/// Maps the rows of `scan_id` in storage order, a batch at a time and on
+/// several threads when there are enough rows, and consumes the results in that
+/// order.
+pub(crate) fn map_rows<R: Send, O: Send>(
+    connection: &Connection,
+    table: &RecordTable,
+    scan_id: &str,
+    map: impl Fn(&RowBatch) -> Result<R> + Sync,
+    output: O,
+    consume: impl FnMut(&mut O, R) -> Result<()> + Send,
+) -> Result<O> {
     let Some((first, last)) = rowid_range(connection, table.name, scan_id)? else {
-        return Ok(Vec::new());
+        return Ok(output);
     };
     let columns = table.column_list();
     produce_then_map(
@@ -251,34 +353,27 @@ pub(crate) fn load_some_records<T: Send>(
                 )
             })
         },
-        |batch| batch.decode(&decode),
-        Vec::new(),
-        |records, batch| {
-            records.extend(batch.into_iter().flatten());
-            Ok(())
-        },
+        |batch| map(&batch),
+        output,
+        consume,
     )
 }
 
-/// Runs the statement `SELECT <columns of table> FROM <table> WHERE
-/// <condition>` once for each of `parameters` and decodes the rows it finds.
+/// Reads the rows for which `condition` holds, once for each of `parameters`,
+/// and decodes them.
 pub(crate) fn select_records<T, P: Params>(
     connection: &Connection,
     table: &RecordTable,
     condition: &str,
     parameters: impl IntoIterator<Item = P>,
-    decode: impl Fn(RowCells<'_>) -> Result<T>,
+    mut decode: impl FnMut(RowCells<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {} FROM {} WHERE {condition}",
-        table.column_list(),
-        table.name
-    ))?;
+    let mut statement = connection.prepare_cached(&table.select(condition))?;
     let mut records = Vec::new();
     in_batches(
         table,
         &mut |batch| {
-            records.append(&mut batch.decode(&decode)?);
+            records.append(&mut batch.decode(&mut decode)?);
             Ok(())
         },
         |visit| {
@@ -306,17 +401,15 @@ pub(crate) fn map_ordered_rows<R: Send, O: Send>(
     output: O,
     consume: impl FnMut(&mut O, R) -> Result<()> + Send,
 ) -> Result<O> {
-    let (name, columns, key) = (table.name, table.column_list(), table.key);
     let most_rows = connection
-        .prepare_cached(&format!("SELECT ifnull(max(rowid), 0) FROM {name}"))?
+        .prepare_cached(&format!("SELECT ifnull(max(rowid), 0) FROM {}", table.name))?
         .query_row([], |row| row.get::<_, i64>(0))?;
+    let ordered = table.select(&format!("scan_id=?1 {filter} ORDER BY {}", table.key));
     produce_then_map(
         usize::try_from(most_rows).unwrap_or_default(),
         |hand_over| {
             in_batches(table, hand_over, |visit| {
-                let mut statement = connection.prepare_cached(&format!(
-                    "SELECT {columns} FROM {name} WHERE scan_id=?1 {filter} ORDER BY {key}"
-                ))?;
+                let mut statement = connection.prepare_cached(&ordered)?;
                 let mut rows = statement.query([scan_id])?;
                 while let Some(row) = rows.next()? {
                     visit(row)?;
@@ -330,8 +423,9 @@ pub(crate) fn map_ordered_rows<R: Send, O: Send>(
     )
 }
 
-/// A batch ends with the row that reaches this many bytes, so that the batches
-/// in flight stay small when the rows are large.
+/// A batch ends with the row whose values reach this many bytes, so that the
+/// batches in flight, and what is made of them, stay small when the rows are
+/// large.
 const BATCH_BYTES: usize = 16 * 1024;
 
 fn in_batches(
@@ -342,7 +436,7 @@ fn in_batches(
     let mut batch = RowBatch::new(table);
     let visited = visit_rows(&mut |row| {
         batch.push(row)?;
-        if batch.len() == CHUNK_ITEMS || batch.byte_len() >= BATCH_BYTES {
+        if batch.len() == CHUNK_ITEMS || batch.value_bytes() >= BATCH_BYTES {
             hand_over(std::mem::replace(&mut batch, RowBatch::new(table)))?;
         }
         Ok(())
@@ -350,4 +444,42 @@ fn in_batches(
     // The rows before a failure may hold an earlier one.
     hand_over(batch)?;
     visited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_returns_the_values_of_every_row() -> Result<()> {
+        const TABLE: RecordTable = RecordTable {
+            name: "rows",
+            columns: &["value", "text"],
+            key: "value",
+        };
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE rows (value, text);
+             INSERT INTO rows VALUES
+                 (1, 'same'), (1, 'same'), ('1', 'other'), (x'31', 'other'), (NULL, ''),
+                 (0.0, 'same'), (-0.0, 'same'), (-0.0, 'same'), (0, NULL), (NULL, NULL);",
+        )?;
+        let mut statement = connection.prepare("SELECT value, text FROM rows ORDER BY rowid")?;
+        let mut batch = RowBatch::new(&TABLE);
+        let mut expected = Vec::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            batch.push(row)?;
+            for column in 0..2 {
+                expected.push(format!("{:?}", row.get_ref(column)?));
+            }
+        }
+        let found = batch
+            .rows()
+            .flat_map(|row| (0..2).map(move |column| format!("{:?}", row.value(column))))
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected);
+        assert!(expected.contains(&"Real(-0.0)".to_owned()));
+        Ok(())
+    }
 }

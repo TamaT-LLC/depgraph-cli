@@ -5,6 +5,7 @@
 //! scripts, or project code.  The resulting plan is the hand-off between
 //! discovery and the execution/checkpoint layers.
 
+pub(crate) use depgraph_store::web_import_package_name;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
@@ -2903,16 +2904,6 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
             .any(|extension| path.ends_with(extension));
         web_imports::extract(&text, is_javascript)
     }
-}
-
-pub(crate) fn web_import_package_name(specifier: &str) -> &str {
-    let mut boundaries = specifier.match_indices('/');
-    if specifier.starts_with('@') {
-        boundaries.next();
-    }
-    boundaries
-        .next()
-        .map_or(specifier, |(end, _)| &specifier[..end])
 }
 
 fn quoted_value(value: &str) -> Option<String> {
