@@ -11,6 +11,7 @@ import {
   type ImportAttributes,
   type ImportDeclaration,
   type ImportEqualsDeclaration,
+  type MetaProperty,
   type NewExpression,
   type Node,
   type SourceFile,
@@ -21,6 +22,7 @@ import type {
   TypeScriptRawDefinitionEndpoint,
   TypeScriptSemanticIssue,
 } from "./typescript-semantic";
+import { IMPORT_CALL_PHASES } from "./imports";
 import type { Condition } from "./types";
 
 export const MAX_AST_NODES = 1_000_000;
@@ -211,6 +213,11 @@ export function hasUnpairedSurrogate(value: string): boolean {
     } else if (code >= 0xdc00 && code <= 0xdfff) return true;
   }
   return false;
+}
+
+/** Cuts a text to a limit. Half of a surrogate pair left at the cut becomes U+FFFD. */
+export function boundedSpecifier(text: string, maxChars = MAX_SPECIFIER_CHARS): string {
+  return text.slice(0, maxChars).toWellFormed();
 }
 
 export function isCanonicalRelativePath(value: string): boolean {
@@ -680,12 +687,51 @@ export function callOccurrenceKind(node: CallExpression | NewExpression | Tagged
   }
 }
 
+export function calleeText(
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  sourceFile: SourceFile,
+): string {
+  return callCallee(node).getText(sourceFile) || "<call>";
+}
+
 export function callSpecifier(
   node: CallExpression | NewExpression | TaggedTemplateExpression,
   sourceFile: SourceFile,
 ): string {
-  const text = callCallee(node).getText(sourceFile);
-  return (text.length === 0 ? "<call>" : text).slice(0, MAX_SPECIFIER_CHARS);
+  return boundedSpecifier(calleeText(node, sourceFile));
+}
+
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+}
+
+/**
+ * Whether a call loads a module through `import(...)`, `import.defer(...)`, or
+ * `import.source(...)`. The compiler panics when it is asked for the symbol of
+ * the last two callees, so callers must check this before any symbol query.
+ */
+export function isImportCallee(callee: Node): boolean {
+  if (callee.kind === SyntaxKind.ImportKeyword) return true;
+  if (callee.kind !== SyntaxKind.MetaProperty) return false;
+  const { keywordToken, name } = callee as MetaProperty;
+  return keywordToken === SyntaxKind.ImportKeyword && IMPORT_CALL_PHASES.has(name.text);
+}
+
+function isUnshadowedRequire(callee: Node): boolean {
+  return callee.kind === SyntaxKind.Identifier
+    && (callee as Identifier).text === "require"
+    && !isLexicallyShadowedBinding(callee, "require", true);
+}
+
+/**
+ * The loader that a callee names: `import`, including its phases, or a
+ * `require` that no local binding shadows. `require` still needs a symbol
+ * query to rule out an ambient lookalike.
+ */
+export function lexicalModuleLoader(callee: Node): "import" | "require" | null {
+  if (isImportCallee(callee)) return "import";
+  return isUnshadowedRequire(callee) ? "require" : null;
 }
 
 export async function isModuleLoaderCall(
@@ -693,12 +739,8 @@ export async function isModuleLoaderCall(
   checker: Checker,
   counter: QueryCounter,
 ): Promise<boolean> {
-  if (node.expression.kind === SyntaxKind.ImportKeyword) return true;
-  if (
-    node.expression.kind !== SyntaxKind.Identifier
-    || (node.expression as Identifier).text !== "require"
-    || isLexicallyShadowedBinding(node.expression, "require", true)
-  ) return false;
+  const loader = lexicalModuleLoader(node.expression);
+  if (loader !== "require") return loader === "import";
   const symbol = await querySymbol(checker, node.expression, counter, "call-graph require callee");
   return symbol === undefined || await isAmbientRequireSymbol(symbol, counter);
 }
