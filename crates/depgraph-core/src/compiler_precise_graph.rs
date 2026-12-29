@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
@@ -18,8 +21,9 @@ use crate::{
     BuildAudit, BuildOutcomeKind, COMPILER_PACK_RUST_RELEASE, COMPILER_PACK_RUSTC_COMMIT,
     COMPILER_PACK_TOOLCHAIN_CHANNEL, COMPILER_PRECISE_CONTRACT_VERSION,
     COMPILER_PRECISE_INVOCATION_ADAPTER, COMPILER_PRECISE_INVOCATION_ADAPTER_VERSION,
-    CompilerPackAttestation, RustCargoUnitGraph, RustCompilerCallResolution,
-    RustCompilerInvocationLedger, RustCompilerMirLedger, RustCompilerMirSpan, RustCompilerMirUnit,
+    CompilerPackAttestation, RustCargoTarget, RustCargoUnitGraph, RustCompilerCallResolution,
+    RustCompilerInvocationLedger, RustCompilerMirDefinition, RustCompilerMirLedger,
+    RustCompilerMirSpan, RustCompilerMirUnit, build::path_in_scan,
     compiler_invocation_attempt_digest, validate_compiler_invocation_ledger_identity,
     validate_compiler_invocation_unit_graph, validate_compiler_mir_ledger_identity,
 };
@@ -73,7 +77,7 @@ fn enum_string(value: &impl Serialize) -> Result<String> {
         .context("compiler-precise enum did not serialize as a string")
 }
 
-fn base_node(node: &NodeRecord) -> Result<GraphNode> {
+pub(crate) fn base_node(node: &NodeRecord) -> Result<GraphNode> {
     Ok(GraphNode {
         id: node.id.clone(),
         kind: node.kind.clone(),
@@ -152,6 +156,7 @@ fn build_properties(
 }
 
 struct EvidenceContext<'a> {
+    root_in_scan: &'a str,
     audit: &'a BuildAudit,
     pack: &'a CompilerPackAttestation,
     graph: &'a RustCargoUnitGraph,
@@ -160,6 +165,36 @@ struct EvidenceContext<'a> {
 }
 
 impl EvidenceContext<'_> {
+    /// The compiler records repository paths from the build root. The scanned
+    /// graph has them from the scan root. Package IDs stay as they are, because
+    /// the unit IDs are digests of them.
+    fn source_path_in_scan<'a>(&self, source_path: &'a str) -> Cow<'a, str> {
+        match source_path.strip_prefix("repo://") {
+            Some(path) if !self.root_in_scan.is_empty() => {
+                Cow::Owned(format!("repo://{}", path_in_scan(self.root_in_scan, path)))
+            }
+            _ => Cow::Borrowed(source_path),
+        }
+    }
+
+    fn span_in_scan(&self, span: &RustCompilerMirSpan) -> RustCompilerMirSpan {
+        RustCompilerMirSpan {
+            source_path: self.source_path_in_scan(&span.source_path).into_owned(),
+            ..span.clone()
+        }
+    }
+
+    fn definition_in_scan(
+        &self,
+        definition: &RustCompilerMirDefinition,
+    ) -> RustCompilerMirDefinition {
+        RustCompilerMirDefinition {
+            definition_id: definition.definition_id.clone(),
+            path: definition.path.clone(),
+            span: self.span_in_scan(&definition.span),
+        }
+    }
+
     fn evidence(
         &self,
         logical_path: &str,
@@ -167,14 +202,12 @@ impl EvidenceContext<'_> {
         unit: Option<&RustCompilerMirUnit>,
         span: Option<&RustCompilerMirSpan>,
     ) -> Vec<Evidence> {
+        let source_path = span.map(|span| self.source_path_in_scan(&span.source_path));
         let primary = Evidence {
             kind: EvidenceKind::Build,
             extractor: self.audit.adapter.clone(),
             extractor_version: self.audit.adapter_version.clone(),
-            path: Some(span.map_or_else(
-                || logical_path.to_owned(),
-                |value| value.source_path.clone(),
-            )),
+            path: Some(source_path.as_deref().unwrap_or(logical_path).to_owned()),
             start_line: span.map(|value| value.start_line),
             start_column: span.map(|value| value.start_column),
             end_line: span.map(|value| value.end_line),
@@ -188,7 +221,7 @@ impl EvidenceContext<'_> {
                 kind: EvidenceKind::Source,
                 extractor: "compiler-source-correlation".to_owned(),
                 extractor_version: COMPILER_PRECISE_GRAPH_CONTRACT_VERSION.to_owned(),
-                path: Some(span.source_path.clone()),
+                path: source_path.map(Cow::into_owned),
                 start_line: Some(span.start_line),
                 start_column: Some(span.start_column),
                 end_line: Some(span.end_line),
@@ -214,12 +247,16 @@ struct GraphArtifact<'a> {
 
 fn generated_node(
     kind: &str,
-    identity: Value,
+    mut identity: Value,
     display_name: String,
     mut properties: Map<String, Value>,
     context: &EvidenceContext<'_>,
     artifact: GraphArtifact<'_>,
 ) -> GraphNode {
+    // The Cargo unit IDs of two packages with the same content are equal.
+    if !context.root_in_scan.is_empty() {
+        identity["root_in_scan"] = json!(context.root_in_scan);
+    }
     let id = stable_id_from_value(kind, &identity);
     properties.insert("build_generated".to_owned(), Value::Bool(true));
     properties.insert("build_identity".to_owned(), identity);
@@ -252,9 +289,18 @@ fn generated_node(
 }
 
 fn materialize_generated_node(snapshot: &GraphSnapshot, node: GraphNode) -> Result<GraphNode> {
-    let Some(existing) = snapshot.nodes.iter().find(|item| item.id == node.id) else {
-        return Ok(node);
-    };
+    match snapshot.nodes.iter().find(|item| item.id == node.id) {
+        Some(existing) => keep_existing_build_node(existing, node),
+        None => Ok(node),
+    }
+}
+
+/// An earlier build of the same base can have generated the same node. The
+/// existing node stays, because only the build that made it differs.
+pub(crate) fn keep_existing_build_node(
+    existing: &NodeRecord,
+    node: GraphNode,
+) -> Result<GraphNode> {
     let mut expected = serde_json::to_value(&node)?;
     let mut actual = serde_json::to_value(base_node(existing)?)?;
     expected
@@ -267,7 +313,7 @@ fn materialize_generated_node(snapshot: &GraphSnapshot, node: GraphNode) -> Resu
         .and_then(|properties| properties.remove("build_provenance"));
     if expected != actual {
         bail!(
-            "compiler-precise node {} conflicts with the existing build layer",
+            "build node {} conflicts with the existing build layer",
             node.id
         );
     }
@@ -526,6 +572,7 @@ fn validate_complete_attempt(
 
 pub fn compiler_precise_graph_events(
     snapshot: &GraphSnapshot,
+    root_in_scan: &str,
     audit: &BuildAudit,
     pack: &CompilerPackAttestation,
     graph: &RustCargoUnitGraph,
@@ -535,6 +582,7 @@ pub fn compiler_precise_graph_events(
     validate_complete_attempt(audit, pack, graph, invocations, mir)?;
     let parent = compiler_parent_profile(snapshot, audit)?;
     let context = EvidenceContext {
+        root_in_scan,
         audit,
         pack,
         graph,
@@ -572,7 +620,12 @@ pub fn compiler_precise_graph_events(
                 ("package_id".to_owned(), json!(unit.package_id)),
                 (
                     "cargo_target".to_owned(),
-                    serde_json::to_value(&unit.target)?,
+                    serde_json::to_value(RustCargoTarget {
+                        src_path: context
+                            .source_path_in_scan(&unit.target.src_path)
+                            .into_owned(),
+                        ..unit.target.clone()
+                    })?,
                 ),
                 (
                     "cargo_profile".to_owned(),
@@ -643,6 +696,7 @@ pub fn compiler_precise_graph_events(
             .context("typed MIR Cargo unit node is missing")?;
         for body in &unit.bodies {
             let path = logical_path(mir, "body", &body.body_id);
+            let source_span = context.span_in_scan(&body.span);
             let node = generated_node(
                 "rust_mir_body",
                 json!({
@@ -660,9 +714,12 @@ pub fn compiler_precise_graph_events(
                     ("body_kind".to_owned(), serde_json::to_value(&body.kind)?),
                     (
                         "definition".to_owned(),
-                        serde_json::to_value(&body.definition)?,
+                        serde_json::to_value(context.definition_in_scan(&body.definition))?,
                     ),
-                    ("source_span".to_owned(), serde_json::to_value(&body.span)?),
+                    (
+                        "source_span".to_owned(),
+                        serde_json::to_value(&source_span)?,
+                    ),
                     ("type_count".to_owned(), json!(body.types.len())),
                     ("constant_count".to_owned(), json!(body.constants.len())),
                     ("local_count".to_owned(), json!(body.locals.len())),
@@ -693,7 +750,7 @@ pub fn compiler_precise_graph_events(
                     evidence: context.evidence(&path, &body.body_id, Some(unit), Some(&body.span)),
                 },
             )?;
-            if let Some(source) = source_node_for_path(snapshot, &body.span.source_path) {
+            if let Some(source) = source_node_for_path(snapshot, &source_span.source_path) {
                 let source = base_node(source)?;
                 insert_node(&mut nodes, source.clone())?;
                 add_relation(
@@ -752,7 +809,12 @@ pub fn compiler_precise_graph_events(
                     ),
                     (
                         "definition".to_owned(),
-                        serde_json::to_value(&instance.definition)?,
+                        serde_json::to_value(
+                            instance
+                                .definition
+                                .as_ref()
+                                .map(|definition| context.definition_in_scan(definition)),
+                        )?,
                     ),
                     (
                         "compiler_generated".to_owned(),
@@ -1086,13 +1148,22 @@ pub fn compiler_precise_graph_events(
 
 pub fn compiler_precise_graph_ndjson(
     snapshot: &GraphSnapshot,
+    root_in_scan: &str,
     audit: &BuildAudit,
     pack: &CompilerPackAttestation,
     graph: &RustCargoUnitGraph,
     invocations: &RustCompilerInvocationLedger,
     mir: &RustCompilerMirLedger,
 ) -> Result<Vec<u8>> {
-    let events = compiler_precise_graph_events(snapshot, audit, pack, graph, invocations, mir)?;
+    let events = compiler_precise_graph_events(
+        snapshot,
+        root_in_scan,
+        audit,
+        pack,
+        graph,
+        invocations,
+        mir,
+    )?;
     let mut output = Vec::new();
     for event in events {
         serde_json::to_writer(&mut output, &event)?;
@@ -1655,12 +1726,17 @@ mod tests {
     }
 
     fn promote(store: &mut Store, fixture: &Fixture) -> Result<()> {
+        promote_below(store, "", fixture)
+    }
+
+    fn promote_below(store: &mut Store, root_in_scan: &str, fixture: &Fixture) -> Result<()> {
         let audit = serde_json::to_value(&fixture.audit)?;
         store.save_build_audit(&audit)?;
         store.start_build_attempt("safe-base", &audit)?;
         let base = store.load_snapshot("safe-base")?;
         let ndjson = compiler_precise_graph_ndjson(
             &base,
+            root_in_scan,
             &fixture.audit,
             &fixture.pack,
             &fixture.graph,
@@ -1732,6 +1808,107 @@ mod tests {
     }
 
     #[test]
+    fn a_package_below_the_scan_root_is_linked_to_its_own_source() -> Result<()> {
+        let fixture = fixture("compiler-build-1")?;
+        let mut base = store_with_base(Path::new("/fixture"))?.load_snapshot("safe-base")?;
+        let parent = base
+            .nodes
+            .iter()
+            .find(|node| node.kind == "file" && node.display_name == "src/lib.rs")
+            .context("source node")?
+            .clone();
+        base.nodes.push(NodeRecord {
+            id: "file:child".to_owned(),
+            display_name: "apps/app/src/lib.rs".to_owned(),
+            ..parent.clone()
+        });
+        let paths = ["\"repo://src/lib.rs\"", "\"repo://apps/app/src/lib.rs\""];
+        for (root_in_scan, source, [path, other_path]) in [
+            ("", parent.id.as_str(), paths),
+            ("apps/app", "file:child", [paths[1], paths[0]]),
+        ] {
+            let events = compiler_precise_graph_events(
+                &base,
+                root_in_scan,
+                &fixture.audit,
+                &fixture.pack,
+                &fixture.graph,
+                &fixture.invocations,
+                &fixture.mir,
+            )?;
+            let sources = events
+                .iter()
+                .filter_map(|event| match event {
+                    ProtocolEvent::EdgeUpsert(event) if event.edge.kind == "observes_typed_mir" => {
+                        Some(event.edge.source.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sources, [source]);
+            // Every node, evidence, and source span names the same file.
+            let events = serde_json::to_string(&events)?;
+            assert!(events.contains(path));
+            assert!(!events.contains(other_path));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packages_with_the_same_content_keep_their_own_nodes_when_built_in_turn() -> Result<()> {
+        let mut store = store_with_base(Path::new("/fixture"))?;
+        for (run_id, root_in_scan) in [
+            ("compiler-build-1", "apps/a"),
+            ("compiler-build-2", "apps/b"),
+            ("compiler-build-3", "apps/a"),
+            ("compiler-build-4", ""),
+        ] {
+            promote_below(&mut store, root_in_scan, &fixture(run_id)?)?;
+        }
+        let snapshot = store.load_snapshot("safe-base")?;
+        for (kind, path) in [
+            ("rust_compiler_unit", "/cargo_target/src_path"),
+            ("rust_mir_body", "/source_span/source_path"),
+            ("rust_compiler_instance", "/definition/span/source_path"),
+        ] {
+            let paths = snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.kind == kind)
+                .filter_map(|node| node.properties.pointer(path)?.as_str())
+                .filter(|path| path.ends_with("src/lib.rs"))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                paths,
+                BTreeSet::from([
+                    "repo://src/lib.rs",
+                    "repo://apps/a/src/lib.rs",
+                    "repo://apps/b/src/lib.rs",
+                ]),
+                "{kind}"
+            );
+        }
+        // Each call stays between the instances of one build.
+        let root_of = |id: &str| {
+            let node = snapshot.nodes.iter().find(|node| node.id == id);
+            node.expect("node").properties["build_identity"]["root_in_scan"].clone()
+        };
+        let calls = snapshot
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls")
+            .map(|edge| {
+                assert_eq!(root_of(&edge.source), root_of(&edge.target));
+                root_of(&edge.source)
+            })
+            .collect::<Vec<_>>();
+        for root in [json!("apps/a"), json!("apps/b"), Value::Null] {
+            assert!(calls.contains(&root), "{root}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_promotion_is_byte_stable_and_failure_rolls_back() -> Result<()> {
         let first = fixture("compiler-build-1")?;
         let mut store = store_with_base(Path::new("/fixture"))?;
@@ -1764,6 +1941,7 @@ mod tests {
         assert!(
             compiler_precise_graph_ndjson(
                 &current,
+                "",
                 &failed.audit,
                 &failed.pack,
                 &failed.graph,
