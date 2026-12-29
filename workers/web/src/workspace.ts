@@ -4,6 +4,9 @@ import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
+import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
+import { parsePnpmPattern } from "./pnpm-scalar";
+import { pnpmWorkspacePackages } from "./pnpm-workspace";
 
 export interface PackageRecord {
   absolutePath: string;
@@ -120,7 +123,9 @@ export interface WorkspaceIssue {
     | "web.package_manifest_invalid"
     | "web.lockfile_unsupported"
     | "web.lockfile_invalid"
-    | "web.package_manager_ambiguous";
+    | "web.package_manager_ambiguous"
+    | "web.workspace_pattern_unsupported"
+    | "web.pnpm_workspace_unsupported";
   path: string;
   reason: string;
 }
@@ -142,13 +147,15 @@ export interface Workspace {
   issues: WorkspaceIssue[];
   /** Valid manifests excluded by a workspace glob, retained as standalone scopes. */
   standaloneManifestPaths: string[];
+  /** Packages that a workspace pattern which was not applied may select. */
+  readonly possibleMemberPaths: ReadonlySet<string>;
   ignoredManifestPaths: string[];
 }
 
 export interface PackageInstallSelection {
   workspacePackages: PackageRecord[];
   externalInstances: readonly LockInstance[];
-  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, or `portal:`), so it means these packages. */
+  /** The dependency is declared as local (`workspace:`, `file:`, `link:`, `portal:`, or `../lib`), so it means these packages. */
   declaredLocal: boolean;
   precision: "exact" | "overapprox" | "heuristic";
   reason: string | null;
@@ -271,15 +278,55 @@ function semverSatisfiesAlternative(version: Semver, range: string): boolean | n
   return null;
 }
 
-/** The directory or archive that a `file:`, `link:`, or `portal:` dependency names. */
-export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
-  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-  if (reference === undefined) return undefined;
+export function isPackageArchive(file: string): boolean {
+  return /\.(?:tgz|tar|tar\.gz)$/iu.test(file);
+}
+
+/** npm, Yarn, and Bun read `../lib` as `file:../lib`. `~/lib` and `/lib` lead out of the repository. */
+function isRelativeDirectory(declared: string): boolean {
+  return /^\.\.?(?:\/|$)/u.test(declared) && !isPackageArchive(declared);
+}
+
+function decodedReference(reference: string): string {
   try {
-    return path.resolve(owner.absolutePath, decodeURIComponent(reference));
+    return decodeURIComponent(reference);
   } catch {
-    return path.resolve(owner.absolutePath, reference);
+    return reference;
   }
+}
+
+/**
+ * The directory or archive that a `file:`, `link:`, or `portal:` dependency names,
+ * or a relative directory, which can follow `workspace:`. Yarn uses `workspace:.`
+ * for the package of the same name.
+ */
+export function declaredLocalPath(owner: PackageRecord, declared: string): string | undefined {
+  if (isRelativeDirectory(declared)) return path.resolve(owner.absolutePath, declared);
+  const reference = workspaceRelativePath(declared) ?? urlPath(declared);
+  return reference === undefined ? undefined : path.resolve(owner.absolutePath, reference);
+}
+
+/** The relative path after `workspace:`. It is no URL, so `%20` stays as it is. */
+function workspaceRelativePath(declared: string): string | undefined {
+  return declared.match(/^workspace:(?!\.\/*$)(\.\.?(?:\/.*)?)$/u)?.[1];
+}
+
+function urlPath(declared: string): string | undefined {
+  const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
+  return reference === undefined ? undefined : decodedReference(reference);
+}
+
+/** The packages that a `workspace:` dependency names: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
+function namedWorkspacePackages(
+  owner: PackageRecord,
+  declared: string,
+  namedLocal: PackageRecord[],
+  allPackages: PackageRecord[],
+): PackageRecord[] {
+  const alias = declared.match(/^workspace:((?:@[^/@]+\/)?[^._/@][^/@]*)@[^/]*$/u)?.[1];
+  return alias === undefined
+    ? namedLocal
+    : allPackages.filter((record) => record.name === alias && record.workspaceRoot === owner.workspaceRoot && hasPackageName(record));
 }
 
 function explicitLocalPackages(
@@ -288,10 +335,11 @@ function explicitLocalPackages(
   namedLocal: PackageRecord[],
   allPackages: PackageRecord[],
 ): PackageRecord[] | null {
-  if (declared.startsWith("workspace:")) return namedLocal;
   const target = declaredLocalPath(owner, declared);
-  if (target === undefined) return null;
-  return allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  const atPath = target === undefined ? [] : allPackages.filter((record) => path.resolve(record.absolutePath) === target);
+  if (!declared.startsWith("workspace:")) return target === undefined ? null : atPath;
+  // Yarn matches the name, and counts a path from the root of the workspace.
+  return atPath.length > 0 ? atPath : namedWorkspacePackages(owner, declared, namedLocal, allPackages);
 }
 
 /** The owner's directory relative to the root of its workspace, as a lockfile names it. */
@@ -620,282 +668,16 @@ async function loadManifest(root: string, file: string): Promise<{ manifest: Rec
   }
 }
 
-const MAX_PNPM_PATTERN_BYTES = 4_096;
-
-function hasValidPnpmScalarSuffix(text: string, consumed: number): boolean {
-  const suffix = text.slice(consumed).trim();
-  return suffix.length === 0 || suffix.startsWith("#");
-}
-
-function parsePnpmJsonString(text: string): string | null {
-  try {
-    const value: unknown = JSON.parse(text);
-    return typeof value === "string" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function parsePnpmDoubleQuotedPattern(text: string): string | null {
-  const match = text.match(/^"(?:\\[\s\S]|[^"\\])*"/u);
-  if (match === null) return null;
-  if (!hasValidPnpmScalarSuffix(text, match[0].length)) return null;
-  return parsePnpmJsonString(match[0]);
-}
-
-function parsePnpmSingleQuotedPattern(text: string): string | null {
-  const match = text.match(/^'((?:''|[^'])*)'/u);
-  if (match === null) return null;
-  if (!hasValidPnpmScalarSuffix(text, match[0].length)) return null;
-  return match[1]!.replaceAll("''", "'");
-}
-
-function parsePnpmPlainPattern(text: string): string | null {
-  const value = text.split(" #", 1)[0]!.trim();
-  return value.length > 0 ? value : null;
-}
-
-function isPnpmControlCharacter(character: string): boolean {
-  const code = character.charCodeAt(0);
-  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
-}
-
-function hasPnpmControlCharacter(value: string): boolean {
-  return [...value].some(isPnpmControlCharacter);
-}
-
-/**
- * Parse one static pnpm workspace scalar without evaluating YAML features.
- * This mirrors the planner's conservative parser: quoted strings are
- * decoded, plain scalars retain `#` unless it starts a comment, and aliases,
- * tags, and flow collections are rejected instead of widening the workspace.
- */
-function decodePnpmPattern(trimmed: string): string | null {
-  if (trimmed.startsWith('"')) return parsePnpmDoubleQuotedPattern(trimmed);
-  if (trimmed.startsWith("'")) return parsePnpmSingleQuotedPattern(trimmed);
-  return parsePnpmPlainPattern(trimmed);
-}
-
-function hasPnpmPatternBounds(value: string): boolean {
-  return value.length > 0
-    && Buffer.byteLength(value, "utf8") <= MAX_PNPM_PATTERN_BYTES
-    && !hasPnpmControlCharacter(value);
-}
-
-function isPnpmPatternPrefixAllowed(value: string, trimmed: string): boolean {
-  return !/^[&*[{]/u.test(value) || /^['"]/u.test(trimmed);
-}
-
-function parsePnpmPattern(text: string): string | null {
-  const trimmed = text.trim();
-  const value = decodePnpmPattern(trimmed);
-  if (value === null || !hasPnpmPatternBounds(value)) return null;
-  return isPnpmPatternPrefixAllowed(value, trimmed) ? value : null;
-}
-
-interface PnpmFlowScan {
-  closing: number;
-  commas: number[];
-}
-
-type PnpmFlowQuote = '"' | "'" | null;
-type PnpmFlowDelimiter = "," | "]" | null;
-
-interface PnpmFlowStep {
-  quote: PnpmFlowQuote;
-  escaped: boolean;
-  skip: number;
-  delimiter: PnpmFlowDelimiter;
-}
-
-function scanPnpmDoubleQuote(text: string, index: number, escaped: boolean): PnpmFlowStep {
-  const character = text[index]!;
-  if (escaped) return { quote: '"', escaped: false, skip: 0, delimiter: null };
-  if (character === "\\") return { quote: '"', escaped: true, skip: 0, delimiter: null };
-  return { quote: character === '"' ? null : '"', escaped: false, skip: 0, delimiter: null };
-}
-
-function scanPnpmSingleQuote(text: string, index: number): PnpmFlowStep {
-  const character = text[index]!;
-  if (character !== "'") return { quote: "'", escaped: false, skip: 0, delimiter: null };
-  if (text[index + 1] === "'") return { quote: "'", escaped: false, skip: 1, delimiter: null };
-  return { quote: null, escaped: false, skip: 0, delimiter: null };
-}
-
-function scanPnpmQuote(character: string): PnpmFlowQuote {
-  if (character === '"') return '"';
-  if (character === "'") return "'";
-  return null;
-}
-
-function scanPnpmDelimiter(character: string): PnpmFlowDelimiter {
-  if (character === ",") return ",";
-  if (character === "]") return "]";
-  return null;
-}
-
-function scanPnpmUnquoted(text: string, index: number): PnpmFlowStep {
-  const character = text[index]!;
-  const quote = scanPnpmQuote(character);
-  if (quote !== null) return { quote, escaped: false, skip: 0, delimiter: null };
-  return { quote: null, escaped: false, skip: 0, delimiter: scanPnpmDelimiter(character) };
-}
-
-function scanPnpmFlowStep(text: string, index: number, quote: PnpmFlowQuote, escaped: boolean): PnpmFlowStep {
-  if (quote === '"') return scanPnpmDoubleQuote(text, index, escaped);
-  if (quote === "'") return scanPnpmSingleQuote(text, index);
-  return scanPnpmUnquoted(text, index);
-}
-
-function scanPnpmFlow(text: string): PnpmFlowScan | null {
-  let quote: PnpmFlowQuote = null;
-  let escaped = false;
-  const commas: number[] = [];
-  for (let index = 1; index < text.length; index += 1) {
-    const step = scanPnpmFlowStep(text, index, quote, escaped);
-    quote = step.quote;
-    escaped = step.escaped;
-    index += step.skip;
-    if (step.delimiter === ",") commas.push(index);
-    else if (step.delimiter === "]") return { closing: index, commas };
-  }
-  return null;
-}
-
-function appendPnpmFlowPattern(patterns: string[], text: string, start: number, end: number): boolean {
-  const pattern = parsePnpmPattern(text.slice(start, end).trim());
-  if (pattern === null) return false;
-  patterns.push(pattern);
-  return true;
-}
-
-function appendPnpmFlowFinal(patterns: string[], text: string, scan: PnpmFlowScan, start: number): string[] | null {
-  const final = text.slice(start, scan.closing).trim();
-  if (final.length === 0) return patterns;
-  return appendPnpmFlowPattern(patterns, final, 0, final.length) ? patterns : null;
-}
-
-function parsePnpmFlowValues(text: string, scan: PnpmFlowScan): string[] | null {
-  const patterns: string[] = [];
-  let start = 1;
-  for (const comma of scan.commas) {
-    if (!appendPnpmFlowPattern(patterns, text, start, comma)) return null;
-    start = comma + 1;
-  }
-  return appendPnpmFlowFinal(patterns, text, scan, start);
-}
-
-function parsePnpmFlowList(text: string): string[] | null {
-  if (!text.startsWith("[")) return null;
-  const scan = scanPnpmFlow(text);
-  if (scan === null) return null;
-  const { closing } = scan;
-  if (!hasValidPnpmScalarSuffix(text, closing + 1)) return null;
-  return parsePnpmFlowValues(text, scan);
-}
-
-type PnpmWorkspaceLine =
-  | { kind: "ignore" }
-  | { kind: "item"; value: string }
-  | { kind: "end" }
-  | { kind: "invalid" }
-  | { kind: "duplicate" };
-
-interface PnpmWorkspaceDeclaration {
-  rest: string;
-  body: string[];
-}
-
-function isPnpmIgnoredWorkspaceLine(line: string): boolean {
-  return line.trim().length === 0 || line.trimStart().startsWith("#");
-}
-
-function classifyPnpmWorkspaceBoundary(line: string): PnpmWorkspaceLine {
-  return /^\s/u.test(line) ? { kind: "invalid" } : { kind: "end" };
-}
-
-function classifyPnpmWorkspaceLine(line: string): PnpmWorkspaceLine {
-  if (line.startsWith("packages:")) return { kind: "duplicate" };
-  const trimmed = line.trimStart();
-  if (isPnpmIgnoredWorkspaceLine(line)) return { kind: "ignore" };
-  if (trimmed.startsWith("- ")) return { kind: "item", value: trimmed.slice(2) };
-  return classifyPnpmWorkspaceBoundary(line);
-}
-
-function nonIgnoredPnpmWorkspaceLines(lines: string[]): PnpmWorkspaceLine[] {
-  return lines.flatMap((rawLine) => {
-    const line = classifyPnpmWorkspaceLine(rawLine.trimEnd());
-    return line.kind === "ignore" ? [] : [line];
-  });
-}
-
-function findPnpmWorkspaceDeclaration(lines: string[]): PnpmWorkspaceDeclaration | null {
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!.trimEnd();
-    if (line.startsWith("packages:")) {
-      return { rest: line.slice("packages:".length).trim(), body: lines.slice(index + 1) };
-    }
-  }
-  return null;
-}
-
-function parsePnpmWorkspaceDeclaration(rest: string): string[] | null {
-  if (rest.length === 0 || rest.startsWith("#")) return [];
-  return parsePnpmFlowList(rest);
-}
-
-function parsePnpmWorkspaceItemPattern(line: PnpmWorkspaceLine): string | null {
-  return line.kind === "item" ? parsePnpmPattern(line.value) : null;
-}
-
-function parsePnpmWorkspaceItems(lines: string[]): string[] | null {
-  const patterns: string[] = [];
-  for (const line of nonIgnoredPnpmWorkspaceLines(lines)) {
-    if (line.kind === "end") break;
-    const pattern = parsePnpmWorkspaceItemPattern(line);
-    if (pattern === null) return null;
-    patterns.push(pattern);
-  }
-  return patterns;
-}
-
-/** Read the static `packages` list in a pnpm workspace declaration. */
-function parsePnpmWorkspacePatterns(source: string): string[] {
-  const declaration = findPnpmWorkspaceDeclaration(source.split(/\r?\n/u));
-  if (declaration === null) return [];
-  const inline = parsePnpmWorkspaceDeclaration(declaration.rest);
-  if (inline === null) return [];
-  const items = parsePnpmWorkspaceItems(declaration.body);
-  if (items === null) return [];
-  return [...inline, ...items];
-}
-
-function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource: string | null): string[] {
-  const result: string[] = [];
+function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource: string | null): string[] | null {
   // pnpm treats pnpm-workspace.yaml as the workspace declaration for that
   // root. Do not merge package.json workspaces into it: doing so can make a
   // package selected by one declaration appear in the other manager's scope.
-  if (pnpmSource === null) {
-    const workspaces = manifest?.workspaces;
-    if (Array.isArray(workspaces)) {
-      result.push(...workspaces.filter((item): item is string => typeof item === "string"));
-    } else if (workspaces !== null && typeof workspaces === "object") {
-      const packages = (workspaces as Record<string, unknown>).packages;
-      if (Array.isArray(packages)) result.push(...packages.filter((item): item is string => typeof item === "string"));
-    }
-  } else {
-    result.push(...parsePnpmWorkspacePatterns(pnpmSource));
-  }
-  const expanded = result.flatMap((value) => {
-    const match = value.match(/^(.*?)\{([^{}]+)\}(.*)$/u);
-    return match?.[1] !== undefined && match[2] !== undefined && match[3] !== undefined
-      ? match[2].split(",").map((choice) => `${match[1]}${choice.trim()}${match[3]}`)
-      : [value];
-  });
-  // Workspace globs are an ordered rule list: a later negation must be able
-  // to exclude a path included by an earlier positive rule. Keep declaration
-  // order while removing exact duplicates.
-  return [...new Set(expanded.map((value) => normalizeRelative(value.replace(/\/$/u, ""))))];
+  if (pnpmSource !== null) return pnpmWorkspacePackages(pnpmSource);
+  const workspaces = manifest?.workspaces;
+  const patterns = Array.isArray(workspaces)
+    ? workspaces
+    : (workspaces as Record<string, unknown> | null | undefined)?.packages;
+  return Array.isArray(patterns) ? patterns.filter((item): item is string => typeof item === "string") : [];
 }
 
 function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>): string | null {
@@ -905,40 +687,11 @@ function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>):
   return files.has(yml) ? yml : null;
 }
 
-function globRegex(pattern: string): RegExp {
-  let source = "";
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index]!;
-    if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        source += ".*";
-        index += 1;
-      } else source += "[^/]*";
-    } else if (character === "?") source += "[^/]";
-    else source += character.replace(/[|\\{}()[\]^$+?.]/gu, "\\$&");
-  }
-  return new RegExp(`^${source}$`, "u");
-}
-
-function isWorkspacePath(relative: string, patterns: string[]): boolean {
-  if (relative === ".") return true;
-  if (patterns.length === 0) return false;
-  // Exclusions are absolute for ownership. This matches the planner's
-  // fail-closed interpretation: a later positive glob must not re-admit a
-  // package explicitly excluded by the workspace declaration.
-  if (patterns.some((pattern) => pattern.startsWith("!") && globRegex(pattern.slice(1)).test(relative))) {
-    return false;
-  }
-  let included = false;
-  for (const pattern of patterns) {
-    if (!pattern.startsWith("!") && globRegex(pattern).test(relative)) included = true;
-  }
-  return included;
-}
-
 interface WorkspaceRule {
   root: string;
-  patterns: string[];
+  globs: WorkspaceGlobs;
+  /** Whether the declaration has a form that is not read. */
+  isUnread: boolean;
 }
 
 function normalizeRemote(value: string): string {
@@ -1347,7 +1100,7 @@ function stableYarnIdentity(value: string, root: string): string {
   // macOS), while a lockfile may retain the lexical checkout path. Normalize
   // absolute file-like references through the repository directory name too.
   if (/(?:portal|link|file):/u.test(repositoryRelative)) {
-    const basename = path.basename(canonicalRoot).replace(/[|\\{}()[\]^$+*?.-]/gu, "\\$&");
+    const basename = path.basename(canonicalRoot).replace(/[|\\{}()[\]^$+*?.]/gu, "\\$&");
     repositoryRelative = repositoryRelative.replace(
       new RegExp(`(?:[A-Za-z]:)?[/\\\\](?:[^/\\\\]+[/\\\\])*${basename}(?=[/\\\\]|$)`, "gu"),
       ".",
@@ -1580,9 +1333,18 @@ function isYamlDocumentStart(line: string): boolean {
   return /^---(?:\s|$)/u.test(line);
 }
 
-/** The lines below `importers:`, without blank lines and comments. */
+/** A mapping key and its `:`. Inside quotes, `: ` and ` #` belong to the key. */
+const YAML_KEY = /^\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:|[^\s"'{].*?:(?!\S))/u;
+
+/** Whether a line is a key with no value on it, or with `{}`. A comment can follow. */
+function hasEmptyYamlValue(line: string): boolean {
+  const key = line.match(YAML_KEY)?.[0];
+  return key !== undefined && /^(?:\s*\{\})?(?:\s*$|\s+#)/u.test(line.slice(key.length));
+}
+
+/** The lines below `importers:`, without blank lines and comment lines. */
 function pnpmImporterLines(lines: readonly string[]): readonly string[] {
-  const importers = lines.findIndex((line) => /^importers:\s*$/u.test(line));
+  const importers = lines.findIndex((line) => line.startsWith("importers:") && hasEmptyYamlValue(line));
   if (importers < 0) return [];
   const next = lines.findIndex((line, index) => index > importers && /^[^\s#]/u.test(line));
   return lines.slice(importers + 1, next < 0 ? undefined : next).filter((line) => !pnpmIgnorableLine(line));
@@ -1592,12 +1354,46 @@ function indentOf(line: string): number {
   return line.search(/\S/u);
 }
 
+/** Splits lines at each one that starts a block, and drops those before the first. */
+function lineBlocks(lines: readonly string[], startsBlock: (line: string) => boolean): readonly (readonly string[])[] {
+  const starts = lines.flatMap((line, index) => startsBlock(line) ? [index] : []);
+  return starts.map((start, position) => lines.slice(start, starts[position + 1]));
+}
+
+/**
+ * The nested keys that hold a mapping, on their line or below it. pnpm writes a
+ * key of more than 1,024 characters as `? key`, with the value on the next line.
+ */
+function pnpmBlockKeys(lines: readonly string[]): string[] {
+  return lines
+    .map((line) => line.replace(/^(\s+)\? (.*?)(?:\s+#.*)?$/u, "$1$2:"))
+    .filter((line) => /^\s{2,}/u.test(line) && /^\s*(?:$|[{#])/u.test(line.replace(YAML_KEY, "")))
+    .map((line) => unquoteLockScalar(line.match(YAML_KEY)?.[0].replace(/\s*:$/u, "") ?? ""));
+}
+
+function withoutPnpmPeers(instance: string): string {
+  return instance.replace(/\(.*$/u, "");
+}
+
+/**
+ * The keys that can name an installed instance. Since lockfile v9, `packages`
+ * describes what the registry has, and `snapshots` lists the installs with their
+ * peers. A description counts only when no install of its version was read.
+ * `patchedDependencies` names versions to patch, not installs.
+ */
+function pnpmInstanceKeys(lines: readonly string[]): string[] {
+  const blocks = lineBlocks(lines, (line) => /^[^\s#]/u.test(line));
+  const keysOf = (isIncluded: (section: string) => boolean) => pnpmBlockKeys(blocks.filter(([section]) => isIncluded(section!)).flat());
+  const installed = keysOf((section) => !/^(?:packages|patchedDependencies):/u.test(section));
+  const installedVersions = new Set(installed.map(withoutPnpmPeers));
+  return [...installed, ...keysOf((section) => section.startsWith("packages:")).filter((key) => !installedVersions.has(withoutPnpmPeers(key)))];
+}
+
 /** The lines of each importer: its own key, then everything below it. */
 function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string[])[] {
   const importerLines = pnpmImporterLines(lines);
   const importerIndent = indentOf(importerLines[0] ?? "");
-  const starts = importerLines.flatMap((line, index) => indentOf(line) <= importerIndent ? [index] : []);
-  return starts.map((start, position) => importerLines.slice(start, starts[position + 1]));
+  return lineBlocks(importerLines, (line) => indentOf(line) <= importerIndent);
 }
 
 /**
@@ -1606,8 +1402,8 @@ function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string
  */
 function hasNoApplicationSection([importer = "", ...below]: readonly string[]): boolean {
   const sectionIndent = indentOf(below[0] ?? "");
-  return /^[^{]*:(?:\s*\{\})?\s*$/u.test(importer) && !below.some((line) => indentOf(line) === sectionIndent
-    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1:)/u.test(line));
+  return hasEmptyYamlValue(importer) && !below.some((line) => indentOf(line) === sectionIndent
+    && /^\s+(?:\{|(["']?)(?:dependencies|devDependencies|optionalDependencies)\1\s*:)/u.test(line));
 }
 
 /** A lockfile document whose importers declare no application dependencies. */
@@ -1693,9 +1489,8 @@ async function loadLockInstances(
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
     structurallyRecognized ||= pnpmLockIsRecognized(sourceLines, pnpmLines);
-    for (const line of pnpmLines) {
-      if (!/^\s{2,}\S/u.test(line) || !/:\s*$/u.test(line)) continue;
-      const nativeLocator = unquoteLockScalar(line.trim().slice(0, -1)).replace(/^\//u, "");
+    for (const key of pnpmInstanceKeys(pnpmLines)) {
+      const nativeLocator = key.replace(/^\//u, "");
       const parsed = nativeLocator.match(/^((?:@[^/()\s]+\/)?[^@()\s]+)@([^()\s]+)(?:\(.*\))?$/u);
       if (parsed?.[1] && parsed[2]) addLockInstance(result, parsed[1], parsed[2], `pnpm:${nativeLocator}`);
     }
@@ -1802,7 +1597,21 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const yaml = workspaceRoot === "." ? pnpmSource : yamlPath === null
       ? null
       : await readUtf8(root, path.join(root, ...yamlPath.split("/")));
-    workspaceRules.push({ root: workspaceRoot, patterns: workspacePatterns(manifest, yaml) });
+    const patterns = workspacePatterns(manifest, yaml);
+    if (patterns === null) {
+      issues.push({
+        code: "web.pnpm_workspace_unsupported",
+        path: yamlPath!,
+        reason: "`packages` could not be read; write it as a list of plain or quoted strings, without aliases, tags, or values on several lines",
+      });
+    }
+    const globs = workspaceGlobs(patterns ?? []);
+    workspaceRules.push({ root: workspaceRoot, globs, isUnread: patterns === null });
+    issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
+      code: "web.workspace_pattern_unsupported",
+      path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
+      reason: `workspace pattern ${JSON.stringify(pattern.slice(0, 256))} was not fully applied: it is too large, leaves the workspace, or is read differently by package managers`,
+    })));
   }
   const containingWorkspaceRule = (relative: string): WorkspaceRule | undefined => workspaceRules
     .filter((rule) => {
@@ -1816,6 +1625,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   // candidate for the containing workspace or a sibling workspace.
   const packageScopeRoots = new Map<string, string>();
   const standalonePackagePaths = new Set<string>();
+  const possibleMemberPaths = new Set<string>();
   for (const candidate of manifestCandidates) {
     const rule = containingWorkspaceRule(candidate.relative);
     if (rule === undefined) {
@@ -1824,9 +1634,11 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       continue;
     }
     const local = normalizeRelative(path.relative(rule.root, candidate.relative));
-    const included = local === "." || isWorkspacePath(local, rule.patterns);
+    const included = local === "." || rule.globs.includes(local);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
-    if (!included) standalonePackagePaths.add(candidate.relative);
+    if (included) continue;
+    standalonePackagePaths.add(candidate.relative);
+    if (rule.isUnread || rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
@@ -2059,6 +1871,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     workspaceNode,
     issues: issues.sort((left, right) => compareUtf8(`${left.path}\0${left.code}`, `${right.path}\0${right.code}`)),
     standaloneManifestPaths,
+    possibleMemberPaths,
     ignoredManifestPaths,
   };
 }
