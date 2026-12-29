@@ -152,10 +152,15 @@ pub(crate) fn random_graph(random: &mut Choices) -> Vec<Value> {
         .collect::<Vec<_>>();
     completions.push(json!({"event":"scan_completed","coverage":coverage(None)}));
     events.extend(completions);
+    number_events(&mut events, "web");
+    events
+}
+
+/// Makes `events` the scan of one adapter in this order.
+pub(crate) fn number_events(events: &mut [Value], adapter: &str) {
     for (at, event) in events.iter_mut().enumerate() {
         event["scan_id"] = json!("scan");
-        event["adapter"] = json!("web");
+        event["adapter"] = json!(adapter);
         event["seq"] = json!(at + 1);
     }
-    events
 }
