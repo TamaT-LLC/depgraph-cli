@@ -1037,7 +1037,8 @@ fn classify_file(path: &str) -> FileKind {
         | "project.json"
         | "rush.json"
         | "turbo.json"
-        | "workspace.json" => FileKind::Config,
+        | "workspace.json"
+        | "wrangler.toml" => FileKind::Config,
         _ if name.starts_with("tsconfig.") || name.starts_with("jsconfig.") => FileKind::Config,
         _ if name.starts_with("next.config.")
             || name.starts_with("astro.config.")

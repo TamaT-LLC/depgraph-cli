@@ -30,6 +30,128 @@ fn references<'a>(unit: &'a AnalysisUnit, specifier: &str) -> Vec<&'a AnalysisDe
 }
 
 #[test]
+fn packages_that_only_the_root_declares_are_external_with_every_lockfile() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let lockfiles = [
+        (
+            "package-lock.json",
+            r#"{"lockfileVersion":1,"dependencies":{"ms":{"version":"2.1.3"}}}"#,
+        ),
+        (
+            "yarn.lock",
+            "# yarn lockfile v1\n\n\nms@^2.1.0:\n  version \"2.1.3\"\n",
+        ),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"],}}"#,
+        ),
+    ];
+    for (name, lockfile) in lockfiles {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport other from 'not-locked';",
+        )?;
+        write(temp.path(), name, lockfile)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("not-locked", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{name}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{name}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leftover_yarn_lockfile_changes_nothing_beside_a_pnpm_one() -> Result<()> {
+    use AnalysisDependencyResolution::{External, Unknown};
+    let leftover = "# yarn lockfile v1\n\n\nold@^1.0.0:\n  version \"1.0.0\"\n";
+    let too_large = "#".repeat(MAX_MANIFEST_BYTES + 1);
+    for (path, text) in [
+        ("yarn.lock", leftover),
+        ("packages/a/yarn.lock", leftover),
+        ("yarn.lock", &too_large),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write(
+            temp.path(),
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )?;
+        write(temp.path(), "packages/a/package.json", r#"{"name":"a"}"#)?;
+        write(
+            temp.path(),
+            "packages/a/i.js",
+            "import ms from 'ms';\nimport old from 'old';",
+        )?;
+        write(
+            temp.path(),
+            "pnpm-lock.yaml",
+            "packages:\n  ms@2.1.3:\n    resolution: {}\n",
+        )?;
+        write(temp.path(), path, text)?;
+        let plan = plan(temp.path())?;
+        let app = executable(&plan, "packages/a");
+        for (specifier, expected) in [("ms", External), ("old", Unknown)] {
+            let [reference] = references(app, specifier)[..] else {
+                panic!("{path}: one reference to {specifier}");
+            };
+            assert_eq!(reference.resolution, expected, "{path}: {specifier}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_lockfile_does_not_hide_the_one_above_it() -> Result<()> {
+    for (name, lockfile) in [
+        ("yarn.lock", "ms@^2.1.0:\n  version \"2.1.3\"\n"),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1,"packages":{"ms":["ms@2.1.3","",{},"sha512-x"]}}"#,
+        ),
+    ] {
+        let temp = tempfile::tempdir()?;
+        for (path, text) in [
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["packages/*"]}"#,
+            ),
+            (name, lockfile),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            ("packages/a/i.js", "import ms from 'ms';"),
+            (&format!("packages/a/{name}"), "not a lockfile"),
+        ] {
+            write(temp.path(), path, text)?;
+        }
+        let plan = plan(temp.path())?;
+        let [reference] = references(executable(&plan, "packages/a"), "ms")[..] else {
+            panic!("{name}: one reference to ms");
+        };
+        assert_eq!(
+            reference.resolution,
+            AnalysisDependencyResolution::External,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn go_source_imports_use_the_longest_module_namespace_and_own_checkout() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for (directory, module) in [
@@ -376,6 +498,16 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         "import tool from 'tool';\nimport transitive from 'transitive';",
     )?;
     let combined = format!("{ENVIRONMENT}{APPLICATION}");
+    // A key without a value reads the same with a comment or in quotes.
+    let rewritten_keys = [
+        ("importers:", "importers: # all"),
+        ("  .:", "  .: # root"),
+        ("  .:", "  packages/a: {} # none\n\n  .:"),
+        ("  .:", "  'a # b':"),
+        ("  .:", "  'it''s':"),
+        ("  .:", r#"  "a\"b" : # quoted"#),
+    ]
+    .map(|(key, rewritten)| (combined.replacen(key, rewritten, 1), [Unknown, External]));
     for (lockfile, expected) in [
         // Only the application's own document locks its imports.
         (combined.clone(), [Unknown, External]),
@@ -395,10 +527,22 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (ENVIRONMENT.to_owned(), [Unknown, Unknown]),
+        (
+            ENVIRONMENT.replace("  .:\n", "  .: # root\n"),
+            [Unknown, Unknown],
+        ),
         // A leading application document is kept, also in front of another one.
         (APPLICATION.to_owned(), [Unknown, External]),
         (
             APPLICATION.replace("dependencies:", "\"dependencies\":"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "dependencies :"),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace("dependencies:", "\"dependencies\" :"),
             [Unknown, External],
         ),
         (
@@ -412,6 +556,20 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             APPLICATION.replace(
                 DEPENDENCIES,
                 "  .: {dependencies:\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  .: {dependencies: # locked\n      {direct: {version: 1.0.0}}}\n",
+            ),
+            [Unknown, External],
+        ),
+        (
+            APPLICATION.replace(
+                DEPENDENCIES,
+                "  'a: # b': {dependencies: {direct: {version: 1.0.0}}}\n",
             ),
             [Unknown, External],
         ),
@@ -435,7 +593,10 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
             [Unknown, External],
         ),
         (format!("{APPLICATION}{ENVIRONMENT}"), [External, External]),
-    ] {
+    ]
+    .into_iter()
+    .chain(rewritten_keys)
+    {
         write(temp.path(), "pnpm-lock.yaml", &lockfile)?;
         let plan = plan(temp.path())?;
         let resolutions = ["tool", "transitive"].map(|specifier| {
@@ -445,6 +606,30 @@ fn pnpm_environment_document_does_not_certify_external_imports() -> Result<()> {
         });
         assert_eq!(resolutions, expected, "{lockfile}");
     }
+    Ok(())
+}
+
+#[test]
+fn wrangler_toml_at_the_root_is_a_configuration_of_every_web_unit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for (path, text) in [
+        ("package.json", r#"{"name":"root","workspaces":["app"]}"#),
+        ("app/package.json", r#"{"name":"app"}"#),
+        ("app/worker.ts", "export default {};"),
+        ("wrangler.toml", "main = 'app/worker.ts'"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(path, text)?;
+    }
+    let plan = plan_analysis_units(root, &Config::default(), None)?;
+    let app = plan
+        .executable_units()
+        .into_iter()
+        .find(|unit| unit.unit_root == "app")
+        .expect("app package");
+    assert!(app.config_paths.contains(&"wrangler.toml".to_owned()));
     Ok(())
 }
 
