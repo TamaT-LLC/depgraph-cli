@@ -65,6 +65,11 @@ export function literal(expression: Expression | null | undefined): string | nul
   return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
 }
 
+/** Reads `"/posts" as const` too. */
+export function typedLiteral(expression: Expression | null | undefined): string | null {
+  return expression ? literal(withoutTypes(expression)) : null;
+}
+
 /** The property that `routes.push` or `routes["push"]` names. */
 export function accessedProperty(node: Node): string | null {
   if (isPropertyAccessExpression(node)) return node.name.text;
@@ -105,14 +110,15 @@ function setsName(item: ObjectLiteralElementLike, name: string): item is NamedIt
   return !isSpreadAssignment(item) && propertyName(item.name) === name;
 }
 
-const addsNothing = (value: Expression): boolean => (
+/** Whether a spread of the value adds nothing. */
+export const addsNothing = (value: Expression): boolean => (
   value.kind === SyntaxKind.NullKeyword || value.kind === SyntaxKind.FalseKeyword || (isIdentifier(value) && value.text === "undefined")
 );
 
 const isAnd = (value: Expression): value is BinaryExpression => isBinaryExpression(value) && value.operatorToken.kind === SyntaxKind.AmpersandAmpersandToken;
 
 /** The values that `a ? b : c` or `a && b` can have, without the `a` that a spread leaves out. Null for other expressions. */
-function branches(value: Expression): Expression[] | null {
+export function branches(value: Expression): Expression[] | null {
   if (isConditionalExpression(value)) return [value.whenTrue, value.whenFalse];
   if (isAnd(value)) return [value.right];
   return addsNothing(value) ? [] : null;

@@ -10,6 +10,7 @@ import {
   isFunctionLikeDeclaration,
   isVariableDeclarationList,
   NodeFlags,
+  type Expression,
   type ForInStatement,
   type ForOfStatement,
   type ForStatement,
@@ -17,7 +18,7 @@ import {
   type Statement,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
-import { boundNames, declaredNames } from "./tanstack-module-names";
+import { boundNames, declaredNames, declaredValue } from "./tanstack-module-names";
 
 /** The statements that share the scope of a block or of a `switch`. */
 function scopeStatements(scope: Node): readonly Statement[] {
@@ -77,6 +78,13 @@ export function bindingScope(node: Node, name: string): Node | undefined {
   let scope: Node | undefined = node.parent;
   while (scope && !localNames(scope).has(name)) scope = scope.parent;
   return scope;
+}
+
+/** The value of a name that a function around the node binds: null when the function does not state it, and undefined for another name. */
+export function localValue(node: Node, name: string): Expression | null | undefined {
+  const scope = bindingScope(node, name);
+  if (!scope) return undefined;
+  return declaredValue({ statements: scopeStatements(scope) }, name) ?? null;
 }
 
 /** Whether a function around a node binds the name. */
