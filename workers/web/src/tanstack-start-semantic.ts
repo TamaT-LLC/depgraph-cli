@@ -34,7 +34,6 @@ import {
 import { stableId } from "./ids";
 import { collectTanStackRouterSemanticDelta, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
 import { hasModifier } from "./typescript-dependency-contract";
 import {
   compareUtf8,
@@ -102,9 +101,7 @@ interface MiddlewareDeclaration {
   node: GraphNode;
 }
 
-export interface TanStackStartSemanticInput extends TanStackRouterSemanticInput {
-  dependencies: TypeScriptRawDependencyDelta;
-}
+export type TanStackStartSemanticInput = TanStackRouterSemanticInput;
 
 export interface TanStackStartSemanticResult {
   delta: FrameworkSemanticDelta;
