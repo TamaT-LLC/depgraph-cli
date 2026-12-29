@@ -638,8 +638,9 @@ pub struct AnalysisSplitInput {
     /// Source byte sizes by repository-relative path.  Missing entries count
     /// as zero and are reported as a limitation.
     pub sizes: BTreeMap<String, u64>,
-    /// Source closure a worker receives as `context_paths`, by unit ID.  Units
-    /// without an entry use [`static_context_paths`].
+    /// Source closure a worker receives as `context_paths`, except the route
+    /// configs a Web request adds, by unit ID.  Units without an entry use
+    /// [`static_context_paths`].
     pub contexts: BTreeMap<String, Vec<String>>,
     pub refinements: Vec<AnalysisSplitRefinement>,
 }
