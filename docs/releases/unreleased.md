@@ -2,6 +2,48 @@
 
 v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) に収録しています。
 
+## 結果の書き出し中に中断した MCP の処理を終わらせる
+
+- `depgraph-mcp` の `snapshot_diff_get`、`policy_evaluate`、`graph_export` が、結果を書き出している途中で中断されるか期限を過ぎると、応答を返した後も裏の処理が CPU を使い続け、同時に実行できる読み取りの枠を 1 つ占めたままになることがありました。どちらの場合も、裏の処理を終わらせて枠を空けます。
+- `export_file` の operation も、グラフを書き出している途中で中断されるか期限を過ぎると、処理が終わらないことがありました。どちらの場合も終わらせます。
+
+## go.work の仲間のモジュールを require なしで解決する
+
+- リポジトリ直下の go.work の `use` にあるモジュール同士は、go.mod に `require` がなくても import できます。これまでは `require` がない import と呼び出しをリポジトリの外への依存（`external`）と記録し、`semantic-complete` も付けていました（[#815](https://github.com/TamaT-LLC/depgraph-cli/issues/815)）。今後は仲間のモジュールに `resolved` で結び付けます。
+- 直接 import していない仲間のメソッドを、別の仲間が返す値から呼ぶ場合も結び付けます。
+- go.work の `use` にないモジュールの扱いは変わりません。
+- 別のモジュールの `var _ = register(func() {...})` のような初期化式とその中の関数を、依存する側の解析単位が別の ID で記録し、同じノードが 2 つできていました。`require` があるときも起きていた重複で、今後は 1 つになります。
+
+## 名前にハイフンが入ったフォルダの Yarn のリポジトリを解析する
+
+- フォルダの名前に `-` が入るリポジトリで、`yarn.lock` に `portal:`、`link:`、`file:` の項目があると、Web の解析が正規表現のエラーで失敗していました。ほかの名前と同じように解析します。
+
+## Yarn、Bun、npm の古い lockfile にあるパッケージを、解析計画でも外部のパッケージとして扱う
+
+- `yarn.lock`、`bun.lock`、`lockfileVersion` 1 の `package-lock.json` と `npm-shrinkwrap.json` にあるパッケージの import は、その `package.json` が宣言していなくても、`analysis-unit-unknown-dependency` の警告を出しません（#735）。pnpm と、`packages` を持つ npm の lockfile では、これまでも出ませんでした。
+- lockfile にない名前と、`workspace:`、`file:`、`link:`、`portal:` のように場所を指す項目の名前は、これまでどおり「不明」にします。
+- `yarn.lock` と `bun.lock` は、同じ場所にも、それを含む上の場所にも、npm か pnpm の lockfile がないときだけ使います。あるときの判定は変わりません。読めないか 16 MiB を超えるものは、使わずに計画を続けます。
+
+## JSDoc のタグにハイフン入りの名前があっても意味解析を残す
+
+- `@see aria-pressed`、`@type some-shape`、`@augments some-base` のように、JSDoc のタグの名前に `-` が入っていても、TypeScript の意味解析の結果を残します（#951）。これまでは 1 か所あるだけで、同じ解析単位の呼び出しや型の辺がすべて消え、`web.typescript_semantic_delta_discarded` の診断が出ていました。
+
+## 長い式に標準のメソッドをつなげても意味解析を残す
+
+- 2,048 字近い、またはそれを超える配列や文字列に `.join()` などの標準のメソッドを直接つなげても、TypeScript の意味解析の結果を残します（#952）。これまでは 1 か所あるだけで、同じ解析単位の呼び出しや型の辺がすべて消え、`web.typescript_semantic_delta_discarded` の診断が出ていました。
+- 呼び出しの名前は、これまでどおり 2,048 字で切ります。標準ライブラリの行き先の名前は、2,048 字を超えるときに末尾を全文のハッシュ値に置き換えるので、出だしが同じ長い式でも行き先は混ざりません。切る位置が絵文字の途中に当たるときは、残った半分を `U+FFFD` に置き換えます。
+
+## `//go:generate` や go.mod の未対応の指定が複数行あっても Go の解析を失わない
+
+- 1 つのファイルに `//go:generate` が 2 行以上あるか、go.mod や go.work に同じ種類の未対応の指定（`tool`、`exclude`、`ignore`、`godebug`、`retract` など）が 2 行以上あると、Go の解析が `worker-failure:go:malformed-protocol` で丸ごと失敗していました（[#810](https://github.com/TamaT-LLC/depgraph-cli/issues/810)）。行ごとに別の診断として記録し、グラフを残します。
+- go.mod の未対応の指定は、これまでどおり診断に出し、`depgraph scan` の結果に `syntax-complete` と `semantic-complete` を付けません。
+- `go_generate_not_executed`、`go_parse_error`、go.mod と go.work の行を示す診断は、ID が変わります。この ID は根拠の行と列で決まるので、行が動くと変わります。`go_call_unresolved` などの呼び出しと参照の診断、ノード、サイト、辺の ID は変わりません。
+
+## Next.js の `pages/api` のハンドラーを既定エクスポートで見つける
+
+- `pages/api` のルートは、既定エクスポートの関数をハンドラーとして結びます（#756）。これまでは App Router の `route.ts` と同じく `GET` や `POST` の名前を探していたため、既定エクスポートだけを書いたファイルには `web.next_component_export_unresolved` の診断が出て、そのファイルを `unused-file` に数えていました。HTTP メソッドの条件は付けません。`pages/api` で `GET` などの名前付きエクスポートだけを書いたファイルと、名前のないアロー関数や `withAuth(handler)` のような呼び出しの結果を既定エクスポートにしたファイルには、この診断が出ます。
+- `pages/api` の既定エクスポートは、`export { handler as default }` や `export default handler satisfies NextApiHandler` の形でも見つけます。`as` や `satisfies` を付けた形で見つけるのは、同じファイルで宣言したハンドラーだけです。`route.ts` の `export { handler as GET }` と、ページの `export { Home as default }` も同じです。ほかのファイルから再エクスポートしたものは、根拠の位置として再エクスポートしたファイルの先頭を示します。大きいプロジェクトを分けて解析したとき、再エクスポート元が別の組にあると、この診断を出してルートだけを残します。
+
 ## Next.js が名前で読み込むファイルを使用中と数える
 
 - これまで `cleanup` と `health` は、`proxy`、`middleware`、`instrumentation`、`instrumentation-client`、`mdx-components`、`pages/_app`、`pages/_document`、`pages/_error` を、どこからも import されないという理由で `unused-file` に数えることがありました（#757）。`export { default } from "../../lib/view"` のような再エクスポートだけのページやルート、名前のない関数を既定エクスポートにしたページも同じです。今後は、ルートから入り口のファイルへの `loads` の辺を出し、使用中と数えます。
@@ -10,8 +52,3 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `pages/api` を除く Next.js のルートの既定エクスポートがクラスのとき、メソッドではなくクラスをコンポーネントとして結びます。
 - `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、`app` か `pages` と同じディレクトリからしか読み込みません。`middleware` も同じです。`src/app` を使うプロジェクトのルートに残った `proxy.ts` は、使用中と数えません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。`src/` とプロジェクトのルートの両方にあるときは、バンドラーによって読み込む側が違うので、両方を使用中と数えます。`instrumentation-client` への `loads` の辺は、環境を `browser` にします。
 - `app` や `pages` という名前のディレクトリに Next.js のプロジェクトがあるときも、ルートグループと並列ルートを正しく区別し、Pages Router のページを App Router に数えません。
-
-## Next.js の `pages/api` のハンドラーを既定エクスポートで見つける
-
-- `pages/api` のルートは、既定エクスポートの関数をハンドラーとして結びます（#756）。これまでは App Router の `route.ts` と同じく `GET` や `POST` の名前を探していたため、既定エクスポートだけを書いたファイルには `web.next_component_export_unresolved` の診断が出て、そのファイルを `unused-file` に数えていました。HTTP メソッドの条件は付けません。`pages/api` で `GET` などの名前付きエクスポートだけを書いたファイルと、名前のないアロー関数や `withAuth(handler)` のような呼び出しの結果を既定エクスポートにしたファイルには、この診断が出ます。
-- `pages/api` の既定エクスポートは、`export { handler as default }` や `export default handler satisfies NextApiHandler` の形でも見つけます。`as` や `satisfies` を付けた形で見つけるのは、同じファイルで宣言したハンドラーだけです。`route.ts` の `export { handler as GET }` と、ページの `export { Home as default }` も同じです。ほかのファイルから再エクスポートしたものは、根拠の位置として再エクスポートしたファイルの先頭を示します。大きいプロジェクトを分けて解析したとき、再エクスポート元が別の組にあると、この診断を出してルートだけを残します。
