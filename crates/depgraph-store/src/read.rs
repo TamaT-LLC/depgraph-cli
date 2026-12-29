@@ -1148,34 +1148,41 @@ pub(crate) fn load_evidence(connection: &Connection, scan_id: &str) -> Result<Ve
     Ok(records)
 }
 
+pub(crate) const EVIDENCE_COLUMNS: &str = "owner_type, owner_id, ordinal, kind, extractor,
+                extractor_version, path, start_line, start_column, end_line, end_column, raw_json";
+
+/// Read one row selected as [`EVIDENCE_COLUMNS`].
+pub(crate) fn evidence_from_row(row: &rusqlite::Row<'_>) -> Result<EvidenceRecord> {
+    let extra: EvidenceExtraFields = serde_json::from_str(row.get_ref(11)?.as_str()?)?;
+    Ok(EvidenceRecord {
+        owner_type: row.get(0)?,
+        owner_id: row.get(1)?,
+        ordinal: row.get(2)?,
+        kind: row.get(3)?,
+        extractor: row.get(4)?,
+        extractor_version: row.get(5)?,
+        path: row.get(6)?,
+        start_line: row.get(7)?,
+        start_column: row.get(8)?,
+        end_line: row.get(9)?,
+        end_column: row.get(10)?,
+        detail: extra.detail,
+        properties: extra.properties.unwrap_or_else(|| json!({})),
+    })
+}
+
 pub(crate) fn visit_evidence(
     connection: &Connection,
     scan_id: &str,
     mut visit: impl FnMut(EvidenceRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare_cached(
-        "SELECT owner_type, owner_id, ordinal, kind, extractor, extractor_version, path,
-                start_line, start_column, end_line, end_column, raw_json
-         FROM evidence WHERE scan_id=?1 ORDER BY owner_type, owner_id, ordinal",
-    )?;
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT {EVIDENCE_COLUMNS}
+         FROM evidence WHERE scan_id=?1 ORDER BY owner_type, owner_id, ordinal"
+    ))?;
     let mut rows = statement.query([scan_id])?;
     while let Some(row) = rows.next()? {
-        let extra: EvidenceExtraFields = serde_json::from_str(row.get_ref(11)?.as_str()?)?;
-        visit(EvidenceRecord {
-            owner_type: row.get(0)?,
-            owner_id: row.get(1)?,
-            ordinal: row.get(2)?,
-            kind: row.get(3)?,
-            extractor: row.get(4)?,
-            extractor_version: row.get(5)?,
-            path: row.get(6)?,
-            start_line: row.get(7)?,
-            start_column: row.get(8)?,
-            end_line: row.get(9)?,
-            end_column: row.get(10)?,
-            detail: extra.detail,
-            properties: extra.properties.unwrap_or_else(|| json!({})),
-        })?;
+        visit(evidence_from_row(row)?)?;
     }
     Ok(())
 }

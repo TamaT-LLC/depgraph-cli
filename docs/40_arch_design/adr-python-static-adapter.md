@@ -28,7 +28,7 @@
 ## グラフと精度
 
 - ルート、マニフェストのあるディレクトリ、`__init__.py` または `__init__.pyi` のあるディレクトリを `package_instance` とする。`contains` で親パッケージ、子パッケージ、ファイル、シンボルを結ぶ。構造上の所属にはファイル先頭の位置を使う。
-- `pyproject.toml` の `project` と `tool.poetry`、`setup.cfg` の `metadata.name` と `options.install_requires`、`requirements*.txt` の依存名を読む。依存宣言はパッケージから `external_system` への `depends_on` とする。証拠の範囲はマニフェスト全体で、同じ名前の宣言も出現順で区別する。バージョンや環境マーカーは評価せず、別ファイルを参照する `-r` などは診断して除外する。
+- `pyproject.toml` の `project` と `tool.poetry`、`setup.cfg` の `metadata.name` と `options.install_requires`、`requirements*.txt` の依存名を読む。依存宣言はパッケージから `external_system` への `depends_on` とする。証拠の範囲はマニフェスト全体で、同じ名前の宣言も出現順で区別する。1つのディレクトリに複数のマニフェストを置けるため、`package_instance` に `manifest_path` は付けず、宣言したマニフェストは証拠のパスで示す。バージョンや環境マーカーは評価せず、別ファイルを参照する `-r` などは診断して除外する。
 - `.py` と `.pyi` のトップレベルの関数、非同期関数、クラスは `symbol` の `symbol_kind` を `function` または `class` とする。位置は AST の定義本体に従い、行と UTF-8 バイト列の列番号は1始まり、終端は範囲外とする。`test_*`、`*_test` のファイル名（拡張子を除く）と `tests/` 配下には `file.properties.test=true` を付ける。
 - `pyproject.toml` の `project.scripts`、`project.gui-scripts`、`project.entry-points`、`tool.poetry.scripts`、`tool.poetry.plugins` が指すファイルには `file.properties.entry_point=true` を付ける。`モジュール:属性` のモジュールを、マニフェストのあるディレクトリの `src/` と、そのディレクトリの両方を基準に探す。両方にあれば、どちらをビルドが使うか決められないので両方に付ける。Poetry の `type = "file"` の `reference` は、マニフェストのあるディレクトリからの相対パスとして読む。見つからない指定は無視する。`setup.cfg` と `setup.py` のエントリポイント、パッケージの置き場所を変える設定は読まない。
 - モジュール索引はルート相対パスから先頭の `src/`、拡張子、末尾の `__init__` を取り除いて作る。`..py` のように識別子にならない要素を含むファイルは解析するが、索引には登録しない。同名なら相対パスのソート順で最初のファイルを採用する。相対 import は現在のパッケージを基準にする。`from a import b` は `a.b` を優先し、見つからなければ `a` に結ぶ。

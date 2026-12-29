@@ -9,7 +9,7 @@ use depgraph_store::{
 
 use super::dependency::{
     MANIFEST_SITE_KINDS, canonical_manifest_scope, is_cargo_node, is_go_module_path, is_go_node,
-    package_name, rust_crate_name,
+    is_python_distribution, needs_declaration_evidence, package_name, rust_crate_name, usage_key,
 };
 
 /// Keep the same usage keys as the full analyzer, including Go subpackages,
@@ -27,12 +27,21 @@ pub(super) fn load(
     let mut requested_targets = BTreeSet::new();
     let mut crate_names = BTreeSet::new();
     let mut retained = BTreeSet::new();
+    let mut unlocated = Vec::new();
+    // Metadata arrives in node-ID order.
     for site in &snapshot.sites {
         budget.step()?;
         if !MANIFEST_SITE_KINDS.contains(&site.kind.as_str()) {
             continue;
         }
         retained.insert(site.source.clone());
+        if let Ok(index) = snapshot
+            .nodes
+            .binary_search_by(|node| node.id.cmp(&site.source))
+            && needs_declaration_evidence(site, &snapshot.nodes[index])
+        {
+            unlocated.push(site.id.clone());
+        }
         for target in &site.target_ids {
             budget.step()?;
             retained.insert(target.clone());
@@ -50,8 +59,8 @@ pub(super) fn load(
             }
         }
     }
-    // Metadata arrives in node-ID order. Resolve the small set of requested
-    // replacement targets by binary search, avoiding another whole-node pass.
+    // Resolve the small set of requested replacement targets by binary search,
+    // avoiding another whole-node pass.
     for target in requested_targets {
         budget.step()?;
         if let Ok(index) = snapshot.nodes.binary_search_by(|node| node.id.cmp(&target))
@@ -76,15 +85,23 @@ pub(super) fn load(
     };
     let mut nodes = BTreeMap::new();
     let mut cargo_nodes = BTreeSet::new();
+    let mut targets = Vec::new();
     for node in std::mem::take(&mut snapshot.nodes) {
         budget.step()?;
         retained.insert(node.id.clone());
         if is_cargo_node(&node) {
             cargo_nodes.insert(node.id.clone());
         }
+        if is_python_distribution(&node) {
+            targets.push(node.id.clone());
+        }
         nodes.insert(node.id.clone(), node);
     }
-    let mut targets = Vec::new();
+    for batch in unlocated.chunks(512) {
+        snapshot
+            .evidence
+            .extend(store.load_health_dependency_site_evidence(identity, batch, budget)?);
+    }
     for node in store.load_health_dependency_target_nodes(identity, &exact, &modules, budget)? {
         budget.step()?;
         if package_name(&node).is_some_and(|name| matches(&name)) {
@@ -118,7 +135,7 @@ pub(super) fn load(
                     continue;
                 };
                 if !nodes.contains_key(&edge.source)
-                    || package_name(target).is_none()
+                    || usage_key(target).is_none()
                     || (by_site
                         && (!is_go_node(target)
                             || !matches!(edge.kind.as_str(), "imports" | "side_effect_imports")))
