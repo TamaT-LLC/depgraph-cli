@@ -13,3 +13,117 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `crate-type` が `cdylib` や `staticlib` だけのクレートも、型と呼び出しの依存関係を出します（#798）。これまでは 1 つあるだけで、ワークスペース全体が構文解析だけになっていました。
 - 種類を判別できないターゲットがあるときは、そのターゲットだけを意味解析から外し、診断 `RUST_HIR_TARGET_KIND_UNSUPPORTED` を出します。この結果に `semantic-complete` は付けません。
+
+## 結果の書き出し中に中断した MCP の処理を終わらせる
+
+- `depgraph-mcp` の `snapshot_diff_get`、`policy_evaluate`、`graph_export` が、結果を書き出している途中で中断されるか期限を過ぎると、応答を返した後も裏の処理が CPU を使い続け、同時に実行できる読み取りの枠を 1 つ占めたままになることがありました。どちらの場合も、裏の処理を終わらせて枠を空けます。
+- `export_file` の operation も、グラフを書き出している途中で中断されるか期限を過ぎると、処理が終わらないことがありました。どちらの場合も終わらせます。
+
+## go.work の仲間のモジュールを require なしで解決する
+
+- リポジトリ直下の go.work の `use` にあるモジュール同士は、go.mod に `require` がなくても import できます。これまでは `require` がない import と呼び出しをリポジトリの外への依存（`external`）と記録し、`semantic-complete` も付けていました（[#815](https://github.com/TamaT-LLC/depgraph-cli/issues/815)）。今後は仲間のモジュールに `resolved` で結び付けます。
+- 直接 import していない仲間のメソッドを、別の仲間が返す値から呼ぶ場合も結び付けます。
+- go.work の `use` にないモジュールの扱いは変わりません。
+- 別のモジュールの `var _ = register(func() {...})` のような初期化式とその中の関数を、依存する側の解析単位が別の ID で記録し、同じノードが 2 つできていました。`require` があるときも起きていた重複で、今後は 1 つになります。
+
+## 名前にハイフンが入ったフォルダの Yarn のリポジトリを解析する
+
+- フォルダの名前に `-` が入るリポジトリで、`yarn.lock` に `portal:`、`link:`、`file:` の項目があると、Web の解析が正規表現のエラーで失敗していました。ほかの名前と同じように解析します。
+
+## Yarn、Bun、npm の古い lockfile にあるパッケージを、解析計画でも外部のパッケージとして扱う
+
+- `yarn.lock`、`bun.lock`、`lockfileVersion` 1 の `package-lock.json` と `npm-shrinkwrap.json` にあるパッケージの import は、その `package.json` が宣言していなくても、`analysis-unit-unknown-dependency` の警告を出しません（#735）。pnpm と、`packages` を持つ npm の lockfile では、これまでも出ませんでした。
+- lockfile にない名前と、`workspace:`、`file:`、`link:`、`portal:` のように場所を指す項目の名前は、これまでどおり「不明」にします。
+- `yarn.lock` と `bun.lock` は、同じ場所にも、それを含む上の場所にも、npm か pnpm の lockfile がないときだけ使います。あるときの判定は変わりません。読めないか 16 MiB を超えるものは、使わずに計画を続けます。
+
+## JSDoc のタグにハイフン入りの名前があっても意味解析を残す
+
+- `@see aria-pressed`、`@type some-shape`、`@augments some-base` のように、JSDoc のタグの名前に `-` が入っていても、TypeScript の意味解析の結果を残します（#951）。これまでは 1 か所あるだけで、同じ解析単位の呼び出しや型の辺がすべて消え、`web.typescript_semantic_delta_discarded` の診断が出ていました。
+
+## 長い式に標準のメソッドをつなげても意味解析を残す
+
+- 2,048 字近い、またはそれを超える配列や文字列に `.join()` などの標準のメソッドを直接つなげても、TypeScript の意味解析の結果を残します（#952）。これまでは 1 か所あるだけで、同じ解析単位の呼び出しや型の辺がすべて消え、`web.typescript_semantic_delta_discarded` の診断が出ていました。
+- 呼び出しの名前は、これまでどおり 2,048 字で切ります。標準ライブラリの行き先の名前は、2,048 字を超えるときに末尾を全文のハッシュ値に置き換えるので、出だしが同じ長い式でも行き先は混ざりません。切る位置が絵文字の途中に当たるときは、残った半分を `U+FFFD` に置き換えます。
+
+## `//go:generate` や go.mod の未対応の指定が複数行あっても Go の解析を失わない
+
+- 1 つのファイルに `//go:generate` が 2 行以上あるか、go.mod や go.work に同じ種類の未対応の指定（`tool`、`exclude`、`ignore`、`godebug`、`retract` など）が 2 行以上あると、Go の解析が `worker-failure:go:malformed-protocol` で丸ごと失敗していました（[#810](https://github.com/TamaT-LLC/depgraph-cli/issues/810)）。行ごとに別の診断として記録し、グラフを残します。
+- go.mod の未対応の指定は、これまでどおり診断に出し、`depgraph scan` の結果に `syntax-complete` と `semantic-complete` を付けません。
+- `go_generate_not_executed`、`go_parse_error`、go.mod と go.work の行を示す診断は、ID が変わります。この ID は根拠の行と列で決まるので、行が動くと変わります。`go_call_unresolved` などの呼び出しと参照の診断、ノード、サイト、辺の ID は変わりません。
+
+## Next.js の `pages/api` のハンドラーを既定エクスポートで見つける
+
+- `pages/api` のルートは、既定エクスポートの関数をハンドラーとして結びます（#756）。これまでは App Router の `route.ts` と同じく `GET` や `POST` の名前を探していたため、既定エクスポートだけを書いたファイルには `web.next_component_export_unresolved` の診断が出て、そのファイルを `unused-file` に数えていました。HTTP メソッドの条件は付けません。`pages/api` で `GET` などの名前付きエクスポートだけを書いたファイルと、名前のないアロー関数や `withAuth(handler)` のような呼び出しの結果を既定エクスポートにしたファイルには、この診断が出ます。
+- `pages/api` の既定エクスポートは、`export { handler as default }` や `export default handler satisfies NextApiHandler` の形でも見つけます。`as` や `satisfies` を付けた形で見つけるのは、同じファイルで宣言したハンドラーだけです。`route.ts` の `export { handler as GET }` と、ページの `export { Home as default }` も同じです。ほかのファイルから再エクスポートしたものは、根拠の位置として再エクスポートしたファイルの先頭を示します。大きいプロジェクトを分けて解析したとき、再エクスポート元が別の組にあると、この診断を出してルートだけを残します。
+
+## Next.js が名前で読み込むファイルを使用中と数える
+
+- これまで `cleanup` と `health` は、`proxy`、`middleware`、`instrumentation`、`instrumentation-client`、`mdx-components`、`pages/_app`、`pages/_document`、`pages/_error` を、どこからも import されないという理由で `unused-file` に数えることがありました（#757）。`export { default } from "../../lib/view"` のような再エクスポートだけのページやルート、名前のない関数を既定エクスポートにしたページも同じです。今後は、ルートから入り口のファイルへの `loads` の辺を出し、使用中と数えます。
+- `pages/_app`、`pages/_document`、`pages/_error`、`mdx-components` をルートのグラフに加えました。Pages Router の各ページは `parent_route` で `_app` に、`_app` は `_document` につながります。`_app` が描画する共通の部品を変えたとき、その影響を受けるページをたどれます。
+- `/_next/special/` で始まる、URL を持たないルートから `/` への `parent_route` の辺を出さなくなりました。
+- `pages/api` を除く Next.js のルートの既定エクスポートがクラスのとき、メソッドではなくクラスをコンポーネントとして結びます。
+- `app/` の下にある `proxy` と `instrumentation` をルートに数えなくなりました。Next.js はこの 2 つを、`app` か `pages` と同じディレクトリからしか読み込みません。`middleware` も同じです。`src/app` を使うプロジェクトのルートに残った `proxy.ts` は、使用中と数えません。`instrumentation-client` と `mdx-components` は、`pageExtensions` の設定によらず見つけます。`src/` とプロジェクトのルートの両方にあるときは、バンドラーによって読み込む側が違うので、両方を使用中と数えます。`instrumentation-client` への `loads` の辺は、環境を `browser` にします。
+- `app` や `pages` という名前のディレクトリに Next.js のプロジェクトがあるときも、ルートグループと並列ルートを正しく区別し、Pages Router のページを App Router に数えません。
+
+## コメントの付いた `pnpm-lock.yaml` で、pnpm 自身の依存を混ぜない
+
+- `pnpm-lock.yaml` の先頭にある環境用文書で、`importers:` や importer の行の後ろにコメント（`.: # root` など）があると、pnpm 本体や config dependency をアプリの依存として扱っていました。コメントがない場合と同じく、環境用文書を除きます。
+- 先頭の文書がアプリの文書のとき、`dependencies :` のように節の名前とコロンの間に空白があっても、環境用文書とみなして捨てることがなくなります。
+
+## pnpm の lockfile v9 で、`snapshots` をインストールされた実体とする
+
+- `pnpm-lock.yaml` の `snapshots` に同じ版の実体があるパッケージは、`snapshots` のキーだけをインストールされた実体とします（#721）。これまでは、配布物の情報だけを持つ `packages` のキーも実体と数えていました。そのため、peer を持つパッケージに `react-dom@18.3.1` のような実在しない候補が加わり、宣言していない依存の import などが複数候補になっていました。
+- `snapshots` のない v6 までの lockfile の扱いは変わりません。
+
+## Python のマニフェストと入口のファイルを未使用と断定しない
+
+- `cleanup` と `health` は、次のファイルを確度 `probable` の `unused-file` にせず、`entry-point` の理由を付けて `indeterminate` にします（#832）。`cleanup --baseline` の既定の判定の対象から外れます。finding ID は変わりません。
+  - `pyproject.toml`、`setup.cfg`、`requirements*.txt`
+  - `__init__.py`、`__init__.pyi`、`__main__.py`、`setup.py`
+  - `pyproject.toml` の `project.scripts`、`project.gui-scripts`、`project.entry-points`、`tool.poetry.scripts`、`tool.poetry.plugins` が指すファイル。反映するには再スキャンが必要です
+  - `conftest.py` と、ワーカーがテストと判定した Python と Go のファイル
+- `conftest.py` とテスト以外の上のファイルを追加または削除したとき、`audit` が `public-api-change` を報告するようになります。`package.json` や `Cargo.toml` と同じ扱いです。`project.scripts` などの指定を変えて、指すファイルが増減したときも報告します。
+- health analyzer は `1.0.5` です。以前の範囲別チェックポイントは再利用しません。finding の fingerprint が変わるので、`cleanup --baseline` は既存の指摘を `changed` と表示します。以前の版で取った比較元のスナップショットは `audit` で比べられず、`incomparable-contract` になります。比較元を再スキャンし、できたスナップショットを `--base-snapshot` で指定してください。
+
+## Cloudflare Workers の入口のファイルを未使用と断定しない
+
+- `wrangler.jsonc`、`wrangler.json`、`wrangler.toml` の `main` と、環境ごとの `main`、`cloudflare.config.ts` に文字列で書いた `entrypoint` が指すファイルを、確度 `probable` の `unused-file` にせず、`entry-point` の理由を付けて `indeterminate` にします（#840）。反映するには再スキャンが必要です。
+- 設定ファイルは実行しません。パスは設定ファイルのあるディレクトリから、拡張子も含めて書いたとおりに探します。変数や関数で組み立てた値は読みません。
+- `wrangler.*` は、入口のファイルのパッケージの中か、それより上のディレクトリにあるものを読みます。`cloudflare.config.ts` は、入口のファイルと同じパッケージにあるものだけを読みます。
+- 対象は Web のワーカーが解析するファイルです。Python で書いた Worker の入口は、これまでどおりです。
+- `wrangler.toml` は、先頭の `main` と `[env.<名前>]` の表に、1 行の文字列で書いた `main` を読みます。`env.<名前>.main = "…"` のように 1 行で書いたものは読みません。
+- `wrangler.staging.toml` のような別の名前の設定ファイルと、`alias`、`rules`、`build`、`assets` は読みません。
+- 入口のファイルを追加または削除したとき、`audit` が `public-api-change` を報告するようになります。`package.json` や Python の入口のファイルと同じ扱いです。
+
+## `portal:` で参照したパッケージの変更を、差分スキャンに反映する
+
+- Yarn の `portal:` で参照したリポジトリ内のパッケージを変えると、参照元のパッケージも解析し直します（#732）。これまでは `portal:` を外部の依存とみなしていたので、差分スキャンが古い依存先を返し、`--no-cache` のスキャンと結果が違うことがありました。`file:` と `link:` はこれまでも解析し直していました。
+- `portal:` の扱いは `link:` と同じになります。ワークスペースの外にあるパッケージの import と、リポジトリの外を指す `portal:` は「不明」になり、`scan` は `analysis-unit-unknown-dependency` の警告を出します。
+
+## `file:` を付けないローカルの依存を、リポジトリ内のパッケージに結び付ける
+
+- `package.json` の `"ext": "../../ext"` のように `.` か `..` から始まるディレクトリの指定を、`file:../../ext` と同じに扱います（#733）。これまでは `package://npm:ext@../../ext` という外部のパッケージとして記録し、影響範囲がそこで切れていました。
+- 行き先にパッケージがないときは、`file:` と同じく未解決にします。`~/` か `/` で始まるパス、`user/repo` の形、`./ext.tgz` のようなアーカイブは、これまでどおり外部です。
+- ワークスペースのルートを指すローカルの依存を、解析計画がそのメンバーのパッケージに結び付けていた誤りを直しました。`file:` と `link:` も対象です。
+
+## `workspace:` の別名と相対パスを、ワークスペースのパッケージに結び付ける
+
+- `"libalias": "workspace:lib@*"` は `lib` という名前のパッケージに、`"libpath": "workspace:../lib"` は `package.json` から見たそのパスのパッケージに結び付けます（#719）。これまでは依存のキー名と同じ名前のパッケージだけを探していたので、どちらの依存もその import も `explicit_local_package_target_not_found` の未解決になっていました。
+- Yarn は `workspace:packages/lib` のようなパスをワークスペースのルートから数え、依存のキー名とも照合します。そのパスにパッケージがないときは、これまでどおりキー名で探します。どちらでも見つからなければ未解決です。
+
+## ワークスペースの glob を、pnpm と npm と同じ範囲に一致させる
+
+- `pnpm-workspace.yaml` の `packages` と `package.json` の `workspaces` の glob を、pnpm と npm の結果にそろえます（#713）。これまでは次の書き方でパッケージが抜けるか、除外したパッケージが残っていました。
+  - `packages/**` は `packages` 自身にも、`packages/**/app` は `packages/app` にも一致します。`!**/test/**` は `packages/lib/test` 自身も除外します。
+  - `{packages,plugins}/{app,lib}` のような2組以上の波かっこと、入れ子の波かっこを展開します。`packages/[al]*` のような文字の組も読みます。
+  - `packages//*`、`packages/lib/../*`、`!./packages/lib` のようなパスは、整えてから照合します。
+  - `*` と `**` は、`.` で始まる名前のディレクトリに一致しません。`packages/.old` のように書けば一致します。`!` の付いた除外も pnpm と同じ規則なので、npm と違い、`!packages/*` は `packages/.old` を除外しません。
+- パッケージマネージャーやその版で意味が違う書き方（`packages/!(b)` や `packages/(a|b)`、`{1..3}`、`[!a]`、`\`、先頭の `/` と `!!`）、`../` でワークスペースの外に出るパターン、`{` と `[` が合わせて32個を超えるか、4,096文字を超えるか、波かっこの展開でワークスペース全体が大きくなりすぎるパターンは使いません。新しい診断 `web.workspace_pattern_unsupported` で、ファイルとパターンを示します。使わなかったパターンが除外でなければ、ワークスペースの下にあってメンバーにならなかったパッケージの結果も、除外したものを除いて不完全と示します。
+- `packages/**` に `packages` 自身を含めるのは pnpm、npm、Bun の動きです。Yarn は含めませんが、depgraph は区別しません。
+
+## `pnpm-workspace.yaml` を、pnpm が読む書き方のまま読む
+
+- `packages` の一覧を、次の書き方でも読みます（#715）。これまでは一覧が空になるか、単位ごとの解析をやめていました。その結果、ワークスペースの中の依存がすべて未解決になっていました。
+  - 引用符の付いた `"packages":`、`packages :`、先頭の BOM、JSON のファイル、複数行の `[...]`、`&name` のアンカー、タブの後のコメント。
+- 別名（`*name`）、タグ（`!!str`）、複数行にわたる値、`{packages: [...]}` のような JSON でない波かっこ、`null` や `2024` のように文字列でない項目は読みません。文字列でない項目は、pnpm もエラーにします。新しい診断 `web.pnpm_workspace_unsupported` がファイルを示し、そのワークスペースのパッケージの結果を不完全とします。これまでは、このファイルが1つあると、リポジトリ全体で単位ごとの解析をやめることがありました。今後はほかのパッケージの単位ごとの解析を続けます。
+- 引用符のない `!packages/old` は YAML のタグなので、読まない書き方に変わります。pnpm もエラーにします。`"!packages/old"` と書いてください。
