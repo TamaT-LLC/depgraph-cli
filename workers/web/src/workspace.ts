@@ -3,6 +3,7 @@ import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
+import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 import { parsePnpmPattern } from "./pnpm-scalar";
@@ -448,10 +449,8 @@ function npmInstallKeys(importer: string, name: string): string[] {
   ));
 }
 
-/** Yarn locks a range without a protocol as `npm:`. */
-function yarnInstallKeys({ owner, name, installRange }: InstallRequest): string[] {
-  if (owner.dependencies.get(name)?.isPeerOnly) return [];
-  return [`${name}@npm:${installRange}`, `${name}@${installRange}`];
+function yarnInstallKeys({ dependencies }: Pick<PackageRecord, "dependencies">, name: string, installRange: string): string[] {
+  return dependencies.get(name)?.isPeerOnly ? [] : yarnDescriptors(name, installRange);
 }
 
 /** The keys that can hold the owner's install of the package, the one that wins first. */
@@ -459,7 +458,7 @@ function lockedInstallKeys(request: InstallRequest): string[] {
   const { owner, name } = request;
   if (owner.manager === "npm") return npmInstallKeys(importerPath(owner), name);
   if (owner.manager === "bun") return bunInstallKeys(importerPath(owner), owner.name, name);
-  return owner.manager === "yarn" ? yarnInstallKeys(request) : [];
+  return owner.manager === "yarn" ? yarnInstallKeys(owner, name, request.installRange) : [];
 }
 
 /** Whether the manifest still declares what the lockfile was written for. */
@@ -478,9 +477,14 @@ function lockedWorkspacePath(linked: LinkedPackage | undefined, request: Install
 /** The instance that the lockfile puts where the owner finds it, while the manifest still declares the same range. */
 function placedInstall(scope: WorkspaceScope | undefined, { owner, name, installRange }: InstallRequest): PlacedInstall | undefined {
   // Every lookup binds the semantic checkpoint to a lockfile fact, so look only where there can be an answer.
-  if (!["npm", "bun"].includes(owner.manager)) return undefined;
+  if (!["npm", "bun", "yarn"].includes(owner.manager)) return undefined;
   const placed = scope?.placedInstalls.get(pnpmImporterKey(importerPath(owner), name));
-  return placed?.range === installRange ? placed : undefined;
+  return placed !== undefined && isCurrentInstall(placed, owner.manager, installRange) ? placed : undefined;
+}
+
+/** The installs of Yarn follow the current manifest already, and may come from another section of it. */
+function isCurrentInstall({ range }: PlacedInstall, manager: string, installRange: string): boolean {
+  return manager === "yarn" || range === installRange;
 }
 
 function placedSelection(
@@ -955,18 +959,52 @@ function bunInstanceLookup(installs: ReadonlyMap<string, BunInstall>): PlacedIns
   };
 }
 
+function yarnInstanceLookup(
+  installs: YarnInstalls,
+  catalogs: Record<string, unknown>,
+  resolutions: YarnResolutions,
+): PlacedInstanceLookup {
+  return (directory, importer, name) => {
+    const { installRange, isPeerOnly } = importer.dependencies.get(name)!;
+    // A resolution applies to what the manifest spells, so before the catalog.
+    const resolved = resolvedYarnRange(resolutions, { owner: importer.name, name, declared: installRange, directory });
+    return isPeerOnly ? null : admittedInstall(installs, name, catalogedRange(catalogs, name, resolved));
+  };
+}
+
+/** The catalogs are in a file at the root. */
+function catalogedRange(catalogs: Record<string, unknown>, name: string, resolved: ResolvedRange): ResolvedRange {
+  const range = catalogRangeOf(catalogs, name, resolved.range);
+  return range === null || range === resolved.range ? resolved : { range, origin: "." };
+}
+
+/** An edit by hand can leave a version that the range rejects. */
+function admittedInstall(installs: YarnInstalls, name: string, resolved: ResolvedRange): LockInstance | null {
+  const instance = firstInstall(installs, yarnInstallDescriptors(name, resolved));
+  return instance !== null && admits(resolved.range, instance.version) ? instance : null;
+}
+
+/** The keys that Yarn 1 writes already hold every range that a resolution replaced. */
+function yarnClassicInstanceLookup(installs: YarnInstalls): PlacedInstanceLookup {
+  return (_, importer, name) => firstInstall(installs, yarnInstallKeys(importer, name, importer.dependencies.get(name)!.installRange));
+}
+
+function firstInstall(installs: YarnInstalls, descriptors: readonly string[]): LockInstance | null {
+  return descriptors.flatMap((descriptor) => installs.get(descriptor) ?? [])[0] ?? null;
+}
+
 /** Reads `catalog:` and `catalog:group`, or gives `null` when the catalog lacks the package. Any other range stays as it is. */
 function catalogRangeOf(catalogs: Record<string, unknown>, name: string, range: string): string | null {
   const group = range.match(/^catalog:(.*)$/u)?.[1]?.trim();
   if (group === undefined) return range;
-  const catalogRange = catalogEntry(catalogs, group || "default", name);
-  return typeof catalogRange === "string" ? catalogRange : null;
+  return catalogGroups(catalogs, group).map((entries) => ownValue(entries, name)).find((candidate) => typeof candidate === "string") ?? null;
 }
 
-function catalogEntry(catalogs: Record<string, unknown>, group: string, name: string): unknown {
-  const entry = ownValue(ownValue(catalogs.catalogs, group), name);
-  // Bun reads the default catalog from both fields, and rejects a package that is in each of them.
-  return group === "default" ? entry ?? ownValue(catalogs.catalog, name) : entry;
+/** `catalog` and `catalogs.default` stand in for each other. Yarn keeps them apart where a file has both, and Bun rejects a package in both. */
+function catalogGroups({ catalog, catalogs }: Record<string, unknown>, group: string): unknown[] {
+  const named = ownValue(catalogs, group || "default");
+  if (group === "") return [catalog, named];
+  return group === "default" ? [named, catalog] : [named];
 }
 
 function npmLocator(name: string, version: string, location: string): string {
@@ -1028,11 +1066,21 @@ function installOverrides(overrides: unknown, manifest: Record<string, unknown>)
   });
 }
 
+/**
+ * Yarn 1 matches a key from the root down, so for the dependency of an importer
+ * it takes only a bare name and a key that starts with two stars. It warns
+ * about a `$name` and ignores it.
+ */
+function isClassicResolution([key, range]: [string, unknown]): boolean {
+  return (key.startsWith("**/") || trailingPackageName(key) === key) && !(typeof range === "string" && range.startsWith("$"));
+}
+
 function rootOverrides(manager: string, manifest: Record<string, unknown>): InstallOverride[] {
   // Bun reads `resolutions` only without `overrides`, and ignores a `$name` that the root does not declare. npm rejects that.
   if (manager === "bun") return installOverrides(manifest.overrides ?? manifest.resolutions, manifest).filter(({ range }) => range !== undefined);
   // Only Bun takes the name of the root for the parent of what the root itself declares.
-  return installOverrides(manifest.overrides, manifest).filter(({ parent }) => parent === null || parent.name !== manifest.name);
+  const overrides = manager === "yarn" ? Object.fromEntries(objectEntries(manifest.resolutions).filter(isClassicResolution)) : manifest.overrides;
+  return installOverrides(overrides, manifest).filter(({ parent }) => parent === null || parent.name !== manifest.name);
 }
 
 /** The root manifest sets how many there are for one install. */
@@ -1085,9 +1133,9 @@ function admits(range: string | null | undefined, version: string): boolean {
   return typeof range === "string" && !isOutside(range, version);
 }
 
-/** The range in `npm:name@range`. */
+/** The range in `npm:name@range`, or in the `npm:range` of Yarn. */
 function withoutAlias(declared: string): string {
-  return declared.replace(/^npm:@?[^@]+@/u, "");
+  return declared.replace(/^npm:(?:@?[^@]+@)?/u, "");
 }
 
 /** Whether the version is certainly outside the range. A tag, for example, is not read. */
@@ -1180,8 +1228,29 @@ function yarnEntryKey(line: string): string | undefined {
 function yarnWorkspaceInstalls(descriptor: string, resolution: string): NamedInstall[] {
   const workspacePath = workspaceProtocolPath(resolution);
   if (workspacePath === null) return [];
-  return unquoteLockScalar(descriptor).split(",").map((range) => range.trim())
-    .map((key) => ({ name: key.slice(0, key.indexOf("@", 1)), key, workspacePath }));
+  return yarnEntryDescriptors(descriptor).map((key) => ({ name: descriptorName(key), key, workspacePath }));
+}
+
+/** Yarn 2 and later quote the whole key, and Yarn 1 each descriptor in it. */
+function yarnEntryDescriptors(entryKey: string): string[] {
+  return unquoteLockScalar(entryKey).split(",").map((descriptor) => descriptor.replaceAll('"', "").trim());
+}
+
+/** An entry of a directory or a local archive holds no published package, whatever else its key lists. */
+function isLocalYarnEntry(entryKey: string): boolean {
+  return /@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey);
+}
+
+function yarnEntryInstalls(entryKey: string, version: string, identity: string): [string, LockInstance][] {
+  return yarnEntryDescriptors(entryKey).map((key) => [key, { version, locator: yarnLocator(descriptorName(key), version, identity) }]);
+}
+
+function yarnLocator(name: string, version: string, identity: string): string {
+  return `yarn:${name}@${version}#${identity}`;
+}
+
+function descriptorName(descriptor: string): string {
+  return descriptor.slice(0, descriptor.indexOf("@", 1));
 }
 
 /** The version that the lockfile records for an install, or `null` for one without a version, such as a link. */
@@ -1276,12 +1345,18 @@ function canonicalYarnDescriptor(value: string, root: string): string {
     .join(",");
 }
 
+type YarnInstalls = ReadonlyMap<string, LockInstance | undefined>;
+
 interface LockLoadResult {
   instances: Map<string, LockInstance[]>;
   importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
   overrides?: PnpmOverrides;
   linkedPackages?: LinkedPackages;
   placedInstalls?: PlacedInstalls;
+  /** By descriptor, such as `lib@npm:^1.0.0`. */
+  yarnInstalls?: YarnInstalls;
+  /** The version of the format, 0 from Yarn 1. */
+  yarnLockVersion?: number;
   invalidReason: string | null;
 }
 
@@ -1639,6 +1714,7 @@ async function loadLockInstances(
   let structurallyRecognized = source.trim() === "";
   let pnpmLines: readonly string[] = [];
   let linkedPackages: LinkedPackages = new Map();
+  let yarnInstalls: YarnInstalls = new Map();
   if (manager === "pnpm") {
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
@@ -1657,14 +1733,16 @@ async function loadLockInstances(
     let version = "";
     let resolution = "";
     let resolved = "";
-    const yarnInstalls: NamedInstall[] = [];
+    const linkInstalls: NamedInstall[] = [];
+    const yarnEntries: [string, LockInstance][] = [];
     const flush = (): void => {
       if (!version) return;
-      yarnInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
+      linkInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
       const nativeIdentity = resolution
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
-      for (const name of names) addLockInstance(result, name, version, `yarn:${name}@${version}#${nativeIdentity}`);
+      for (const name of names) addLockInstance(result, name, version, yarnLocator(name, version, nativeIdentity));
+      if (!isLocalYarnEntry(descriptor)) yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
     };
     for (const line of source.split(/\r?\n/u)) {
       const entryKey = yarnEntryKey(line);
@@ -1674,10 +1752,9 @@ async function loadLockInstances(
         version = "";
         resolution = "";
         resolved = "";
-        // Workspace/link descriptors describe local packages, not registry
-        // install instances. The manifest-level selector handles them using
-        // the owning package's declaration.
-        names = /@(?:workspace|link):/u.test(entryKey)
+        // The manifest-level selector handles local packages using the
+        // owning package's declaration.
+        names = isLocalYarnEntry(entryKey)
           ? []
           : [...entryKey.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
       } else {
@@ -1687,15 +1764,51 @@ async function loadLockInstances(
       }
     }
     flush();
-    linkedPackages = linkedPackagesOf(yarnInstalls);
+    linkedPackages = linkedPackagesOf(linkInstalls);
+    yarnInstalls = yarnInstallsOf(yarnEntries);
   }
   sortAllLockInstances(result);
   return {
     instances: result,
     linkedPackages,
+    yarnInstalls,
+    yarnLockVersion: Number(source.match(/^__metadata:\s+version: (\d+)/mu)?.[1] ?? 0),
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
   };
+}
+
+/** `yarn.lock` does not say which importer an entry is for, so this follows the manifests of the scope, by their directory in it. */
+async function yarnPlacedInstalls(root: string, settings: string | null, { yarnInstalls = new Map(), yarnLockVersion = 0 }: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
+  const catalogs = parseYarnCatalogs(settings === null ? null : await readUtf8(root, path.join(root, settings)));
+  // Yarn 4 writes 8 and later.
+  const resolutions = { entries: objectEntries(manifests.get(".")?.resolutions), isRangeVerbatim: yarnLockVersion < 8 };
+  const lookup = yarnInstanceLookup(yarnInstalls, catalogs, resolutions);
+  return placedInstalls(lockedImporters(yarnManifests(manifests)), catalogs, lookup);
+}
+
+function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests): PlacedInstalls {
+  const placed = placedInstalls(lockedImporters([...manifests]), {}, yarnClassicInstanceLookup(installs));
+  return explainedInstalls(placed, "yarn", manifests);
+}
+
+/**
+ * From Yarn 2, `devDependencies` win where another section lists the package
+ * too, and a package without a name gets one from its directory.
+ */
+function yarnManifests(manifests: ScopeManifests): [string, Record<string, unknown>][] {
+  return [...manifests].flatMap(([local, manifest]) => (manifest === null ? [] : [[local, {
+    ...manifest,
+    name: manifest.name || yarnWorkspaceName(local),
+    optionalDependencies: Object.fromEntries([manifest.optionalDependencies, manifest.devDependencies].flatMap(objectEntries)),
+  }]]));
+}
+
+/** `settings` is the `.yarnrc.yml` in the inventory, because an edit of any other file does not reach a cached scan. */
+async function currentInstalls(root: string, settings: string | null, manager: string, loaded: LockLoadResult, manifests: ScopeManifests): Promise<PlacedInstalls> {
+  const { yarnInstalls, yarnLockVersion } = loaded;
+  if (!yarnInstalls?.size) return explainedInstalls(loaded.placedInstalls, manager, manifests);
+  return yarnLockVersion === 0 ? yarnClassicInstalls(yarnInstalls, manifests) : yarnPlacedInstalls(root, settings, loaded, manifests);
 }
 
 export async function discoverWorkspace(root: string, allFiles: string[]): Promise<Workspace> {
@@ -1789,6 +1902,10 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     if (rule.isUnread || rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
+  const yarnSettings = (scopeRoot: string) => {
+    const file = normalizeRelative(path.join(scopeRoot, ".yarnrc.yml"));
+    return relativeFiles.has(file) ? file : null;
+  };
   const packagesByScope = Map.groupBy(packageScopeRoots, ([, scopeRoot]) => scopeRoot);
   const scopeManifests = (scopeRoot: string): ScopeManifests => new Map((packagesByScope.get(scopeRoot) ?? [])
     .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
@@ -1847,6 +1964,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       // Replace same-name lock catalog entries so one PnP reference does not
       // appear twice under both a descriptor and an installed reference.
       for (const [name, instances] of pnpLoad.instances) lockInstances.set(name, instances);
+      delete lockLoad.yarnInstalls;
     }
   }
   // Keep package-manager metadata scoped to the workspace root which declares
@@ -1861,7 +1979,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     importerResolutions: lockLoad.importerResolutions ?? new Map(),
     overrides: lockLoad.overrides ?? new Map(),
     linkedPackages: withoutOverridden(lockLoad.linkedPackages, rootManifest),
-    placedInstalls: explainedInstalls(lockLoad.placedInstalls, manager, scopeManifests(".")),
+    placedInstalls: await currentInstalls(root, yarnSettings("."), manager, lockLoad, scopeManifests(".")),
   };
   const scopes: WorkspaceScope[] = [];
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
@@ -1900,7 +2018,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       importerResolutions: loaded.importerResolutions ?? new Map(),
       overrides: loaded.overrides ?? new Map(),
       linkedPackages: withoutOverridden(loaded.linkedPackages, scopeManifest),
-      placedInstalls: explainedInstalls(loaded.placedInstalls, detected.manager, scopeManifests(workspaceRoot)),
+      placedInstalls: await currentInstalls(root, yarnSettings(workspaceRoot), detected.manager, loaded, scopeManifests(workspaceRoot)),
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
