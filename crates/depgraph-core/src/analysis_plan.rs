@@ -2905,7 +2905,7 @@ fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     }
 }
 
-fn web_import_package_name(specifier: &str) -> &str {
+pub(crate) fn web_import_package_name(specifier: &str) -> &str {
     let mut boundaries = specifier.match_indices('/');
     if specifier.starts_with('@') {
         boundaries.next();
