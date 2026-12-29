@@ -179,19 +179,55 @@ pub(crate) struct PreparedScan {
     pub(crate) promotion: Option<PendingScanPromotion>,
 }
 
-// A resource-limited prefix belongs to the attempted loader scope. Publishing
-// it before re-splitting can conflict with a replacement's narrower profile.
-// Spill one prefix at a time so failed units do not accumulate in memory.
-/// Worker arguments that ask the Rust worker to skip the rust-analyzer HIR
-/// backend while keeping its static syntax analysis.
-const RUST_SYNTAX_ONLY_WORKER_ARGS: [&str; 2] = ["--hir-mode", "syntax-only"];
+/// A failure of a full-mode Rust worker that the rust-analyzer HIR backend can
+/// cause. The worker is rerun without that backend, keeping its static syntax
+/// analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustHirFailure {
+    MemoryLimit,
+    Crash,
+}
+
+impl RustHirFailure {
+    const ALL: [Self; 2] = [Self::MemoryLimit, Self::Crash];
+
+    fn worker_failure(self) -> WorkerFailureKind {
+        match self {
+            Self::MemoryLimit => WorkerFailureKind::MemoryLimit,
+            Self::Crash => WorkerFailureKind::Crash,
+        }
+    }
+
+    fn from_worker_failure(kind: WorkerFailureKind) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|failure| failure.worker_failure() == kind)
+    }
+
+    /// The `--hir-mode` of the rerun.
+    fn hir_mode(self) -> &'static str {
+        match self {
+            Self::MemoryLimit => "syntax-only",
+            Self::Crash => "syntax-only-after-exit",
+        }
+    }
+
+    /// The coverage reason that the rerun reports.
+    fn coverage_reason(self) -> &'static str {
+        match self {
+            Self::MemoryLimit => "rust-hir-memory-budget",
+            Self::Crash => "rust-hir-worker-exit",
+        }
+    }
+}
 const RUST_SYNTAX_ONLY_FALLBACK_DIAGNOSTIC: &str = "rust-hir-syntax-only-fallback";
 const RUST_SYNTAX_ONLY_FALLBACK_FAILED_DIAGNOSTIC: &str = "rust-hir-syntax-only-fallback-failed";
 
 /// The inputs needed to rerun a repository-scope Rust work item in
-/// syntax-only mode after it exceeded the worker memory budget (#538).
+/// syntax-only mode after it exceeded the worker memory budget (#538) or
+/// ended abnormally (#797).
 /// Rust has no finer execution unit to re-split into, so the one fallback is
-/// to drop the HIR backend that dominates its memory.
+/// to drop the HIR backend.
 struct RustSyntaxOnlyRetry {
     request: Option<Value>,
     spec: WorkerSpec,
@@ -221,10 +257,10 @@ impl RustSyntaxOnlyRetry {
 
     /// The retry never reads or writes a unit checkpoint: a degraded result
     /// must not satisfy a later full-mode attempt.
-    fn work_item(&self, unit_id: &str) -> AnalysisWorkItem {
+    fn work_item(&self, unit_id: &str, hir_mode: &str) -> AnalysisWorkItem {
         let mut spec = self.spec.clone();
         spec.leading_args
-            .extend(RUST_SYNTAX_ONLY_WORKER_ARGS.iter().map(Into::into));
+            .extend(["--hir-mode", hir_mode].map(Into::into));
         AnalysisWorkItem {
             unit_id: unit_id.to_owned(),
             request: self.request.clone(),
@@ -284,6 +320,9 @@ fn restore_rust_full_mode_attempt(
     }
 }
 
+// A resource-limited prefix belongs to the attempted loader scope. Publishing
+// it before re-splitting can conflict with a replacement's narrower profile.
+// Spill one prefix at a time so failed units do not accumulate in memory.
 struct DeferredAnalysisFailure {
     sequence: u64,
     events: tempfile::NamedTempFile,
@@ -1179,9 +1218,9 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     let defer_resource_prefixes = AtomicBool::new(resplit_context.is_some());
     let rust_syntax_only_retries =
         RustSyntaxOnlyRetry::templates(&schedule.work, &execution_unit_ids);
-    // A Rust memory-limit prefix is held back like a re-split prefix so a
+    // The prefix of a Rust failure that is retried is held back like a re-split prefix so a
     // successful syntax-only retry replaces it instead of merging with it.
-    let defer_rust_memory_prefixes = AtomicBool::new(!rust_syntax_only_retries.is_empty());
+    let defer_rust_full_mode_prefixes = AtomicBool::new(!rust_syntax_only_retries.is_empty());
     // While a syntax-only retry runs, any failed output is held back too: a
     // failed retry restores the full-mode prefix instead of merging with it.
     let defer_rust_retry_failures = AtomicBool::new(false);
@@ -1204,15 +1243,17 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                         | WorkerFailureKind::OutputLimit
                 )
             );
-        let deferred_rust_memory_limit = defer_rust_memory_prefixes.load(Ordering::Relaxed)
+        let deferred_rust_full_mode_failure = defer_rust_full_mode_prefixes.load(Ordering::Relaxed)
             && adapter == AdapterKind::Rust
-            && failure_kind == Some(WorkerFailureKind::MemoryLimit);
+            && failure_kind
+                .and_then(RustHirFailure::from_worker_failure)
+                .is_some();
         let deferred_rust_retry_failure = defer_rust_retry_failures.load(Ordering::Relaxed)
             && adapter == AdapterKind::Rust
             && (failure_kind.is_some() || output.error.is_some());
         let defer_prefix = !security_violation
             && (deferred_resource_limit
-                || deferred_rust_memory_limit
+                || deferred_rust_full_mode_failure
                 || deferred_rust_retry_failure);
         let result = if defer_prefix {
             store.save_adapter_log(
@@ -1495,8 +1536,8 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             }
         }
         // A repository-scope Rust unit cannot be re-split, so a memory-limit
-        // failure is retried once without the HIR backend. Only success
-        // withdraws the failure; a failed retry is reported as before.
+        // failure or an abnormal exit is retried once without the HIR backend.
+        // Only success withdraws the failure; a failed retry is reported as before.
         for index in 0..analysis.units.len() {
             if cancellation.is_cancelled() {
                 break;
@@ -1507,15 +1548,17 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             };
             if superseded_indices.contains(&index)
                 || progress.status != "failed"
-                || progress.failure_reason.as_deref()
-                    != Some(WorkerFailureKind::MemoryLimit.as_str())
                 || execution_unit_ids.get(index).is_some_and(Option::is_some)
-                || lock_failures(&unit_failures)
-                    .get(&progress.unit_id)
-                    .is_none_or(|failure| failure.security_violation)
             {
                 continue;
             }
+            let Some(hir_failure) = lock_failures(&unit_failures)
+                .get(&progress.unit_id)
+                .filter(|failure| !failure.security_violation)
+                .and_then(|failure| RustHirFailure::from_worker_failure(failure.kind))
+            else {
+                continue;
+            };
             let unit_id = progress.unit_id.clone();
             // The full-mode attempt stays staged aside until the retry
             // succeeds, so a failed retry reports exactly what it did before.
@@ -1530,7 +1573,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 execute_analysis_units(
                     store,
                     &execution_context,
-                    vec![retry.work_item(&unit_id)],
+                    vec![retry.work_item(&unit_id, hir_failure.hir_mode())],
                     &mut consume,
                     &validate,
                 ),
@@ -1558,7 +1601,19 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             let succeeded = retried_unit
                 .as_ref()
                 .is_some_and(|unit| unit.status == "completed");
-            if !succeeded {
+            if succeeded {
+                // The retry's log replaced the one that explains the failure.
+                if let Some(DeferredAnalysisFailure { output, .. }) = &full_mode_attempt.prefix
+                    && !output.stderr.is_empty()
+                {
+                    store.save_adapter_log(
+                        &scan_id,
+                        AdapterKind::Rust.name(),
+                        &output.stderr,
+                        output.stderr_truncated,
+                    )?;
+                }
+            } else {
                 restore_rust_full_mode_attempt(
                     &unit_id,
                     full_mode_attempt,
@@ -1572,6 +1627,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             };
             let (severity, code, message) = rust_syntax_only_fallback_diagnostic(
                 succeeded,
+                hir_failure,
                 config.scan.max_worker_memory_bytes,
                 retried_unit.failure_reason.as_deref(),
             );
@@ -1580,7 +1636,10 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 let mut retried_unit = retried_unit;
                 for (key, value) in [
                     ("rust_hir_mode", "syntax-only"),
-                    ("rust_hir_mode_reason", WorkerFailureKind::MemoryLimit.as_str()),
+                    (
+                        "rust_hir_mode_reason",
+                        hir_failure.worker_failure().as_str(),
+                    ),
                 ] {
                     retried_unit.loader.insert(key.to_owned(), value.to_owned());
                 }
@@ -1606,7 +1665,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     }
     // Restore before propagating execution errors, including cancellation.
     defer_resource_prefixes.store(false, Ordering::Relaxed);
-    defer_rust_memory_prefixes.store(false, Ordering::Relaxed);
+    defer_rust_full_mode_prefixes.store(false, Ordering::Relaxed);
     let mut analysis =
         restore_deferred_analysis_failures(execution, &deferred_failures, |unit_id, output| {
             consume(store, unit_id, output)
@@ -2654,15 +2713,26 @@ fn classify_worker_task_failure(error: &JoinError) -> WorkerFailureKind {
 /// informational, because the `worker-failure` diagnostic already reports it.
 fn rust_syntax_only_fallback_diagnostic(
     succeeded: bool,
+    hir_failure: RustHirFailure,
     memory_budget_bytes: u64,
     retry_failure: Option<&str>,
 ) -> (&'static str, &'static str, String) {
+    let (cause, remediation) = match hir_failure {
+        RustHirFailure::MemoryLimit => (
+            format!("exceeded the {memory_budget_bytes}-byte worker memory budget"),
+            "raise [scan] max_worker_memory_bytes in .depgraph.toml to restore HIR analysis",
+        ),
+        RustHirFailure::Crash => (
+            "ended abnormally".to_owned(),
+            "report the crash to depgraph with the Rust code that it analyzes",
+        ),
+    };
     if succeeded {
         return (
             "warning",
             RUST_SYNTAX_ONLY_FALLBACK_DIAGNOSTIC,
             format!(
-                "rust worker exceeded the {memory_budget_bytes}-byte worker memory budget, so the Rust graph was rebuilt in syntax-only mode without rust-analyzer HIR imports, types, or calls; raise [scan] max_worker_memory_bytes in .depgraph.toml to restore HIR analysis"
+                "rust worker {cause}, so the Rust graph was rebuilt in syntax-only mode without rust-analyzer HIR imports, types, or calls; {remediation}"
             ),
         );
     }
@@ -2670,7 +2740,7 @@ fn rust_syntax_only_fallback_diagnostic(
         "info",
         RUST_SYNTAX_ONLY_FALLBACK_FAILED_DIAGNOSTIC,
         format!(
-            "rust worker exceeded the {memory_budget_bytes}-byte worker memory budget and its syntax-only retry also failed ({}); raise [scan] max_worker_memory_bytes in .depgraph.toml",
+            "rust worker {cause} and its syntax-only retry also failed ({}); {remediation}",
             retry_failure.unwrap_or("unknown")
         ),
     )
@@ -2688,10 +2758,12 @@ fn violates_strict_policy(coverage: &CoverageRecord, config: &Config) -> bool {
         || coverage.files_skipped > config.strict.max_skipped
         || coverage.unsupported_syntax > config.strict.max_unsupported_syntax
         || has_rust_hir_backend_failure(coverage)
-        || coverage
-            .reasons
-            .iter()
-            .any(|reason| reason == "rust-hir-memory-budget")
+        || RustHirFailure::ALL.iter().any(|failure| {
+            coverage
+                .reasons
+                .iter()
+                .any(|reason| reason == failure.coverage_reason())
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -5525,11 +5597,13 @@ mod tests {
     }
 
     #[test]
-    fn rust_syntax_only_memory_fallback_is_a_strict_policy_violation() {
+    fn rust_syntax_only_fallback_is_a_strict_policy_violation() {
         let config = Config::default();
-        let mut coverage = CoverageRecord::default();
-        coverage.reasons.push("rust-hir-memory-budget".into());
-        assert!(violates_strict_policy(&coverage, &config));
+        for reason in ["rust-hir-memory-budget", "rust-hir-worker-exit"] {
+            let mut coverage = CoverageRecord::default();
+            coverage.reasons.push(reason.into());
+            assert!(violates_strict_policy(&coverage, &config), "{reason}");
+        }
     }
 
     #[test]
@@ -5541,7 +5615,7 @@ mod tests {
             spec,
         };
 
-        let item = retry.work_item("rust:repository");
+        let item = retry.work_item("rust:repository", "syntax-only");
 
         assert_eq!(item.unit_id, "rust:repository");
         assert!(item.checkpoint_key.is_none());
