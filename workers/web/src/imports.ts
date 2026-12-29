@@ -29,6 +29,7 @@ import {
   canNamePackage,
   selectPackageInstallCandidates,
   declaredLocalPath,
+  isPackageArchive,
   hasPackageName,
   owningPackage,
   packageAt,
@@ -2096,7 +2097,8 @@ function extensionlessFileCandidates(clean: string, includeDirectoryIndex: boole
   ];
 }
 
-function fileBaseCandidates(
+/** The files that a module path can name, the preferred one first. */
+export function fileBaseCandidates(
   base: string,
   includeDirectoryIndex = true,
   stripSpecifierSuffix = true,
@@ -3000,13 +3002,13 @@ export class ModuleResolver {
 
   /**
    * A local dependency can declare a package of the repository that the scan does
-   * not know, for example `link:../lib/dist` before a build. `workspace:` always
-   * does; a path can lead out of the repository or to an archive.
+   * not know, for example `link:../lib/dist` before a build. A name after
+   * `workspace:` always does; a path can lead out of the repository or to an archive.
    */
   #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
-    if (declared.startsWith("workspace:")) return true;
     const target = declaredLocalPath(owner, declared);
-    return target !== undefined && (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
+    if (target === undefined) return declared.startsWith("workspace:");
+    return isWithinRoot(this.#root, target) && !isPackageArchive(target);
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */

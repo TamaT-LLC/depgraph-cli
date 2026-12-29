@@ -215,6 +215,11 @@ export function hasUnpairedSurrogate(value: string): boolean {
   return false;
 }
 
+/** Cuts a text to a limit. Half of a surrogate pair left at the cut becomes U+FFFD. */
+export function boundedSpecifier(text: string, maxChars = MAX_SPECIFIER_CHARS): string {
+  return text.slice(0, maxChars).toWellFormed();
+}
+
 export function isCanonicalRelativePath(value: string): boolean {
   return value.length > 0
     && !hasUnpairedSurrogate(value)
@@ -682,12 +687,23 @@ export function callOccurrenceKind(node: CallExpression | NewExpression | Tagged
   }
 }
 
+export function calleeText(
+  node: CallExpression | NewExpression | TaggedTemplateExpression,
+  sourceFile: SourceFile,
+): string {
+  return callCallee(node).getText(sourceFile) || "<call>";
+}
+
 export function callSpecifier(
   node: CallExpression | NewExpression | TaggedTemplateExpression,
   sourceFile: SourceFile,
 ): string {
-  const text = callCallee(node).getText(sourceFile);
-  return (text.length === 0 ? "<call>" : text).slice(0, MAX_SPECIFIER_CHARS);
+  return boundedSpecifier(calleeText(node, sourceFile));
+}
+
+export function hasModifier(node: Node, kind: SyntaxKind): boolean {
+  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
+  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 /**
@@ -716,11 +732,6 @@ function isUnshadowedRequire(callee: Node): boolean {
 export function lexicalModuleLoader(callee: Node): "import" | "require" | null {
   if (isImportCallee(callee)) return "import";
   return isUnshadowedRequire(callee) ? "require" : null;
-}
-
-export function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
 }
 
 export async function isModuleLoaderCall(
