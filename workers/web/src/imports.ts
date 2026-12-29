@@ -21,6 +21,7 @@ import {
   LOCKFILE_IMPORTER_REASONS,
   selectPackageInstallCandidates,
   declaredLocalPath,
+  isPackageArchive,
   hasPackageName,
   owningPackage,
   packageAt,
@@ -2611,7 +2612,7 @@ export class ModuleResolver {
   #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
     if (declared.startsWith("workspace:")) return true;
     const target = declaredLocalPath(owner, declared);
-    return target !== undefined && (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
+    return target !== undefined && (isWithinRoot(this.#root, target) && !isPackageArchive(target));
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
