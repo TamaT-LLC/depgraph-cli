@@ -7,6 +7,7 @@ import {
   isPropertyAssignment,
   type CallExpression,
   type Expression,
+  type Identifier,
   type Node,
   type ObjectLiteralExpression,
 } from "typescript/unstable/ast";
@@ -25,7 +26,9 @@ import { appendGroupedItem } from "./semantic-validation-utils";
 import { effectiveExpression, effectiveItem, literal, namedImports, propertyExpression, replacementsOf, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
 import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
-import { declarationFinder, declaredValue, declaringStatement, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { definitionLookup } from "./tanstack-definitions";
+import { routeOption } from "./tanstack-route-options";
+import { declarationFinder, declaredValue, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
 import { isLocalName } from "./tanstack-scope";
 import { collectTanStackRouterSemanticDelta, type DeclaredRoute, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
 import { asObject, chainDeclarations, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
@@ -221,11 +224,9 @@ function topLevelName(expression: Expression | undefined): string | null {
   return name !== null && isLocalName(expression!, name) ? null : name;
 }
 
-/** The functions that the router calls to load a route. `loader` can also be an object with a `handler`. */
-function routeHooks(options: ObjectLiteralExpression | null): Expression[] {
-  const loader = propertyExpression(options, "loader");
-  const handler = loader && isObjectLiteralExpression(loader) ? propertyExpression(loader, "handler") : loader;
-  return [handler, propertyExpression(options, "beforeLoad")].filter((value) => value !== null);
+/** The names of the functions that the router calls to load a route. */
+function routeHooks(options: ObjectLiteralExpression | null): Identifier[] {
+  return options ? ["loader", "beforeLoad"].map((name) => routeOption(options, name)).filter((value) => value !== null && isIdentifier(value)) : [];
 }
 
 function stepNamed<Step extends ChainStep>(steps: readonly Step[], ...names: string[]): Step | undefined {
@@ -456,37 +457,9 @@ export function collectTanStackStartSemanticDelta(
   };
 
   const codeLinks = frameworkCodeLinkEmitter({ sites, edges }, PROFILE_ID, (relativePath) => input.fileNode(relativePath), evidence, "TanStack Start collector");
-  const definitionsByPath = new Map<string, TypeScriptRawDefinition[]>();
-  for (const definition of input.definitions.definitions) {
-    if (definition.graphKind !== "symbol") continue;
-    const values = definitionsByPath.get(definition.relativePath) ?? [];
-    values.push(definition);
-    definitionsByPath.set(definition.relativePath, values);
-  }
-  const definitionsIn = (relativePath: string, { pos, end }: Node): TypeScriptRawDefinition[] => (
-    (definitionsByPath.get(relativePath) ?? []).filter(({ startOffset, endOffset }) => startOffset >= pos && endOffset <= end)
-  );
-  /** The definition of a top-level name. A method or an inner function can have the same name. */
-  const definitionNamed = (relativePath: string, name: string): TypeScriptRawDefinition | null => {
-    const sourceFile = input.sourceFiles.get(relativePath);
-    const statement = sourceFile && declaringStatement(sourceFile, name);
-    if (!statement) return null;
-    return definitionsIn(relativePath, statement)
-      .filter(({ displayName }) => displayName === name)
-      .sort((left, right) => (right.endOffset - right.startOffset) - (left.endOffset - left.startOffset) || compareUtf8(left.key, right.key))[0] ?? null;
-  };
-  /** The definitions around a node, from the inside out. */
-  const containingDefinitions = (relativePath: string, node: Node): TypeScriptRawDefinition[] => {
-    const sourceFile = input.sourceFiles.get(relativePath);
-    if (!sourceFile) return [];
-    const start = node.getStart(sourceFile);
-    const end = node.getEnd();
-    return (definitionsByPath.get(relativePath) ?? [])
-      .filter((definition) => definition.startOffset <= start && definition.endOffset >= end)
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key));
-  };
+  const { definitionsOf, definitionNamed, containingDefinitions } = definitionLookup(input.definitions.definitions, input.sourceFiles);
   const moduleInitializerFor = (relativePath: string): GraphNode | null => {
-    const definition = (definitionsByPath.get(relativePath) ?? []).find((candidate) => (
+    const definition = definitionsOf(relativePath).find((candidate) => (
       candidate.semanticKind === "generated_module_initializer"
       || candidate.displayName.endsWith(" module initializer")
     ));
@@ -758,6 +731,12 @@ export function collectTanStackStartSemanticDelta(
     });
   }
 
+  const { declaredRoutes, treeRouteIds, leftLayouts } = routeResult;
+  // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
+  const ownComponents = new Set<string>();
+  for (const { kind, target, evidence: [place] } of edges.values()) {
+    if (kind === "renders" && place?.path === nodes.get(target)?.properties.source_path) ownComponents.add(target);
+  }
   const routeNodesByPath = new Map<string, GraphNode[]>();
   const componentsByDefinitionId = new Map<string, GraphNode>();
   for (const node of nodes.values()) {
@@ -768,12 +747,11 @@ export function collectTanStackStartSemanticDelta(
       values.push(node);
       routeNodesByPath.set(sourcePath, values);
     }
-    if (node.kind === "component" && typeof node.properties.typescript_definition_id === "string") {
+    if (ownComponents.has(node.id) && typeof node.properties.typescript_definition_id === "string") {
       componentsByDefinitionId.set(node.properties.typescript_definition_id, node);
     }
   }
 
-  const { declaredRoutes, treeRouteIds, leftLayouts } = routeResult;
   const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
     const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
     const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
@@ -781,15 +759,10 @@ export function collectTanStackStartSemanticDelta(
     // Code beside several routes belongs to none of them.
     return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
   };
-  /** Whether a definition is the variable of a route. The router collector can take it for the component of the route. */
-  const holdsRoute = ({ relativePath, endOffset, startOffset }: TypeScriptRawDefinition): boolean => declaredRoutes.some((route) => (
-    route.relativePath === relativePath && startOffset < route.declaration.end && endOffset >= route.declaration.end
-  ));
   const callerOf = (relativePath: string, node: Node): GraphNode | null => {
     const definitions = containingDefinitions(relativePath, node);
     // A callback belongs to the component around it.
     const component = definitions
-      .filter((definition) => !holdsRoute(definition))
       .flatMap((definition) => componentsByDefinitionId.get(definitionNode(definition)?.id ?? "") ?? [])[0];
     return component ?? routeAt(relativePath, node) ?? definitionNode(definitions[0] ?? null);
   };

@@ -142,7 +142,7 @@ function canSetName(item: ObjectLiteralElementLike, name: string): boolean {
 const canAffectName = (item: ObjectLiteralElementLike, name: string): boolean => setsName(item, name) || canSetName(item, name);
 
 /** The items that can replace one of the names of an object, or add it where there is none. */
-export function replacementsOf({ properties }: ObjectLiteralExpression, ...names: string[]): Node[] {
+export function replacementsOf({ properties }: ObjectLiteralExpression, ...names: string[]): ObjectLiteralElementLike[] {
   return properties.filter((item, index) => names.some((name) => (
     canSetName(item, name) && !properties.slice(index + 1).some((later) => setsName(later, name))
   )));

@@ -273,3 +273,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 中身が空のファイルは、ひな形が書き込まれる前のルートとみなし、`precision` を `exact` ではなく `heuristic` にします。フレームワークの解析では、ファイルからルートへの `route_entry` を出しません。
 - index ルートがないだけで、生成済みツリーに `/` が足りないという `web.tanstack_route_tree_drift` は出なくなりました。
 - 文字列のルート ID がないファイルの URL は、生成器と同じ規則で決めます。index ルートの末尾には `/` が付きます。
+
+## TanStack のルートを、別ファイルの部品とデータの取得に結ぶ
+
+- `component`、`loader`、`beforeLoad`、`context` に渡した名前を、import 先の定義までたどります。これまでは、ルートと同じファイルにある定義だけを探していました。import した `component` と `beforeLoad` は何も記録せず、import した `loader` と `context` は、`loads` の先をルートのファイル自身にしていました。別名の import、default import、再エクスポートもたどります。部品はクラスでもかまいませんが、クラスの部品には定義への `implemented_by` がなく、ファイルへの `declared_in` だけを持ちます。TanStack Start も同じです。
+- `errorComponent`、`pendingComponent`、`notFoundComponent`、`shellComponent` からも `renders` を出します。どの項目のものかは、条件の `tanstack.component_option` と、`tanstack_route_error_component` のような出どころの種類で見分けられます。`component` の `renders` には、この条件を付けません。
+- `loader: { handler: fetchHome }` のようなオブジェクトと、`loader() {}` のようなメソッドも読みます。
+- `component: () => <Hero />` のように名前のない関数を直接書いたルートは、その中に書いた部品への `renders` を出します。HTML の要素と、`<Theme.Provider>` のようなオブジェクトの中の部品は記録しません。
+- 定義が 1 つに決まらない値は、`unresolved` の関係として残します。理由は、部品が `tanstack_route_component_definition_unresolved`、関数が `tanstack_route_hook_definition_unresolved` です。`memo(Hero)` のような呼び出しの結果と、`errorComponent: Old, ...overrides` のように、後ろのスプレッドや値の分からない名前で置き換わりうる値も含みます。`node_modules` がなく型を決められない `export const getPosts = createServerFn()...` のような定数も同じです。`errorComponent: false` のように使わないことを示す値と、`component: Outlet` のようにパッケージから直接 import した値は記録しません。
+- 別のパッケージなど、別の解析単位にあるファイルの部品は、理由 `tanstack_route_component_in_another_unit` の `unresolved` にします。`unresolved` があるため、その解析単位のフレームワークの解析は `incomplete` になります。`loads` と `before_load` は、別の解析単位の関数にも結びます。ただし、宣言ファイル (`.d.ts`) の隣の JavaScript と、拡張子を省いて import した `.mjs` などは、同じ解析単位にあるときだけ結び、それ以外は `unresolved` にします。
