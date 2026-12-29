@@ -1,13 +1,17 @@
-import { externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
+import { isConfigOf, isMetadataConfig } from "./config-files";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
+  BASE_URL_REASON,
+  canContainJsx,
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
+  packageNameOf,
   scanTypeScriptFileOnce,
   type RawDependency,
   type Resolution,
@@ -25,7 +29,7 @@ import {
   sourceSpanFromLineStarts as sourceSpan,
 } from "./source-positions";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
-import { compareRouteSource, discoverRoutes, routeParentKeys, routeTreeKey, type RouteEntry } from "./routes";
+import { buildRouteTree, compareRouteSource, discoverRoutes, isTanStackFileRoute, tanStackDependency, type RouteEntry } from "./routes";
 import { mergeTypeScriptDefinitionDelta, type TypeScriptDefinitionDelta } from "./semantic-delta";
 import {
   buildFrameworkCompleteness,
@@ -34,9 +38,10 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
-import { collectNextSemanticDelta } from "./next-semantic";
-import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
+import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
+import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
+import { installedVersions } from "./tanstack-start-version";
 import {
   analyzeTypeScriptProject,
   TYPESCRIPT_COMPILER_VERSION,
@@ -54,10 +59,12 @@ import type {
   TypeScriptDependencyValidationSource,
   TypeScriptRawCallSource,
   TypeScriptRawDependencyDelta,
+  TypeScriptRawCallSite,
   TypeScriptRawDependencySite,
   TypeScriptRawDependencyTarget,
 } from "./typescript-dependencies";
 import {
+  canonicalExternalLocator,
   TYPESCRIPT_CLOSED_LOCAL_CALL_FLOW_ALGORITHM,
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
@@ -86,6 +93,7 @@ import {
   type ScanModel,
 } from "./types";
 import {
+  canNamePackage,
   discoverWorkspace,
   owningPackage,
   onlyConfiguresDirectory,
@@ -95,6 +103,7 @@ import {
   type PackageRecord,
   type Workspace,
 } from "./workspace";
+import { workerEntryFiles } from "./worker-entries";
 import {
   analysisUnitLogicalProfileId,
   analysisUnitProfileId,
@@ -137,6 +146,10 @@ function rawDependencyTargetKey(target: TypeScriptRawDependencyTarget): string {
 function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
   const flag = target.kind === "external_package" ? nodeBuiltinCliFlag(target.locator) : null;
   return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
+}
+
+function defaultDependencyEnvironment(edgeKind: RawDependency["edgeKind"]): string {
+  return edgeKind === "imports" || edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -182,9 +195,11 @@ class GraphBuilder {
   readonly #fileNodesByPath = new Map<string, GraphNode>();
   readonly #typeScriptNodesByDefinitionKey = new Map<string, GraphNode>();
   readonly #workspace: Workspace;
+  readonly #entryFiles: ReadonlySet<string>;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, entryFiles: ReadonlySet<string>) {
     this.#workspace = workspace;
+    this.#entryFiles = entryFiles;
   }
 
   addNode(node: GraphNode): GraphNode {
@@ -1158,6 +1173,7 @@ class GraphBuilder {
         package_id: owner.id,
         package_locator: owner.locator,
         generated,
+        ...(this.#entryFiles.has(absolute) ? { entry_point: true } : {}),
       },
     };
     this.#fileNodesByPath.set(absolute, node);
@@ -1306,7 +1322,7 @@ class GraphBuilder {
 
   dependency(
     source: GraphNode,
-    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence">,
+    raw: Pick<RawDependency, "kind" | "edgeKind" | "specifier" | "evidence" | "environment">,
     resolution: Resolution,
     generated = false,
   ): void {
@@ -1357,7 +1373,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.edgeKind === "imports" || raw.edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser"),
+        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,
@@ -1471,6 +1487,77 @@ export function buildTypeScriptDependencyValidationSources(
     });
 }
 
+/**
+ * A semantic site cannot have files and packages as its candidates. When projects
+ * disagree, the files stay, and the site stays open for the packages.
+ */
+function withoutPackagesBesideFiles(resolution: Resolution): Resolution {
+  const kept = [...resolution.targets.keys()].filter((index) => resolution.targets[index]!.kind === "file");
+  const { targetConditions } = resolution;
+  if (!resolution.mayHaveOtherTargets || targetConditions === undefined || kept.length === 0) return resolution;
+  return {
+    ...resolution,
+    targets: kept.map((index) => resolution.targets[index]!),
+    targetConditions: kept.map((index) => targetConditions[index]!),
+  };
+}
+
+/** Whether the target is one that the compiler proved, such as a method of the standard library. */
+function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
+  return target.kind === "external" && canonicalExternalLocator(target.locator);
+}
+
+/** Whether the call has an external target only because of the specifier of an import. */
+function isCallToAssumedPackage({ status, targets }: TypeScriptRawCallSite): boolean {
+  return status === "external" && !targets.some(isProvenExternal);
+}
+
+/** Whether an import that is not certain is known to lead to no package. */
+function namesNoPackage({ moduleSpecifier, reason }: TypeScriptRawDependencySite): boolean {
+  if (moduleSpecifier === null) return false;
+  return !canNamePackage(packageNameOf(moduleSpecifier)) || (reason ?? "").split(",").includes(BASE_URL_REASON);
+}
+
+/** Whether the import leads to no target that is certain, and to no package. */
+function isUncertainWithoutPackage({ status, targets }: TypeScriptRawDependencySite): boolean {
+  return status === "unresolved" || (status === "candidates" && targets.every(({ kind }) => kind !== "external"));
+}
+
+/** Identifies what a specifier means in one file. */
+function importKey(relativePath: string, moduleSpecifier: string | null): string {
+  return JSON.stringify([relativePath, moduleSpecifier]);
+}
+
+/** When no import of a specifier is certain and none can lead to a package, a call through its binding leads to no package either. */
+function withoutCallsToImpossiblePackages(
+  calls: readonly TypeScriptRawCallSite[],
+  sites: readonly TypeScriptRawDependencySite[],
+): TypeScriptRawCallSite[] {
+  const imports = Map.groupBy(sites, (site) => importKey(site.evidence.relativePath, site.moduleSpecifier));
+  // Only the modules that no import settles, with the reason of the first one.
+  const uncertain = new Map([...imports]
+    .filter(([, ofModule]) => ofModule.every((site) => isUncertainWithoutPackage(site) && namesNoPackage(site)))
+    .map(([key, ofModule]) => [key, ofModule[0]!.reason]));
+  return calls.map((call) => {
+    const reason = isCallToAssumedPackage(call) ? uncertain.get(importKey(call.evidence.relativePath, call.moduleSpecifier)) : undefined;
+    if (reason === undefined) return call;
+    return unresolvedCall(call, reason);
+  });
+}
+
+function unresolvedCall(call: TypeScriptRawCallSite, reason: string | null): TypeScriptRawCallSite {
+  return {
+    ...call,
+    dispatch: "dynamic",
+    status: "unresolved",
+    precision: "heuristic",
+    reason,
+    targets: [{ kind: "unknown" }],
+    targetConditions: [call.condition],
+    evidence: { ...call.evidence, targetBasis: "unresolved" },
+  };
+}
+
 async function refineTypeScriptDependencyDelta(
   delta: TypeScriptRawDependencyDelta,
   definitions: TypeScriptRawDefinitionDelta,
@@ -1488,6 +1575,8 @@ async function refineTypeScriptDependencyDelta(
     proof.definitionKeys,
   ]));
   const refined: TypeScriptRawDependencySite[] = [];
+  // The compiler may have read another file for these imports.
+  const suffixedImports = new Set<string>();
   for (const site of delta.sites) {
     const source = sources.get(site.evidence.relativePath);
     if (source === undefined || !site.evidence.occurrenceKind) {
@@ -1529,7 +1618,7 @@ async function refineTypeScriptDependencyDelta(
     }
     const absoluteSource = path.join(root, ...site.evidence.relativePath.split("/"));
     const owner = owningPackage(workspace, absoluteSource);
-    const resolution = await resolver.resolve({
+    const resolution = withoutPackagesBesideFiles(await resolver.resolve({
       kind: site.evidence.occurrenceKind,
       edgeKind: site.kind === "web_reexport" ? "reexports" : "imports",
       specifier: moduleSpecifier,
@@ -1540,7 +1629,8 @@ async function refineTypeScriptDependencyDelta(
       useTypesCondition: true,
       ...(effectiveResolutionMode === null ? {} : { resolutionMode: effectiveResolutionMode }),
       evidence: syntaxEvidence(source, site.evidence.relativePath, site.evidence.startOffset, site.evidence.endOffset),
-    }, absoluteSource, owner);
+    }, absoluteSource, owner));
+    if (resolution.needsModuleSuffix) suffixedImports.add(importKey(site.evidence.relativePath, site.moduleSpecifier));
     if (resolution.targetConditions !== undefined && resolution.targetConditions.length !== resolution.targets.length) {
       throw new Error("TypeScript module resolution target conditions do not align with targets");
     }
@@ -1727,10 +1817,11 @@ async function refineTypeScriptDependencyDelta(
       continue;
     }
     const condition = aggregateConditions(targetConditions);
-    const status = hasExternal ? "external" : targets.length > 1 ? "candidates" : "resolved";
+    const isCandidate = targets.length > 1 || resolution.mayHaveOtherTargets === true;
+    const status = hasExternal ? "external" : isCandidate ? "candidates" : "resolved";
     const precision = hasExternal
       ? resolution.precision === "exact" ? "exact" : "heuristic"
-      : targets.length > 1 ? "overapprox" : "exact";
+      : isCandidate ? "overapprox" : "exact";
     refined.push({
       ...site,
       status,
@@ -1747,7 +1838,12 @@ async function refineTypeScriptDependencyDelta(
       },
     });
   }
-  const result = { ...delta, sites: refined };
+  const calls = withoutCallsToImpossiblePackages(delta.calls, refined).map((call) => (
+    suffixedImports.has(importKey(call.evidence.relativePath, call.moduleSpecifier)) && !call.targets.some(isProvenExternal)
+      ? unresolvedCall(call, "tsconfig_module_suffix_not_followed")
+      : call
+  ));
+  const result = { ...delta, sites: refined, calls };
   validateTypeScriptRawDependencyDelta(
     result,
     definitions,
@@ -1829,7 +1925,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
       return name === "package.json"
         || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
         || isTypeScriptConfigPath(name)
-        || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(name);
+        || isMetadataConfig(name);
     })
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
@@ -1837,7 +1933,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
 
 function configFiles(allFiles: string[], root: string): string[] {
   return allFiles
-    .filter((file) => /^(?:next|astro|vite|tanstack|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)) || path.basename(file) === ".pnp.cjs")
+    .filter((file) => isConfigOf(file, ["next", "astro", "vite", "tanstack", "webpack", "rollup"]) || path.basename(file) === ".pnp.cjs")
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
 }
@@ -1940,10 +2036,10 @@ async function readAnalysisFileWitnesses(
   // need the same content identity as their owning batch, but no target AST,
   // transitive import closure, or file coverage is needed for this witness.
   const paths = [...nodes]
-    .filter((node) => node.kind === "file")
+    .filter(isUnhashedFileNode)
     .map((node) => node.properties.path)
     .filter((value): value is string => typeof value === "string"
-      && TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(value).toLowerCase())
+      && PARSED_EXTENSIONS.has(path.extname(value).toLowerCase())
       && !sources.has(value));
   for (let offset = 0; offset < paths.length; offset += SOURCE_READ_CONCURRENCY) {
     const batch = paths.slice(offset, offset + SOURCE_READ_CONCURRENCY);
@@ -2496,21 +2592,49 @@ function projectAnalysisUnitFrameworkSemantic(
   return projectAnalysisUnitFrameworkSemanticStage(model, ownedFrameworks, nodes, sites, edges);
 }
 
+/** The repository path of the file that a module resolves to, unless it depends on a condition. */
+function onlyFile(root: string, { targets: [target, ...others] }: Resolution): string | null {
+  return target?.kind === "file" && others.length === 0 ? normalizeRelative(path.relative(root, target.absolutePath)) : null;
+}
+
+/** The JavaScript file that a declaration file beside it describes, or the file itself. */
+function implementationFile(file: string, sources: ReadonlyMap<string, string>): string {
+  const script = file.replace(/\.d\.([cm]?)ts$/u, ".$1js");
+  return [script, `${script}x`].find((candidate) => sources.has(candidate)) ?? file;
+}
+
+/** TypeScript needs these extensions in an import, but Vite finds the file without them. */
+function viteOnlyFile(relativePath: string, specifier: string, sources: ReadonlyMap<string, string>): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const target = path.posix.join(path.posix.dirname(relativePath), specifier);
+  return [".mts", ".mjs", ".cts", ".cjs"].map((extension) => `${target}${extension}`).find((file) => sources.has(file)) ?? null;
+}
+
+/** Static configs that can declare virtual routes. */
+const isRouteConfigPath = (relative: string): boolean => isConfigOf(relative, ["vite", "tanstack", "router"]);
+
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
-  return new Set(unit.auxiliary_paths.filter((relative) => {
-    if (!/(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(relative)) return false;
-    const dependencies = owningPackage(workspace, path.resolve(root, relative)).dependencies;
-    const router = ["@tanstack/react-router", "@tanstack/router-core"].some((name) => dependencies.has(name));
-    const start = ["@tanstack/start", "@tanstack/react-start"].some((name) => dependencies.has(name));
-    return router && !start;
+  return new Set([...unit.context_paths, ...unit.auxiliary_paths].filter((relative) => {
+    if (!isRouteConfigPath(relative)) return false;
+    return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
 }
 
-function astroEndpointExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
-  return entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint")
-    ? ASTRO_HTTP_METHODS.map((method) => [method])
-    : [];
+/** The sources one batch compiles. Of the route configs, only those of Router packages count. */
+function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySet<string>): Set<string> {
+  if (unit.stage === "syntax") return new Set(unit.source_paths);
+  const otherContextPaths = unit.context_paths.filter((relative) => !isRouteConfigPath(relative));
+  return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
+}
+
+/** Exports that the framework calls, so no import in the project has to name them. */
+function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+  const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
+  const nextExportNames = entries
+    .filter((entry) => entry.framework === "next")
+    .flatMap(nextEntryExportNames);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -2557,9 +2681,10 @@ function projectAnalysisUnitModel(
   };
 }
 
-/** Whether the package reads a lockfile or TypeScript config that could not be interpreted. */
+/** Whether the package reads a manifest, lockfile or TypeScript config that could not be interpreted. */
 function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
   return resolver.hasUnresolvedConfig(record)
+    || workspace.possibleMemberPaths.has(record.relativePath)
     || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
 }
 
@@ -2713,6 +2838,15 @@ function enqueueTypeScriptAstPath(
   state.pending.push(relativePath);
 }
 
+function enqueueTypeScriptAstPaths(
+  relativePaths: readonly string[],
+  compilerSources: ReadonlyMap<string, string>,
+  state: TypeScriptAstSelectionState,
+  expandDependencies = true,
+): void {
+  for (const relativePath of relativePaths) enqueueTypeScriptAstPath(relativePath, compilerSources, state, expandDependencies);
+}
+
 function typeScriptAstExtraction(
   root: string,
   relativePath: string,
@@ -2772,11 +2906,11 @@ async function enqueueTypeScriptAstDependencies(
   const owner = owningPackage(workspace, absolutePath);
   const extraction = typeScriptAstExtraction(root, relativePath, compilerSources, extractionCache);
   const resolutions = await Promise.all(extraction.dependencies.map(async (dependency) => ({
-    resolution: await resolver.resolve(dependency, absolutePath, owner),
+    targets: await resolver.compilerTargetsOf(dependency, absolutePath, owner),
     expandDependencies: dependency.kind !== "side_effect_import",
   })));
-  for (const { resolution, expandDependencies } of resolutions) {
-    for (const target of resolution.targets) {
+  for (const { targets, expandDependencies } of resolutions) {
+    for (const target of targets) {
       enqueueTypeScriptResolutionTarget(root, pathsByPackage, compilerSources, target, state, expandDependencies);
     }
   }
@@ -2820,6 +2954,7 @@ async function selectTypeScriptAstPaths(
   workspace: Workspace,
   compilerSources: ReadonlyMap<string, string>,
   ownedPaths: ReadonlySet<string>,
+  parentRoutePaths: ReadonlySet<string>,
   resolver: ModuleResolver,
   precompilerExtractions: ReadonlyMap<string, ReturnType<typeof extractDependencies>>,
   progress: ProgressReporter,
@@ -2836,7 +2971,11 @@ const requested = [...ownedPaths]
    expanded: new Set<string>(),
    truncated: false,
  };
- for (const relativePath of requested) enqueueTypeScriptAstPath(relativePath, compilerSources, state);
+ enqueueTypeScriptAstPaths(requested, compilerSources, state);
+ // Before any other context: at the limit, a route would lose its parent to a
+ // file that merely adds detail. Only the route declaration is read, so parents
+ // bring in no dependencies.
+ enqueueTypeScriptAstPaths([...parentRoutePaths].sort(compareUtf8), compilerSources, state, false);
  const extractionCache = new Map(precompilerExtractions);
  if (includeDependencyClosure) {
    // Ambient declarations are part of the compiler's global namespace even
@@ -2893,7 +3032,7 @@ export async function scan(
     inventory_files: allFiles.length,
     workspace_packages: workspace.packages.length,
   });
-  const graph = new GraphBuilder(workspace);
+  const graph = new GraphBuilder(workspace, await workerEntryFiles(workspace, allFiles));
   if (process.versions.node !== "24.18.0") {
     graph.addDiagnostic({
       severity: "warning",
@@ -2982,10 +3121,13 @@ export async function scan(
     });
   }
   for (const manifestPath of workspace.standaloneManifestPaths) {
+    const cause = workspace.possibleMemberPaths.has(path.posix.dirname(manifestPath))
+      ? "is not selected by the workspace patterns that were read"
+      : "is excluded by the nearest workspace patterns";
     graph.addDiagnostic({
       severity: "info",
       code: "web.package_manifest_standalone",
-      message: `${manifestPath} is excluded by the nearest workspace patterns and is analyzed in its own package scope`,
+      message: `${manifestPath} ${cause} and is analyzed in its own package scope`,
       path: manifestPath,
       profile_id: PROFILE_ID,
     });
@@ -3026,7 +3168,7 @@ export async function scan(
   }
 
   progress.start("route_discovery", { inventory_files: allFiles.length });
-  const routeDiscovery = await discoverRoutes(workspace, allFiles);
+  const routeDiscovery = await discoverRoutes(workspace, allFiles, analysisUnit?.unit_root);
   progress.complete("route_discovery", {
     frameworks: routeDiscovery.frameworks.length,
     routes: routeDiscovery.entries.length,
@@ -3051,10 +3193,12 @@ export async function scan(
     routeEntriesByFile.set(absolute, entries);
   }
   const routeFiles = new Set(routeEntriesByFile.keys());
-  const analysisContextPaths = analysisUnit === null ? null : new Set(analysisUnit.context_paths);
   const analysisSourcePaths = analysisUnit === null ? null : new Set(analysisUnit.source_paths);
   const analysisAuxiliaryPaths = analysisUnit === null ? null : new Set(analysisUnit.auxiliary_paths);
-  const frameworkConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  // Every batch of a unit compiles the same configs, because the core joins only
+  // batches that agree on the project. One of them emits the configs.
+  const contextConfigPaths = tanStackRouterConfigPaths(root, workspace, analysisUnit);
+  const frameworkConfigPaths = new Set([...contextConfigPaths].filter((relative) => analysisAuxiliaryPaths?.has(relative)));
   const discoveredSourceFiles = allFiles
     .filter((file) => PARSED_EXTENSIONS.has(path.extname(file).toLowerCase()) || routeFiles.has(path.resolve(file)));
   const requestedSourceFiles = analysisUnit === null
@@ -3069,6 +3213,18 @@ export async function scan(
   const outputRouteEntries = analysisUnit === null
     ? routeDiscovery.entries
     : routeDiscovery.entries.filter((entry) => analysisSourcePaths?.has(entry.relativeFile) === true);
+  // Files among the routes can navigate and declare server functions without being routes.
+  const routeHelpers = routeDiscovery.helpers.filter(({ relativeFile }) => analysisSourcePaths === null || analysisSourcePaths.has(relativeFile));
+  const routeTree = buildRouteTree(routeDiscovery.entries, (entry) => owningPackage(workspace, entry.absoluteFile).id);
+  // A framework route's identity includes the factory that declares it, so a
+  // parent that another unit owns is read as context.
+  const parentRoutePaths = new Set(analysisUnit?.stage === "semantic"
+    ? outputRouteEntries
+      .filter(isTanStackFileRoute)
+      .map((entry) => routeTree.parentOf(entry).entry?.relativeFile)
+      .filter((relativePath): relativePath is string => relativePath !== undefined && analysisSourcePaths?.has(relativePath) === false)
+    : []);
+  const frameworkContextPaths = new Set([...frameworkConfigPaths, ...parentRoutePaths]);
   // Parse repository-owned JSON/JSONC without executing it, retain only
   // repository-relative TypeScript 7 `paths` mappings, and feed the normalized
   // allowlist into the worker-owned compiler config. Deprecated `baseUrl` is
@@ -3083,12 +3239,12 @@ export async function scan(
   const sourceCache = new Map<string, string | null>();
   const compilerSources = new Map<string, string>();
   const astroSources = new Map<string, string>();
-  const compilerScopePaths = analysisUnit?.stage === "syntax" ? analysisSourcePaths : analysisContextPaths;
+  const compilerScopePaths = analysisUnit === null ? null : compilerScope(analysisUnit, contextConfigPaths);
   const compilerFiles = sourceFiles.filter((file) => {
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
     if (compilerScopePaths === null) return true;
     const relative = normalizeRelative(path.relative(root, file));
-    return compilerScopePaths.has(relative) || frameworkConfigPaths.has(relative);
+    return compilerScopePaths.has(relative) || frameworkContextPaths.has(relative);
   });
   const scanFiles = analysisUnit === null
     ? sourceFiles
@@ -3107,8 +3263,7 @@ export async function scan(
   const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
   const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
-    const ext = path.extname(relative).toLowerCase();
-    const scanned = scanTypeScriptFileOnce(source, ext === ".tsx" || ext === ".jsx");
+    const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
     const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
     precompilerExtractions.set(relative, extraction);
     scannedCodeTokensByPath.set(relative, scanned.codeTokens);
@@ -3162,8 +3317,7 @@ export async function scan(
         extractedFiles += 1;
         if (analysisUnit.stage === "syntax") continue;
         for (const dependency of extraction.dependencies) {
-          const resolution = await resolver.resolve(dependency, absolute, owningPackage(workspace, file));
-          for (const target of resolution.targets) {
+          for (const target of await resolver.compilerTargetsOf(dependency, absolute, owningPackage(workspace, file))) {
             if (target.kind !== "file") continue;
             const targetRelative = normalizeRelative(path.relative(root, target.absolutePath));
             if (!availableCompilerPaths.has(targetRelative) || admitted.has(targetRelative)) continue;
@@ -3222,6 +3376,7 @@ export async function scan(
       workspace,
       compilerSources,
       new Set([...analysisUnit.source_paths, ...frameworkConfigPaths]),
+      parentRoutePaths,
       resolver,
       precompilerExtractions,
       progress,
@@ -3236,9 +3391,10 @@ export async function scan(
       analysis_stage: analysisUnit.stage,
     });
   }
+  const moduleRequests = analysisUnit?.stage === "syntax" ? [] : externalDeclarationRequests(root, compilerSources, precompilerExtractions);
   const externalDeclarations = analysisUnit?.stage === "syntax"
     ? { files: new Map(), paths: {}, issues: [], bytes: 0 }
-    : await loadExternalDeclarations(root, resolver, externalDeclarationRequests(root, compilerSources, precompilerExtractions));
+    : await loadExternalDeclarations(root, resolver, moduleRequests);
   for (const issue of externalDeclarations.issues) {
     graph.addDiagnostic({
       severity: "info", code: "web.external_declaration_incomplete",
@@ -3253,15 +3409,18 @@ export async function scan(
       },
     });
   }
-  const staticCompilerConfig = resolver.typeScriptStaticConfig(typeScriptPathRequests);
+  const staticCompilerConfig = await resolver.compilerConfigFor(
+    typeScriptPathRequests,
+    analysisUnit?.stage === "syntax" ? [] : compilerModuleRequests(root, compilerSources, precompilerExtractions),
+  );
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
     progress,
     {
       externalDeclarations: externalDeclarations.files,
-      moduleExportPaths: astroEndpointExportPaths(outputRouteEntries),
-      frameworkConfigPaths,
+      moduleExportPaths: routeExportPaths(outputRouteEntries),
+      frameworkContextPaths,
       deferDependencyValidation: true,
       ...(analysisUnit === null ? {} : {
         sourcePaths: new Set(analysisUnit.source_paths),
@@ -3315,6 +3474,17 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
+  for (const issue of resolver.baseUrlIssues()) {
+    graph.addDiagnostic({
+      severity: "info",
+      code: "web.static_config_runtime_ignored",
+      message: issue.reason,
+      path: issue.path,
+      profile_id: PROFILE_ID,
+    });
+  }
+  /** By importing file and module specifier. */
+  const tanStackModuleFiles = new Map<string, string | null>();
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3377,9 +3547,10 @@ export async function scan(
     node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
     if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
-    const extraction = typeOnlyRanges.length === 0
-      ? precompilerExtractions.get(relative) ?? extractDependencies(file, relative, source, [], scannedCodeTokensByPath.get(relative))
-      : extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative));
+    const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
+    const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
+    const extraction = cachedExtraction
+      ?? extractDependencies(file, relative, source, typeOnlyRanges, scannedCodeTokensByPath.get(relative), commentDependencies);
     if (extraction.fallbackReason) {
       graph.addDiagnostic({
         severity: "warning",
@@ -3412,13 +3583,15 @@ export async function scan(
         evidence: [syntaxEvidence(source, relative, diagnostic.startOffset, diagnostic.endOffset)],
       });
     }
-    for (const dependency of extraction.dependencies) {
-      const resolved = await resolver.resolve(dependency, file, owner);
+    const isTanStackFile = tanStackDependency(owner) !== null;
+    const sites = await Promise.all(extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)));
+    for (const { dependency, resolution: resolved } of sites.flat()) {
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
+      if (isTanStackFile && !dependency.typeOnly) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
@@ -3528,7 +3701,16 @@ export async function scan(
     semantic_graph_emitted: semanticGraphEmitted,
   });
 
-  progress.start("framework_semantic", { frameworks: routeDiscovery.frameworks.length });
+  const ownerForPath = (relativePath: string): PackageRecord => owningPackage(workspace, path.resolve(root, relativePath));
+  const frameworkSourceFiles = new Map([
+    ...nativeTypeScript.semanticSourceFiles,
+    ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
+  ]);
+  const tanstackRouteFiles = tanStackRouteFiles([...outputRouteEntries, ...routeHelpers], routeDiscovery.virtualRouteSources, frameworkSourceFiles, ownerForPath);
+  // What this scan or unit emits, and what the repository as a whole uses.
+  const outputFrameworks = new Set([...outputRouteEntries.map((entry) => entry.framework), ...tanstackRouteFiles.keys()]);
+  const detectedFrameworks = [...new Set([...routeDiscovery.frameworks, ...outputFrameworks])].sort(compareUtf8);
+  progress.start("framework_semantic", { frameworks: detectedFrameworks.length });
   const frameworkCounts = { nodes: 0, sites: 0, edges: 0 };
   const emittedFrameworks = new Set<string>();
   const frameworkIssues = new Map<string, Set<string>>();
@@ -3566,6 +3748,7 @@ export async function scan(
       try {
         const result = collectNextSemanticDelta({
           entries: nextEntries,
+          repositoryEntries: routeDiscovery.entries,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,
           definitions: nativeTypeScript.definitionGraph,
@@ -3612,6 +3795,7 @@ export async function scan(
         dependencies: nativeTypeScript.dependencyGraph,
         definitionNode: (key) => graph.typeScriptDefinitionNode(key),
         fileNode: (relativePath) => graph.fileNode(path.resolve(root, relativePath)),
+        isFileCovered: (relativePath) => graph.files.has(relativePath),
         owner: (entry) => owningPackage(workspace, entry.absoluteFile),
         ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
         resolveImport: async (relativePath, dependency) => {
@@ -3634,21 +3818,42 @@ export async function scan(
       });
     }
   }
+  let discoveredFiles: ReadonlySet<string> | undefined;
+  const tanStackSemanticInput = {
+    repositoryEntries: routeDiscovery.entries,
+    routeTree,
+    virtualRouteSources: routeDiscovery.virtualRouteSources,
+    routeHelpers,
+    contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
+    sources: compilerSources,
+    definitions: nativeTypeScript.definitionGraph,
+    definitionNode: (key: string) => graph.typeScriptDefinitionNode(key),
+    fileNode: (relativePath: string) => graph.fileNodeByRelativePath(relativePath),
+    repositoryFileNode: (relativePath: string) => {
+      const absolute = path.resolve(root, relativePath);
+      discoveredFiles ??= new Set(allFiles.map((file) => path.resolve(file)));
+      return discoveredFiles.has(absolute) ? graph.fileNode(absolute) : null;
+    },
+    dependencies: nativeTypeScript.dependencyGraph,
+    moduleFile: (relativePath: string, specifier: string) => {
+      const file = tanStackModuleFiles.get(`${relativePath}\0${specifier}`);
+      return file ? implementationFile(file, compilerSources) : viteOnlyFile(relativePath, specifier, compilerSources);
+    },
+    ownerForPath,
+    unknownTarget: () => graph.unknownNode(),
+  };
   const tanstackRouterEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-router");
-  if (tanstackRouterEntries.length > 0 || frameworkConfigPaths.size > 0) {
+  const tanstackRouterFiles = tanstackRouteFiles.get("tanstack-router");
+  if (tanstackRouterFiles !== undefined) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackRouterSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackRouterEntries,
-          configurationPaths: frameworkConfigPaths,
-          sources: compilerSources,
-          sourceFiles: new Map([...nativeTypeScript.semanticSourceFiles, ...nativeTypeScript.frameworkConfigSourceFiles]),
-          definitions: nativeTypeScript.definitionGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
-          unknownTarget: () => graph.unknownNode(),
+          framework: "tanstack-router",
+          routeFiles: tanstackRouterFiles,
+          sourceFiles: frameworkSourceFiles,
         });
         mergeFrameworkResult("tanstack-router", result);
       } catch (error) {
@@ -3675,20 +3880,18 @@ export async function scan(
     }
   }
   const tanstackStartEntries = outputRouteEntries.filter((entry) => entry.framework === "tanstack-start");
-  if (tanstackStartEntries.length > 0) {
+  const tanstackStartFiles = tanstackRouteFiles.get("tanstack-start");
+  if (tanstackStartFiles !== undefined) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectTanStackStartSemanticDelta({
+          ...tanStackSemanticInput,
           entries: tanstackStartEntries,
-          sources: compilerSources,
+          framework: "tanstack-start",
+          routeFiles: tanstackStartFiles,
+          packageVersions: (owner, name) => installedVersions(workspace, owner, name),
           sourceFiles: nativeTypeScript.semanticSourceFiles,
-          definitions: nativeTypeScript.definitionGraph,
-          dependencies: nativeTypeScript.dependencyGraph,
-          definitionNode: (key) => graph.typeScriptDefinitionNode(key),
-          fileNode: (relativePath) => graph.fileNodeByRelativePath(relativePath),
-          ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
-          unknownTarget: () => graph.unknownNode(),
         });
         mergeFrameworkResult("tanstack-start", result);
       } catch (error) {
@@ -3714,6 +3917,11 @@ export async function scan(
       });
     }
   }
+  // Apart from the parents of file routes, a batch builds route nodes only for its
+  // own routes, so it cannot relate a link to the route of another batch.
+  if (analysisUnit !== null && analysisUnit.chunk_count > 1) {
+    for (const framework of detectedFrameworks) markFrameworkIssue(framework, "relations_between_source_batches_not_emitted");
+  }
   const emitted = [...emittedFrameworks].sort(compareUtf8);
   const typeScriptPrerequisiteReady = semanticGraphEmitted
     && nativeTypeScript.project.definitionGraphStatus === "ready"
@@ -3724,9 +3932,9 @@ export async function scan(
     status: emitted.length > 0 ? "emitted" : frameworkAttempted ? "discarded" : "not-emitted",
     ...frameworkCounts,
     emittedFrameworks: emitted,
-    pendingFrameworks: routeDiscovery.frameworks.filter((framework) => !emittedFrameworks.has(framework)),
+    pendingFrameworks: detectedFrameworks.filter((framework) => !emittedFrameworks.has(framework)),
     ...buildFrameworkCompleteness(
-      routeDiscovery.frameworks,
+      detectedFrameworks,
       emittedFrameworks,
       frameworkIssues,
       typeScriptPrerequisiteReady,
@@ -3734,28 +3942,43 @@ export async function scan(
   };
   progress.complete("framework_semantic", {
     emitted_frameworks: frameworkSemantic.emittedFrameworks.length,
-    frameworks: routeDiscovery.frameworks.length,
+    frameworks: detectedFrameworks.length,
   });
   progress.start("graph_finalize");
 
+  const routeNodeIdOf = (entry: RouteEntry): string => graph.routeNodeId(entry, owningPackage(workspace, entry.absoluteFile));
+  const firstEntryByRouteNode = (entries: readonly RouteEntry[]): Map<string, RouteEntry> => {
+    const first = new Map<string, RouteEntry>();
+    for (const entry of entries) {
+      const id = routeNodeIdOf(entry);
+      const current = first.get(id);
+      if (current === undefined || compareRouteSource(entry, current) < 0) first.set(id, entry);
+    }
+    return first;
+  };
   // Choose each route node's source_path from the repository-wide entries, not
   // only this analysis unit's, so units that share a route emit identical nodes.
-  const routeSourceEntries = new Map<string, RouteEntry>();
-  for (const entry of routeDiscovery.entries) {
-    const id = graph.routeNodeId(entry, owningPackage(workspace, entry.absoluteFile));
-    const current = routeSourceEntries.get(id);
-    if (current === undefined || compareRouteSource(entry, current) < 0) routeSourceEntries.set(id, entry);
-  }
-  const routeNodesByGroup = new Map<string, Map<string, { node: GraphNode; evidence: Evidence; entry: RouteEntry }>>();
+  const routeSourceEntries = firstEntryByRouteNode(routeDiscovery.entries);
+  const routeNodeFor = (entry: RouteEntry): GraphNode => {
+    const owner = owningPackage(workspace, entry.absoluteFile);
+    const sourceEntry = routeSourceEntries.get(graph.routeNodeId(entry, owner)) ?? entry;
+    return graph.routeNode(entry, owner, sourceEntry.relativeFile);
+  };
+  // Routes without a route ID share a node when their URLs are equal. One entry
+  // draws the parent edge of a node, so units do not repeat it with other evidence.
+  const hasParentNode = (entry: RouteEntry): boolean => {
+    const parent = routeTree.parentOf(entry).entry;
+    return parent !== null && routeNodeIdOf(parent) !== routeNodeIdOf(entry);
+  };
+  const routeChildEntries = firstEntryByRouteNode(routeDiscovery.entries.filter(hasParentNode));
   for (const entry of outputRouteEntries) {
     const fileNode = graph.fileNode(entry.absoluteFile, entry.generated);
     const coverage = graph.ensureCoverage(fileNode, entry.relativeFile);
     const owner = owningPackage(workspace, entry.absoluteFile);
-    const sourceEntry = routeSourceEntries.get(graph.routeNodeId(entry, owner)) ?? entry;
-    const routeNode = graph.routeNode(entry, owner, sourceEntry.relativeFile);
+    const routeNode = routeNodeFor(entry);
     const resolution: Resolution = {
       status: "resolved",
-      precision: entry.generated ? "exact" : entry.framework === "astro" ? "heuristic" : "exact",
+      precision: entry.isGuess || (!entry.generated && entry.framework === "astro") ? "heuristic" : "exact",
       targets: [{ kind: "workspace_package", package: owner }],
       reason: null,
     };
@@ -3799,17 +4022,8 @@ export async function scan(
       evidence: [entry.evidence],
     });
     if (addedRouteSite) graph.countSite(entry.relativeFile, "resolved");
-    // Generated fullPath records describe URLs, not the file-route parent hierarchy.
-    if (entry.framework.startsWith("tanstack-") && entry.generated) continue;
-    const groupKey = `${owner.id}\0${entry.framework}`;
-    const group = routeNodesByGroup.get(groupKey) ?? new Map();
-    group.set(routeTreeKey(entry), { node: routeNode, evidence: entry.evidence, entry });
-    routeNodesByGroup.set(groupKey, group);
-  }
-  for (const group of routeNodesByGroup.values()) {
-    for (const child of group.values()) {
-      const parent = routeParentKeys(child.entry).map((key) => group.get(key)).find((candidate) => candidate !== undefined);
-      if (parent) graph.structureEdge(child.node, parent.node, "parent_route", child.evidence, child.evidence.kind === "build");
+    if (routeChildEntries.get(routeNode.id) === entry) {
+      graph.structureEdge(routeNode, routeNodeFor(routeTree.parentOf(entry).entry!), "parent_route", entry.evidence);
     }
   }
 
@@ -3924,21 +4138,14 @@ export async function scan(
     repositoryIdentity: workspace.repositoryIdentity,
     packageManager: workspace.manager,
     lockfile: workspace.lockfile,
-    detectedFrameworks: routeDiscovery.frameworks,
+    detectedFrameworks,
     typeScriptProject: nativeTypeScript.project,
     frameworkSemantic,
   };
-  const ownedFrameworks = analysisUnit === null
-    ? new Set<string>()
-    : new Set(
-      outputRouteEntries
-        .filter((entry) => analysisUnit.source_paths.includes(entry.relativeFile))
-        .map((entry) => entry.framework),
-    );
   const projectedModel = analysisUnit === null
     ? model
     : {
-      ...reflectUnresolvedMetadata(projectAnalysisUnitModel(model, analysisUnit, ownedFrameworks), workspace, resolver, analysisUnit),
+      ...reflectUnresolvedMetadata(projectAnalysisUnitModel(model, analysisUnit, outputFrameworks), workspace, resolver, analysisUnit),
       ...(analysisUnit.witness_line_bytes === undefined
         ? {}
         : { readWitness: readWitnessProperties(workspace, analysisUnit) }),

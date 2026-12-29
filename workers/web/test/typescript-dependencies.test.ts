@@ -963,6 +963,41 @@ test("extractTypeScriptRawDependencyDelta pins the raw delta and stays determini
 // validateTypeScriptRawDependencyDelta
 // ---------------------------------------------------------------------------
 
+test("import.defer and import.source are module loads that keep the rest of the graph", async () => {
+  const sources = {
+    ...DELTA_SOURCES,
+    "src/phases.ts": [
+      'export const deferred = () => import.defer("./defs");',
+      'export const source = () => import.source("./defs");',
+      "export const computed = (name: string) => import.defer(name);",
+      "export const missing = () => import.defer();",
+      'import.defer("./" + "defs")',
+      "{ const block = 1; }",
+      "",
+    ].join("\n"),
+    "src/phases-broken.ts": 'export const broken = import.defer("./defs") +;\n',
+  };
+  const { dependencies, definitions, validationSources } = await extractDependencyDelta(sources, "__depgraph_ts_deps_phases__");
+  const sitesIn = (relativePath: string) => dependencies.sites
+    .filter((site) => site.evidence.relativePath === relativePath)
+    .map(({ specifier, reason, status, evidence }) => ({ specifier, reason, status, occurrenceKind: evidence.occurrenceKind }));
+
+  assert.deepStrictEqual(sitesIn("src/phases.ts"), [
+    { specifier: "name", reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: "<missing>", reason: "missing_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: '"./" + "defs"', reason: "computed_module_specifier", status: "unresolved", occurrenceKind: "dynamic_import" },
+    { specifier: "./defs", reason: null, status: "resolved", occurrenceKind: "dynamic_import" },
+    // The bundled compiler does not resolve the module of `import.source` yet.
+    { specifier: "./defs", reason: "typechecker_target_unresolved", status: "unresolved", occurrenceKind: "dynamic_import" },
+  ]);
+  assert.deepStrictEqual(sitesIn("src/phases-broken.ts"), [
+    { specifier: "./defs", reason: "syntax_invalid", status: "unresolved", occurrenceKind: "dynamic_import" },
+  ]);
+  assert.equal(sitesIn("src/main.ts").length, 5);
+  assert.deepStrictEqual(dependencies.calls.map((call) => call.evidence.relativePath), ["src/main.ts"]);
+  assert.doesNotThrow(() => validateTypeScriptRawDependencyDelta(dependencies, definitions, validationSources));
+});
+
 test("validateTypeScriptRawDependencyDelta accepts the extracted delta and rejects mutations", async () => {
   const fixture = await extractDependencyDelta(DELTA_SOURCES, "__depgraph_ts_deps_validation__");
 
@@ -1241,6 +1276,42 @@ test("validateTypeScriptRawDependencyDelta preserves phased validation and final
     delta.calls.push(duplicate);
     delta.calls.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   }, /raw call occurrence is duplicated/u);
+});
+
+test("validateTypeScriptRawDependencyDelta reads hyphenated JSDoc names as the parser does", async () => {
+  const names = ["Plain", "aria-pressed", "data-x--y-", "class-name", "é-b", "\u{20bb7}-b"];
+  const fixture = await extractDependencyDelta({
+    "names.ts": names.map((name, index) => `/** @see ${name} */\nexport const value${index} = ${index};\n`).join(""),
+    "qualified.ts": 'import * as space from "./names";\n/** @see space#aria-pressed */\nexport const value = space;\n',
+    "heritage.js": "/** @augments some-base */\nexport class Augmented {}\n/** @extends other-base */\nexport class Extended {}\n",
+    "types.js": "/** @type some-shape */\nexport const typed = 1;\n/** @satisfies other-shape */\nexport const satisfied = 1;\n",
+  }, "__depgraph_ts_deps_jsdoc_names__");
+  const validate = (sources: TypeScriptDependencyValidationSource[]): void => (
+    validateTypeScriptRawDependencyDelta(fixture.dependencies, fixture.definitions, sources)
+  );
+  const spansIn = (
+    relativePath: string,
+    sources: readonly TypeScriptDependencyValidationSource[] = fixture.validationSources,
+  ): readonly TypeScriptTypeUseValidationSpan[] => sources.find((source) => source.relativePath === relativePath)!.typeUseSpans;
+  const namesIn = (relativePath: string): string[][] => (
+    spansIn(relativePath).map((spanValue) => [spanValue.occurrenceKind, spanValue.terminalName])
+  );
+
+  assert.deepStrictEqual(namesIn("names.ts"), names.map((name) => ["jsdoc_type", name]));
+  assert.deepStrictEqual(namesIn("qualified.ts"), [["jsdoc_type", "aria-pressed"]]);
+  assert.deepStrictEqual(namesIn("heritage.js"), [["heritage_type", "some-base"], ["heritage_type", "other-base"]]);
+  assert.deepStrictEqual(namesIn("types.js"), [["type_reference", "some-shape"], ["type_reference", "other-shape"]]);
+  validate(fixture.validationSources);
+
+  const rejectSpan = (change: Partial<TypeScriptTypeUseValidationSpan>): void => {
+    const sources = structuredClone(fixture.validationSources) as TypeScriptDependencyValidationSource[];
+    Object.assign(spansIn("names.ts", sources)[1]!, change);
+    assert.throws(() => validate(sources), /type-use validation span is invalid/u);
+  };
+  const { startOffset, endOffset } = spansIn("names.ts")[1]!;
+  rejectSpan({ terminalName: "aria" });
+  rejectSpan({ startOffset: startOffset + "aria".length, terminalName: "-pressed" });
+  rejectSpan({ endOffset: endOffset + 1, terminalName: "aria-pressed " });
 });
 
 test("prewarm bucket merging does not overflow the V8 call stack on >120k nodes", async () => {
