@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -281,6 +282,14 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 	packageErrorsTruncated := false
 	seenPackageErrors := map[string]bool{}
 
+	unloadedModules := make(map[string]Module, len(inventoryModules))
+	for _, module := range inventoryModules {
+		unloadedModules[module.Dir] = module
+	}
+	for _, module := range orderedModules {
+		delete(unloadedModules, module.Dir)
+	}
+	collectedReached := map[string]bool{}
 	for _, module := range orderedModules {
 		if module.ManifestPath == "" {
 			continue
@@ -481,6 +490,18 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 				}
 			}
 		}
+		reached, reachedErr := reachedMemberPackages(root, loaded, unloadedModules, collectedReached, confinedCache)
+		moduleTypedPackages = append(moduleTypedPackages, reached...)
+		if reachedErr != nil {
+			moduleIncomplete = true
+			inventory.Diagnostics = append(inventory.Diagnostics, Diagnostic{
+				Code:        "go_packages_typed_incomplete",
+				Severity:    "warning",
+				Message:     "go/packages reported incomplete typed data: " + normalizeGoPackagesMessage(root, reachedErr.Error(), workPath, filepath.Dir(workPath), commandEnvironment.NeutralRoot),
+				Path:        relativePath(root, module.ManifestPath),
+				Recoverable: true,
+			})
+		}
 		if reasons := dependencySnapshot.observeModuleLoad(module, loaded); len(reasons) > 0 {
 			moduleIncomplete = true
 			inventory.Diagnostics = append(inventory.Diagnostics, Diagnostic{
@@ -502,6 +523,9 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 			})
 		} else {
 			completeModules++
+			for _, reachedPackage := range reached {
+				collectedReached[reachedPackage.PkgPath] = true
+			}
 			ssaInput := &goSSAInput{
 				ModulePath:        module.Path,
 				ModuleRelativeDir: module.RelativeDir,
@@ -1519,6 +1543,46 @@ func moduleIsWorkspaceMember(root string, module Module, work WorkFile, sourceWo
 		}
 	}
 	return false
+}
+
+// reachedMemberPackages returns the typed packages of unloaded go.work members
+// that the load imports, directly or not. No go.mod has to require a member, so
+// the import graph of the Go command is the only complete record of them. Their
+// type data is already in the load, and loading the whole member instead would
+// also pull in whatever its tests and other packages import. Packages that an
+// earlier module load already collected are left out.
+func reachedMemberPackages(root string, loaded []*packages.Package, unloaded map[string]Module, collected map[string]bool, cache *confinedMetadataCache) ([]goTypedPackage, error) {
+	if len(unloaded) == 0 {
+		return nil, nil
+	}
+	var reached []goTypedPackage
+	var firstErr error
+	seen := maps.Clone(collected)
+	packages.Visit(loaded, nil, func(pkg *packages.Package) {
+		if pkg.Module == nil || !pkg.Module.Main || seen[pkg.PkgPath] {
+			return
+		}
+		module, ok := unloaded[cache.dirs.canonicalDir(pkg.Module.Dir)]
+		if !ok {
+			return
+		}
+		seen[pkg.PkgPath] = true
+		typedPackage, err := collectGoTypedPackageCached(root, module, pkg, cache)
+		if err == nil && len(pkg.Errors) > 0 {
+			err = pkg.Errors[0]
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("imported package %q has incomplete typed data: %w", pkg.PkgPath, err)
+			}
+			return
+		}
+		// A package recompiled for the test of a package it imports still has the
+		// files of the plain package.
+		typedPackage.ForTest = ""
+		reached = append(reached, typedPackage)
+	})
+	return reached, firstErr
 }
 
 func packageBelongsToModule(root string, module Module, pkg *packages.Package) bool {
