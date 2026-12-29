@@ -1,7 +1,10 @@
 import path from "node:path";
-import { isWithinRoot, normalizeRelative, readUtf8 } from "./fs";
+import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
+import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
+import { readPlaceConfig, tanStackPlaces, type PlaceConfig, type StatedPlace } from "./tanstack-route-config";
+import { readPluginSettings, type PluginSettings } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
   readVirtualRouteConfigs,
@@ -425,9 +428,69 @@ function safeConfiguredPath(
   return resolved;
 }
 
-const CONFIG_FILE = /^(?:next|astro|vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
-/** The configs of other bundlers matter only to the plugin of TanStack. */
-const TANSTACK_CONFIG_FILE = /^(?:next|astro|vite|tanstack|router|rsbuild|rspack)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+const CONFIG_TOOLS = ["next", "astro", "vite", "tanstack", "router"];
+/** The tools whose config can set up the plugin of TanStack. */
+const TANSTACK_CONFIG_TOOLS = ["vite", "tanstack", "router", "rsbuild", "rspack"];
+
+interface TsrConfig {
+  places: PlaceConfig;
+  virtualRoutes: VirtualRouteConfig;
+}
+
+/** The `tsr.config.json` of a package with TanStack. */
+function tsrConfigFile(record: PackageRecord, fileIndex: RouteFileIndex): string | null {
+  const file = path.join(record.absolutePath, TSR_CONFIG_FILE);
+  return tanStackDependency(record) && fileIndex.byDir.get(record.absolutePath)?.includes(file) ? file : null;
+}
+
+function tsrVirtualRoutes(config: string | null | undefined): VirtualRouteConfigReference[] {
+  if (config === undefined) return [];
+  return [config === null ? { kind: "unreadable" } : { kind: "path", path: config }];
+}
+
+async function readTsrConfig(file: string, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Promise<TsrConfig | null> {
+  const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
+  const settings = await readJson(workspaceRoot, file);
+  if (settings === null) {
+    diagnostics.push({ severity: "error", code: "web.config_read_failed", message: `${TSR_CONFIG_FILE} is no readable JSON object; the default routes directory was assumed`, path: relativeFile });
+    return null;
+  }
+  const settingOf = (name: string): string | null | undefined => {
+    const value = settings[name];
+    return value === undefined || typeof value === "string" ? value : null;
+  };
+  return { places: readPlaceConfig(relativeFile, { isCalled: false, isStart: false, has: () => false, stringOf: settingOf }), virtualRoutes: { file, references: tsrVirtualRoutes(settingOf("virtualRouteConfig")) } };
+}
+
+function unreadOptions({ hasUnread }: PluginSettings, relativeFile: string): RouteConfigDiagnostic[] {
+  return hasUnread ? [{ severity: "warning", code: "web.static_config_unresolved", message: "Some options of the TanStack plugin could not be read from this file", path: relativeFile }] : [];
+}
+
+/** The places from all configs of a package. A module that calls the plugin has the last word, and one that does not the first. */
+function configuredPlaces(tsr: PlaceConfig | undefined, modules: readonly PlaceConfig[], record: PackageRecord, workspaceRoot: string, diagnostics: RouteConfigDiagnostic[]): Record<"routes" | "generated", string | null> {
+  const starts = modules.filter(({ isStart }) => isStart);
+  const routers = [...modules.filter(({ isCalled }) => !isCalled), ...(tsr ? [tsr] : []), ...modules.filter(({ isCalled }) => isCalled)];
+  // Start brings its own router, which reads no other config.
+  const places = tanStackPlaces(starts.length > 0 ? starts : routers);
+  for (const { name, relativeFile } of places.unread) {
+    diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: `TanStack ${name} is not a static string literal`, path: relativeFile });
+  }
+  const resolvePlace = (place: StatedPlace | null): string | null => {
+    if (!place) return null;
+    const { name, value, relativeFile, target } = place;
+    const resolved = safeConfiguredPath(workspaceRoot, record.absolutePath, target, name, relativeFile, diagnostics);
+    if (resolved) diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack ${name}=${value}`, path: relativeFile });
+    return resolved;
+  };
+  return { routes: resolvePlace(places.routes), generated: resolvePlace(places.generatedTree) };
+}
+
+/** With `disableTypes` the generator writes a `.js` file in place of the `.ts` file that the setting names. */
+function generatedTreeFile(fileIndex: RouteFileIndex, stated: string): string {
+  const script = stated.replace(/\.tsx?$/u, ".js");
+  const files = fileIndex.byDir.get(path.dirname(stated)) ?? [];
+  return !files.includes(stated) && files.includes(script) ? script : stated;
+}
 
 async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
   const diagnostics: RouteConfigDiagnostic[] = [];
@@ -436,12 +499,14 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   let tanstackBasePath = "";
   let nextPageExtensions: Set<string> | null = null;
   let astroPageRoots = [path.join(record.absolutePath, "src", "pages")];
-  let tanstackRouteRoots = [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
-  let tanstackGeneratedFiles: string[] = [];
   const virtualRouteConfigs: VirtualRouteConfig[] = [];
-  const configFile = tanStackDependency(record) ? TANSTACK_CONFIG_FILE : CONFIG_FILE;
-  const configs = (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => configFile.test(path.basename(file)));
-  for (const file of configs.sort()) {
+  const plugins: PluginSettings[] = [];
+  const tools = tanStackDependency(record) ? [...CONFIG_TOOLS, ...TANSTACK_CONFIG_TOOLS] : CONFIG_TOOLS;
+  const configs = (fileIndex.byDir.get(record.absolutePath) ?? []).filter((file) => isConfigOf(file, tools));
+  const tsrFile = tsrConfigFile(record, fileIndex);
+  const stated = tsrFile === null ? null : await readTsrConfig(tsrFile, workspaceRoot, diagnostics);
+  const placeConfigs: PlaceConfig[] = [];
+  for (const file of loadedConfigs(configs).sort()) {
     const rawSource = await readUtf8(workspaceRoot, file);
     const relativeFile = normalizeRelative(path.relative(workspaceRoot, file));
     if (rawSource === null) {
@@ -492,34 +557,28 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
         }
       } else if (hasProperty(source, "srcDir")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "Astro srcDir is not a static string literal", path: relativeFile });
     }
-    if (isTanStackConfigFile(name)) {
+    if (isConfigOf(name, TANSTACK_CONFIG_TOOLS)) {
+      const plugin = readPluginSettings(rawSource);
       virtualRouteConfigs.push({ file, references: readVirtualRouteConfigs(rawSource) });
+      plugins.push(plugin);
       const configuredBase = literalProperty(source, "basepath") ?? literalProperty(source, "basePath");
       if (configuredBase !== null) {
         tanstackBasePath = canonicalBasePath(configuredBase, "basepath", relativeFile, diagnostics);
         diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack basepath=${tanstackBasePath || "/"}`, path: relativeFile });
       } else if (hasProperty(source, "basepath") || hasProperty(source, "basePath")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack basepath is not a static string literal", path: relativeFile });
-      const routesDirectory = literalProperty(source, "routesDirectory");
-      if (routesDirectory !== null) {
-        const configured = safeConfiguredPath(workspaceRoot, record.absolutePath, routesDirectory, "routesDirectory", relativeFile, diagnostics);
-        if (configured) {
-          tanstackRouteRoots = [configured];
-          diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack routesDirectory=${routesDirectory}`, path: relativeFile });
-        }
-      } else if (hasProperty(source, "routesDirectory")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack routesDirectory is not a static string literal", path: relativeFile });
-      const generatedRouteTree = literalProperty(source, "generatedRouteTree");
-      if (generatedRouteTree !== null) {
-        const configured = safeConfiguredPath(workspaceRoot, record.absolutePath, generatedRouteTree, "generatedRouteTree", relativeFile, diagnostics);
-        if (configured) {
-          tanstackGeneratedFiles = [configured];
-          diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack generatedRouteTree=${generatedRouteTree}`, path: relativeFile });
-        }
-      } else if (hasProperty(source, "generatedRouteTree")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "TanStack generatedRouteTree is not a static string literal", path: relativeFile });
+      placeConfigs.push(readPlaceConfig(relativeFile, plugin));
+      diagnostics.push(...unreadOptions(plugin, relativeFile));
     }
   }
-  if (tanstackGeneratedFiles.length === 0) {
-    tanstackGeneratedFiles = fileIndex.generatedRouteTrees.filter((candidate) => isWithinRoot(record.absolutePath, candidate));
-  }
+  // The virtual tree that the plugin itself gets replaces that of the file.
+  const isTreeOfPlugin = plugins.some(({ has }) => has("virtualRouteConfig")) && virtualRouteConfigs.some(({ references }) => references.length > 0);
+  const called = plugins.filter(({ isCalled }) => isCalled);
+  const tsr = called.length > 0 && called.every(({ isFunction }) => isFunction) ? null : stated;
+  const places = configuredPlaces(tsr?.places, placeConfigs, record, workspaceRoot, diagnostics);
+  const tanstackRouteRoots = places.routes ? [places.routes] : [path.join(record.absolutePath, "src", "routes"), path.join(record.absolutePath, "app", "routes")];
+  const tanstackGeneratedFiles = places.generated
+    ? [generatedTreeFile(fileIndex, places.generated)]
+    : fileIndex.generatedRouteTrees.filter((candidate) => isWithinRoot(record.absolutePath, candidate));
   return {
     nextBasePath,
     astroBasePath,
@@ -528,7 +587,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
     astroPageRoots,
     tanstackRouteRoots,
     tanstackGeneratedFiles,
-    virtualRouteConfigs,
+    virtualRouteConfigs: tsr && !isTreeOfPlugin && tsr.virtualRoutes.references.length > 0 ? [tsr.virtualRoutes] : virtualRouteConfigs,
     diagnostics,
   };
 }
@@ -895,11 +954,6 @@ function generatedParentIds(source: string): Map<string, string> {
   }));
 }
 
-/** Whether the file name is one of the configs that can set up TanStack routes. */
-function isTanStackConfigFile(file: string): boolean {
-  return /^(?:vite|tanstack|router|rsbuild|rspack)\.config\./u.test(path.posix.basename(file));
-}
-
 export type TanStackFramework = "tanstack-router" | "tanstack-start";
 
 /** The TanStack framework that a package declares as a dependency. Start contains Router, so it wins. */
@@ -921,9 +975,11 @@ function repositoryModule(fileIndex: RouteFileIndex, target: string): string | n
   return candidates.find((file) => fileIndex.byDir.get(path.dirname(file))?.includes(file)) ?? null;
 }
 
+const UNREADABLE_TREE = { file: null, tree: { exportNames: [] } };
+
 /** The file that holds the tree of a config, with the place of the tree in it. */
 function virtualRouteModule(
-  reference: VirtualRouteConfigReference,
+  reference: Exclude<VirtualRouteConfigReference, { kind: "unreadable" }>,
   config: string,
   record: PackageRecord,
   fileIndex: RouteFileIndex,
@@ -957,7 +1013,9 @@ function configuredVirtualRoutes(
   config: StaticRouteConfig,
 ): VirtualRouteDiscovery {
   const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
-  const modules = references.map((reference) => virtualRouteModule(reference, configFile, record, fileIndex));
+  const modules = references.map((reference) => (
+    reference.kind === "unreadable" ? UNREADABLE_TREE : virtualRouteModule(reference, configFile, record, fileIndex)
+  ));
   const routesDirectories = config.tanstackRouteRoots.map(relative);
   const sources = modules.flatMap(({ file, tree }) => (isPackageFile(file, record, workspace)
     ? [{ relativePath: relative(file), tree, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
@@ -1084,19 +1142,64 @@ async function discoverTanStack(record: PackageRecord, fileIndex: RouteFileIndex
   return { entries, drift };
 }
 
-export async function discoverRoutes(workspace: Workspace, allFiles: string[]): Promise<RouteDiscovery> {
+const FILE_ROUTE_FACTORIES: ReadonlySet<string> = new Set(["createFileRoute", "createLazyFileRoute"]);
+
+async function isFileRoute(root: string, file: string): Promise<boolean> {
+  const source = await readUtf8(root, file);
+  if (!source?.includes("FileRoute")) return false;
+  return FILE_ROUTE_FACTORIES.has(readExportedTanStackRoute(source, path.extname(file) !== ".ts")?.factory ?? "");
+}
+
+/** Names a file route of a package whose routes directory has none. The directory is then likely another one. */
+async function misplacedFileRoute(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig): Promise<RouteConfigDiagnostic[]> {
+  if (!tanStackDependency(record)) return [];
+  const files = filesUnderDirectory(fileIndex, record.absolutePath)
+    .filter((file) => TANSTACK_EXTENSIONS.has(path.extname(file)) && owningPackage(workspace, file) === record)
+    // A file there is no route on purpose, such as one with the prefix `-`.
+    .filter((file) => !config.tanstackRouteRoots.some((routeRoot) => isWithinRoot(routeRoot, file)));
+  const relative = (file: string): string => normalizeRelative(path.relative(workspace.root, file));
+  for (const file of files.sort(compareUtf8)) if (await isFileRoute(workspace.root, file)) return [{
+    severity: "warning",
+    code: "web.tanstack_routes_outside_directory",
+    message: `TanStack file routes were found outside the routes directory of the package (${config.tanstackRouteRoots.map(relative).join(", ")}), so they are no routes of it`,
+    path: relative(file),
+  }];
+  return [];
+}
+
+/** A virtual tree can place the files of any directory. That of a Start package is not read. */
+function hasVirtualRoutes(record: PackageRecord, { virtualRouteConfigs }: StaticRouteConfig): boolean {
+  return tanStackDependency(record) === "tanstack-router" && virtualRouteConfigs.some(({ references }) => references.length > 0);
+}
+
+/** Whether a file among the routes is a route. A helper there and a code route have an entry too. */
+function isStatedFileRoute({ treeRouteId }: RouteEntry): boolean {
+  return treeRouteId !== undefined;
+}
+
+/** The search reads all files of a package, so only the units of that package do it. */
+async function misplacedFileRoutes(packages: ReadonlyMap<PackageRecord, StaticRouteConfig>, fileIndex: RouteFileIndex, workspace: Workspace, unitRoot: string | null): Promise<RouteConfigDiagnostic[]> {
+  const searched = [...packages].filter(([record, config]) => (unitRoot === null || record.relativePath === unitRoot) && !hasVirtualRoutes(record, config));
+  const diagnostics = await Promise.all(searched.map(([record, config]) => misplacedFileRoute(record, fileIndex, workspace, config)));
+  return diagnostics.flat();
+}
+
+/** Every unit discovers all routes. `unitRoot` names the package of the unit, or is null for a whole scan. */
+export async function discoverRoutes(workspace: Workspace, allFiles: string[], unitRoot: string | null = null): Promise<RouteDiscovery> {
   const entries: RouteEntry[] = [];
   const drifts: RouteDrift[] = [];
   const frameworks = new Set<string>();
   const configDiagnostics: RouteConfigDiagnostic[] = [];
   const fileIndex = buildRouteFileIndex(allFiles);
   const virtualRouteSources: VirtualRouteSource[] = [];
+  const unplacedPackages = new Map<PackageRecord, StaticRouteConfig>();
   for (const record of workspace.packages) {
     const config = await staticRouteConfig(record, fileIndex, workspace.root);
     configDiagnostics.push(...config.diagnostics);
     const next = discoverNext(record, fileIndex, workspace.root, config);
     const astro = discoverAstro(record, fileIndex, workspace.root, config);
     const tanstack = await discoverTanStack(record, fileIndex, workspace, config);
+    if (!tanstack.entries.some(isStatedFileRoute)) unplacedPackages.set(record, config);
     const virtual = discoverVirtualRoutes(record, fileIndex, workspace, config);
     configDiagnostics.push(...virtual.diagnostics);
     virtualRouteSources.push(...virtual.sources);
@@ -1106,6 +1209,7 @@ export async function discoverRoutes(workspace: Workspace, allFiles: string[]): 
     entries.push(...next, ...astro, ...tanstack.entries);
     if (tanstack.drift && (tanstack.drift.missingFromGenerated.length > 0 || tanstack.drift.onlyGenerated.length > 0)) drifts.push(tanstack.drift);
   }
+  configDiagnostics.push(...await misplacedFileRoutes(unplacedPackages, fileIndex, workspace, unitRoot));
   entries.sort((left, right) => compareUtf8(
     `${left.framework}\0${left.pattern}\0${left.relativeFile}`,
     `${right.framework}\0${right.pattern}\0${right.relativeFile}`,

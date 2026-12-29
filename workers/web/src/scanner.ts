@@ -2,6 +2,7 @@ import { externalDeclarationRequests, loadExternalDeclarations } from "./externa
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
+import { isConfigOf, isMetadataConfig } from "./config-files";
 import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
@@ -1834,7 +1835,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
       return name === "package.json"
         || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
         || isTypeScriptConfigPath(name)
-        || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(name);
+        || isMetadataConfig(name);
     })
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
@@ -1842,7 +1843,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
 
 function configFiles(allFiles: string[], root: string): string[] {
   return allFiles
-    .filter((file) => /^(?:next|astro|vite|tanstack|webpack|rollup)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u.test(path.basename(file)) || path.basename(file) === ".pnp.cjs")
+    .filter((file) => isConfigOf(file, ["next", "astro", "vite", "tanstack", "webpack", "rollup"]) || path.basename(file) === ".pnp.cjs")
     .map((file) => normalizeRelative(path.relative(root, file)))
     .sort();
 }
@@ -2520,12 +2521,12 @@ function viteOnlyFile(relativePath: string, specifier: string, sources: Readonly
 }
 
 /** Static configs that can declare virtual routes. */
-const ROUTE_CONFIG_PATH = /(?:^|\/)(?:vite|tanstack|router)\.config\.(?:js|jsx|ts|tsx|mjs|cjs)$/u;
+const isRouteConfigPath = (relative: string): boolean => isConfigOf(relative, ["vite", "tanstack", "router"]);
 
 function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: AnalysisUnitRequest | null): Set<string> {
   if (unit?.stage !== "semantic") return new Set();
   return new Set([...unit.context_paths, ...unit.auxiliary_paths].filter((relative) => {
-    if (!ROUTE_CONFIG_PATH.test(relative)) return false;
+    if (!isRouteConfigPath(relative)) return false;
     return tanStackDependency(owningPackage(workspace, path.resolve(root, relative))) === "tanstack-router";
   }));
 }
@@ -2533,7 +2534,7 @@ function tanStackRouterConfigPaths(root: string, workspace: Workspace, unit: Ana
 /** The sources one batch compiles. Of the route configs, only those of Router packages count. */
 function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySet<string>): Set<string> {
   if (unit.stage === "syntax") return new Set(unit.source_paths);
-  const otherContextPaths = unit.context_paths.filter((relative) => !ROUTE_CONFIG_PATH.test(relative));
+  const otherContextPaths = unit.context_paths.filter((relative) => !isRouteConfigPath(relative));
   return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
 }
 
@@ -3077,7 +3078,7 @@ export async function scan(
   }
 
   progress.start("route_discovery", { inventory_files: allFiles.length });
-  const routeDiscovery = await discoverRoutes(workspace, allFiles);
+  const routeDiscovery = await discoverRoutes(workspace, allFiles, analysisUnit?.unit_root);
   progress.complete("route_discovery", {
     frameworks: routeDiscovery.frameworks.length,
     routes: routeDiscovery.entries.length,

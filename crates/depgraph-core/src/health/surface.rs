@@ -172,6 +172,7 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb"
+            | "tsr.config.json"
             | "jsconfig.json"
             | "tsconfig.json"
             | "pyproject.toml"
@@ -340,6 +341,7 @@ mod tests {
         for path in [
             "Cargo.toml",
             "go.mod",
+            "tsr.config.json",
             "package.json",
             "pnpm-lock.yaml",
             "tsconfig.json",

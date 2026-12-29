@@ -1023,7 +1023,9 @@ test("a tree of virtual routes is the same however the config states it", async 
     assert.deepEqual(virtualRelations(model, "loads"), [
       "/ -> src/routes/root.tsx", "/_app -> src/routes/app/shell.tsx", "/_app/dash -> src/routes/app/dash.tsx",
     ], label);
-    assert.deepEqual(unreadVirtualRoutes(model), [], label);
+    // The misread part can hide other options.
+    const unread = label.includes("misread") ? [["vite.config.ts", "Some options of the TanStack plugin could not be read from this file"]] : [];
+    assert.deepEqual(unreadVirtualRoutes(model), unread, label);
   }
 });
 

@@ -516,6 +516,7 @@ fn classify_control_path(path: &str) -> ControlPath {
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
         _ if name == "tsconfig.json"
             || name == "jsconfig.json"
+            || name == "tsr.config.json"
             || name.starts_with("tsconfig.")
             || name.starts_with("next.config.")
             || name.starts_with("astro.config.")

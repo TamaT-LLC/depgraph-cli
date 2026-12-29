@@ -31,7 +31,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## TanStack Router の仮想ルートを、公式の書き方で読む
 
-- `virtualRouteConfig` に `@tanstack/virtual-file-routes` の `rootRoute`、`route`、`index`、`layout` の呼び出しを書いた設定から、仮想ルートと親子を出します。対象は、パッケージの直下にある `vite.config`、`router.config`、`tanstack.config`、`rsbuild.config`、`rspack.config` です（拡張子は `js`、`jsx`、`ts`、`tsx`、`mjs`、`cjs`）。`vite.config.mts` と `webpack.config` は読みません。TanStack を使うパッケージでは、`rsbuild.config` と `rspack.config` の `routesDirectory`、`basepath`、`generatedRouteTree` も読むようになり、ファイルルートの URL が変わることがあります。値を同じファイルの定数や、相対パスで import した変数、ファイルのパス（`"./routes.ts"`）で書いてもかまいません。ただし、パスを定数に入れて渡す書き方は読まず、`web.static_config_unresolved` で報告します。これまでは、オブジェクトのリテラルを直接書いたときだけ読み、ほかの書き方は診断も出さずに無視していました。
+- `virtualRouteConfig` に `@tanstack/virtual-file-routes` の `rootRoute`、`route`、`index`、`layout` の呼び出しを書いた設定から、仮想ルートと親子を出します。対象は、パッケージの直下にある `vite.config`、`router.config`、`tanstack.config`、`rsbuild.config`、`rspack.config` です（拡張子は `js`、`jsx`、`ts`、`tsx`、`mjs`、`cjs`、`mts`、`cts`）。`webpack.config` は読みません。TanStack を使うパッケージでは、`rsbuild.config` と `rspack.config` の `routesDirectory`、`basepath`、`generatedRouteTree` も読むようになり、ファイルルートの URL が変わることがあります。値を同じファイルの定数や、相対パスで import した変数、ファイルのパス（`"./routes.ts"`）で書いてもかまいません。ただし、パスを定数に入れて渡す書き方は読まず、`web.static_config_unresolved` で報告します。これまでは、オブジェクトのリテラルを直接書いたときだけ読み、ほかの書き方は診断も出さずに無視していました。
 - 仮想ルートの `file` を、設定ファイルの場所ではなく `routesDirectory` からの相対パスとして読みます。これまで出ていなかった、ルートから実際のファイルへの `loads` が出ます。ファイルが同じパッケージに見つからないときは、理由 `tanstack_virtual_route_file_not_in_package` の未解決な `loads` を残します。
 - 仮想ルートの URL を、TanStack の生成器と同じ規則でつなぎます。`/posts` の下の `/$postId` は `/$postId` ではなく `/posts/$postId` になります。`layout` と `(group)` は URL には出ず、ルート ID にだけ入ります。設定ごとに別のツリーを持てるように、仮想ルートのノードの ID には、ツリーを書いたファイルも入ります。このため、仮想ルートのノードの ID はすべて変わります。URL の先頭には、設定ファイルの `basepath` だけを付けます。`createRouter({ basepath })` の値は、仮想ルートのあるパッケージでは使いません。
 - 実行しないと決まらない値は、`web.static_config_unresolved` で報告します。読み取れたルートはそのまま出します。ツリーを関数に渡したり別の変数を通したりして書き換える設定と、import したツリーを設定ファイルの中で書き換える設定は検出できず、書き換える前のルートを出します。1 つのパッケージに `routesDirectory` や `basepath` の違うルーターがいくつもあるときも、区別せず 1 つの値を使います。
@@ -254,3 +254,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 条件式の遷移先は、すべての枝のルートが見つかるときだけ候補にします。片方が変数、見つからないルート、基準の分からない相対の遷移先のときは、全体を未解決にします。これまでは、読めた枝だけに確定していました。`a ? "/x" : b ? "/y" : "/z"` のように重なる条件式も読みます。
 - `router.preloadRoute()` は画面を移らないので、出しません。
 - 別の解析単位にあるルート、リンク、`linkOptions` はたどりません。
+
+## TanStack のルートの場所を、公式の設定から読む
+
+- `tsr.config.json` の `routesDirectory`、`generatedRouteTree`、`virtualRouteConfig` (ファイルのパス) を読みます。同じ項目が Vite などのプラグインの設定にもあるときは、上流と同じくプラグインの側を使います。プラグインの設定を関数 (`tanstackRouter(() => ({ ... }))`) で渡すときは、上流と同じく `tsr.config.json` を使いません。
+- プラグインに渡した変数は、同じファイルの宣言をたどって読みます。別のファイルにあるもの、関数を呼び出した結果、条件で選ぶものは、中に見える場所の値も使わず、`web.static_config_unresolved` で報告します。ほかの所に値がなければ、`tsr.config.json` か既定の場所を使います。
+- プラグインに渡したオブジェクトに同じ項目がいくつもあるときは、JavaScript と同じく後のものを使います。条件が成り立つときだけ置き換わる項目と、プラグインを呼ばない設定ファイルに違う値がいくつもある項目は、どれかを選ばずに `web.static_config_unresolved` で報告します。プラグインを 2 回呼ぶ設定では、最初の呼び出しの設定だけを使います。
+- `vite.config` が拡張子違いでいくつもあるときは、Vite が最初に読むもの (`js`、`mjs`、`ts`、`cjs`、`mts`、`cts` の順) だけを読みます。
+- `vite.config.mts` と `vite.config.cts` を読みます。`next`、`astro` などの `.mts` と `.cts` の設定も同じです。これまでは、警告も出さずに無視していました。
+- TanStack Start の `srcDirectory` を読みます。`tanstackStart({ router: { routesDirectory } })` と `generatedRouteTree` は、パッケージではなく `srcDirectory` (既定は `src`) からの相対パスとして扱います。初期の版の `tanstackStart({ tsr: { ... } })` に書いた値は、これまでどおりパッケージからの相対パスです。
+- TanStack に依存するパッケージにファイルルートが 1 つも見つからず、同じパッケージのほかの場所のファイルが `createFileRoute` のルートをエクスポートしているときは、`web.tanstack_routes_outside_directory` の警告でそのファイルを示します。
