@@ -11,6 +11,7 @@ mod condition;
 mod cross_language;
 mod delta;
 mod event;
+mod json_tape;
 mod model;
 mod stable_id;
 mod validator;
@@ -48,9 +49,11 @@ pub use delta::{
     build_delta_stable_id, delta_graph_digest, negotiate_worker_protocol, validate_delta_ndjson,
 };
 pub use event::{
-    CommonFields, DependencySiteEvent, DiagnosticEvent, EdgeUpsert, FileCompleted, NodeUpsert,
-    ProfileCompleted, ProfileDeclared, ProtocolEvent, ScanCompleted, ScanStarted,
+    CommonFields, DependencySiteEvent, DiagnosticEvent, EdgeUpsert, FileCompleted, GraphEventKind,
+    GraphObject, NodeUpsert, ProfileCompleted, ProfileDeclared, ProtocolEvent, ScanCompleted,
+    ScanStarted,
 };
+pub use json_tape::{JsonKind, JsonRef, JsonTape};
 pub use model::{
     CompletenessLevel, Coverage, DependencySite, Diagnostic, DiagnosticSeverity, Evidence,
     EvidenceKind, GraphEdge, GraphNode, Phase, Precision, Profile, Properties, ResolutionStatus,
@@ -60,8 +63,8 @@ pub use stable_id::{
     stable_id_from_value, write_canonical_json,
 };
 pub use validator::{
-    MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, ValidatedProtocol, ValidationPolicy,
-    build_edge_stable_id, build_site_stable_id, semantic_identity_profile_id,
+    GraphObjects, MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, ValidatedProtocol,
+    ValidationPolicy, build_edge_stable_id, build_site_stable_id, semantic_identity_profile_id,
     validate_build_contract, validate_build_ndjson, validate_ndjson, validate_safe_ndjson,
     validate_safe_semantic_ndjson, validate_semantic_contract, validate_semantic_graph,
     validate_semantic_graph_maps, validate_semantic_graph_maps_with_shared_site_evidence,

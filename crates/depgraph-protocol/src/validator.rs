@@ -135,6 +135,29 @@ pub struct ProtocolValidator {
     diagnostics: BTreeMap<String, Diagnostic>,
 }
 
+/// The graph objects of a stream by ID. An ID belongs to one object, however
+/// often the stream repeats it.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphObjects<'a> {
+    pub nodes: &'a BTreeMap<String, GraphNode>,
+    pub sites: &'a BTreeMap<String, DependencySite>,
+    pub edges: &'a BTreeMap<String, GraphEdge>,
+    pub diagnostics: &'a BTreeMap<String, Diagnostic>,
+}
+
+impl ValidatedProtocol {
+    /// The graph objects by ID.
+    #[must_use]
+    pub fn graph_objects(&self) -> GraphObjects<'_> {
+        GraphObjects {
+            nodes: &self.nodes,
+            sites: &self.sites,
+            edges: &self.edges,
+            diagnostics: &self.diagnostics,
+        }
+    }
+}
+
 impl Default for ProtocolValidator {
     fn default() -> Self {
         Self::new()
@@ -197,6 +220,17 @@ impl ProtocolValidator {
     #[must_use]
     pub fn validated_events(&self) -> &[ProtocolEvent] {
         &self.events
+    }
+
+    /// The accepted graph objects by ID.
+    #[must_use]
+    pub fn graph_objects(&self) -> GraphObjects<'_> {
+        GraphObjects {
+            nodes: &self.nodes,
+            sites: &self.sites,
+            edges: &self.edges,
+            diagnostics: &self.diagnostics,
+        }
     }
 
     /// Returns an accepted dependency site by ID.
@@ -1094,7 +1128,7 @@ fn effective_edge_evidence<'a>(
 fn validate_site_target_node(
     site: &DependencySite,
     target: &str,
-    nodes: &BTreeMap<String, GraphNode>,
+    nodes: &HashMap<&str, &GraphNode>,
 ) -> Result<(), ProtocolError> {
     let node = nodes.get(target).ok_or_else(|| {
         ProtocolError::Invariant(format!(
@@ -1135,32 +1169,42 @@ fn validate_site_edge_maps<'a>(
     edge_evidence: EdgeEvidence,
     entity_validation: EntityValidation,
 ) -> Result<HashMap<&'a str, Vec<&'a GraphEdge>>, ProtocolError> {
+    // Every edge looks up its endpoints and its site. The IDs share long
+    // prefixes, which makes comparing them along a tree path slow.
+    fn by_id<T>(objects: &BTreeMap<String, T>) -> HashMap<&str, &T> {
+        objects
+            .iter()
+            .map(|(id, object)| (id.as_str(), object))
+            .collect()
+    }
+    let nodes = &by_id(nodes);
+    let sites_by_id = by_id(sites);
     let mut edges_by_site = HashMap::<&'a str, Vec<&'a GraphEdge>>::with_capacity(sites.len());
     for edge in edges.values() {
         let linked_site = edge
             .site_id
             .as_deref()
-            .and_then(|site_id| sites.get(site_id));
+            .and_then(|site_id| sites_by_id.get(site_id).copied());
         if entity_validation == EntityValidation::Full {
             validate_edge_with_evidence(
                 edge,
                 effective_edge_evidence(edge, linked_site, edge_evidence),
             )?;
         }
-        if !nodes.contains_key(&edge.source) {
+        if !nodes.contains_key(edge.source.as_str()) {
             return invariant(format!(
                 "edge {} references missing source node {}",
                 edge.id, edge.source
             ));
         }
-        if !nodes.contains_key(&edge.target) {
+        if !nodes.contains_key(edge.target.as_str()) {
             return invariant(format!(
                 "edge {} references missing target node {}",
                 edge.id, edge.target
             ));
         }
         if let Some(site_id) = edge.site_id.as_deref() {
-            if !sites.contains_key(site_id) {
+            if linked_site.is_none() {
                 return invariant(format!(
                     "edge {} references missing dependency site {}",
                     edge.id, site_id
@@ -1174,7 +1218,7 @@ fn validate_site_edge_maps<'a>(
         if entity_validation == EntityValidation::Full {
             validate_site(site)?;
         }
-        if !nodes.contains_key(&site.source) {
+        if !nodes.contains_key(site.source.as_str()) {
             return invariant(format!(
                 "dependency site {} references missing source node {}",
                 site.id, site.source

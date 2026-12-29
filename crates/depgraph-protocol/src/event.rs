@@ -1,5 +1,5 @@
 use crate::{Coverage, DependencySite, Diagnostic, GraphEdge, GraphNode, Profile};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommonFields {
@@ -113,5 +113,131 @@ impl ProtocolEvent {
             Self::ProfileCompleted(_) => "profile_completed",
             Self::ScanCompleted(_) => "scan_completed",
         }
+    }
+}
+
+/// The kinds of event that add an object to the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphEventKind {
+    Node,
+    Site,
+    Edge,
+    Diagnostic,
+}
+
+impl GraphEventKind {
+    /// The kind of the event with this name, or `None` when it is not the name
+    /// of a graph event.
+    #[must_use]
+    pub fn of_event_name(name: &str) -> Option<Self> {
+        [Self::Node, Self::Site, Self::Edge, Self::Diagnostic]
+            .into_iter()
+            .find(|kind| kind.event_name() == name)
+    }
+
+    #[must_use]
+    pub const fn event_name(self) -> &'static str {
+        match self {
+            Self::Node => "node_upsert",
+            Self::Site => "dependency_site",
+            Self::Edge => "edge_upsert",
+            Self::Diagnostic => "diagnostic",
+        }
+    }
+
+    /// The field of the event that holds the object.
+    #[must_use]
+    pub const fn record_key(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Site => "site",
+            Self::Edge => "edge",
+            Self::Diagnostic => "diagnostic",
+        }
+    }
+}
+
+/// The object that an event adds to the graph.
+#[derive(Clone, Copy, Debug)]
+pub enum GraphObject<'a> {
+    Node(&'a GraphNode),
+    Site(&'a DependencySite),
+    Edge(&'a GraphEdge),
+    Diagnostic(&'a Diagnostic),
+}
+
+impl GraphObject<'_> {
+    /// The JSON text of the event that adds this object, as serde_json writes
+    /// the [`ProtocolEvent`] with the fields of `common` and with `seq`.
+    #[must_use]
+    pub fn event_json(self, common: &CommonFields, seq: u64) -> String {
+        match self {
+            Self::Node(node) => event_line(GraphEventKind::Node, common, seq, node),
+            Self::Site(site) => event_line(GraphEventKind::Site, common, seq, site),
+            Self::Edge(edge) => event_line(GraphEventKind::Edge, common, seq, edge),
+            Self::Diagnostic(diagnostic) => {
+                event_line(GraphEventKind::Diagnostic, common, seq, diagnostic)
+            }
+        }
+    }
+}
+
+fn event_line(
+    kind: GraphEventKind,
+    common: &CommonFields,
+    seq: u64,
+    record: &impl Serialize,
+) -> String {
+    let mut line = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut line);
+    let written = serializer.serialize_map(None).and_then(|mut fields| {
+        fields.serialize_entry("event", kind.event_name())?;
+        fields.serialize_entry("protocol_version", &common.protocol_version)?;
+        fields.serialize_entry("scan_id", &common.scan_id)?;
+        fields.serialize_entry("adapter", &common.adapter)?;
+        fields.serialize_entry("adapter_version", &common.adapter_version)?;
+        fields.serialize_entry("seq", &seq)?;
+        fields.serialize_entry(kind.record_key(), record)?;
+        fields.end()
+    });
+    written.expect("typed protocol objects always serialize");
+    String::from_utf8(line).expect("JSON is valid UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_object_is_written_like_its_event() {
+        let fixture = include_str!("../tests/fixtures/protocol-v1.golden.ndjson");
+        let mut graph_events = std::collections::BTreeSet::new();
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let event = serde_json::from_str::<ProtocolEvent>(line).expect("fixture event");
+            let object = match &event {
+                ProtocolEvent::NodeUpsert(event) => GraphObject::Node(&event.node),
+                ProtocolEvent::DependencySite(event) => GraphObject::Site(&event.site),
+                ProtocolEvent::EdgeUpsert(event) => GraphObject::Edge(&event.edge),
+                ProtocolEvent::Diagnostic(event) => GraphObject::Diagnostic(&event.diagnostic),
+                _ => {
+                    assert_eq!(GraphEventKind::of_event_name(event.event_name()), None);
+                    continue;
+                }
+            };
+            graph_events.insert(event.event_name());
+            assert_eq!(
+                object.event_json(event.common(), event.common().seq),
+                serde_json::to_string(&event).expect("typed event")
+            );
+        }
+        assert_eq!(
+            Vec::from_iter(graph_events),
+            [
+                "dependency_site",
+                "diagnostic",
+                "edge_upsert",
+                "node_upsert"
+            ]
+        );
     }
 }
