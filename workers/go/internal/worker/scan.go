@@ -12,6 +12,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -252,6 +253,10 @@ func (s *scannerState) targetID(kind string, parts ...string) string {
 	return s.scopedID(kind, parts...)
 }
 
+func (s *scannerState) packageNodeID(modulePath, moduleRelativeDir, importPath string) string {
+	return s.targetID("module", modulePath, moduleRelativeDir, importPath)
+}
+
 // structuralProfileID is deliberately independent of a source chunk. A
 // package/build-unit and its contains edges describe one canonical repository
 // target; emitting a different identity for every syntax batch would create
@@ -469,6 +474,9 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 	ownedSourcePaths := map[string]bool{}
 	contextSourcePaths := map[string]bool{}
 	selectedModules := modules
+	// A go.work member that the unit imports without requiring it is not loaded
+	// itself: its packages come from the import graph of the modules that are.
+	loadModules := modules
 	moduleResolution := buildLocalModuleResolution(absRoot, modules, work)
 	if analysisUnit != nil {
 		if err := analysisUnit.ValidateForRoot(absRoot); err != nil {
@@ -489,26 +497,15 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 				return Result{}, fmt.Errorf("analysis unit source path %q belongs to a different module", sourcePath)
 			}
 		}
-		contextModules = analysisContextModules(modules, ownedModules, moduleResolution)
-		selectedModules = make([]Module, 0, len(contextModules))
-		for _, module := range modules {
-			if contextModules[module.Dir] {
-				selectedModules = append(selectedModules, module)
-			}
-		}
+		moduleForSource := memoizedModuleForSource(absRoot, modules)
+		requiredModules := localModuleClosure(modules, ownedModules, moduleResolution)
+		importableModules := withWorkspaceMembers(ownedModules, analysisUnit.ContextPaths, moduleForSource, moduleResolution)
+		contextModules = localModuleClosure(modules, importableModules, moduleResolution)
+		loadModules = modulesInDirs(modules, requiredModules)
+		selectedModules = modulesInDirs(modules, contextModules)
 		ignoredContextPaths := []string{}
-		contextDirModule := map[string]*Module{}
 		for _, contextPath := range analysisUnit.ContextPaths {
-			relDir := slashDir(contextPath)
-			module, cached := contextDirModule[relDir]
-			if !cached {
-				absDir := absRoot
-				if relDir != "." {
-					absDir = filepath.Join(absRoot, filepath.FromSlash(relDir))
-				}
-				module = moduleForPath(modules, absDir)
-				contextDirModule[relDir] = module
-			}
+			module := moduleForSource(contextPath)
 			if module == nil || !contextModules[module.Dir] {
 				// The planner and the Go command can disagree about the local
 				// module closure. Ignoring the path keeps the closure semantics
@@ -555,10 +552,6 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 			}},
 		}
 	} else {
-		loadModules := modules
-		if analysisUnit != nil {
-			loadModules = selectedModules
-		}
 		if analysisUnit != nil && analysisUnit.Stage != AnalysisUnitStageSyntax && progress != nil {
 			progress("go_typed_load", "progress", 0)
 		}
@@ -785,24 +778,43 @@ func ownedModuleList(modules []Module, owned map[string]bool) []Module {
 	if len(owned) == 0 {
 		return modules
 	}
-	result := make([]Module, 0, len(owned))
+	return modulesInDirs(modules, owned)
+}
+
+func modulesInDirs(modules []Module, dirs map[string]bool) []Module {
+	result := make([]Module, 0, len(dirs))
 	for _, module := range modules {
-		if owned[module.Dir] {
+		if dirs[module.Dir] {
 			result = append(result, module)
 		}
 	}
 	return result
 }
 
-func analysisContextModules(modules []Module, owned map[string]bool, resolution localModuleResolution) map[string]bool {
-	selected := make(map[string]bool, len(owned))
-	queue := make([]Module, 0, len(owned))
-	for _, module := range modules {
-		if owned[module.Dir] {
-			selected[module.Dir] = true
-			queue = append(queue, module)
+// withWorkspaceMembers adds the go.work members among the context sources to the
+// modules an analysis unit owns. The Go command treats every workspace member as
+// a main module, so a member needs no requirement to be importable. A unit
+// outside the workspace is built with GOWORK=off and gains no members.
+func withWorkspaceMembers(owned map[string]bool, contextPaths []string, moduleForSource func(string) *Module, resolution localModuleResolution) map[string]bool {
+	importable := maps.Clone(owned)
+	for dir := range owned {
+		if !resolution.workspaceMembers[dir] {
+			return importable
 		}
 	}
+	for _, contextPath := range contextPaths {
+		if module := moduleForSource(contextPath); module != nil && resolution.workspaceMembers[module.Dir] {
+			importable[module.Dir] = true
+		}
+	}
+	return importable
+}
+
+// localModuleClosure selects the given modules and the local modules that their
+// requirements reach.
+func localModuleClosure(modules []Module, from map[string]bool, resolution localModuleResolution) map[string]bool {
+	selected := maps.Clone(from)
+	queue := modulesInDirs(modules, from)
 	for len(queue) > 0 {
 		module := queue[0]
 		queue = queue[1:]
@@ -1744,7 +1756,7 @@ func (s *scannerState) addPackagesAndFiles(sources []*sourceFile, moduleNodes ma
 		// exact worker artifact digest and therefore reject graphs from older workers.
 		moduleInstanceScope := group.Module.RelativeDir
 		packageNode := Node{
-			ID: s.targetID("module", group.Module.Path, moduleInstanceScope, group.ImportPath), Kind: "module",
+			ID: s.packageNodeID(group.Module.Path, moduleInstanceScope, group.ImportPath), Kind: "module",
 			Locator: "go-package:" + group.ImportPath, DisplayName: group.ImportPath,
 			Properties: map[string]any{
 				"language": "go", "module_path": group.Module.Path, "package_path": group.ImportPath, "package_name": group.BaseName,
@@ -3011,6 +3023,21 @@ func moduleForPath(modules []Module, path string) *Module {
 		return nil
 	}
 	return &modules[best]
+}
+
+// memoizedModuleForSource resolves repository-relative source paths to their
+// modules once per directory; a unit can name thousands of files.
+func memoizedModuleForSource(absRoot string, modules []Module) func(string) *Module {
+	moduleByDir := map[string]*Module{}
+	return func(sourcePath string) *Module {
+		relDir := slashDir(sourcePath)
+		module, cached := moduleByDir[relDir]
+		if !cached {
+			module = moduleForPath(modules, filepath.Join(absRoot, filepath.FromSlash(relDir)))
+			moduleByDir[relDir] = module
+		}
+		return module
+	}
 }
 
 func resolveLocalGroups(source *sourceFile, importPath string, groups map[string][]*packageGroup, resolution localModuleResolution) []*packageGroup {
