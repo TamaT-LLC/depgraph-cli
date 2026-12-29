@@ -875,8 +875,29 @@ fn site_source_evidence<'a>(
         .min_by_key(|evidence| evidence.ordinal)
 }
 
-fn node_package_name(node: &NodeRecord) -> Option<&str> {
-    node.properties.get("package").and_then(Value::as_str)
+/// Finds package nodes by locator and, for nodes that only tell the name of
+/// their package, by name. Independent workspaces can repeat a name.
+fn packages_by_locator_and_name(snapshot: &GraphSnapshot) -> BTreeMap<&str, &NodeRecord> {
+    let packages = || {
+        snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "package_instance")
+    };
+    packages()
+        .filter_map(|node| Some((node.properties.get("name")?.as_str()?, node)))
+        .chain(packages().map(|node| (node.locator.as_str(), node)))
+        .collect()
+}
+
+fn package_of_node<'a>(
+    packages: &BTreeMap<&str, &'a NodeRecord>,
+    node: &NodeRecord,
+) -> Option<&'a NodeRecord> {
+    ["package_locator", "package"]
+        .into_iter()
+        .filter_map(|key| node.properties.get(key)?.as_str())
+        .find_map(|key| packages.get(key).copied())
 }
 
 fn rust_build_parent_profile<'a>(
@@ -1268,21 +1289,13 @@ pub fn rust_build_protocol_events(
         macro_binaries_by_package.insert(package.id.clone(), binaries);
     }
 
-    let package_nodes_by_name = snapshot
-        .nodes
-        .iter()
-        .filter(|node| node.kind == "package_instance")
-        .filter_map(|node| Some((node.properties.get("name")?.as_str()?.to_owned(), node)))
-        .collect::<BTreeMap<_, _>>();
+    let packages = packages_by_locator_and_name(snapshot);
     for site in &snapshot.sites {
         if site.specifier.as_deref() == Some("OUT_DIR") {
             let Some(source) = snapshot.nodes.iter().find(|node| node.id == site.source) else {
                 continue;
             };
-            let Some(package_name) = node_package_name(source) else {
-                continue;
-            };
-            let Some(package) = package_nodes_by_name.get(package_name) else {
+            let Some(package) = package_of_node(&packages, source) else {
                 continue;
             };
             let Some(out_dir) = out_dirs_by_package.get(&package.id) else {
@@ -1315,10 +1328,7 @@ pub fn rust_build_protocol_events(
         let Some(source) = snapshot.nodes.iter().find(|node| node.id == site.source) else {
             continue;
         };
-        let Some(source_package_name) = node_package_name(source) else {
-            continue;
-        };
-        let Some(source_package) = package_nodes_by_name.get(source_package_name) else {
+        let Some(source_package) = package_of_node(&packages, source) else {
             continue;
         };
         let mut candidates = snapshot
@@ -1890,6 +1900,25 @@ mod tests {
                     byte_len: 64,
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn packages_with_the_same_name_are_told_apart_by_locator() {
+        let mut snapshot = safe_snapshot();
+        let mut other = snapshot.nodes[0].clone();
+        other.id = "package:other-app".to_owned();
+        other.locator = "cargo:app@0.1.0#tools/app".to_owned();
+        snapshot.nodes.insert(1, other);
+        snapshot.nodes[0].locator = "cargo:app@0.1.0#.".to_owned();
+        let packages = packages_by_locator_and_name(&snapshot);
+        for (locator, id) in [
+            ("cargo:app@0.1.0#.", "package:app"),
+            ("cargo:app@0.1.0#tools/app", "package:other-app"),
+        ] {
+            let mut file = snapshot.nodes[4].clone();
+            file.properties["package_locator"] = json!(locator);
+            assert_eq!(package_of_node(&packages, &file).unwrap().id, id);
         }
     }
 
