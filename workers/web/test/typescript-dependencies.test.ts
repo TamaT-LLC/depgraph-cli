@@ -1243,6 +1243,42 @@ test("validateTypeScriptRawDependencyDelta preserves phased validation and final
   }, /raw call occurrence is duplicated/u);
 });
 
+test("validateTypeScriptRawDependencyDelta reads hyphenated JSDoc names as the parser does", async () => {
+  const names = ["Plain", "aria-pressed", "data-x--y-", "class-name", "é-b", "\u{20bb7}-b"];
+  const fixture = await extractDependencyDelta({
+    "names.ts": names.map((name, index) => `/** @see ${name} */\nexport const value${index} = ${index};\n`).join(""),
+    "qualified.ts": 'import * as space from "./names";\n/** @see space#aria-pressed */\nexport const value = space;\n',
+    "heritage.js": "/** @augments some-base */\nexport class Augmented {}\n/** @extends other-base */\nexport class Extended {}\n",
+    "types.js": "/** @type some-shape */\nexport const typed = 1;\n/** @satisfies other-shape */\nexport const satisfied = 1;\n",
+  }, "__depgraph_ts_deps_jsdoc_names__");
+  const validate = (sources: TypeScriptDependencyValidationSource[]): void => (
+    validateTypeScriptRawDependencyDelta(fixture.dependencies, fixture.definitions, sources)
+  );
+  const spansIn = (
+    relativePath: string,
+    sources: readonly TypeScriptDependencyValidationSource[] = fixture.validationSources,
+  ): readonly TypeScriptTypeUseValidationSpan[] => sources.find((source) => source.relativePath === relativePath)!.typeUseSpans;
+  const namesIn = (relativePath: string): string[][] => (
+    spansIn(relativePath).map((spanValue) => [spanValue.occurrenceKind, spanValue.terminalName])
+  );
+
+  assert.deepStrictEqual(namesIn("names.ts"), names.map((name) => ["jsdoc_type", name]));
+  assert.deepStrictEqual(namesIn("qualified.ts"), [["jsdoc_type", "aria-pressed"]]);
+  assert.deepStrictEqual(namesIn("heritage.js"), [["heritage_type", "some-base"], ["heritage_type", "other-base"]]);
+  assert.deepStrictEqual(namesIn("types.js"), [["type_reference", "some-shape"], ["type_reference", "other-shape"]]);
+  validate(fixture.validationSources);
+
+  const rejectSpan = (change: Partial<TypeScriptTypeUseValidationSpan>): void => {
+    const sources = structuredClone(fixture.validationSources) as TypeScriptDependencyValidationSource[];
+    Object.assign(spansIn("names.ts", sources)[1]!, change);
+    assert.throws(() => validate(sources), /type-use validation span is invalid/u);
+  };
+  const { startOffset, endOffset } = spansIn("names.ts")[1]!;
+  rejectSpan({ terminalName: "aria" });
+  rejectSpan({ startOffset: startOffset + "aria".length, terminalName: "-pressed" });
+  rejectSpan({ endOffset: endOffset + 1, terminalName: "aria-pressed " });
+});
+
 test("prewarm bucket merging does not overflow the V8 call stack on >120k nodes", async () => {
   const repeatedCalls = Array.from({ length: 45_000 }, () => "a.b();").join("\n");
   const sources = {
