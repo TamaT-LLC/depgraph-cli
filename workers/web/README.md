@@ -74,7 +74,7 @@ counts, framework/observer provenance, conditions, and exact site/edge closure.
 
 ### TanStack Start production RPC manifest
 
-TanStack Start v1 with Vite 7 emits
+TanStack Start v1 with Vite 7 or 8 emits
 `tanstack-start-build-observation-v2`. The observer records the compiler-owned
 `createClientRpc`, `createSsrRpc`, and `createServerRpc` transforms only when
 their official runtime imports are present, then parses the provider
