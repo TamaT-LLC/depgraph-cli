@@ -322,7 +322,7 @@ fn data_version(connection: &Connection) -> Option<i64> {
 
 /// Whether the file `connection` has open is no longer the one its path names
 /// (`SQLITE_FCNTL_HAS_MOVED`), or `None` when SQLite cannot tell.
-fn has_moved(connection: &Connection) -> Option<bool> {
+pub(crate) fn has_moved(connection: &Connection) -> Option<bool> {
     let mut moved: std::ffi::c_int = 0;
     // SAFETY: the handle stays valid while `connection` is borrowed, and the
     // connection is only used from this thread for the call. The database name
