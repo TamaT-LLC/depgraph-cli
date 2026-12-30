@@ -763,23 +763,45 @@ struct RefinementCheckpoint {
     refinements: Vec<crate::analysis_split::AnalysisSplitRefinement>,
 }
 
-/// The Go build cache one scan shares across its package-scoped units.
+/// A cache directory that one scan shares across the units of one adapter.
 ///
 /// `go list -export` of a package-bounded unit compiles the export data of
 /// every dependency it references; without a shared cache each unit of the
-/// same module recompiles the same dependencies.  The cache is acceleration
+/// same module recompiles the same dependencies.  Web units of one workspace
+/// read the same context files; without a shared cache each unit prepares
+/// them again.  The cache is acceleration
 /// data for one scan only: it is created beside the checkpoints of the Store
 /// (or in the system temporary directory when the Store has no directory or
 /// lies inside the scan root, which the Go worker rejects), it is private to
 /// the process, and it is removed when the scan's execution ends.
 pub(crate) struct ScanBuildCache {
+    /// Tells other scans that the directory is in use. It is released before the
+    /// directory is removed, which Windows needs.
+    _in_use: Option<fs::File>,
     directory: tempfile::TempDir,
 }
 
 impl ScanBuildCache {
-    /// Open a fresh cache directory outside `root`.  Returns `None` when no
+    /// Open a fresh Go build cache outside `root`.  Returns `None` when no
     /// admissible directory exists; the worker then keeps its private cache.
     pub fn open(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        Self::open_named("go-build-cache", store_path, root)
+    }
+
+    /// Open a fresh cache for the Web units, like [`Self::open`]. Without it
+    /// each unit prepares its context files itself.
+    pub fn open_web(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        let mut cache = Self::open_named(WEB_SCAN_CACHE, store_path, root)?;
+        let in_use = fs::File::create_new(cache.path().join(IN_USE_FILE)).ok()?;
+        if let Err(error) = in_use.try_lock() {
+            tracing::debug!(%error, "the Web scan cache is not marked as in use");
+        }
+        cache._in_use = Some(in_use);
+        remove_abandoned_web_caches(cache.path());
+        Some(cache)
+    }
+
+    fn open_named(name: &str, store_path: Option<&Path>, root: &Path) -> Option<Self> {
         let root = root.canonicalize().ok()?;
         let mut bases = Vec::new();
         if let Some(parent) = store_path
@@ -788,7 +810,7 @@ impl ScanBuildCache {
         {
             let base = parent.join(".depgraph");
             if ensure_directory(&base).is_ok() {
-                bases.push(base.join("go-build-cache-v1"));
+                bases.push(base.join(format!("{name}-v1")));
             }
         }
         bases.push(std::env::temp_dir());
@@ -804,17 +826,110 @@ impl ScanBuildCache {
             {
                 return None;
             }
-            tempfile::Builder::new()
-                .prefix("depgraph-go-build-cache-")
-                .tempdir_in(&base)
-                .ok()
-                .map(|directory| Self { directory })
+            let prefix = scan_cache_prefix(name);
+            let mut directory = tempfile::Builder::new();
+            directory
+                .prefix(&prefix)
+                .rand_bytes(SCAN_CACHE_RANDOM_CHARS);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                directory.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let directory = directory.tempdir_in(&base).ok()?;
+            Some(Self {
+                _in_use: None,
+                directory,
+            })
         })
     }
 
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
+}
+
+const WEB_SCAN_CACHE: &str = "web-scan-cache";
+const IN_USE_FILE: &str = "in-use";
+/// Long enough that nobody gives another directory such a name.
+const SCAN_CACHE_RANDOM_CHARS: usize = 16;
+
+fn scan_cache_prefix(name: &str) -> String {
+    format!("depgraph-{name}-")
+}
+
+/// A scan that is killed cannot remove its directory, so later scans remove the
+/// ones beside their `own`.  That can be the system temporary directory, which
+/// other users and programs share.
+fn remove_abandoned_web_caches(own: &Path) {
+    let (Some(base), Ok(own)) = (own.parent(), fs::symlink_metadata(own)) else {
+        return;
+    };
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        if is_web_scan_cache(&entry.file_name())
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| is_old_directory_of_same_user(&metadata, &own))
+            && is_left_unused(&entry.path())
+            && let Err(error) = remove_marked_directory(&entry.path())
+        {
+            tracing::debug!(%error, "abandoned Web scan cache could not be removed");
+        }
+    }
+}
+
+fn is_web_scan_cache(directory_name: &std::ffi::OsStr) -> bool {
+    directory_name
+        .to_str()
+        .and_then(|name| name.strip_prefix(&scan_cache_prefix(WEB_SCAN_CACHE)))
+        .is_some_and(|random| {
+            random.len() == SCAN_CACHE_RANDOM_CHARS
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+fn is_old_directory_of_same_user(metadata: &fs::Metadata, own: &fs::Metadata) -> bool {
+    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    #[cfg(unix)]
+    let is_same_user = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == own.uid()
+    };
+    // The temporary directory of Windows belongs to one user.
+    #[cfg(not(unix))]
+    let is_same_user = own.is_dir();
+    is_same_user
+        && metadata.is_dir()
+        && metadata
+            .modified()
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER))
+}
+
+/// Whether a scan marked the directory as in use and has ended since. A
+/// directory without the mark can be of another program, and where files cannot
+/// be locked a scan may still run, so both stay.
+fn is_left_unused(directory: &Path) -> bool {
+    let mark = directory.join(IN_USE_FILE);
+    fs::symlink_metadata(&mark).is_ok_and(|metadata| metadata.is_file())
+        // A network file system locks only a file that is open for writing.
+        && fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mark)
+            .is_ok_and(|file| file.try_lock().is_ok())
+}
+
+/// Remove the mark last, so that a later scan can go on when this stops halfway.
+fn remove_marked_directory(directory: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if entry.file_name() != IN_USE_FILE {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(directory)
 }
 
 #[cfg(windows)]
@@ -1255,6 +1370,60 @@ mod tests {
                 .starts_with(std::env::temp_dir().canonicalize()?)
         );
         assert!(ScanBuildCache::open(None, root.path()).is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_scan_cache_removes_the_directories_that_killed_scans_left() -> Result<()> {
+        let store_dir = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store_path = store_dir.path().join("scan.sqlite");
+        let two_days = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        // Without a Store the cache is in the system temporary directory.
+        for store_path in [Some(store_path.as_path()), None] {
+            let make_old = |directory: &Path| -> Result<()> {
+                fs::write(directory.join("source.json"), "{}")?;
+                let old = std::time::SystemTime::now() - two_days;
+                Ok(fs::File::open(directory)?.set_modified(old)?)
+            };
+            let running = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            make_old(running.path())?;
+            let ScanBuildCache {
+                _in_use: lock,
+                directory: killed,
+            } = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            // A child of another test can have inherited the file.
+            lock.expect("a lock").unlock()?;
+            let killed = killed.keep();
+            make_old(&killed)?;
+            let base = running.path().parent().expect("a parent");
+            let unrelated = [
+                "depgraph-web-scan-cache-of-mine-",
+                "depgraph-go-build-cache-",
+                // The name of a cache, but no scan marked it.
+                "depgraph-web-scan-cache-",
+            ]
+            .map(|prefix| {
+                tempfile::Builder::new()
+                    .prefix(prefix)
+                    .rand_bytes(SCAN_CACHE_RANDOM_CHARS)
+                    .tempdir_in(base)
+            });
+
+            for unrelated in &unrelated {
+                make_old(unrelated.as_ref().expect("a directory").path())?;
+            }
+            let next = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            assert!(!killed.exists());
+            assert!(next.path().is_dir());
+            // A suspended scan writes nothing for long.
+            assert!(running.path().join("source.json").is_file());
+            for unrelated in &unrelated {
+                let unrelated = unrelated.as_ref().expect("a directory").path();
+                assert!(unrelated.join("source.json").is_file());
+            }
+        }
         Ok(())
     }
 

@@ -21,6 +21,7 @@ import {
   type UnlocatedTargets,
 } from "./imports";
 import { nodeBuiltinCliFlag } from "./node-builtins";
+import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
 import { analysisContentHash } from "./source-fingerprint";
 import {
   sourceLineStarts,
@@ -2944,6 +2945,27 @@ async function expandTypeScriptAstSelection(
   }
 }
 
+/** What a unit needs of a context file. It depends on nothing but the path and the text. */
+interface PreextractedSource {
+  readonly extraction: ReturnType<typeof extractDependencies>;
+  readonly analysisHash: string;
+  readonly specifiers: readonly string[];
+}
+
+function preextractSource(
+  absolute: string,
+  relative: string,
+  source: string,
+): PreextractedSource & { readonly codeTokens: readonly TypeScriptSyntaxToken[] } {
+  const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
+  return {
+    extraction: extractDependencies(absolute, relative, source, [], scanned.codeTokens),
+    analysisHash: analysisContentHash(source, relative, scanned.withTrivia),
+    specifiers: extractPotentialTypeScriptModuleSpecifiers(absolute, source, scanned.withTrivia),
+    codeTokens: scanned.codeTokens,
+  };
+}
+
 /**
  * Select owned ASTs, binding declarations, and direct side-effect file
  * witnesses. The native Program still receives every context source, while
@@ -3014,6 +3036,7 @@ export async function scan(
   inventoryIssues: FileInventoryIssue[] = [],
   progress: ProgressReporter = NOOP_PROGRESS,
   analysisUnit: AnalysisUnitRequest | null = null,
+  scanCache: ScanCache = NO_SCAN_CACHE,
 ): Promise<ScanModel> {
   // Keep direct library callers in sync with the worker entrypoint. A unit
   // scan owns its stream profile while structural and semantic definition
@@ -3262,15 +3285,22 @@ export async function scan(
   const analysisHashByPath = new Map<string, string>();
   const scannedCodeTokensByPath = new Map<string, readonly TypeScriptSyntaxToken[]>();
   const typeScriptPathRequests: TypeScriptPathRequest[] = [];
+  // The files whose dependency sites this unit extracts. They need their tokens
+  // for that, so they are always scanned.
+  const sitePaths = analysisUnit === null ? null : new Set([...analysisUnit.source_paths, ...analysisUnit.auxiliary_paths]);
   const preextractCompilerSource = (absolute: string, relative: string, source: string): ReturnType<typeof extractDependencies> => {
-    const scanned = scanTypeScriptFileOnce(source, canContainJsx(relative));
-    const extraction = extractDependencies(absolute, relative, source, [], scanned.codeTokens);
+    const shared = scanCache<PreextractedSource>("source", [relative, source]);
+    const contextOnly = sitePaths?.has(relative) === false;
+    const preextractAndShare = (): PreextractedSource => {
+      const { codeTokens, ...preextracted } = preextractSource(absolute, relative, source);
+      if (!contextOnly) scannedCodeTokensByPath.set(relative, codeTokens);
+      shared.write(preextracted);
+      return preextracted;
+    };
+    const { extraction, analysisHash, specifiers } = (contextOnly ? shared.read() : undefined) ?? preextractAndShare();
     precompilerExtractions.set(relative, extraction);
-    scannedCodeTokensByPath.set(relative, scanned.codeTokens);
-    analysisHashByPath.set(relative, analysisContentHash(source, relative, scanned.withTrivia));
-    for (const specifier of extractPotentialTypeScriptModuleSpecifiers(absolute, source, scanned.withTrivia)) {
-      typeScriptPathRequests.push({ sourceFile: absolute, specifier });
-    }
+    analysisHashByPath.set(relative, analysisHash);
+    for (const specifier of specifiers) typeScriptPathRequests.push({ sourceFile: absolute, specifier });
     return extraction;
   };
   progress.start("source_read", {
@@ -3422,6 +3452,7 @@ export async function scan(
       moduleExportPaths: routeExportPaths(outputRouteEntries),
       frameworkContextPaths,
       deferDependencyValidation: true,
+      scanCache,
       ...(analysisUnit === null ? {} : {
         sourcePaths: new Set(analysisUnit.source_paths),
         astPaths: astSelection!.paths,
