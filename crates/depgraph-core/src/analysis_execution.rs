@@ -25,7 +25,7 @@ use crate::analysis_read_witness::{
 };
 use crate::{
     analysis_checkpoint::{
-        PruneGuard, ScanBuildCache, StagedUnitCheckpoint, UNIT_KEY_RECORD_CONTRACT,
+        PruneGuard, ScanBuildCache, StagedUnitCheckpoint, StoredEvents, UNIT_KEY_RECORD_CONTRACT,
         UnitCheckpointKey, UnitCheckpointStore, UnitKeyRecord, rerun_reasons,
     },
     analysis_slots::UnitSlots,
@@ -744,20 +744,24 @@ pub(crate) fn read_checkpoint(
     if !reusability.reusable() {
         return None;
     }
-    let known = known_checkpoint(&output, payload_digest, &reusability, &diagnosis);
+    let events = StoredEvents {
+        key: item.checkpoint_key.clone()?,
+        payload_digest,
+        count: output.events.len() as u64,
+    };
+    let known = known_checkpoint(&output, events, &reusability, &diagnosis);
     Some((output, known))
 }
 
 /// What a later scan has to know of the output if its checkpoint is unchanged.
 fn known_checkpoint(
     output: &WorkerOutput,
-    payload_digest: String,
+    events: StoredEvents,
     reusability: &CheckpointReusability,
     diagnosis: &AnalysisUnitDiagnosis,
 ) -> KnownCheckpoint {
     KnownCheckpoint {
-        payload_digest,
-        protocol_events: output.events.len() as u64,
+        events,
         loader: loader_observations(&output.events.named("profile_declared").collect::<Vec<_>>()),
         worker_facts: diagnosis.worker.clone(),
         examples: diagnosis.examples.clone(),
@@ -1095,11 +1099,11 @@ where
     ) {
         let unit = &mut self.progress.units[index];
         if let Some(known) = known {
-            unit.protocol_events = known.protocol_events;
+            unit.protocol_events = known.events.count;
             unit.loader.clone_from(&known.loader);
         }
         // Only a unit that ran can have answered queries.
-        let UnitOutput::Read(output) = output else {
+        let UnitOutput::Read(output, _) = output else {
             return;
         };
         self.read_witness.record_answers(index, reused, output);
@@ -1506,7 +1510,7 @@ where
                 });
                 Some(UnitResult {
                     unit_id,
-                    output: UnitOutput::Read(failed_task_output(adapter, &error)),
+                    output: UnitOutput::Read(failed_task_output(adapter, &error), None),
                     reused: false,
                     staged: None,
                     known: None,
@@ -1545,7 +1549,7 @@ where
         }
         let unit_id = item.unit_id.clone();
         let output = match output {
-            Some(output) => UnitOutput::Read(output),
+            Some(output) => UnitOutput::Read(output, None),
             None => UnitOutput::Unread(Box::new(UnreadResult {
                 item,
                 known: Arc::clone(&known),
@@ -1650,17 +1654,19 @@ where
                 key_records.insert(index, record);
             }
         }
-        let known = staged
+        let (known, staged_events) = staged
             .as_ref()
             .filter(|_| self.options.known.is_some())
             .map(|staged| {
-                let digest = staged.payload_digest.clone();
-                Arc::new(known_checkpoint(&output, digest, &reusability, &diagnosis))
-            });
+                let events = staged.stored.clone();
+                let known = known_checkpoint(&output, events, &reusability, &diagnosis);
+                (Arc::new(known), staged.events())
+            })
+            .unzip();
         progress.units[index].diagnosis = Some(diagnosis);
         Ok(UnitResult {
             unit_id: item.unit_id,
-            output: UnitOutput::Read(output),
+            output: UnitOutput::Read(output, staged_events),
             reused: false,
             staged,
             known,

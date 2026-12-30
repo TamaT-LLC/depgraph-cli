@@ -211,6 +211,66 @@ struct StoredCompilerPreciseCacheEntry {
     payload_digest: String,
 }
 
+/// Deletes what [`clone_graph_rows`] gave to a scan.
+pub(super) fn delete_graph_rows(connection: &Connection, scan_id: &str) -> Result<()> {
+    // An edge refers to its site.
+    for table in ["evidence", "edges", "sites", "nodes"] {
+        connection.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+    }
+    Ok(())
+}
+
+/// Copies the nodes, sites and edges of a scan to another one, with their
+/// evidence, in the order of their keys.
+pub(super) fn clone_graph_rows(
+    connection: &Connection,
+    source_scan_id: &str,
+    target_scan_id: &str,
+) -> Result<()> {
+    for clone in [
+        "INSERT INTO nodes(
+            scan_id, id, kind, locator, display_name, properties_json, raw_json
+         ) SELECT ?1, id, kind, locator, display_name, properties_json, raw_json
+             FROM nodes WHERE scan_id=?2 ORDER BY id",
+        "INSERT INTO sites(
+            scan_id, id, source, kind, specifier, profile_id, resolution_status,
+            precision, condition_json, target_ids_json, reason, raw_json
+         ) SELECT ?1, id, source, kind, specifier, profile_id, resolution_status,
+                  precision, condition_json, target_ids_json, reason, raw_json
+             FROM sites WHERE scan_id=?2 ORDER BY id",
+        "INSERT INTO edges(
+            scan_id, id, site_id, source, target, kind, phase, environment, profile_id,
+            resolution_status, precision, condition_json, generated, raw_json
+         ) SELECT ?1, id, site_id, source, target, kind, phase, environment, profile_id,
+                  resolution_status, precision, condition_json, generated, raw_json
+             FROM edges WHERE scan_id=?2 ORDER BY id",
+    ] {
+        connection.execute(clone, params![target_scan_id, source_scan_id])?;
+    }
+    ["edge", "site"]
+        .iter()
+        .try_for_each(|owner| clone_evidence(connection, owner, source_scan_id, target_scan_id))
+}
+
+fn clone_evidence(
+    connection: &Connection,
+    owner_type: &str,
+    source_scan_id: &str,
+    target_scan_id: &str,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO evidence(
+            scan_id, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
+            path, start_line, start_column, end_line, end_column, raw_json
+         ) SELECT ?1, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
+                  path, start_line, start_column, end_line, end_column, raw_json
+             FROM evidence WHERE scan_id=?2 AND owner_type=?3
+            ORDER BY owner_id, ordinal",
+        params![target_scan_id, source_scan_id, owner_type],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn database_path(&self) -> Option<std::path::PathBuf> {
         self.connection.path().map(std::path::PathBuf::from)
@@ -1317,40 +1377,8 @@ impl Store {
              SELECT ?1, id, json FROM profiles WHERE scan_id=?2",
             params![target_scan_id, source_scan_id],
         )?;
-        tx.execute(
-            "INSERT INTO nodes(
-                scan_id, id, kind, locator, display_name, properties_json, raw_json
-             ) SELECT ?1, id, kind, locator, display_name, properties_json, raw_json
-                 FROM nodes WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO sites(
-                scan_id, id, source, kind, specifier, profile_id, resolution_status,
-                precision, condition_json, target_ids_json, reason, raw_json
-             ) SELECT ?1, id, source, kind, specifier, profile_id, resolution_status,
-                      precision, condition_json, target_ids_json, reason, raw_json
-                 FROM sites WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO edges(
-                scan_id, id, site_id, source, target, kind, phase, environment, profile_id,
-                resolution_status, precision, condition_json, generated, raw_json
-             ) SELECT ?1, id, site_id, source, target, kind, phase, environment, profile_id,
-                      resolution_status, precision, condition_json, generated, raw_json
-                 FROM edges WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO evidence(
-                scan_id, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
-                path, start_line, start_column, end_line, end_column, raw_json
-             ) SELECT ?1, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
-                      path, start_line, start_column, end_line, end_column, raw_json
-                 FROM evidence WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
+        clone_graph_rows(tx, &source_scan_id, target_scan_id)?;
+        clone_evidence(tx, "diagnostic", &source_scan_id, target_scan_id)?;
         tx.execute(
             "INSERT INTO diagnostics(
                 scan_id, ordinal, id, severity, code, message, path, adapter, raw_json

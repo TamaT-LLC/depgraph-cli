@@ -13,14 +13,11 @@ use std::{
     fs,
     io::{self, BufReader, Read as _},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-use depgraph_protocol::parallel::{available_threads, joined};
+use depgraph_protocol::parallel::map_few;
 use sha2::{Digest, Sha256};
 
 use crate::{cache::RACY_STAMP_WINDOW, worker::path_outside_root};
@@ -229,13 +226,13 @@ impl GoModuleCache {
             .filter(|key| !self.recorded.contains_key(key))
             .cloned()
             .collect::<Vec<_>>();
-        let size = in_parallel(&unknown, |key| self.recorded_size_of(key))
+        let size = map_few(&unknown, MAX_READERS, |key| self.recorded_size_of(key))
             .into_iter()
             .fold(self.recorded_size, ModuleSize::plus);
         if size.exceeds(limit) {
             return unreadable(&keys);
         }
-        let states = in_parallel(&unknown, |key| self.read(key, recorded_source));
+        let states = map_few(&unknown, MAX_READERS, |key| self.read(key, recorded_source));
         self.recorded.extend(unknown.into_iter().zip(states));
         self.recorded_size = size;
         let states = keys.iter().map(|key| self.recorded[key].clone()).collect();
@@ -253,7 +250,7 @@ impl GoModuleCache {
             .filter(|key| !self.modules.contains_key(key))
             .cloned()
             .collect::<Vec<_>>();
-        let known = in_parallel(&unknown, |key| {
+        let known = map_few(&unknown, MAX_READERS, |key| {
             let (size, freshness) = self.look_at(key);
             KnownModule {
                 size,
@@ -280,7 +277,7 @@ impl GoModuleCache {
 
         // The largest first, so that none is left to one reader at the end.
         unread.sort_by_key(|key| Reverse(self.modules[key].size.bytes));
-        let states = in_parallel(&unread, |key| {
+        let states = map_few(&unread, MAX_READERS, |key| {
             let size = self.modules[key].size;
             self.read(key, |paths| hash_source(paths, size.bytes))
         });
@@ -331,7 +328,7 @@ impl GoModuleCache {
         }
         let keys = reused.iter().collect::<Vec<_>>();
         self.is_same_directory()
-            && in_parallel(&keys, |key| self.still_has_what_was_found(key))
+            && map_few(&keys, MAX_READERS, |key| self.still_has_what_was_found(key))
                 .into_iter()
                 .all(|holds| holds)
     }
@@ -386,9 +383,11 @@ impl GoModuleCache {
         if to_check.is_empty() {
             return true;
         }
-        let is_unchanged = in_parallel(&to_check, |key| self.is_unchanged(key, max_age))
-            .into_iter()
-            .all(|is_unchanged| is_unchanged);
+        let is_unchanged = map_few(&to_check, MAX_READERS, |key| {
+            self.is_unchanged(key, max_age)
+        })
+        .into_iter()
+        .all(|is_unchanged| is_unchanged);
         let mut longest = lock(&self.longest_check);
         *longest = started.elapsed().max(*longest);
         is_unchanged
@@ -605,30 +604,6 @@ fn module_cache_of(
         }
     };
     path_outside_root(canonical_root, &go_path.join("pkg").join("mod"))
-}
-
-/// A few items that take long each. The shared helpers count on many short
-/// ones.
-fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let work_on = || {
-        std::iter::from_fn(|| {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            items.get(index).map(|item| (index, work(item)))
-        })
-        .collect::<Vec<_>>()
-    };
-    let readers = available_threads().min(MAX_READERS).min(items.len());
-    let mut done = std::thread::scope(|scope| {
-        let others = (1..readers)
-            .map(|_| scope.spawn(work_on))
-            .collect::<Vec<_>>();
-        let mut done = work_on();
-        done.extend(others.into_iter().flat_map(joined));
-        done
-    });
-    done.sort_unstable_by_key(|(index, _)| *index);
-    done.into_iter().map(|(_, result)| result).collect()
 }
 
 struct ModulePaths {

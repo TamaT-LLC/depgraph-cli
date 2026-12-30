@@ -1,9 +1,10 @@
 //! Compact retention of one worker's validated event stream (#598).
 
-use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{BufRead, BufReader, BufWriter, Lines, Seek, Write};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use depgraph_protocol::{CommonFields, GraphEventKind, GraphObject, GraphObjects, ProtocolEvent};
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
@@ -20,6 +21,9 @@ const EVENT_NAMES: [&str; 9] = [
     "profile_completed",
     "scan_completed",
 ];
+
+/// How many events of a file are in memory while they are visited.
+const VISITED_EVENTS: usize = if cfg!(test) { 2 } else { 4_096 };
 
 /// The validated events of one worker stream, each kept as its compact JSON
 /// text in stream order.
@@ -47,6 +51,19 @@ impl EncodedEvent {
             json: serde_json::to_string(event)
                 .expect("JSON values always serialize")
                 .into_boxed_str(),
+        }
+    }
+
+    /// The kind of its record. `None` for an event that is no graph event.
+    pub(crate) fn kind(&self) -> Option<GraphEventKind> {
+        self.name().and_then(GraphEventKind::of_event_name)
+    }
+
+    /// An event that was written as `json` before.
+    pub(crate) fn from_json(json: Box<str>) -> Self {
+        Self {
+            name: encoded_event_name(&json),
+            json,
         }
     }
 
@@ -98,6 +115,15 @@ impl EncodedEvent {
     pub(crate) fn value(&self) -> Result<Value> {
         serde_json::from_str(&self.json).context("retained worker event is not valid JSON")
     }
+}
+
+/// The name of an event that an [`EncodedEvent`] holds as `json`.
+pub(crate) fn encoded_event_name(json: &str) -> Option<&'static str> {
+    let first_field = json.strip_prefix(r#"{"event":""#);
+    let Some((name, _)) = first_field.and_then(|name| name.split_once('"')) else {
+        return event_name(&serde_json::from_str(json).ok()?);
+    };
+    EVENT_NAMES.into_iter().find(|known| *known == name)
 }
 
 fn event_name(event: &Value) -> Option<&'static str> {
@@ -186,7 +212,6 @@ impl WorkerEvents {
         self.events.push(EncodedEvent::from_value(event));
     }
 
-    #[cfg(test)]
     pub(crate) fn push_protocol(&mut self, event: &ProtocolEvent) {
         self.events.push(EncodedEvent::from_protocol(event));
     }
@@ -206,6 +231,11 @@ impl WorkerEvents {
         &self.events
     }
 
+    /// The JSON texts of the events, in stream order.
+    pub(crate) fn texts(&self) -> Vec<&str> {
+        self.events.iter().map(EncodedEvent::as_json).collect()
+    }
+
     pub(crate) fn into_encoded(self) -> Vec<EncodedEvent> {
         self.events
     }
@@ -222,28 +252,15 @@ impl WorkerEvents {
 
     /// Reads a stream written by [`Self::write_to`].
     pub(crate) fn read_from(reader: impl BufRead) -> Result<Self> {
-        let mut lines = reader.lines();
-        let count = lines
-            .next()
-            .context("retained worker events have no count")??
-            .parse::<usize>()
-            .context("retained worker event count is invalid")?;
+        let (count, lines) = counted_lines(reader)?;
         let mut events = Vec::new();
         for line in lines {
-            let json = line?;
-            let value: Value =
-                serde_json::from_str(&json).context("retained worker event is not valid JSON")?;
-            events.push(EncodedEvent {
-                name: event_name(&value),
-                json: json.into_boxed_str(),
-            });
+            let json = line?.into_boxed_str();
+            serde_json::from_str::<IgnoredAny>(&json)
+                .context("retained worker event is not valid JSON")?;
+            events.push(EncodedEvent::from_json(json));
         }
-        if events.len() != count {
-            bail!(
-                "retained worker events hold {} of {count} events",
-                events.len()
-            );
-        }
+        ensure_all_read(events.len(), count)?;
         Ok(Self { events })
     }
 
@@ -257,11 +274,57 @@ impl WorkerEvents {
         Ok(file)
     }
 
+    /// Appends an event that was written as `json` before.
+    pub(crate) fn push_json(&mut self, json: &str) {
+        self.events.push(EncodedEvent::from_json(json.into()));
+    }
+
+    /// Calls `visit` with the JSON texts of the events in the file of
+    /// [`Self::spill`], some at a time and in order.
+    pub(crate) fn visit_spilled(
+        file: &NamedTempFile,
+        mut visit: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        let (count, mut lines) = counted_lines(BufReader::new(file.reopen()?))?;
+        let mut visited = 0;
+        loop {
+            let events = (lines.by_ref())
+                .take(VISITED_EVENTS)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if events.is_empty() {
+                break;
+            }
+            visited += events.len();
+            visit(&events.iter().map(String::as_str).collect::<Vec<_>>())?;
+        }
+        ensure_all_read(visited, count)
+    }
+
     /// Reads a stream back from the file of [`Self::spill`].
     pub(crate) fn unspill(mut file: NamedTempFile) -> Result<Self> {
         file.as_file_mut().rewind()?;
         Self::read_from(BufReader::new(file.as_file()))
     }
+}
+
+/// The lines of a file of [`WorkerEvents::spill`] after the first, which tells
+/// how many there are.
+fn counted_lines<R: BufRead>(reader: R) -> Result<(usize, Lines<R>)> {
+    let mut lines = reader.lines();
+    let count = lines
+        .next()
+        .context("retained worker events have no count")??
+        .parse()
+        .context("retained worker event count is invalid")?;
+    Ok((count, lines))
+}
+
+fn ensure_all_read(read: usize, count: usize) -> Result<()> {
+    ensure!(
+        read == count,
+        "retained worker events hold {read} of {count} events"
+    );
+    Ok(())
 }
 
 /// The accepted events of a stream whose graph objects the validator keeps.
@@ -353,6 +416,7 @@ impl FromIterator<Value> for WorkerEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     use depgraph_protocol::ProtocolValidator;
     use serde_json::json;
 
@@ -383,6 +447,26 @@ mod tests {
         );
         // An unknown or missing event name is retained but never selected.
         assert_eq!(events.select(|_| true).count(), 3);
+    }
+
+    #[test]
+    fn a_spilled_stream_is_visited_in_order() -> Result<()> {
+        let file = WorkerEvents::from(stream()).spill()?;
+        let mut visited = Vec::new();
+        WorkerEvents::visit_spilled(&file, |texts| {
+            assert!(texts.len() <= VISITED_EVENTS);
+            for text in texts {
+                visited.push(serde_json::from_str::<Value>(text)?);
+            }
+            Ok(())
+        })?;
+        assert_eq!(visited, stream());
+
+        let text = std::fs::read_to_string(file.path())?;
+        let shorter = text.trim_end().rsplit_once('\n').context("one line")?.0;
+        std::fs::write(file.path(), shorter)?;
+        assert!(WorkerEvents::visit_spilled(&file, |_| Ok(())).is_err());
+        Ok(())
     }
 
     /// The core used to hold `serde_json::to_value` of each typed event; the

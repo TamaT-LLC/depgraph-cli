@@ -20,10 +20,12 @@ use sha2::{Digest, Sha256};
 mod analysis_coverage;
 mod analysis_dependency_coverage;
 mod background_checkpoint;
+mod background_work;
 mod build;
 mod cache;
 mod diff;
 mod foreign_keys;
+mod graph_copy;
 mod graph_rows;
 mod health_dependency;
 mod health_range;
@@ -64,6 +66,7 @@ pub use diff::{
     ChangedRecord, GraphSnapshotDiff, NodeRename, NodeRenameEvidence, RecordDiff, RenameConfidence,
     SNAPSHOT_DIFF_SCHEMA_VERSION, diff_graph_snapshots, diff_graphs, is_declaration,
 };
+pub use graph_copy::{GraphCopy, GraphUpdate};
 pub use graph_rows::GraphRecordIdentity;
 pub use health_dependency::{
     DEFAULT_MANIFEST_PATHS, HealthDependencyUsage, RUST_MACRO_SITE_KINDS, WEB_IMPORT_SITE_KINDS,
@@ -1577,14 +1580,17 @@ impl Store {
     fn change_staging_scan(
         &mut self,
         scan_id: &str,
-        change: impl FnOnce(&Transaction<'_>) -> Result<()>,
+        change: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        let tx = self.connection.transaction()?;
-        ensure_scan_staging(&tx, scan_id)?;
-        change(&tx)?;
-        tx.prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
+        // Outside of a transaction, a savepoint is one. All changes to a copied
+        // graph are parts of one transaction.
+        let changes = self.connection.savepoint()?;
+        ensure_scan_staging(&changes, scan_id)?;
+        change(&changes)?;
+        changes
+            .prepare_cached("UPDATE scans SET mutation_count=mutation_count+1 WHERE id=?1")?
             .execute([scan_id])?;
-        tx.commit()?;
+        changes.commit()?;
         self.request_background_checkpoint();
         Ok(())
     }
@@ -3549,7 +3555,7 @@ fn validate_snapshot_name(name: &str) -> Result<()> {
 }
 
 fn ingest_event_in_transaction(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     event: &Value,
     next_diagnostic_ordinal: &mut Option<i64>,
 ) -> Result<()> {
@@ -3618,7 +3624,7 @@ fn ingest_event_in_transaction(
 }
 
 fn insert_graph_row(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     row: &GraphRow<'_>,
     next_diagnostic_ordinal: &mut Option<i64>,
@@ -3636,7 +3642,7 @@ fn insert_graph_row(
 /// Ingests graph events that are still JSON text. The rows are prepared on
 /// other threads and inserted in the order of `events`.
 fn ingest_graph_events_in_transaction(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     events: &[Box<str>],
     scan_id: &str,
     next_diagnostic_ordinal: &mut Option<i64>,
@@ -3674,7 +3680,7 @@ fn ingest_graph_events_in_transaction(
 }
 
 fn ingest_checked_event(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     event: &Value,
     scan_id: &str,
     next_diagnostic_ordinal: &mut Option<i64>,
@@ -3686,7 +3692,7 @@ fn ingest_checked_event(
 }
 
 fn ingest_events_in_transaction<'a>(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     events: impl IntoIterator<Item = Result<Cow<'a, Value>>>,
     scan_id: &str,
 ) -> Result<()> {
@@ -3720,7 +3726,7 @@ impl AnalysisUnitResult<'_> {
 }
 
 fn finish_analysis_unit(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     unit: &AnalysisUnitResult<'_>,
 ) -> Result<()> {
@@ -3755,7 +3761,7 @@ fn finish_analysis_unit(
 /// changing pages at random positions. It wins while the tables hold no more
 /// rows than are added. Other connections never see the tables without their
 /// indexes, because both steps belong to `tx`.
-fn defer_graph_indexes(tx: &Transaction<'_>, new_rows: usize) -> Result<Vec<String>> {
+fn defer_graph_indexes(tx: &Connection, new_rows: usize) -> Result<Vec<String>> {
     if new_rows < LARGE_INGESTION_EVENTS {
         return Ok(Vec::new());
     }
@@ -3813,7 +3819,7 @@ fn write_adapter_log(
     Ok(())
 }
 
-fn ensure_scan_staging(tx: &Transaction<'_>, scan_id: &str) -> Result<()> {
+fn ensure_scan_staging(tx: &Connection, scan_id: &str) -> Result<()> {
     let status = tx
         .query_row("SELECT status FROM scans WHERE id=?1", [scan_id], |row| {
             row.get::<_, String>(0)
@@ -3827,7 +3833,7 @@ fn ensure_scan_staging(tx: &Transaction<'_>, scan_id: &str) -> Result<()> {
 }
 
 fn replace_abandoned_scan_attempt(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     root: &Path,
     strict: bool,
     identity: &ScanOperationStagingIdentity<'_>,
@@ -4043,7 +4049,7 @@ fn validate_scan_operation_recovery_binding(
 }
 
 pub(crate) fn bind_scan_health_provenance_in_transaction(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     provenance: &ScanHealthProvenance,
 ) -> Result<()> {
@@ -4153,7 +4159,7 @@ fn required_object<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
     Ok(child)
 }
 
-fn insert_profile(tx: &Transaction<'_>, scan_id: &str, profile: &Value) -> Result<()> {
+fn insert_profile(tx: &Connection, scan_id: &str, profile: &Value) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO profiles(scan_id, id, json) VALUES (?1, ?2, ?3)
          ON CONFLICT(scan_id, id) DO UPDATE SET json = excluded.json",
@@ -4166,7 +4172,7 @@ fn insert_profile(tx: &Transaction<'_>, scan_id: &str, profile: &Value) -> Resul
     Ok(())
 }
 
-fn insert_profile_coverage(tx: &Transaction<'_>, scan_id: &str, event: &Value) -> Result<()> {
+fn insert_profile_coverage(tx: &Connection, scan_id: &str, event: &Value) -> Result<()> {
     let profile_id = required_str(event, "profile_id")?;
     let coverage = required_object(event, "coverage")?;
     tx.prepare_cached(
@@ -4181,7 +4187,7 @@ fn insert_profile_coverage(tx: &Transaction<'_>, scan_id: &str, event: &Value) -
     Ok(())
 }
 
-fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &NodeRow<'_>) -> Result<()> {
+fn insert_node(tx: &Connection, scan_id: &str, node: &NodeRow<'_>) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO nodes(scan_id, id, kind, locator, display_name, properties_json, raw_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -4208,12 +4214,7 @@ fn insert_node(tx: &Transaction<'_>, scan_id: &str, node: &NodeRow<'_>) -> Resul
 ///
 /// `insert` starts with `INSERT OR IGNORE`. `values` are its parameters, and as
 /// many of them as `update` has are those of `update`.
-fn upsert_row(
-    tx: &Transaction<'_>,
-    insert: &str,
-    update: &str,
-    values: &[&dyn ToSql],
-) -> Result<bool> {
+fn upsert_row(tx: &Connection, insert: &str, update: &str, values: &[&dyn ToSql]) -> Result<bool> {
     let inserted = tx.prepare_cached(insert)?.execute(values)?;
     if inserted == 1 {
         return Ok(true);
@@ -4228,12 +4229,12 @@ fn upsert_row(
     Ok(false)
 }
 
-fn insert_site(tx: &Transaction<'_>, scan_id: &str, site: &SiteRow<'_>) -> Result<()> {
+fn insert_site(tx: &Connection, scan_id: &str, site: &SiteRow<'_>) -> Result<()> {
     let is_new = upsert_site_row(tx, scan_id, site)?;
     insert_evidence(tx, scan_id, "site", &site.id, &site.evidence, !is_new)
 }
 
-fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, site: &SiteRow<'_>) -> Result<bool> {
+fn upsert_site_row(tx: &Connection, scan_id: &str, site: &SiteRow<'_>) -> Result<bool> {
     upsert_row(
         tx,
         "INSERT OR IGNORE INTO sites(
@@ -4262,12 +4263,12 @@ fn upsert_site_row(tx: &Transaction<'_>, scan_id: &str, site: &SiteRow<'_>) -> R
     )
 }
 
-fn insert_edge(tx: &Transaction<'_>, scan_id: &str, edge: &EdgeRow<'_>) -> Result<()> {
+fn insert_edge(tx: &Connection, scan_id: &str, edge: &EdgeRow<'_>) -> Result<()> {
     let is_new = upsert_edge_row(tx, scan_id, edge)?;
     insert_evidence(tx, scan_id, "edge", &edge.id, &edge.evidence, !is_new)
 }
 
-fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, edge: &EdgeRow<'_>) -> Result<bool> {
+fn upsert_edge_row(tx: &Connection, scan_id: &str, edge: &EdgeRow<'_>) -> Result<bool> {
     upsert_row(
         tx,
         "INSERT OR IGNORE INTO edges(
@@ -4299,7 +4300,7 @@ fn upsert_edge_row(tx: &Transaction<'_>, scan_id: &str, edge: &EdgeRow<'_>) -> R
 }
 
 fn insert_evidence(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     owner_type: &str,
     owner_id: &str,
@@ -4342,7 +4343,7 @@ fn insert_evidence(
 }
 
 fn insert_diagnostic(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     diagnostic: &DiagnosticRow<'_>,
     next_diagnostic_ordinal: &mut Option<i64>,
@@ -4398,7 +4399,7 @@ fn insert_diagnostic(
 }
 
 fn insert_file_coverage(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     scan_id: &str,
     adapter: &str,
     event: &Value,

@@ -117,7 +117,7 @@ impl ProtocolEvent {
 }
 
 /// The kinds of event that add an object to the graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GraphEventKind {
     Node,
     Site,
