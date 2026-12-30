@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
-use depgraph_protocol::{JsonTape, parallel::map_ahead};
+use depgraph_protocol::{
+    JsonTape,
+    parallel::{available_threads, map_ahead},
+};
 use graph_rows::{DiagnosticRow, EdgeRow, EvidenceRow, GraphRow, JsonView, NodeRow, SiteRow};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, Transaction, params};
 use serde_json::{Value, json};
@@ -28,6 +31,7 @@ mod health_rows;
 mod impact_cache;
 mod incremental;
 mod parallel;
+mod parallel_scan;
 mod profile_matrix;
 mod profiling;
 mod prospective_identity;
@@ -82,6 +86,7 @@ pub use impact_cache::{
 };
 pub use incremental::{IncrementalDeltaRecord, IncrementalReplacementScope};
 
+use parallel_scan::{CommitWatch, SharedRead};
 use profile_matrix::refresh_profile_matrix;
 pub use profile_matrix::{
     PROFILE_MATRIX_SCHEMA_VERSION, PhaseCoverageRecord, ProfileAxisConflictRecord,
@@ -92,8 +97,8 @@ pub use profile_matrix::{
 };
 use prospective_identity::{CachedProspectiveIdentity, StoreState};
 pub use query_graph::{
-    EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, NodeCandidates, NodeColumns,
-    QueryGraphSource, merge_nodes,
+    EdgeAxes, EdgeEndpoints, EdgeIndex, EdgeReach, GraphSize, ListedSite, NodeCandidates,
+    NodeColumns, QueryGraphSource, merge_nodes,
 };
 use read::{
     load_adapter_logs, load_diagnostics, load_edges, load_evidence, load_file_coverage, load_nodes,
@@ -585,11 +590,15 @@ impl Store {
         }
         self.connection.progress_handler(100, Some(cancelled));
         let before = read_cache::observe_before_read(&self.connection);
+        let watch = (available_threads() > 1)
+            .then(|| CommitWatch::start(&self.connection))
+            .flatten();
         let begin = self.connection.execute_batch("BEGIN DEFERRED TRANSACTION");
         let began = begin.is_ok();
         let result = match begin {
             Ok(()) => {
                 let _pinned = read_cache::pin_read(&self.connection, before);
+                let _shared = SharedRead::start(&self.connection, watch);
                 operation(self).context("store read failed or was cancelled during traversal")
             }
             Err(error) => Err(error.into()),
