@@ -18,6 +18,7 @@ import {
   type SourceFile,
 } from "typescript/unstable/ast";
 import type { FileSystem, FileSystemEntries } from "typescript/unstable/fs";
+import { perSourceFile } from "./memoize";
 import { compareUtf8, type TypeScriptProjectSummary } from "./types";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
 import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
@@ -570,7 +571,7 @@ interface SyntaxTypeDependencies {
   jsDocImports: CommentDependency[];
 }
 
-function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
+function findTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
   const ranges: TypeOnlyDependencyRange[] = [];
   const jsDocImports: CommentDependency[] = [];
   const visited = new WeakSet<object>();
@@ -606,6 +607,8 @@ function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies
   visit(sourceFile);
   return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports: effectiveJSDocImports(sourceFile, jsDocImports) };
 }
+
+const collectTypeDependencies = perSourceFile(findTypeDependencies);
 
 /** A referenced path is relative to its file also when it does not start with a dot. */
 function referencedPathSpecifier(fileName: string): string {

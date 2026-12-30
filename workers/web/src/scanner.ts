@@ -52,6 +52,7 @@ import {
   type TypeScriptProjectAnalysis,
 } from "./typescript-compiler";
 import type {
+  TypeScriptDefinitionRecords,
   TypeScriptRawDefinition,
   TypeScriptRawDefinitionDelta,
   TypeScriptRawDefinitionEndpoint,
@@ -71,6 +72,7 @@ import {
   TYPESCRIPT_CLOSED_LOCAL_FRESH_INSTANCE_FLOW_ALGORITHM,
   validateTypeScriptRawDependencyDelta,
 } from "./typescript-dependencies";
+import { unitDefinitionRecords } from "./unit-definitions";
 import {
   ADAPTER_VERSION,
   aggregateConditions,
@@ -188,6 +190,10 @@ function nothingUnlocated({ packages, files, complete }: UnlocatedTargets): bool
  */
 const MAX_RECORDED_PATHS_BYTES = 16 * 1024;
 
+function packageResolver(packageLocator: string, resolverIdentity: string): string {
+  return `definition:${JSON.stringify(["package", packageLocator, resolverIdentity])}`;
+}
+
 class GraphBuilder {
   nodes = new Map<string, GraphNode>();
   readonly sites = new Map<string, DependencySite>();
@@ -243,10 +249,37 @@ class GraphBuilder {
     this.edges.set(edge.id, { ...existing, evidence });
   }
 
+  /**
+   * What an analysis unit leaves out has passed the raw contract, and its graph
+   * records are never built. The checks that need the workspace still cover it:
+   * an unknown file fails here, and a definition whose identity can exceed a
+   * limit is kept, so that building it decides.
+   */
+  #recordsOfUnit(
+    records: TypeScriptDefinitionRecords,
+    dependencies: TypeScriptRawDependencyDelta,
+    unitPaths: ReadonlySet<string>,
+  ): TypeScriptDefinitionRecords {
+    const paths = [...new Set(records.definitions.map((definition) => definition.relativePath))];
+    const unknown = paths.find((relativePath) => this.fileNodeByRelativePath(relativePath) === null);
+    if (unknown !== undefined) throw new Error(`TypeScript semantic definition references unknown file ${unknown}`);
+    const locators = new Map(paths.map((relativePath) => (
+      [relativePath, owningPackage(this.#workspace, path.join(this.#workspace.root, relativePath)).locator]
+    )));
+    const isTooLong = (relativePath: string, resolverIdentity: string): boolean => (
+      packageResolver(locators.get(relativePath)!, resolverIdentity).length > MAX_SEMANTIC_RESOLVER_CHARS
+    );
+    return unitDefinitionRecords(records, dependencies, unitPaths, ({ genericOrigin, relativePath, resolverIdentity }) => (
+      genericOrigin !== undefined || (resolverIdentity !== null && isTooLong(relativePath, resolverIdentity))
+    ));
+  }
+
   mergeTypeScriptSemanticGraph(
-    rawDelta: Pick<TypeScriptRawDefinitionDelta, "definitions" | "relations">,
+    rawDelta: TypeScriptDefinitionRecords,
     dependencyDelta: TypeScriptRawDependencyDelta,
     sources: ReadonlyMap<string, string>,
+    /** The files of an analysis unit that emits no other file's definitions. */
+    unitPaths: ReadonlySet<string> | null = null,
   ): { nodes: number; relations: number; sites: number; calls: number } {
     const definitions = new Map<string, TypeScriptRawDefinition>();
     const rawResolvers = new Map<string, string>();
@@ -319,7 +352,7 @@ class GraphBuilder {
           ])}`;
         } else {
           const owner = identityPackage(definition);
-          resolver = `definition:${JSON.stringify(["package", owner.locator, definition.resolverIdentity])}`;
+          resolver = packageResolver(owner.locator, definition.resolverIdentity);
         }
         if (resolver.length > MAX_SEMANTIC_RESOLVER_CHARS) {
           throw new Error("TypeScript canonical resolver exceeds its UTF-16 length limit");
@@ -493,8 +526,9 @@ class GraphBuilder {
       }
     };
 
-    const definitionNodes = rawDelta.definitions.map((definition) => materializeDefinition(definition.key));
-    const definitionEdges = rawDelta.relations.map((relation): GraphEdge => {
+    const records = unitPaths === null ? rawDelta : this.#recordsOfUnit(rawDelta, dependencyDelta, unitPaths);
+    const definitionNodes = records.definitions.map((definition) => materializeDefinition(definition.key));
+    const definitionEdges = records.relations.map((relation): GraphEdge => {
       const source = resolveEndpoint(relation.source);
       const target = materializeDefinition(relation.target);
       const span = sourceSpan(
@@ -3686,6 +3720,8 @@ export async function scan(
         nativeTypeScript.definitionGraph,
         nativeTypeScript.dependencyGraph,
         compilerSources,
+        // Framework collectors look definitions up across the whole context.
+        outputRouteEntries.length > 0 || frameworkConfigPaths.size > 0 ? null : sitePaths,
       );
       if (analysisUnit !== null) {
         // The bounded compiler context can still produce a declaration target
