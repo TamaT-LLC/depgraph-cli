@@ -79,12 +79,30 @@ function isRelevantFileName(name: string): boolean {
     || /^(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json)$/u.test(name)
     || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(name)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\./u.test(name)
-    || /^routeTree\.gen\./u.test(name);
+    || /^(?:wrangler\.(?:jsonc|toml)|routeTree\.gen\..*)$/u.test(name);
 }
 
 export function normalizeRelative(value: string): string {
   const normalized = value.replaceAll("\\", "/").replace(/^\.\//u, "");
   return normalized === "" ? "." : normalized;
+}
+
+export function portableRelativePath(value: string): string | null {
+  const portable = value.replaceAll("\\", "/");
+  if (
+    portable.includes("\0")
+    || path.posix.isAbsolute(portable)
+    || /^[A-Za-z]:/u.test(portable)
+  ) return null;
+  return portable;
+}
+
+/** A repository-relative path, or `null` for one that leaves the repository. */
+export function resolvePortableRepositoryPath(baseRelative: string, value: string): string | null {
+  const portable = portableRelativePath(value);
+  if (portable === null) return null;
+  const resolved = path.posix.join(baseRelative, portable);
+  return resolved === ".." || resolved.startsWith("../") ? null : resolved;
 }
 
 let unexpectedFailure = false;
