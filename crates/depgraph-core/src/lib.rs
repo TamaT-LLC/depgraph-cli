@@ -54,6 +54,7 @@ pub mod query;
 mod random_graph;
 mod release_compatibility;
 mod release_health;
+mod repeated_scan;
 pub mod report;
 pub(crate) mod repository_inventory;
 pub mod runtime_trace;

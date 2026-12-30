@@ -39,6 +39,7 @@ mod query_graph;
 mod read;
 mod read_cache;
 mod records;
+mod repeated_scan;
 mod retention;
 mod root_notation;
 mod row_scan;
@@ -107,6 +108,7 @@ use read::{
 };
 pub use read_cache::enable_read_cache;
 pub use records::*;
+pub use repeated_scan::RepeatedSnapshot;
 pub use retention::inspect_store_metadata_read_only;
 use root_notation::RootNotations;
 pub use runtime::{
@@ -1669,12 +1671,7 @@ impl Store {
         truncated: bool,
     ) -> Result<()> {
         self.change_staging_scan(scan_id, |tx| {
-            tx.execute(
-                "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
-                params![scan_id, adapter, stderr, truncated],
-            )?;
-            Ok(())
+            write_adapter_log(tx, scan_id, adapter, stderr, truncated)
         })
     }
 
@@ -2706,7 +2703,13 @@ impl Store {
              SELECT scan_id, adapter, stderr, truncated FROM main.adapter_logs WHERE scan_id=?1",
             [&base.scan_id],
         )?;
-        for overlay_scan_id in overlay_scan_ids.iter().rev() {
+        // 前の結果を繰り返したスキャンも、動かしたワーカーのログは自分で持つ。
+        for overlay_scan_id in overlay_scan_ids
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .chain([scan_id])
+        {
             tx.execute(
                 "DELETE FROM temp.adapter_logs WHERE adapter IN (
                      SELECT adapter FROM main.adapter_logs WHERE scan_id=?1
@@ -2756,7 +2759,12 @@ impl Store {
         if scan.status == "completed"
             && let Some(snapshot_id) = self.snapshot_id_for_scan_selection(scan_id)?
         {
-            return self.load_completed_snapshot(&snapshot_id);
+            let mut snapshot = self.load_completed_snapshot(&snapshot_id)?;
+            repeated_scan::replace_adapter_logs(
+                &mut snapshot.adapter_logs,
+                load_adapter_logs(&self.connection, scan_id)?,
+            );
+            return Ok(snapshot);
         }
         let mut snapshot = self.load_base_snapshot(scan_id)?;
         let Some(attempt_id) = self.current_build_attempt_id(scan_id)? else {
@@ -3226,7 +3234,7 @@ impl Store {
         // can terminalize successfully while reporting only syntax coverage,
         // so derive the latter from the persisted profile completion rows and
         // the durable unit ledger instead of counting terminal rows alone.
-        let profiles = load_profiles(&self.connection, scan_id)?;
+        let profiles = load_profiles(&self.connection, &self.graph_scan_id(scan_id)?)?;
         summary.semantic_complete_units =
             analysis_coverage::semantic_complete_units(&profiles, Some(&records));
         Ok(Some(summary))
@@ -3783,6 +3791,21 @@ fn validate_analysis_unit_status(status: &str) -> Result<()> {
     } else {
         bail!("analysis unit ledger status is invalid: {status}")
     }
+}
+
+fn write_adapter_log(
+    connection: &Connection,
+    scan_id: &str,
+    adapter: &str,
+    stderr: &str,
+    truncated: bool,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(scan_id, adapter) DO UPDATE SET stderr = excluded.stderr, truncated = excluded.truncated",
+        params![scan_id, adapter, stderr, truncated],
+    )?;
+    Ok(())
 }
 
 fn ensure_scan_staging(tx: &Transaction<'_>, scan_id: &str) -> Result<()> {
@@ -9806,6 +9829,61 @@ mod tests {
         );
         assert!(store.verify_snapshot_integrity(&cold_snapshot_id)?.valid);
         assert!(store.verify_snapshot_integrity(&warm_snapshot_id)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_precise_cache_hit_layers_over_a_scan_that_kept_the_snapshot() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        ingest_protocol_fixture(
+            &mut store,
+            include_str!("../../depgraph-protocol/tests/fixtures/protocol-v1.golden.ndjson"),
+        )?;
+        let base_snapshot_id = store.current_snapshot_id()?.context("safe snapshot")?;
+        let effective_input_id =
+            canonical_effective_input_id(&store.load_snapshot("scan-golden")?.profiles[0]);
+        let mut audit = build_attempt_audit("compiler-cold");
+        audit["command_program"] = json!("cargo");
+        audit["logical_cwd"] = json!(".");
+        audit["source_root_digest"] = json!("e".repeat(64));
+        audit["network_policy"] = json!("deny");
+        store.save_build_audit(&audit)?;
+        store.start_build_attempt_at_base_snapshot("scan-golden", &base_snapshot_id, &audit)?;
+        let protocol = validate_build_ndjson(Cursor::new(build_protocol(
+            "compiler-cold",
+            false,
+            "production",
+            &effective_input_id,
+        )))?;
+        store.save_build_delta("compiler-cold", &protocol)?;
+        store.finish_build_attempt("compiler-cold", "completed", None, true)?;
+        let key = CacheKey::new(
+            CacheLayer::CompilerPrecise,
+            BTreeMap::from([("base_snapshot".to_owned(), base_snapshot_id.clone())]),
+        );
+        store.store_compiler_precise_cache(
+            &key,
+            "compiler-cold",
+            &json!({
+                "effective_input_identity": key.key,
+                "base_snapshot_id": base_snapshot_id,
+                "validated_output_digest": "d".repeat(64),
+            }),
+        )?;
+
+        rescan_golden_from_cache(&mut store, &base_snapshot_id)?;
+        assert_eq!(store.latest_successful_id()?.as_deref(), Some("rescan"));
+        assert_eq!(store.graph_scan_id("rescan")?, "scan-golden");
+
+        let hit = store.lookup_compiler_precise_cache(&key)?;
+        audit["run_id"] = json!("compiler-warm");
+        let warm_snapshot_id = store.promote_validated_compiler_precise_cache_hit_with_precommit(
+            &hit,
+            &store.graph_scan_id("rescan")?,
+            &audit,
+            || Ok(()),
+        )?;
+        assert_eq!(store.current_snapshot_id()?, Some(warm_snapshot_id));
         Ok(())
     }
 

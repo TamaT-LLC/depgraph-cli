@@ -32,7 +32,6 @@ const TYPESCRIPT_PROJECT_METADATA_KEYS: [&str; 8] = [
 /// logical unit and stage, independently of batching and execution order.
 /// Worker-provided aliases are checked against the adapter's identity contract.
 /// Ingestion applies [`SourceBatchAliases`] pass by pass instead.
-#[cfg(test)]
 pub(crate) fn normalize_source_batch_profiles(events: &mut [Value]) -> Result<()> {
     let Some(aliases) = SourceBatchAliases::collect(events.iter())? else {
         return Ok(());

@@ -18,7 +18,7 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`), and three kinds of side files:
+(contract `depgraph-analysis-checkpoint-v1`), and four kinds of side files:
 
 - `lockfile-reads-<sha256>.json` (contract `depgraph-lockfile-read-index-v1`)
   holds the lockfile facts a Web semantic run read, once as the unit's latest
@@ -31,6 +31,9 @@ The directory holds one `<sha256 of the key>.json` file per checkpoint
 - `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
   key and key parts of the last committed or reused checkpoint of each plan
   unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
+- `completed-scan` (contract `depgraph-completed-scan-v1`) holds a digest
+  of what each unit returned in the scan that the current snapshot came of (see
+  [Scans that change nothing](#scans-that-change-nothing)).
 
 A checkpoint stores the unit's output without the lists and read marks the
 worker reported for these side files.
@@ -229,6 +232,28 @@ receives the same data with or without the cache.
 
 Changes to type declarations, `tsconfig.json`, `.depgraph.toml`, the worker
 or the toolchain change other key parts and also re-run the unit.
+
+## Scans that change nothing
+
+When every unit returns what it returned in the scan that the current snapshot
+came of, the Store does not take the graph again. The scan completes with that
+snapshot, and the snapshot ID stays the same. Units that ran count like those
+that were reused; the time and memory a loader reports do not. The scan still
+validates every checkpoint, and records its own unit ledger and logs.
+
+The scan stores its graph as usual, as a new snapshot, when:
+
+- the files, configuration, revision, profiles or workers differ from those of
+  the current snapshot, or a unit returns something else;
+- `[policy]` has rules;
+- the current snapshot holds build or runtime data, or its stored graph is
+  damaged;
+- `depgraph-mcp` runs the scan, or `--no-cache` is given;
+- `completed-scan` is absent, or larger than 4 MiB.
+
+A strict scan that fails leaves the current snapshot, and the failed attempt
+keeps its own copy of the graph. A cancelled scan drops the results that
+it had not stored yet.
 
 ## Why a unit was not reused
 

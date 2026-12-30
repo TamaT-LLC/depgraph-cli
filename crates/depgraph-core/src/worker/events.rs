@@ -1,10 +1,11 @@
 //! Compact retention of one worker's validated event stream (#598).
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{CommonFields, GraphEventKind, GraphObject, GraphObjects, ProtocolEvent};
 use serde_json::Value;
+use tempfile::NamedTempFile;
 
 /// Every protocol 1.0 event name, so an encoded event can carry its name
 /// without owning a copy of it.
@@ -244,6 +245,22 @@ impl WorkerEvents {
             );
         }
         Ok(Self { events })
+    }
+
+    /// Writes the stream to a private file, which is removed with the handle.
+    pub(crate) fn spill(&self) -> Result<NamedTempFile> {
+        let file = NamedTempFile::new()?;
+        let mut writer = BufWriter::new(file.as_file());
+        self.write_to(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        Ok(file)
+    }
+
+    /// Reads a stream back from the file of [`Self::spill`].
+    pub(crate) fn unspill(mut file: NamedTempFile) -> Result<Self> {
+        file.as_file_mut().rewind()?;
+        Self::read_from(BufReader::new(file.as_file()))
     }
 }
 
