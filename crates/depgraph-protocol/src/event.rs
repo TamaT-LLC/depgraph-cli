@@ -167,29 +167,29 @@ pub enum GraphObject<'a> {
 }
 
 impl GraphObject<'_> {
-    /// The JSON text of the event that adds this object, as serde_json writes
-    /// the [`ProtocolEvent`] with the fields of `common` and with `seq`.
-    #[must_use]
-    pub fn event_json(self, common: &CommonFields, seq: u64) -> String {
+    /// Appends the JSON text of the event that adds this object to `json`, as
+    /// serde_json writes the [`ProtocolEvent`] with the fields of `common` and
+    /// with `seq`.
+    pub fn write_event_json(self, json: &mut Vec<u8>, common: &CommonFields, seq: u64) {
         match self {
-            Self::Node(node) => event_line(GraphEventKind::Node, common, seq, node),
-            Self::Site(site) => event_line(GraphEventKind::Site, common, seq, site),
-            Self::Edge(edge) => event_line(GraphEventKind::Edge, common, seq, edge),
+            Self::Node(node) => write_event(json, GraphEventKind::Node, common, seq, node),
+            Self::Site(site) => write_event(json, GraphEventKind::Site, common, seq, site),
+            Self::Edge(edge) => write_event(json, GraphEventKind::Edge, common, seq, edge),
             Self::Diagnostic(diagnostic) => {
-                event_line(GraphEventKind::Diagnostic, common, seq, diagnostic)
+                write_event(json, GraphEventKind::Diagnostic, common, seq, diagnostic);
             }
         }
     }
 }
 
-fn event_line(
+fn write_event(
+    json: &mut Vec<u8>,
     kind: GraphEventKind,
     common: &CommonFields,
     seq: u64,
     record: &impl Serialize,
-) -> String {
-    let mut line = Vec::new();
-    let mut serializer = serde_json::Serializer::new(&mut line);
+) {
+    let mut serializer = serde_json::Serializer::new(json);
     let written = serializer.serialize_map(None).and_then(|mut fields| {
         fields.serialize_entry("event", kind.event_name())?;
         fields.serialize_entry("protocol_version", &common.protocol_version)?;
@@ -201,7 +201,6 @@ fn event_line(
         fields.end()
     });
     written.expect("typed protocol objects always serialize");
-    String::from_utf8(line).expect("JSON is valid UTF-8")
 }
 
 #[cfg(test)]
@@ -225,10 +224,9 @@ mod tests {
                 }
             };
             graph_events.insert(event.event_name());
-            assert_eq!(
-                object.event_json(event.common(), event.common().seq),
-                serde_json::to_string(&event).expect("typed event")
-            );
+            let mut json = Vec::new();
+            object.write_event_json(&mut json, event.common(), event.common().seq);
+            assert_eq!(json, serde_json::to_vec(&event).expect("typed event"));
         }
         assert_eq!(
             Vec::from_iter(graph_events),

@@ -13,6 +13,7 @@ mod delta;
 mod event;
 mod json_tape;
 mod model;
+pub mod parallel;
 mod stable_id;
 mod validator;
 

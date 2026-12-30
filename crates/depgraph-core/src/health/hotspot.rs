@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use depgraph_store::{EdgeEndpoints, GraphSnapshot, NodeRecord, map_ahead};
+use depgraph_protocol::parallel::map_ahead;
+use depgraph_store::{EdgeEndpoints, GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use super::contract::{

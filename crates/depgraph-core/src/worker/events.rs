@@ -49,13 +49,29 @@ impl EncodedEvent {
         }
     }
 
-    fn from_protocol(event: &ProtocolEvent) -> Self {
+    /// Writes the event through `buffer`. The text is then allocated once, at
+    /// its size: threads that each grow many texts wait for the allocator.
+    fn write(
+        buffer: &mut Vec<u8>,
+        name: &'static str,
+        write_json: impl FnOnce(&mut Vec<u8>),
+    ) -> Self {
+        buffer.clear();
+        write_json(buffer);
         Self {
-            name: Some(event.event_name()),
-            json: serde_json::to_string(event)
-                .expect("typed protocol events always serialize")
-                .into_boxed_str(),
+            name: Some(name),
+            json: str::from_utf8(buffer).expect("JSON is valid UTF-8").into(),
         }
+    }
+
+    fn from_protocol(event: &ProtocolEvent) -> Self {
+        Self::from_protocol_through(&mut Vec::new(), event)
+    }
+
+    fn from_protocol_through(buffer: &mut Vec<u8>, event: &ProtocolEvent) -> Self {
+        Self::write(buffer, event.event_name(), |json| {
+            serde_json::to_writer(json, event).expect("typed protocol events always serialize");
+        })
     }
 
     /// The protocol event name, or `None` when the event has no known name.
@@ -167,10 +183,10 @@ impl WorkerEvents {
     /// Encodes typed events, on several threads when there are many.
     pub(crate) fn from_protocol(events: &[ProtocolEvent]) -> Self {
         Self {
-            events: depgraph_store::map_all(
+            events: depgraph_protocol::parallel::map_all(
                 events,
-                || (),
-                |(), event| EncodedEvent::from_protocol(event),
+                Vec::new,
+                EncodedEvent::from_protocol_through,
             ),
         }
     }
@@ -274,19 +290,18 @@ impl AcceptedEvents {
             GraphEventKind::Edge => objects.edges.get(id).map(GraphObject::Edge),
             GraphEventKind::Diagnostic => objects.diagnostics.get(id).map(GraphObject::Diagnostic),
         };
-        let encode = |(): &mut (), event: &AcceptedEvent| match event {
+        let encode = |buffer: &mut Vec<u8>, event: &AcceptedEvent| match event {
             AcceptedEvent::Encoded(event) => event.clone(),
             AcceptedEvent::Graph { kind, id, seq } => {
                 let object = object(*kind, id).expect("the validator keeps accepted objects");
                 let common = common.as_ref().expect("a graph event noted these fields");
-                EncodedEvent {
-                    name: Some(kind.event_name()),
-                    json: object.event_json(common, *seq).into_boxed_str(),
-                }
+                EncodedEvent::write(buffer, kind.event_name(), |json| {
+                    object.write_event_json(json, common, *seq);
+                })
             }
         };
         WorkerEvents {
-            events: depgraph_store::map_all(&events, || (), encode),
+            events: depgraph_protocol::parallel::map_all(&events, Vec::new, encode),
         }
     }
 }
