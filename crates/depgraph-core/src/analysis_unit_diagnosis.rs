@@ -43,6 +43,10 @@ const PARTIAL_REUSABLE_REASONS: [&str; 7] = [
 /// follow. The worker lists why in its framework ledger.
 const FRAMEWORK_GAP_REASON: &str = "framework_semantic_incomplete";
 
+/// The ledger reason of every framework batch of a split package. It follows
+/// from the split plan alone, so running the batch again cannot remove it.
+const SPLIT_FRAMEWORK_RELATIONS: &str = "relations_between_source_batches_not_emitted";
+
 /// The diagnostic emission cap sorts and truncates the program's unique
 /// diagnostics, so it is deterministic and does not prevent partial reuse.
 const DETERMINISTIC_TRUNCATION_CODE: &str =
@@ -181,9 +185,10 @@ fn syntax_gaps_are_deterministic<'a>(
 }
 
 /// The reasons in a framework ledger that name no site or diagnostic, and
-/// follow from the sources.
-const REUSABLE_LEDGER_REASONS: [&str; 3] = [
+/// follow from the sources or the split plan alone.
+const REUSABLE_LEDGER_REASONS: [&str; 4] = [
     "framework_semantic_graph_not_emitted",
+    SPLIT_FRAMEWORK_RELATIONS,
     "typescript_definition_graph_unavailable",
     "typescript_semantic_prerequisite_incomplete",
 ];
@@ -501,6 +506,7 @@ mod tests {
         assert_eq!(
             with_ledger(entry(&[
                 "framework_semantic_graph_not_emitted",
+                SPLIT_FRAMEWORK_RELATIONS,
                 "typescript_semantic_prerequisite_incomplete",
                 "unresolved:framework_target_unresolved",
             ])),
@@ -513,6 +519,7 @@ mod tests {
             json!("not JSON"),
             entry(&[]),
             entry(&["collector_delta_discarded"]),
+            entry(&["collector_delta_discarded", SPLIT_FRAMEWORK_RELATIONS]),
             entry(&["collector_aborted"]),
             entry(&["unresolved:source_read_failed"]),
             entry(&["diagnostic:web.typescript_semantic_ast_limit_exceeded"]),

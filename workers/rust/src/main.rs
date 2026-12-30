@@ -20,8 +20,9 @@ struct Args {
     scan_id: String,
     #[arg(long)]
     inventory_file: Option<PathBuf>,
-    /// `syntax-only` skips the rust-analyzer HIR backend; the core requests it
-    /// only to retry a full analysis that exceeded the worker memory budget.
+    /// The syntax-only modes skip the rust-analyzer HIR backend. The core
+    /// requests them only to retry a full analysis that exceeded the worker
+    /// memory budget or ended the worker abnormally.
     #[arg(long, value_enum, default_value_t = HirModeArg::Full)]
     hir_mode: HirModeArg,
 }
@@ -30,6 +31,7 @@ struct Args {
 enum HirModeArg {
     Full,
     SyntaxOnly,
+    SyntaxOnlyAfterExit,
 }
 
 impl From<HirModeArg> for HirMode {
@@ -37,6 +39,7 @@ impl From<HirModeArg> for HirMode {
         match value {
             HirModeArg::Full => Self::Full,
             HirModeArg::SyntaxOnly => Self::SyntaxOnly,
+            HirModeArg::SyntaxOnlyAfterExit => Self::SyntaxOnlyAfterExit,
         }
     }
 }

@@ -143,8 +143,10 @@ stored as a **partial** checkpoint only when all of the following hold:
   `unsupported_syntax`. These reasons depend only on the inputs the
   key binds.
 - With `framework_semantic_incomplete`, the profile's
-  `web_framework_completeness_ledger` lists the reasons for each framework,
-  and none of them mentions an outcome that the next item excludes.
+  `web_framework_completeness_ledger` lists the reasons for each framework
+  (including `relations_between_source_batches_not_emitted`, which every
+  framework batch of a split package has), and none of them mentions an
+  outcome that the next item excludes.
 - No diagnostic's code or `reason` property mentions a failure (such as
   `web.file_read_failed`), a discarded graph, a limit, a budget, a timeout, truncation (other
   than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
