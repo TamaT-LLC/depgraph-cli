@@ -8,6 +8,7 @@ use serde::Deserialize as _;
 use super::{
     BlockerKind, FindingBlocker, FindingEvidenceRef, FindingIdentity, FindingKind, HealthFinding,
     Remediation, SourceLocation, SurfaceRole, classify_surface, finish_finding,
+    surface::test_code_reason,
 };
 use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
 
@@ -1852,6 +1853,11 @@ fn collect_surface_blockers(node: &NodeRecord, blockers: &mut Vec<FindingBlocker
         blockers.push(FindingBlocker {
             kind,
             detail: classified.reasons.join("; "),
+        });
+    } else if let Some(detail) = test_code_reason(node) {
+        blockers.push(FindingBlocker {
+            kind: BlockerKind::EntryPoint,
+            detail,
         });
     }
 }

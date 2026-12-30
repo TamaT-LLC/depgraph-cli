@@ -30,7 +30,7 @@ Requests bind a logical unit, stage, chunk ID/index/count, context fingerprint, 
 
 | Field | Meaning |
 | --- | --- |
-| `context_paths` | All source files owned by the logical module or project |
+| `context_paths` | All source files owned by the logical module or project; a Web request adds the static configs that can declare virtual routes |
 | `source_paths` | Source files whose records this request may emit |
 | `auxiliary_paths` | Metadata or assembly records emitted by this request only |
 | `split` (optional) | Loader target and execution-unit identity from the [pre-split plan](adr-presplit-analysis-planning.md); sent only to workers advertising `analysis-loader-scope-v1` |
