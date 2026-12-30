@@ -178,7 +178,7 @@ async fn resolve_build_inner(
         .map(|requirement| create_compiler_precise_unit_graph_request(root, requirement.clone()))
         .transpose()?;
     let _store_writer_lock = acquire_store_writer_lock(store_path)?;
-    let request = if let Some(request) = compiler_precise_request {
+    let mut request = if let Some(request) = compiler_precise_request {
         request
     } else {
         create_build_execution_request(root)?
@@ -188,7 +188,7 @@ async fn resolve_build_inner(
     // が current の間は古い親に戻って build を重ねることも許可しない。
     let base_scan_id = store.latest_successful_id()?;
     let current = store.current_snapshot_id()?;
-    service.bind_build_base(&mut store, base_scan_id.as_deref())?;
+    request.plan.root_in_scan = service.bind_build_base(&mut store, base_scan_id.as_deref())?;
     if let Some(id) = &base_scan_id
         && store.scan(id)?.is_none()
     {
@@ -462,6 +462,7 @@ async fn resolve_build_inner(
                     };
                     let ndjson = compiler_precise_graph_ndjson(
                         &snapshot,
+                        &request.plan.root_in_scan,
                         &outcome.audit,
                         outcome.compiler_pack_attestation.as_ref().context(
                             "completed compiler-precise attempt has no pack attestation",
