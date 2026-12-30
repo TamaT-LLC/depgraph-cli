@@ -465,3 +465,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `conftest.py`、`.pyi`、テストもクラスも宣言していない `tests/` 以下の補助モジュール（`__init__.py` を含む）は、実行するテストとして出しません。影響を受けた補助モジュールと、適用範囲に選べるテストのない `conftest.py` は、`run_hints` には入れず、`unmapped_test_files` に入れます。
 - テキスト出力の `unmapped test:` は、テストでないファイルも並ぶようになったため `unmapped file:` に変えました。
 - `pytest_plugins` など、補わない関係は [CLI リファレンス](../reference/cli-behavior.md)に記載します。
+
+## `health list` と `cleanup` の次のページを開けるようにする
+
+- `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
+- カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
