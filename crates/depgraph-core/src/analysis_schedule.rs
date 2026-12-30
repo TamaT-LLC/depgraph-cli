@@ -1045,7 +1045,7 @@ fn prepare_source_batch_context_indexed(
         read_witness,
     } = batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
     // Compiler inputs outside the repository need their own content proof.
-    // Go's conservative witness permits local/workspace/vendor dependencies
+    // Go's conservative witness permits local and workspace dependencies
     // and declines reuse for unproved module-cache inputs. Those are proved
     // by their bytes, for the unit's own closure: no other module takes part
     // in its load, whether it can be proved or not.

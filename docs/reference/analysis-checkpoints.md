@@ -186,8 +186,9 @@ incomplete result is not stored, and the unit runs on every scan.
 
 The key of a typed or semantic Go unit also binds the external modules that
 the unit is loaded with. When the repository doesn't hold everything the unit
-needs (as local replacements, workspace members or vendored files), Core reads
-the module cache that the worker will use:
+needs (as local replacements or workspace members), Core reads the module cache
+that the worker will use. A `vendor` directory does not count, because the
+worker loads with `-mod=readonly` and never reads modules from it:
 
 - It hashes every module that the `go.sum` files of the unit and of its local
   dependencies list, as `go mod verify` does, together with the hash that Go
