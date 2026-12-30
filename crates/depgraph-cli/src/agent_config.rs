@@ -892,7 +892,7 @@ fn release_asset_set_sha256(assets: &[ReleaseAssetEvidence]) -> String {
         digest.update(asset.bytes.to_string().as_bytes());
         digest.update([0]);
         digest.update(asset.sha256.as_bytes());
-        digest.update([b'\n']);
+        digest.update(b"\n");
     }
     hex::encode(digest.finalize())
 }

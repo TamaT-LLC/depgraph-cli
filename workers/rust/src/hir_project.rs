@@ -5,7 +5,8 @@
 //! exposed to rust-analyzer is virtual. Cargo discovery, project configuration,
 //! build scripts, and procedural macro binaries remain outside this boundary.
 //! The only non-repository source is a separately attested bundled sysroot
-//! inventory supplied by core.
+//! inventory supplied by core or, without one, the lang item declarations
+//! compiled into this worker.
 
 use crate::{
     RUST_TOOLCHAIN_BASELINE,
@@ -21,13 +22,13 @@ use crate::{
 };
 use depgraph_protocol::Condition;
 use proc_macro2::TokenStream;
-use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Crate, Module, Symbol, db::DefDatabase as _};
+use ra_ap_hir::{CfgOptions, ChangeWithProcMacros, Crate, Module, Symbol};
 use ra_ap_ide_db::{
     RootDatabase,
     base_db::{
         Crate as BaseCrate, CrateBuilderId, CrateDisplayName, CrateGraphBuilder, CrateName,
         CrateOrigin, CrateWorkspaceData, DependencyBuilder, Env, FileChange, FileId, FileSet,
-        LangCrateOrigin, SourceRoot, VfsPath,
+        LangCrateOrigin, SourceRoot, TargetKind, VfsPath,
     },
     span::Edition,
 };
@@ -566,11 +567,6 @@ pub(crate) const PACKAGE_CFG_UNDETERMINED: &str = "RUST_HIR_PACKAGE_CFG_UNDETERM
 pub(crate) const TARGET_KIND_UNSUPPORTED: &str = "RUST_HIR_TARGET_KIND_UNSUPPORTED";
 /// Issue code of a loaded package whose custom cfg names are taken as unset.
 pub(crate) const CUSTOM_CFG_UNSET: &str = "RUST_HIR_CUSTOM_CFG_UNSET";
-/// Issue code of a loaded package whose cfg names only a compiler newer than
-/// the analyzed baseline sets.
-pub(crate) const COMPILER_CFG_ASSUMED: &str = "RUST_HIR_COMPILER_CFG_ASSUMED";
-
-const ATOMIC_PRIMITIVE_ALIGNMENT: &str = "target_has_atomic_primitive_alignment";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) struct ProjectModelIssue {
@@ -793,13 +789,7 @@ impl CfgScope<'_> {
             return Ok(self.features.contains(value).into());
         }
         match self.target_cfg.values.get(key) {
-            Some(values) => {
-                let mut result = CfgValue::from(values.contains(value));
-                if key == ATOMIC_PRIMITIVE_ALIGNMENT {
-                    result.assumed.newer_compiler.insert(key.to_owned());
-                }
-                Ok(result)
-            }
+            Some(values) => Ok(values.contains(value).into()),
             None if is_compiler_flag(key) => Ok(false.into()),
             None => self.custom_cfg_value("key", key),
         }
@@ -819,7 +809,7 @@ impl CfgScope<'_> {
             )));
         }
         let mut unset = CfgValue::from(false);
-        unset.assumed.custom.insert(name.to_owned());
+        unset.assumed.insert(name.to_owned());
         Ok(unset)
     }
 }
@@ -827,7 +817,7 @@ impl CfgScope<'_> {
 /// The value of a cfg predicate and the assumptions that it depends on.
 struct CfgValue {
     value: bool,
-    assumed: AssumedCfgNames,
+    assumed: BTreeSet<String>,
 }
 
 impl From<bool> for CfgValue {
@@ -835,7 +825,7 @@ impl From<bool> for CfgValue {
     fn from(value: bool) -> Self {
         Self {
             value,
-            assumed: AssumedCfgNames::default(),
+            assumed: BTreeSet::new(),
         }
     }
 }
@@ -845,6 +835,7 @@ struct PendingCrate {
     package_index: usize,
     key: String,
     target: Target,
+    target_kind: TargetKind,
     root_file_id: FileId,
     root_file_raw: u32,
     edition: Edition,
@@ -941,7 +932,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
                 && !package
                     .targets
                     .iter()
-                    .any(|target| supported_target_kind(&target.kind) && !target.proc_macro)
+                    .any(|target| hir_target_kind(&target.kind).is_some() && !target.proc_macro)
         })
         .map(|(index, _)| index)
         .collect();
@@ -970,7 +961,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let vfs_started = Instant::now();
     let (
         file_set,
-        sysroot_file_set,
+        mut library_file_set,
         mut file_text,
         file_snapshots,
         files_by_path,
@@ -990,6 +981,14 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         items: file_text.len() as u64,
         bytes: vfs_bytes,
     });
+    let desugar_items_file = if has_sysroot {
+        None
+    } else {
+        Some(add_desugar_items_file(
+            &mut library_file_set,
+            &mut file_text,
+        )?)
+    };
     let crate_graph_started = Instant::now();
     let inputs = CrateGraphInputs {
         packages,
@@ -997,7 +996,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
         profile,
         target_cfg: &target_cfg,
         package_features: &package_features,
-        has_sysroot,
+        desugar_items_file,
         file_snapshots: &file_snapshots,
         files_by_path: &files_by_path,
         sysroot_files_by_path: &sysroot_files_by_path,
@@ -1015,7 +1014,7 @@ pub(crate) fn build_safe_project_model_with_sysroot_owned(
     let mut change = ChangeWithProcMacros::default();
     change.set_roots(vec![
         SourceRoot::new_local(file_set),
-        SourceRoot::new_library(sysroot_file_set),
+        SourceRoot::new_library(library_file_set),
     ]);
     let mut original_texts = FileChange::default();
     for ((file_id, text), inventory_index) in file_text.iter_mut().zip(&admitted_inventory_indices)
@@ -1118,7 +1117,8 @@ struct CrateGraphInputs<'a> {
     profile: &'a HirProjectProfile,
     target_cfg: &'a TargetCfg,
     package_features: &'a [BTreeSet<String>],
-    has_sysroot: bool,
+    /// Where the lang item declarations are. Only a model without a sysroot has them.
+    desugar_items_file: Option<FileId>,
     file_snapshots: &'a [VfsFileSnapshot],
     files_by_path: &'a BTreeMap<String, FileId>,
     sysroot_files_by_path: &'a BTreeMap<String, FileId>,
@@ -1195,12 +1195,13 @@ fn assemble_crates(
         profile,
         target_cfg,
         package_features,
-        has_sysroot,
+        desugar_items_file,
         file_snapshots,
         files_by_path,
         sysroot_files_by_path,
         admitted_inventory_indices,
     } = *inputs;
+    let has_sysroot = desugar_items_file.is_none();
     let proc_macro_cwd = inert_proc_macro_cwd();
     let mut issues = Vec::new();
     let mut externals = Vec::new();
@@ -1231,7 +1232,7 @@ fn assemble_crates(
                 });
                 continue;
             }
-            if !supported_target_kind(&target.kind) {
+            let Some(target_kind) = hir_target_kind(&target.kind) else {
                 issues.push(ProjectModelIssue {
                     code: TARGET_KIND_UNSUPPORTED.into(),
                     path: Some(target.src_path.clone()),
@@ -1241,7 +1242,7 @@ fn assemble_crates(
                     ),
                 });
                 continue;
-            }
+            };
             if !target_selected_for_profile(package, target, profile)
                 || !target_required_features_are_enabled(target, features)
             {
@@ -1292,6 +1293,7 @@ fn assemble_crates(
                         key.clone()
                     },
                     target: target.clone(),
+                    target_kind,
                     root_file_id,
                     root_file_raw,
                     edition,
@@ -1366,7 +1368,7 @@ fn assemble_crates(
                 Env::default(),
                 CrateOrigin::Lang(origin),
                 Vec::new(),
-                false,
+                LIBRARY_TARGET,
                 proc_macro_cwd.clone(),
                 workspace_data.clone(),
             );
@@ -1397,6 +1399,9 @@ fn assemble_crates(
                 })?;
         }
     }
+    let desugar_items = desugar_items_file.map(|file_id| {
+        add_desugar_items_crate(&mut graph, file_id, &proc_macro_cwd, &workspace_data)
+    });
     let mut builder_ids = BTreeMap::new();
     for krate in &pending {
         let package = &packages[krate.package_index];
@@ -1413,7 +1418,7 @@ fn assemble_crates(
                 name: Some(Symbol::intern(&package.name)),
             },
             Vec::new(),
-            false,
+            krate.target_kind,
             proc_macro_cwd.clone(),
             workspace_data.clone(),
         );
@@ -1551,6 +1556,14 @@ fn assemble_crates(
                     )
                 })?;
         }
+        if let Some(to) = desugar_items {
+            graph
+                .add_dep(
+                    from,
+                    DependencyBuilder::new(CrateName::normalize_dashes(DESUGAR_ITEMS_CRATE), to),
+                )
+                .expect("a crate without dependencies cannot close a cycle");
+        }
         for name in &krate.sysroot_dependencies {
             if let Some(to) = sysroot_builder_ids.get(name) {
                 graph
@@ -1628,6 +1641,57 @@ fn assemble_crates(
         externals,
         issues,
     })
+}
+
+pub(crate) const LIBRARY_TARGET: TargetKind = TargetKind::Lib {
+    is_proc_macro: false,
+};
+const DESUGAR_ITEMS_CRATE: &str = "depgraph-desugar-items";
+
+/// The pinned rust-analyzer drops `for`, `?`, and most range expressions, with
+/// the calls inside, when the crate graph lacks the lang items of `core`.
+/// This worker-owned file declares those items for runs without an attested
+/// sysroot. It comes after every other file, so their indices stay the same.
+fn add_desugar_items_file(
+    file_set: &mut FileSet,
+    file_text: &mut Vec<(FileId, String)>,
+) -> std::result::Result<FileId, ProjectModelError> {
+    let file_id = FileId::from_raw(u32::try_from(file_text.len()).map_err(|_| {
+        ProjectModelError::incomplete(None, "source inventory contains too many files")
+    })?);
+    file_set.insert(
+        file_id,
+        VfsPath::new_virtual_path("/desugar-items/lib.rs".into()),
+    );
+    file_text.push((file_id, include_str!("hir_desugar_items.rs").to_owned()));
+    Ok(file_id)
+}
+
+/// Adds the crate of [`add_desugar_items_file`]. No source names it, and the
+/// reported model leaves it out.
+fn add_desugar_items_crate(
+    graph: &mut CrateGraphBuilder,
+    file_id: FileId,
+    proc_macro_cwd: &Arc<AbsPathBuf>,
+    workspace_data: &Arc<CrateWorkspaceData>,
+) -> CrateBuilderId {
+    graph.add_crate_root(
+        file_id,
+        Edition::Edition2024,
+        None,
+        None,
+        CfgOptions::default(),
+        None,
+        Env::default(),
+        CrateOrigin::Library {
+            repo: None,
+            name: Symbol::intern(DESUGAR_ITEMS_CRATE),
+        },
+        Vec::new(),
+        LIBRARY_TARGET,
+        proc_macro_cwd.clone(),
+        workspace_data.clone(),
+    )
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1936,8 +2000,15 @@ fn sorted_dependencies(package: &Package) -> Vec<&Dependency> {
     dependencies
 }
 
-fn supported_target_kind(kind: &str) -> bool {
-    has_unit_test_harness(kind) || is_test_unit_kind(kind)
+fn hir_target_kind(kind: &str) -> Option<TargetKind> {
+    match kind {
+        kind if is_library_kind(kind) => Some(LIBRARY_TARGET),
+        "bin" => Some(TargetKind::Bin),
+        "example" => Some(TargetKind::Example),
+        "test" => Some(TargetKind::Test),
+        "bench" => Some(TargetKind::Bench),
+        _ => None,
+    }
 }
 
 /// Whether Cargo builds the target a second time to run its unit tests.
@@ -2339,7 +2410,7 @@ struct SourceCfgReport {
     /// The first predicate whose value is undetermined. Which items such a
     /// package compiles is unknown.
     undetermined: BTreeMap<usize, UndeterminedCfg>,
-    assumed: BTreeMap<usize, AssumedCfgNames>,
+    assumed: BTreeMap<usize, BTreeSet<String>>,
 }
 
 /// Validates the cfg predicates of the files that the installed crates compile.
@@ -2441,10 +2512,11 @@ fn compiled_files(
             .any(|ancestor| ancestor != source_index && is_disabled(ancestor));
         (!below_disabled_file).then_some(source_index)
     });
-    let included = database.include_macro_invoc(krate.base());
-    let included_files = included
+    let modules = krate.modules(database);
+    let included_files = modules
         .iter()
-        .filter_map(|(_, file_id)| inventory_index(file_id.file_id(database)));
+        .flat_map(|module| module.included_files(database))
+        .filter_map(|file_id| inventory_index(file_id.file_id(database)));
     let mut pending: Vec<usize> = module_files.chain(included_files).collect();
     let mut compiled = BTreeSet::new();
     while let Some(source_index) = pending.pop() {
@@ -2468,7 +2540,7 @@ fn collect_assumed_dependency_cfgs(
     features: &BTreeSet<String>,
     profile: &HirProjectProfile,
     target_cfg: &TargetCfg,
-    assumed: &mut AssumedCfgNames,
+    assumed: &mut BTreeSet<String>,
 ) {
     let uses_dev_dependencies = workspace_package_uses_dev_dependencies(package, features, profile);
     for dependency in &package.dependencies {
@@ -2497,7 +2569,7 @@ fn collect_assumed_dependency_cfgs(
 fn assumed_cfg_issues(
     inputs: &CrateGraphInputs<'_>,
     excluded_packages: &BTreeSet<usize>,
-    mut assumed_cfgs: BTreeMap<usize, AssumedCfgNames>,
+    mut assumed_cfgs: BTreeMap<usize, BTreeSet<String>>,
 ) -> Vec<ProjectModelIssue> {
     let mut issues = Vec::new();
     for (package_index, package) in inputs.packages.iter().enumerate() {
@@ -2512,60 +2584,26 @@ fn assumed_cfg_issues(
             inputs.target_cfg,
             &mut assumed,
         );
-        for (code, names, assumption) in [
-            (
-                CUSTOM_CFG_UNSET,
-                assumed.custom,
-                "custom cfg names are evaluated as unset, because RUSTFLAGS and Cargo configuration are not read".to_owned(),
-            ),
-            (
-                COMPILER_CFG_ASSUMED,
-                assumed.newer_compiler,
-                format!(
-                    "cfg names that Rust {RUST_TOOLCHAIN_BASELINE} does not set are evaluated as a newer compiler sets them"
+        if !assumed.is_empty() {
+            issues.push(ProjectModelIssue {
+                code: CUSTOM_CFG_UNSET.into(),
+                path: Some(package.manifest_path.clone()),
+                reason: format!(
+                    "package {}: custom cfg names are evaluated as unset, because RUSTFLAGS and Cargo configuration are not read: {}",
+                    package.name,
+                    assumed.into_iter().collect::<Vec<_>>().join(", ")
                 ),
-            ),
-        ] {
-            if !names.is_empty() {
-                issues.push(ProjectModelIssue {
-                    code: code.into(),
-                    path: Some(package.manifest_path.clone()),
-                    reason: format!(
-                        "package {}: {assumption}: {}",
-                        package.name,
-                        names.into_iter().collect::<Vec<_>>().join(", ")
-                    ),
-                });
-            }
+            });
         }
     }
     issues
-}
-
-/// Names whose cfg value a loaded package takes from an assumption, limited to
-/// those that can change which code or dependency the package uses.
-#[derive(Default)]
-struct AssumedCfgNames {
-    custom: BTreeSet<String>,
-    newer_compiler: BTreeSet<String>,
-}
-
-impl AssumedCfgNames {
-    fn is_empty(&self) -> bool {
-        self.custom.is_empty() && self.newer_compiler.is_empty()
-    }
-
-    fn extend(&mut self, other: Self) {
-        self.custom.extend(other.custom);
-        self.newer_compiler.extend(other.newer_compiler);
-    }
 }
 
 /// Checks the predicates of an item and adds the assumptions they depend on.
 fn validate_cfg_item(
     item: &CfgValidationItem,
     scope: CfgScope<'_>,
-    assumed: &mut AssumedCfgNames,
+    assumed: &mut BTreeSet<String>,
 ) -> CfgResult<()> {
     match item {
         CfgValidationItem::Cfg(predicate) => {
@@ -2890,13 +2928,14 @@ fn supported_target_cfg(target: &str) -> std::result::Result<TargetCfg, ProjectM
         ("target_endian".into(), BTreeSet::from(["little".into()])),
         ("target_abi".into(), BTreeSet::from([String::new()])),
         ("target_has_atomic".into(), atomic_values.clone()),
+        // The compiler no longer sets this earlier name of the next key, so every
+        // value is false. The key is here because its name is known.
+        ("target_has_atomic_equal_alignment".into(), BTreeSet::new()),
         // Every supported target aligns its atomics like the primitive types.
-        // Rust 1.93.1 has the unstable `equal` name; later versions renamed it.
         (
-            "target_has_atomic_equal_alignment".into(),
-            atomic_values.clone(),
+            "target_has_atomic_primitive_alignment".into(),
+            atomic_values,
         ),
-        (ATOMIC_PRIMITIVE_ALIGNMENT.into(), atomic_values),
         (
             "target_feature".into(),
             target_features
@@ -3166,7 +3205,8 @@ mod tests {
         assert!(!marker.exists());
         assert_eq!(snapshot.target_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(snapshot.crates.len(), 7);
-        assert_eq!(ra_ap_hir::Crate::all(model.database()).len(), 7);
+        // The worker-owned desugar items crate is the only one beside them.
+        assert_eq!(ra_ap_hir::Crate::all(model.database()).len(), 8);
         assert!(snapshot.files.iter().all(|file| file.path != "app/build.rs"
             && file.path != "app/src/macros.rs"
             && !file.path.starts_with("fake-sysroot/")));
@@ -4503,6 +4543,10 @@ mod tests {
         assert_eq!(unset, ["has_x, loom"]);
     }
 
+    fn is_desugar_items(origin: &CrateOrigin) -> bool {
+        matches!(origin, CrateOrigin::Library { name, .. } if name.as_str() == DESUGAR_ITEMS_CRATE)
+    }
+
     #[test]
     fn issue_797_a_file_that_its_own_cfg_disables_is_no_module_of_the_model() {
         let (packages, mut inventory) = user_and_provided("mod imp;\n", "lib");
@@ -4521,6 +4565,7 @@ mod tests {
         );
         let module_counts: Vec<_> = Crate::all(model.database())
             .into_iter()
+            .filter(|krate| !is_desugar_items(&krate.origin(model.database())))
             .map(|krate| krate.modules(model.database()).len())
             .collect();
         assert_eq!(module_counts, [1, 1]);

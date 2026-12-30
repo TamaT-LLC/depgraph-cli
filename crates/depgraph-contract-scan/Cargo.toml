@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "Bounded static GraphQL, OpenAPI, Protobuf, and FFI contract extractors for depgraph"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 depgraph-protocol = { path = "../depgraph-protocol" }
