@@ -266,6 +266,14 @@ pub struct WorkerOutput<A = AdapterKind> {
     pub peak_memory_bytes: Option<u64>,
 }
 
+impl WorkerOutput {
+    /// The memory that the output holds, without its small fixed part.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let error = self.error.as_ref().map_or(0, String::len);
+        self.events.memory_bytes() + self.stderr.len() + error
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkerDeltaOutput {
     pub adapter: AdapterKind,

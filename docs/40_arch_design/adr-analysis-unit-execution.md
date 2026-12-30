@@ -37,7 +37,8 @@ Requests bind a logical unit, stage, chunk ID/index/count, context fingerprint, 
 
 The scheduler derives every batch from the pre-split plan before any worker starts and emits syntax work before semantic work.
 Go workers also advertising `analysis-unit-typed-v1` receive a separate `typed` stage between them.
-Each later stage waits until all preceding chunks of its own unit have been saved and ingested; other units can proceed concurrently.
+A later stage waits for the output of the last chunk of the stage before it in its own unit; other units can proceed concurrently.
+The Go semantic stage waits longer, until every typed chunk of its unit has been saved and ingested.
 Web stages use source batches; TypeScript retains the project context while AST transfer and dependency extraction select the current batch.
 Side-effect imports retain direct file-target AST witnesses without recursively
 collecting unused declarations. A later named reference upgrades a witness to
@@ -116,9 +117,15 @@ Linux and macOS account for process-group resident memory; Windows uses [Job Obj
 Sampling allows a brief overshoot between observations.
 Protocol, line, and retained-stderr byte limits remain per worker.
 
-Concurrency and buffered results share the configured admission window.
+At most `max_concurrent_units` workers run at a time.
 Results enter the Store in plan order, regardless of completion order.
+While a slow unit holds back the results behind it, later units whose stage may start are prepared and run, in plan order.
+Units that are already prepared also start while the Store takes a result.
+They stop starting once the finished results that wait for the Store hold 256 MiB; then only the `max_concurrent_units` units next in plan order may start.
+No unit past those is prepared while 128 units are prepared, running, or waiting for the Store.
+In the progress, a finished unit stays `running`, and a reused one `queued`, until the Store takes its result.
 Cancellation stops admission and reaps active process trees.
+The Store still takes the results that already finished, at most about 256 MiB, before the scan ends as cancelled.
 The total-budget guard also cancels during synchronous discovery.
 Its supported range is 1 through 30,931,200 seconds, leaving seven days of terminal retention within the operation journal's existing maximum retention window.
 

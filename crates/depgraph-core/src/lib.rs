@@ -5,6 +5,7 @@ pub mod analysis_execution;
 pub mod analysis_plan;
 mod analysis_read_witness;
 mod analysis_schedule;
+mod analysis_slots;
 pub mod analysis_split;
 pub mod analysis_unit_diagnosis;
 pub mod bounded_query;
