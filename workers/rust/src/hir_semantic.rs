@@ -18,7 +18,9 @@ use crate::{
 use anyhow::{Result, bail};
 use depgraph_protocol::{
     Condition, DependencySite, Evidence, EvidenceKind, EvidencePropertyDefaults, GraphEdge,
-    GraphNode, Phase, Precision, Properties, ResolutionStatus, stable_id_from_value,
+    GraphNode, Phase, Precision, Properties, ResolutionStatus, SourceSpan as IdentitySpan,
+    parallel::both, semantic_definition_relation_id, semantic_edge_id, semantic_site_id,
+    stable_id_from_value,
 };
 use ra_ap_hir::{
     Adt, AsAssocItem, AssocItem, AssocItemContainer, CallableKind, Crate, GenericDef, GenericParam,
@@ -390,6 +392,15 @@ impl SourceLocation {
         }
     }
 
+    fn span(&self) -> IdentitySpan {
+        IdentitySpan {
+            start_line: self.start_line,
+            start_column: self.start_column,
+            end_line: self.end_line,
+            end_column: self.end_column,
+        }
+    }
+
     fn as_value(&self) -> Value {
         json!({
             "start_line": self.start_line,
@@ -410,9 +421,9 @@ struct Extractor<'a> {
     paths_by_file: BTreeMap<u32, String>,
     crate_keys_by_base: HashMap<ra_ap_ide_db::base_db::Crate, String>,
     sysroot_crates_by_base: HashMap<ra_ap_ide_db::base_db::Crate, String>,
-    nodes: BTreeMap<String, GraphNode>,
-    edges: BTreeMap<String, GraphEdge>,
-    sites: BTreeMap<String, DependencySite>,
+    nodes: HashMap<String, GraphNode>,
+    edges: HashMap<String, GraphEdge>,
+    sites: HashMap<String, DependencySite>,
     refined_use_keys: BTreeSet<UseOccurrenceKey>,
     refined_type_use_keys: BTreeSet<TypeUseOccurrenceKey>,
     refined_call_keys: BTreeSet<CallOccurrenceKey>,
@@ -581,9 +592,9 @@ pub(crate) fn extract_semantic_delta(
         paths_by_file,
         crate_keys_by_base,
         sysroot_crates_by_base,
-        nodes: BTreeMap::new(),
-        edges: BTreeMap::new(),
-        sites: BTreeMap::new(),
+        nodes: HashMap::new(),
+        edges: HashMap::new(),
+        sites: HashMap::new(),
         refined_use_keys: BTreeSet::new(),
         refined_type_use_keys: BTreeSet::new(),
         refined_call_keys: BTreeSet::new(),
@@ -606,15 +617,33 @@ pub(crate) fn extract_semantic_delta(
         issues: BTreeMap::new(),
     };
     attach_db(db, || extractor.extract())?;
+    let object_count = extractor.nodes.len() + extractor.edges.len() + extractor.sites.len();
+    let (nodes, (edges, sites)) = both(
+        object_count,
+        || in_id_order(extractor.nodes),
+        || {
+            both(
+                object_count,
+                || in_id_order(extractor.edges),
+                || in_id_order(extractor.sites),
+            )
+        },
+    );
     Ok(SemanticDelta {
-        nodes: extractor.nodes.into_values().collect(),
-        edges: extractor.edges.into_values().collect(),
-        sites: extractor.sites.into_values().collect(),
+        nodes,
+        edges,
+        sites,
         refined_use_keys: extractor.refined_use_keys,
         refined_type_use_keys: extractor.refined_type_use_keys,
         refined_call_keys: extractor.refined_call_keys,
         issues: extractor.issues.into_values().collect(),
     })
+}
+
+fn in_id_order<T>(objects: HashMap<String, T>) -> Vec<T> {
+    let mut objects = objects.into_iter().collect::<Vec<_>>();
+    objects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    objects.into_iter().map(|(_, object)| object).collect()
 }
 
 impl Extractor<'_> {
@@ -3965,16 +3994,13 @@ impl Extractor<'_> {
             properties: Properties::new(),
         };
         let evidence = vec![primary, supporting];
-        let site_id = stable_id_from_value(
-            "site",
-            &json!({
-                "condition": condition,
-                "kind": site_kind,
-                "path": location.path,
-                "profile_id": self.profile_id,
-                "source": source,
-                "span": location.as_value(),
-            }),
+        let site_id = semantic_site_id(
+            &condition,
+            site_kind,
+            &location.path,
+            self.profile_id,
+            source,
+            location.span(),
         );
         let site = DependencySite {
             id: site_id.clone(),
@@ -3997,14 +4023,7 @@ impl Extractor<'_> {
 
         let mut edges = Vec::with_capacity(resolution.target_ids.len());
         for target in &resolution.target_ids {
-            let edge_id = stable_id_from_value(
-                "edge",
-                &json!({
-                    "kind": edge_kind,
-                    "site_id": site_id,
-                    "target": target,
-                }),
-            );
+            let edge_id = semantic_edge_id(edge_kind, &site_id, target);
             let edge = GraphEdge {
                 id: edge_id.clone(),
                 source: source.into(),
@@ -4496,24 +4515,16 @@ impl Extractor<'_> {
             value: Value::String(crate_key.into()),
         }
         .canonicalize();
-        let span = json!({
-            "start_line": evidence.start_line.expect("semantic evidence start line"),
-            "start_column": evidence.start_column.expect("semantic evidence start column"),
-            "end_line": evidence.end_line.expect("semantic evidence end line"),
-            "end_column": evidence.end_column.expect("semantic evidence end column"),
-        });
+        let span = IdentitySpan::of_evidence(&evidence).expect("semantic evidence span");
         let path = evidence.path.as_deref().expect("semantic evidence path");
-        let id = stable_id_from_value(
-            "edge",
-            &json!({
-                "condition": condition,
-                "kind": kind,
-                "profile_id": self.profile_id,
-                "source": source,
-                "target": target,
-                "path": path,
-                "span": span,
-            }),
+        let id = semantic_definition_relation_id(
+            &condition,
+            kind,
+            path,
+            self.profile_id,
+            source,
+            span,
+            target,
         );
         let edge = GraphEdge {
             id: id.clone(),
@@ -4869,11 +4880,9 @@ pub(crate) fn hir_evidence_property_defaults() -> EvidencePropertyDefaults {
     }
 }
 
-fn properties(value: Value) -> Properties {
-    value
-        .as_object()
-        .expect("properties must be a JSON object")
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
+pub(crate) fn properties(value: Value) -> Properties {
+    let Value::Object(properties) = value else {
+        panic!("properties must be a JSON object");
+    };
+    properties.into_iter().collect()
 }

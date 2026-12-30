@@ -121,6 +121,55 @@ pub fn map_all<'a, T: Sync, S, R: Send>(
     })
 }
 
+/// The stack of the threads of [`map_long`], for recursion as deep as the main
+/// thread allows.
+const LONG_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// Threads of [`map_long`] at most, as each may hold a lot of memory.
+const MAX_LONG_THREADS: usize = 4;
+
+/// Maps every item on several threads and collects the results in item order.
+/// Unlike [`map_all`], this is for a few items that each take long.
+///
+/// When the system refuses a thread, those that run map the rest, and without
+/// any this thread does.
+pub fn map_long<'a, T: Sync, R: Send>(items: &'a [T], map: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let threads = available_threads().min(MAX_LONG_THREADS).min(items.len());
+    map_on_stacks(items, std::iter::repeat_n(LONG_STACK_BYTES, threads), map)
+}
+
+/// Does what [`map_long`] does, on a thread for each of the stack sizes.
+fn map_on_stacks<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    stacks: impl Iterator<Item = usize>,
+    map: impl Fn(&'a T) -> R + Sync,
+) -> Vec<R> {
+    let waiting = Mutex::new(items.iter().enumerate());
+    let work = || {
+        std::iter::from_fn(|| {
+            waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next()
+        })
+        .map(|(position, item)| (position, map(item)))
+        .collect::<Vec<_>>()
+    };
+    let mut results = thread::scope(|scope| {
+        let workers = stacks
+            .map_while(|stack| {
+                let thread = thread::Builder::new().stack_size(stack);
+                thread.spawn_scoped(scope, work).ok()
+            })
+            .collect::<Vec<_>>();
+        let mut results = workers.into_iter().flat_map(joined).collect::<Vec<_>>();
+        // Nothing waits by now, unless no thread started.
+        results.extend(work());
+        results
+    });
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Changes every item in place, on several threads when there are many. Each
 /// thread keeps one `state`.
 pub fn update_all<T: Send, S>(
@@ -250,6 +299,8 @@ mod tests {
         let mut updated = items.clone();
         update_all(&mut updated, || (), |(), item| *item *= 2);
         assert_eq!(updated, expected);
+        assert_eq!(map_long(&items, |item| item * 2), expected);
+        assert!(map_long(&[] as &[usize], |item| *item).is_empty());
         let first = map_ahead(&items, || (), |(), item| item * 2, |mapped| mapped.nth(5));
         assert_eq!(first, Some(10));
         let positions = map_chunks_ahead(
@@ -263,6 +314,25 @@ mod tests {
             positions.iter().map(|(_, _, len)| len).sum::<usize>(),
             ITEMS
         );
+    }
+
+    #[test]
+    fn a_thread_that_does_not_start_leaves_its_items_to_the_others() {
+        const TOO_LARGE: usize = usize::MAX / 4;
+        let refused = thread::Builder::new().stack_size(TOO_LARGE).spawn(|| ());
+        assert!(refused.is_err());
+        let items = (0..ITEMS).collect::<Vec<_>>();
+        let here = thread::current().id();
+        for (stacks, stays_here) in [
+            (vec![LONG_STACK_BYTES, TOO_LARGE], false),
+            (vec![TOO_LARGE, LONG_STACK_BYTES], true),
+        ] {
+            let mapped = map_on_stacks(&items, stacks.into_iter(), |item| {
+                (*item, thread::current().id() == here)
+            });
+            let expected = items.iter().map(|item| (*item, stays_here));
+            assert_eq!(mapped, expected.collect::<Vec<_>>());
+        }
     }
 
     #[test]

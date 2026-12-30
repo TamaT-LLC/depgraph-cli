@@ -3,10 +3,11 @@ use clap::{Parser, ValueEnum};
 use depgraph_rust_worker::{
     ADAPTER_VERSION, EvidenceEncoding, HirMode, RUST_ANALYZER_CRATE_VERSION,
     RUST_ANALYZER_REVISION, RUST_ANALYZER_SALSA_VERSION, ScanPhaseMetric,
-    scan_with_options_for_emit, write_events_with_encoding,
+    scan_with_options_for_emit, write_compact_ndjson, write_ndjson,
 };
 use std::{
     io::{BufWriter, Write},
+    mem::ManuallyDrop,
     path::PathBuf,
     time::Instant,
 };
@@ -70,32 +71,18 @@ fn run() -> Result<()> {
         args.hir_mode.into(),
     )?;
     let performance = std::mem::take(&mut result.performance);
-    let encoding = requested_evidence_encoding();
     let stdout = std::io::stdout();
-    let mut writer = CountingWriter::new(BufWriter::with_capacity(256 * 1024, stdout.lock()));
-    // Events are built and written one at a time from the owned scan result,
-    // so the result and a second copy of it as events are never both resident.
-    #[cfg(debug_assertions)]
-    let mut validator = depgraph_protocol::ProtocolValidator::new();
-    #[cfg(debug_assertions)]
-    let mut decoder = depgraph_protocol::CompactEvidenceDecoder::new();
+    let mut writer = CountingWriter::new(BufWriter::with_capacity(256 * 1024, stdout));
     let protocol_write_started = Instant::now();
-    let protocol_event_count =
-        write_events_with_encoding(&args.scan_id, result, encoding, |event| {
-            #[cfg(debug_assertions)]
-            match encoding {
-                EvidenceEncoding::Full => validator.push(event.clone()),
-                EvidenceEncoding::Compact => validator.push_compact(&mut decoder, event.clone()),
-            }
-            .context("Rust worker generated an invalid protocol event")?;
-            serde_json::to_writer(&mut writer, event).context("serialize protocol event")?;
-            writer.write_all(b"\n").context("write protocol event")?;
-            Ok(())
-        })?;
-    #[cfg(debug_assertions)]
-    validator
-        .finish()
-        .context("Rust worker generated an incomplete protocol stream")?;
+    let protocol_event_count = match requested_evidence_encoding() {
+        EvidenceEncoding::Full => write_ndjson(&args.scan_id, result, &mut writer)?,
+        EvidenceEncoding::Compact => {
+            // The process ends after this, so freeing a large graph object by
+            // object would only take time.
+            let result = ManuallyDrop::new(result);
+            write_compact_ndjson(&args.scan_id, &result, &mut writer)?
+        }
+    };
     writer.flush().context("flush protocol output")?;
     let protocol_write_ms = elapsed_ms(protocol_write_started);
     let protocol_bytes = writer.bytes_written();

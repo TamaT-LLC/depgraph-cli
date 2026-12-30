@@ -17,7 +17,7 @@ pub mod parallel;
 mod stable_id;
 mod validator;
 
-pub use bounded_read::{BoundedReadError, read_bounded_repository_file};
+pub use bounded_read::{BoundedReadError, read_bounded_repository_file, read_confined_text};
 pub use compact_evidence::{
     COMPACT_EVIDENCE_ENCODING_V1, COMPACT_EVIDENCE_REQUEST_ENV, CompactEvidenceDecoder,
     EVIDENCE_ENCODING_PROPERTY, EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, EvidencePropertyDefaults,
@@ -64,12 +64,14 @@ pub use stable_id::{
     stable_id_from_value, write_canonical_json,
 };
 pub use validator::{
-    GraphObjects, MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, ValidatedProtocol,
-    ValidationPolicy, build_edge_stable_id, build_site_stable_id, semantic_identity_profile_id,
-    validate_build_contract, validate_build_ndjson, validate_ndjson, validate_safe_ndjson,
-    validate_safe_semantic_ndjson, validate_semantic_contract, validate_semantic_graph,
-    validate_semantic_graph_maps, validate_semantic_graph_maps_with_shared_site_evidence,
-    validate_semantic_ndjson, validate_site_edge_invariants,
+    GraphObjects, MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, SourceSpan,
+    ValidatedProtocol, ValidationPolicy, build_edge_stable_id, build_site_stable_id,
+    semantic_definition_relation_id, semantic_edge_id, semantic_identity_profile_id,
+    semantic_site_id, validate_build_contract, validate_build_ndjson, validate_ndjson,
+    validate_safe_ndjson, validate_safe_semantic_ndjson, validate_semantic_contract,
+    validate_semantic_graph, validate_semantic_graph_maps,
+    validate_semantic_graph_maps_with_shared_site_evidence, validate_semantic_ndjson,
+    validate_site_edge_invariants,
 };
 
 /// The only protocol version accepted by this crate.

@@ -11,7 +11,8 @@ use crate::{
         declares_requested_feature, package_index_of_crate,
     },
     hir_semantic::{
-        SemanticCrateContext, SemanticDelta, extract_semantic_delta, hir_evidence_property_defaults,
+        SemanticCrateContext, SemanticDelta, extract_semantic_delta,
+        hir_evidence_property_defaults, properties,
     },
     hir_sysroot::{AttestedSysroot, RUST_SYSROOT_ROOT_ENV, load_attested_sysroot},
     manifest::{
@@ -32,13 +33,15 @@ use depgraph_protocol::{
     CompletenessLevel, Condition, Coverage, DependencySite, Diagnostic, DiagnosticSeverity,
     Evidence, EvidenceKind, EvidencePropertyDefaults, GraphEdge, GraphNode, Phase, Precision,
     Profile, Properties, ResolutionStatus, StableIdInput, apply_evidence_property_defaults,
-    stable_id, stable_id_from_value, validate_semantic_graph_maps_with_shared_site_evidence,
+    parallel::{both, map_long},
+    read_confined_text, stable_id, stable_id_from_value,
+    validate_semantic_graph_maps_with_shared_site_evidence,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map::Entry},
     ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
@@ -82,6 +85,47 @@ pub struct ScanPhaseMetric {
     pub bytes: u64,
 }
 
+/// What a scan keeps of the syntax of one source file. The tree itself is
+/// dropped first, so a scan never holds more than one tree per thread.
+#[derive(Default)]
+struct SourceSyntax {
+    parsed: bool,
+    parse_error: Option<String>,
+    hir_facts: Option<HirSyntaxFacts>,
+    no_std: bool,
+    no_implicit_prelude: bool,
+    occurrences: Vec<Occurrence>,
+}
+
+impl SourceSyntax {
+    fn of(source: &str) -> Self {
+        let facts = match syn::parse_file(source) {
+            Ok(syntax) => {
+                let mut occurrences = collect_occurrences(&syntax);
+                occurrences.shrink_to_fit();
+                Self {
+                    parsed: true,
+                    parse_error: None,
+                    hir_facts: Some(HirSyntaxFacts::extract(&syntax)),
+                    no_std: syntax_mentions_attribute(&syntax, "no_std"),
+                    no_implicit_prelude: syntax_mentions_attribute(&syntax, "no_implicit_prelude"),
+                    occurrences,
+                }
+            }
+            Err(error) => Self {
+                parse_error: Some(error.to_string()),
+                hir_facts: Some(HirSyntaxFacts::ParseError),
+                ..Self::default()
+            },
+        };
+        // proc-macro2 keeps a per-thread copy of every parsed source for
+        // span locations. Occurrences store plain line/column spans, and
+        // the tree holding proc-macro2 spans is gone, so the copy is dead.
+        proc_macro2::extra::invalidate_current_thread_spans();
+        facts
+    }
+}
+
 struct SourceUnit {
     rel_path: String,
     package_index: Option<usize>,
@@ -90,8 +134,6 @@ struct SourceUnit {
     /// during the initial `syn::parse_file` pass so HIR project building does
     /// not re-parse every file.
     hir_syntax_facts: Option<HirSyntaxFacts>,
-    /// Only these facts outlive the syntax tree: each tree is dropped right
-    /// after its occurrences are collected so a scan never holds every tree.
     parsed: bool,
     no_std: bool,
     no_implicit_prelude: bool,
@@ -456,10 +498,10 @@ fn scan_with_semantic_extractor(
 /// This is the worker binary's form. Holding a second copy of each site's
 /// evidence on its edges, and the shared properties on every item, took about
 /// a third of the worker heap on a large workspace (#578). Pass the result to
-/// [`crate::write_events`] or [`crate::emit_events`], which restore both as
-/// they emit each event, so the event stream is the same as for
-/// [`scan_with_options`]. [`crate::write_events_with_encoding`] can instead
-/// keep both out of the stream with the `compact-evidence-v1` encoding.
+/// [`crate::write_ndjson`], [`crate::write_events`] or [`crate::emit_events`],
+/// which restore both as they emit each event, so the event stream is the same
+/// as for [`scan_with_options`]. [`crate::write_compact_ndjson`] instead keeps
+/// both out of the stream with the `compact-evidence-v1` encoding.
 pub fn scan_with_options_for_emit(
     root: &Path,
     inventory_file: Option<&Path>,
@@ -903,9 +945,18 @@ impl State {
             &self.sites,
         )
         .context("Rust worker semantic graph invariants failed")?;
-        let nodes: Vec<_> = self.nodes.into_values().collect();
-        let edges: Vec<_> = self.edges.into_values().collect();
-        let sites: Vec<_> = self.sites.into_values().collect();
+        let object_count = self.nodes.len() + self.edges.len() + self.sites.len();
+        let (nodes, (edges, sites)) = both(
+            object_count,
+            || self.nodes.into_values().collect::<Vec<_>>(),
+            || {
+                both(
+                    object_count,
+                    || self.edges.into_values().collect::<Vec<_>>(),
+                    || self.sites.into_values().collect::<Vec<_>>(),
+                )
+            },
+        );
 
         let files: Vec<_> = self.files.into_values().collect();
         let files_skipped = files.iter().filter(|file| file.skipped).count() as u64;
@@ -1106,17 +1157,14 @@ impl State {
         }
         paths.sort();
 
-        let mut canonical_dirs: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let analyzed = map_long(&paths, |(path, _)| {
+            let source = read_text_within(&self.root, path)?;
+            let syntax = SourceSyntax::of(&source);
+            anyhow::Ok((source, syntax))
+        });
         let mut sources = Vec::with_capacity(paths.len());
-        for (abs_path, package_index) in paths {
-            let original_rel_path = relative_path(&self.root, &abs_path);
-            let source_result =
-                canonical_file_within_cached(&self.root, &abs_path, &mut canonical_dirs).and_then(
-                    |canonical| {
-                        fs::read_to_string(&canonical)
-                            .with_context(|| format!("read {original_rel_path}"))
-                    },
-                );
+        for ((abs_path, package_index), source_result) in paths.iter().zip(analyzed) {
+            let original_rel_path = relative_path(&self.root, abs_path);
             let rel_path = if source_result.is_ok() {
                 original_rel_path.clone()
             } else {
@@ -1131,8 +1179,8 @@ impl State {
                 None,
                 "rust-source",
             );
-            let source = match source_result {
-                Ok(source) => Some(source),
+            let (source, syntax) = match source_result {
+                Ok((source, syntax)) => (Some(source), syntax),
                 Err(error) => {
                     let reason = format!(
                         "Rust source {original_rel_path} could not be safely read: {error:#}"
@@ -1147,7 +1195,7 @@ impl State {
                         None,
                         &original_rel_path,
                     );
-                    None
+                    (None, SourceSyntax::default())
                 }
             };
             let generated = source
@@ -1173,52 +1221,27 @@ impl State {
             })?;
             self.file_nodes.insert(rel_path.clone(), file_id);
 
-            let syntax = match source.as_deref() {
-                None => None,
-                Some(source) => match syn::parse_file(source) {
-                    Ok(file) => Some(file),
-                    Err(error) => {
-                        self.mark_file_skipped(&rel_path, "Rust syntax could not be parsed");
-                        self.unsupported_syntax += 1;
-                        self.add_diagnostic(
-                            DiagnosticSeverity::Warning,
-                            "RUST_PARSE_ERROR",
-                            &error.to_string(),
-                            Some(&rel_path),
-                            None,
-                            &rel_path,
-                        );
-                        None
-                    }
-                },
-            };
-            let parsed = syntax.is_some();
-            let no_std = syntax
-                .as_ref()
-                .is_some_and(|syntax| syntax_mentions_attribute(syntax, "no_std"));
-            let no_implicit_prelude = syntax
-                .as_ref()
-                .is_some_and(|syntax| syntax_mentions_attribute(syntax, "no_implicit_prelude"));
-            let mut occurrences = syntax.as_ref().map(collect_occurrences).unwrap_or_default();
-            occurrences.shrink_to_fit();
-            let hir_syntax_facts = source.as_ref().map(|_| match syntax.as_ref() {
-                Some(syntax) => HirSyntaxFacts::extract(syntax),
-                None => HirSyntaxFacts::ParseError,
-            });
-            drop(syntax);
-            // proc-macro2 keeps a per-thread copy of every parsed source for
-            // span locations. Occurrences store plain line/column spans, and
-            // the tree holding proc-macro2 spans is gone, so the copy is dead.
-            proc_macro2::extra::invalidate_current_thread_spans();
+            if let Some(error) = &syntax.parse_error {
+                self.mark_file_skipped(&rel_path, "Rust syntax could not be parsed");
+                self.unsupported_syntax += 1;
+                self.add_diagnostic(
+                    DiagnosticSeverity::Warning,
+                    "RUST_PARSE_ERROR",
+                    error,
+                    Some(&rel_path),
+                    None,
+                    &rel_path,
+                );
+            }
             sources.push(SourceUnit {
                 rel_path,
-                package_index,
+                package_index: *package_index,
                 text: source,
-                hir_syntax_facts,
-                parsed,
-                no_std,
-                no_implicit_prelude,
-                occurrences,
+                hir_syntax_facts: syntax.hir_facts,
+                parsed: syntax.parsed,
+                no_std: syntax.no_std,
+                no_implicit_prelude: syntax.no_implicit_prelude,
+                occurrences: syntax.occurrences,
             });
         }
         Ok(sources)
@@ -2041,22 +2064,21 @@ impl State {
         inserted: &mut SemanticMergeUndo,
     ) -> Result<()> {
         for node in nodes {
-            if let Some(existing) = self.nodes.get(&node.id) {
-                if existing != &node {
-                    bail!("semantic delta conflicts with node {}", node.id);
+            match self.nodes.entry(node.id.clone()) {
+                Entry::Occupied(existing) if existing.get() == &node => {}
+                Entry::Occupied(_) => bail!("semantic delta conflicts with node {}", node.id),
+                Entry::Vacant(vacant) => {
+                    inserted.nodes.push(node.id.clone());
+                    vacant.insert(node);
                 }
-                continue;
             }
-            inserted.nodes.push(node.id.clone());
-            self.nodes.insert(node.id.clone(), node);
         }
         for site in sites {
-            if let Some(existing) = self.sites.get(&site.id) {
-                if existing != &site {
-                    bail!("semantic delta conflicts with site {}", site.id);
-                }
-                continue;
-            }
+            let vacant = match self.sites.entry(site.id.clone()) {
+                Entry::Occupied(existing) if existing.get() == &site => continue,
+                Entry::Occupied(_) => bail!("semantic delta conflicts with site {}", site.id),
+                Entry::Vacant(vacant) => vacant,
+            };
             let primary = site
                 .evidence
                 .first()
@@ -2072,17 +2094,17 @@ impl State {
             file.emitted_sites += 1;
             inserted.site_files.push(path.to_owned());
             inserted.sites.push(site.id.clone());
-            self.sites.insert(site.id.clone(), site);
+            vacant.insert(site);
         }
         for edge in edges {
-            if let Some(existing) = self.edges.get(&edge.id) {
-                if existing != &edge {
-                    bail!("semantic delta conflicts with edge {}", edge.id);
+            match self.edges.entry(edge.id.clone()) {
+                Entry::Occupied(existing) if existing.get() == &edge => {}
+                Entry::Occupied(_) => bail!("semantic delta conflicts with edge {}", edge.id),
+                Entry::Vacant(vacant) => {
+                    inserted.edges.push(edge.id.clone());
+                    vacant.insert(edge);
                 }
-                continue;
             }
-            inserted.edges.push(edge.id.clone());
-            self.edges.insert(edge.id.clone(), edge);
         }
         Ok(())
     }
@@ -4839,39 +4861,12 @@ fn confined_skipped_ledger_path(root: &Path, path: &Path, relative: &str) -> Str
     }
 }
 
-fn canonical_file_within_cached(
-    root: &Path,
-    path: &Path,
-    canonical_dirs: &mut HashMap<PathBuf, Option<PathBuf>>,
-) -> Result<PathBuf> {
-    let Some(parent) = path.parent() else {
-        return canonical_file_within(root, path);
-    };
-    let Some(file_name) = path.file_name() else {
-        return canonical_file_within(root, path);
-    };
-    let canonical_parent = match canonical_dirs.get(parent) {
-        Some(Some(dir)) => dir.clone(),
-        Some(None) => return canonical_file_within(root, path),
-        None => {
-            let resolved = parent
-                .canonicalize()
-                .ok()
-                .filter(|canonical| canonical.starts_with(root) && canonical.is_dir());
-            canonical_dirs.insert(parent.to_path_buf(), resolved.clone());
-            match resolved {
-                Some(dir) => dir,
-                None => return canonical_file_within(root, path),
-            }
-        }
-    };
-    let candidate = canonical_parent.join(file_name);
-    let metadata = fs::symlink_metadata(&candidate)
-        .with_context(|| format!("canonicalize {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return canonical_file_within(root, path);
-    }
-    Ok(candidate)
+/// Reads a file, resolving its whole path right before. A directory that was
+/// replaced since it was listed must not lead to a file outside `root`.
+fn read_text_within(root: &Path, path: &Path) -> Result<String> {
+    let canonical = canonical_file_within(root, path)?;
+    read_confined_text(root, &canonical)
+        .with_context(|| format!("read {}", relative_path(root, path)))
 }
 
 fn canonical_file_within(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -6021,10 +6016,6 @@ fn default_span() -> SourceSpan {
         end_line: 1,
         end_column: 1,
     }
-}
-
-fn properties(value: Value) -> Properties {
-    serde_json::from_value(value).expect("properties are always a JSON object")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7907,6 +7898,47 @@ pub fn consume(_: Local) {}
         assert!(result.coverage.completeness.is_empty());
         let serialized = serde_json::to_string(&(&result.nodes, &result.diagnostics)).unwrap();
         assert!(!serialized.contains("outside-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_is_not_read_through_a_directory_replaced_after_an_earlier_read() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for name in ["first.rs", "second.rs"] {
+            fs::write(root.join("src").join(name), "pub struct Local;\n").unwrap();
+            fs::write(outside.join(name), "pub struct Outside;\n").unwrap();
+        }
+        let first = root.join("src/first.rs");
+        let second = root.join("src/second.rs");
+        assert_eq!(
+            read_text_within(&root, &first).unwrap(),
+            "pub struct Local;\n"
+        );
+
+        fs::rename(root.join("src"), root.join("moved")).unwrap();
+        symlink(&outside, root.join("src")).unwrap();
+        for path in [&first, &second] {
+            let error = read_text_within(&root, path).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the canonical scan root")
+            );
+        }
+
+        // A link that stays below the root is followed, as before.
+        fs::remove_file(root.join("src")).unwrap();
+        symlink(root.join("moved"), root.join("src")).unwrap();
+        assert_eq!(
+            read_text_within(&root, &second).unwrap(),
+            "pub struct Local;\n"
+        );
     }
 
     #[cfg(unix)]

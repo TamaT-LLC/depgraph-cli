@@ -670,7 +670,6 @@ fn add_test_edges(
 
 /// Rust のテストが、同じ名前のパッケージのどれのものかを決める行を足す。テストのノードを含む
 /// build_unit とパッケージ、ディレクトリの近いパッケージ、読み飛ばした Cargo.toml がこれに当たる。
-/// 案内がパッケージの名前だけを返す間は、選んだ結果に影響しない。
 fn add_cargo_packages(
     source: &QueryGraphSource<'_>,
     index: Option<&EdgeIndex>,
@@ -828,7 +827,7 @@ pub fn select_affected_tests(
         if edge.environment == TEST_ENVIRONMENT && candidates.contains_key(edge.source.as_str()) {
             test_sources.insert(edge.source.as_str());
         }
-        if edge.kind == "contains"
+        if edge.kind == CONTAINS
             && (candidates.contains_key(edge.target.as_str())
                 || cargo_packages.contains_key(edge.source.as_str()))
         {

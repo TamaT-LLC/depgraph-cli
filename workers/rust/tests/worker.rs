@@ -10,7 +10,8 @@ use depgraph_rust_worker::{
     RUST_ANALYZER_REVISION, RUST_ANALYZER_SALSA_VERSION, RUST_SYSROOT_COMPONENT_VERSION,
     RUST_SYSROOT_CONTRACT_VERSION, RUST_SYSROOT_LICENSE_EXPRESSION, RUST_SYSROOT_SOURCE_LAYOUT,
     RUST_TOOLCHAIN_BASELINE, RUSTC_BASELINE_COMMIT, ScanResult, build_events, emit_events, scan,
-    scan_with_options, scan_with_options_for_emit, write_events, write_events_with_encoding,
+    scan_with_options, scan_with_options_for_emit, write_compact_ndjson, write_events,
+    write_events_with_encoding, write_ndjson,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -3975,6 +3976,44 @@ fn canonical_lines(events: impl IntoIterator<Item = ProtocolEvent>, compact: boo
         .iter()
         .map(|event| serde_json::to_string(event).unwrap())
         .collect()
+}
+
+#[test]
+fn written_lines_are_the_events_of_the_stream() {
+    // Enough objects for several threads.
+    let many = tempfile::tempdir().unwrap();
+    let calls = "    log::info!();\n".repeat(1_500);
+    write_minimal_crate(
+        many.path(),
+        "many",
+        &format!("pub fn all() {{\n{calls}}}\n"),
+    );
+    for (root, hir_mode) in [
+        (semantic_fixture(), HirMode::Full),
+        (security_fixture(), HirMode::Full),
+        (many.path().to_path_buf(), HirMode::SyntaxOnly),
+    ] {
+        let result = scan_with_options_for_emit(&root, None, hir_mode).unwrap();
+        let object_count = result.nodes.len() + result.sites.len() + result.edges.len();
+        assert_eq!(object_count > 2_048, root == many.path());
+        for encoding in [EvidenceEncoding::Full, EvidenceEncoding::Compact] {
+            let mut expected = Vec::new();
+            let event_count =
+                write_events_with_encoding("lines", result.clone(), encoding, |event| {
+                    serde_json::to_writer(&mut expected, event)?;
+                    expected.push(b'\n');
+                    Ok(())
+                })
+                .unwrap();
+            let mut written = Vec::new();
+            let written_count = match encoding {
+                EvidenceEncoding::Full => write_ndjson("lines", result.clone(), &mut written),
+                EvidenceEncoding::Compact => write_compact_ndjson("lines", &result, &mut written),
+            };
+            assert_eq!(written_count.unwrap(), event_count);
+            assert!(written == expected, "{} {encoding:?}", root.display());
+        }
+    }
 }
 
 #[test]
