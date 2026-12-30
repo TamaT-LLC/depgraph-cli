@@ -119,17 +119,23 @@ export function hadUnexpectedFailure(): boolean {
 }
 
 /**
- * Every path this process resolved or looked up, so a unit run can report
- * the `node_modules` paths it probed, absent ones included. One worker
- * process runs one unit, so its in-memory lookup caches cannot hide a probe.
+ * Every path this unit resolved or looked up, so its run can report the
+ * `node_modules` paths it probed, absent ones included. The in-memory lookup
+ * caches last no longer than a unit, so they cannot hide a probe of the next.
  */
 const probedPaths = new Set<string>();
 /** Canonical targets outside `node_modules` that a `node_modules` path resolved to. */
 const linkTargets = new Set<string>();
 /** Canonical location of each path resolved before a read. */
 const resolvedPaths = new Map<string, string>();
-/** SHA-256 of the bytes this process read, by canonical path. */
+/** SHA-256 of the bytes this unit read, by canonical path. */
 const readDigests = new Map<string, string>();
+
+/** Starts the records of what a unit reads. A process may run several units. */
+export function startReadRecords(): void {
+  unexpectedFailure = false;
+  for (const records of [probedPaths, linkTargets, resolvedPaths, readDigests]) records.clear();
+}
 /**
  * Core accepts protocol lines up to 1 MiB; the probe list, its read marks
  * and the lockfile reads share one profile event.
