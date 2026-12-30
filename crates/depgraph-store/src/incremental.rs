@@ -1722,15 +1722,12 @@ fn delete_owned_records(
     Ok(())
 }
 
-fn delete_ids(
-    tx: &Transaction<'_>,
+pub(super) fn delete_ids(
+    tx: &Connection,
     table: &str,
     scan_id: &str,
-    ids: &BTreeSet<String>,
+    ids: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
     let sql = match table {
         "nodes" => "DELETE FROM nodes WHERE scan_id=?1 AND id=?2",
         "sites" => "DELETE FROM sites WHERE scan_id=?1 AND id=?2",
@@ -1740,7 +1737,7 @@ fn delete_ids(
     };
     let mut statement = tx.prepare_cached(sql)?;
     for id in ids {
-        statement.execute(params![scan_id, id])?;
+        statement.execute(params![scan_id, id.as_ref()])?;
     }
     Ok(())
 }

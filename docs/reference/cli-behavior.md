@@ -232,7 +232,11 @@ Root-out, dangling, looped, non-file, changed, or unreadable symlinks fail
 closed; the rejection diagnostic reports only the safe repository-relative
 link path. Unknown versions, corruption, unsafe inventory bounds, and
 dependency snapshots that cannot be re-derived before scanning are also
-explicit misses/rejections. `scan --no-cache` bypasses lookup and storage. Scan
+explicit misses/rejections. A scan of Go or Web sources validates and records
+each analysis unit instead of using this cache, and keeps the current snapshot
+when all of them return what they returned before; see
+[Scans that change nothing](analysis-checkpoints.md#scans-that-change-nothing).
+`scan --no-cache` bypasses lookup and storage. Scan
 JSON/text and `doctor` expose cache hit/miss/reject reasons without adding cache
 bookkeeping to the canonical graph.
 

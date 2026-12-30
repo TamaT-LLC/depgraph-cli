@@ -49,13 +49,14 @@ pub use crate::service_graph::{
     CyclesResult, DependenciesRequest, DependenciesResult, DependencyDirection, ExplainPathRequest,
     ExplainPathResult, ImpactRequest, ImpactServiceResult, MAX_ANALYSIS_DEGRADATION_REASONS,
     MAX_ANALYSIS_DEGRADATIONS, RUST_SYNTAX_ONLY_ANALYSIS_MODE, RUST_SYNTAX_ONLY_FALLBACK_REASON,
-    UnresolvedRequest, UnresolvedServiceResult, snapshot_analysis_degradations,
+    UnresolvedPageServiceResult, UnresolvedRequest, UnresolvedServiceResult,
+    snapshot_analysis_degradations,
 };
 pub use crate::service_health::{
     HealthAuditReadScope, HealthAuditRequest, HealthAuditResult, HealthCoverageOverview,
-    HealthFindingGetRequest, HealthFindingsRequest, HealthFindingsResult, HealthHotspotsRequest,
-    HealthHotspotsResult, HealthSummaryRequest, HealthSummaryResult, PinnedHealthSnapshot,
-    health_range_limits,
+    HealthFindingGetRequest, HealthFindingsRequest, HealthFindingsResult, HealthHotspotsPageResult,
+    HealthHotspotsRequest, HealthHotspotsResult, HealthSummaryRequest, HealthSummaryResult,
+    PinnedHealthSnapshot, health_range_limits,
 };
 pub use crate::service_lifecycle::{DoctorRequest, DoctorResponse, ProfilePlanRequest};
 pub use crate::service_limits::{

@@ -326,6 +326,14 @@ impl ProfileTallies {
         }
         &mut self.profiles[self.last].1[phase]
     }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        for (profile_id, phases) in &other.profiles {
+            for (phase, tally) in phases.iter().enumerate() {
+                self.phase_mut(profile_id, phase).add(tally);
+            }
+        }
+    }
 }
 
 /// The effective input and the effective profile of each declared profile.
@@ -634,6 +642,11 @@ impl FirstEvidence {
         if ordinal < self.ordinal {
             *self = Self { ordinal, phase };
         }
+    }
+
+    /// Takes evidence of the same site that is stored later into account.
+    pub(crate) fn merge(&mut self, later: Self) {
+        self.observe(later.ordinal, later.phase);
     }
 }
 

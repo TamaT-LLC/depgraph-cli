@@ -211,6 +211,66 @@ struct StoredCompilerPreciseCacheEntry {
     payload_digest: String,
 }
 
+/// Deletes what [`clone_graph_rows`] gave to a scan.
+pub(super) fn delete_graph_rows(connection: &Connection, scan_id: &str) -> Result<()> {
+    // An edge refers to its site.
+    for table in ["evidence", "edges", "sites", "nodes"] {
+        connection.execute(&format!("DELETE FROM {table} WHERE scan_id=?1"), [scan_id])?;
+    }
+    Ok(())
+}
+
+/// Copies the nodes, sites and edges of a scan to another one, with their
+/// evidence, in the order of their keys.
+pub(super) fn clone_graph_rows(
+    connection: &Connection,
+    source_scan_id: &str,
+    target_scan_id: &str,
+) -> Result<()> {
+    for clone in [
+        "INSERT INTO nodes(
+            scan_id, id, kind, locator, display_name, properties_json, raw_json
+         ) SELECT ?1, id, kind, locator, display_name, properties_json, raw_json
+             FROM nodes WHERE scan_id=?2 ORDER BY id",
+        "INSERT INTO sites(
+            scan_id, id, source, kind, specifier, profile_id, resolution_status,
+            precision, condition_json, target_ids_json, reason, raw_json
+         ) SELECT ?1, id, source, kind, specifier, profile_id, resolution_status,
+                  precision, condition_json, target_ids_json, reason, raw_json
+             FROM sites WHERE scan_id=?2 ORDER BY id",
+        "INSERT INTO edges(
+            scan_id, id, site_id, source, target, kind, phase, environment, profile_id,
+            resolution_status, precision, condition_json, generated, raw_json
+         ) SELECT ?1, id, site_id, source, target, kind, phase, environment, profile_id,
+                  resolution_status, precision, condition_json, generated, raw_json
+             FROM edges WHERE scan_id=?2 ORDER BY id",
+    ] {
+        connection.execute(clone, params![target_scan_id, source_scan_id])?;
+    }
+    ["edge", "site"]
+        .iter()
+        .try_for_each(|owner| clone_evidence(connection, owner, source_scan_id, target_scan_id))
+}
+
+fn clone_evidence(
+    connection: &Connection,
+    owner_type: &str,
+    source_scan_id: &str,
+    target_scan_id: &str,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO evidence(
+            scan_id, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
+            path, start_line, start_column, end_line, end_column, raw_json
+         ) SELECT ?1, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
+                  path, start_line, start_column, end_line, end_column, raw_json
+             FROM evidence WHERE scan_id=?2 AND owner_type=?3
+            ORDER BY owner_id, ordinal",
+        params![target_scan_id, source_scan_id, owner_type],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn database_path(&self) -> Option<std::path::PathBuf> {
         self.connection.path().map(std::path::PathBuf::from)
@@ -731,24 +791,23 @@ impl Store {
         if current_entry != hit.entry {
             bail!("compiler-precise cache entry changed before promotion");
         }
-        let current_scan_id: Option<String> = tx
-            .query_row(
-                "SELECT scan_id FROM current_successful WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let selected_safe_snapshot: Option<String> = tx
-            .query_row(
-                "SELECT snapshot_id FROM snapshot_sources
-                  WHERE source_kind='scan' AND source_attempt_id=?1",
-                [base_scan_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current_scan_id.as_deref() != Some(base_scan_id)
-            || selected_safe_snapshot.as_deref() != Some(hit.entry.base_snapshot_id.as_str())
-        {
+        // The latest scan may have been completed with the snapshot of the base
+        // scan instead of one of its own.
+        let is_current_base: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM current_successful AS latest
+                   JOIN snapshot_sources AS own
+                     ON own.source_kind='scan' AND own.source_attempt_id=latest.scan_id
+                   JOIN snapshot_sources AS base
+                     ON base.source_kind='scan' AND base.source_attempt_id=?1
+                    AND base.snapshot_id=own.snapshot_id
+                  WHERE latest.singleton=1 AND base.snapshot_id=?2
+             )",
+            params![base_scan_id, hit.entry.base_snapshot_id],
+            |row| row.get(0),
+        )?;
+        if !is_current_base {
             bail!("compiler-precise safe base snapshot changed before promotion");
         }
         let audit_json = serde_json::to_string(audit)?;
@@ -1137,11 +1196,7 @@ impl Store {
             )?)
         };
         let completed_at = now();
-        let updated_scan = tx.execute(
-            "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
-              WHERE id=?1",
-            params![scan_id, completed_at],
-        )?;
+        let updated_scan = complete_safe_scan(&tx, scan_id, &completed_at)?;
         let promoted_id = if let Some(identity) = imported_identity {
             // 別 root から取り込む完全なグラフには、その時点での Store
             // 全体の親を付けない。同じ内容の再ヒットで同じ ID を解決し、
@@ -1172,12 +1227,8 @@ impl Store {
             }
             id
         } else {
-            let inserted_source = tx.execute(
-                "INSERT INTO snapshot_sources(
-                    source_kind, source_attempt_id, snapshot_id, promoted_at
-                 ) VALUES ('scan', ?1, ?2, ?3)",
-                params![scan_id, hit.snapshot_id, completed_at],
-            )?;
+            let inserted_source =
+                attach_scan_to_snapshot(&tx, scan_id, &hit.snapshot_id, &completed_at)?;
             let expected_writes = (updated_scan + inserted_source) as u64;
             if changes_at_tx_start.checked_add(expected_writes) != Some(tx.total_changes()) {
                 seal_still_verified = false;
@@ -1186,11 +1237,7 @@ impl Store {
             hit.snapshot_id.clone()
         };
         let before_success = tx.total_changes();
-        tx.execute(
-            "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
-             ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
-            [scan_id],
-        )?;
+        select_latest_successful(&tx, scan_id)?;
         if before_success.checked_add(1) != Some(tx.total_changes())
             && completed_snapshot_seal_table_exists(&tx)?
         {
@@ -1274,6 +1321,7 @@ impl Store {
         ensure_scan_staging(&tx, target_scan_id)?;
         Self::clone_scan_rows(&tx, source, target_scan_id)?;
         tx.commit()?;
+        self.request_background_checkpoint();
         Ok(())
     }
 
@@ -1308,7 +1356,7 @@ impl Store {
     }
 
     /// 呼び出し側は、対象のスキャンが staging であることを先に確認する。
-    fn clone_scan_rows(
+    pub(super) fn clone_scan_rows(
         tx: &Connection,
         source: super::CompletedSnapshotRecord,
         target_scan_id: &str,
@@ -1329,40 +1377,8 @@ impl Store {
              SELECT ?1, id, json FROM profiles WHERE scan_id=?2",
             params![target_scan_id, source_scan_id],
         )?;
-        tx.execute(
-            "INSERT INTO nodes(
-                scan_id, id, kind, locator, display_name, properties_json, raw_json
-             ) SELECT ?1, id, kind, locator, display_name, properties_json, raw_json
-                 FROM nodes WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO sites(
-                scan_id, id, source, kind, specifier, profile_id, resolution_status,
-                precision, condition_json, target_ids_json, reason, raw_json
-             ) SELECT ?1, id, source, kind, specifier, profile_id, resolution_status,
-                      precision, condition_json, target_ids_json, reason, raw_json
-                 FROM sites WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO edges(
-                scan_id, id, site_id, source, target, kind, phase, environment, profile_id,
-                resolution_status, precision, condition_json, generated, raw_json
-             ) SELECT ?1, id, site_id, source, target, kind, phase, environment, profile_id,
-                      resolution_status, precision, condition_json, generated, raw_json
-                 FROM edges WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
-        tx.execute(
-            "INSERT INTO evidence(
-                scan_id, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
-                path, start_line, start_column, end_line, end_column, raw_json
-             ) SELECT ?1, owner_type, owner_id, ordinal, kind, extractor, extractor_version,
-                      path, start_line, start_column, end_line, end_column, raw_json
-                 FROM evidence WHERE scan_id=?2",
-            params![target_scan_id, source_scan_id],
-        )?;
+        clone_graph_rows(tx, &source_scan_id, target_scan_id)?;
+        clone_evidence(tx, "diagnostic", &source_scan_id, target_scan_id)?;
         tx.execute(
             "INSERT INTO diagnostics(
                 scan_id, ordinal, id, severity, code, message, path, adapter, raw_json
@@ -1592,7 +1608,7 @@ fn cache_entry_metadata_rejection_check(
     Ok(None)
 }
 
-fn validate_snapshot_for_layer_on(
+pub(super) fn validate_snapshot_for_layer_on(
     connection: &Connection,
     layer: CacheLayer,
     snapshot_id: &str,
@@ -2023,7 +2039,45 @@ fn cache_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEventR
     })
 }
 
-fn now() -> String {
+pub(super) fn complete_safe_scan(
+    connection: &Connection,
+    scan_id: &str,
+    completed_at: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE scans SET status='completed', completed_at=?2, project_code_executed=0
+          WHERE id=?1",
+        params![scan_id, completed_at],
+    )
+}
+
+/// Makes the stored snapshot the one of the scan, which has no rows of its own.
+pub(super) fn attach_scan_to_snapshot(
+    connection: &Connection,
+    scan_id: &str,
+    snapshot_id: &str,
+    completed_at: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "INSERT INTO snapshot_sources(
+            source_kind, source_attempt_id, snapshot_id, promoted_at
+         ) VALUES ('scan', ?1, ?2, ?3)",
+        params![scan_id, snapshot_id, completed_at],
+    )
+}
+
+pub(super) fn select_latest_successful(
+    connection: &Connection,
+    scan_id: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "INSERT INTO current_successful(singleton, scan_id) VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET scan_id=excluded.scan_id",
+        [scan_id],
+    )
+}
+
+pub(super) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 

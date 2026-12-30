@@ -1,26 +1,36 @@
 //! Disposable, atomic checkpoints for independently validated analysis units.
 //!
 //! These files are acceleration data, never a published Store snapshot or an
-//! operation lease. Every read must pass the worker protocol validator again.
+//! operation lease. Events that the Store takes from them must pass the worker
+//! protocol validator again, unless the scan before noted the digest of events
+//! that passed it.
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use depgraph_protocol::plain_length;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::worker::{EncodedEvent, WorkerEvents};
+use crate::{
+    repeated_scan::CompletedScanRecord,
+    worker::{EncodedEvent, WorkerEvents},
+};
 
 const CONTRACT: &str = "depgraph-analysis-checkpoint-v1";
 const MAX_ENTRIES: usize = 4_096;
+/// How much of a checkpoint is in memory while its events are visited, unless
+/// one of them is longer.
+const VISITED_BYTES: u64 = if cfg!(test) { 64 } else { 8 << 20 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,89 +101,76 @@ struct EventKindOnly<'a> {
     event: Option<Cow<'a, str>>,
 }
 
+/// Where the events that a unit returned are stored.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredEvents {
+    pub key: UnitCheckpointKey,
+    pub payload_digest: String,
+    pub count: u64,
+}
+
+impl StoredEvents {
+    /// Whether the checkpoint file still holds the events. Reads the file, but
+    /// parses nothing.
+    pub(crate) fn are_unchanged(&self, checkpoints: &UnitCheckpointStore) -> bool {
+        checkpoints
+            .holds_payload(&self.key, &self.payload_digest)
+            .unwrap_or(false)
+    }
+
+    /// Calls `visit` with the JSON texts of the events, some at a time and in
+    /// order. Fails, possibly after the last call, when the checkpoint has
+    /// changed.
+    pub(crate) fn visit(
+        &self,
+        checkpoints: &UnitCheckpointStore,
+        visit: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_in(&checkpoints.checkpoint_path(&self.key)?, checkpoints, visit)
+    }
+
+    fn visit_in(
+        &self,
+        path: &Path,
+        checkpoints: &UnitCheckpointStore,
+        visit: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        let events = checkpoints
+            .open_compact(path, &self.key, &self.payload_digest)?
+            .context("the checkpoint holds something else")?;
+        visit_array(events, &self.payload_digest, visit)
+    }
+}
+
 /// Verified events read from a checkpoint file.
 pub(crate) enum RawCheckpointEvents {
-    /// Compact JSON byte buffer whose `events_range` slice is the verified
-    /// `[event0,event1,...]` array matching `payload_digest`.
-    RawArray {
-        bytes: Vec<u8>,
-        events_range: Range<usize>,
-    },
+    /// Compact JSON byte buffer whose array of events matches
+    /// `payload_digest`.
+    RawArray { bytes: Vec<u8>, events: JsonArray },
     /// Fallback materialized events (e.g. non-compact formatted JSON).
     Values(Vec<Value>),
 }
 
 impl RawCheckpointEvents {
-    pub(crate) fn raw_elements(&self) -> Option<JsonArrayElementIter<'_>> {
+    #[cfg(test)]
+    fn raw_elements(&self) -> Option<impl Iterator<Item = Result<&[u8]>>> {
         match self {
-            Self::RawArray {
-                bytes,
-                events_range,
-            } => JsonArrayElementIter::new(&bytes[events_range.clone()]),
+            Self::RawArray { bytes, events } => Some(
+                events
+                    .elements
+                    .iter()
+                    .map(|element| Ok(&bytes[element.clone()])),
+            ),
             Self::Values(_) => None,
         }
     }
 }
 
-pub(crate) struct JsonArrayElementIter<'a> {
-    inner: &'a [u8],
-    pos: usize,
-    done: bool,
-}
-
-impl<'a> JsonArrayElementIter<'a> {
-    fn new(array_bytes: &'a [u8]) -> Option<Self> {
-        if array_bytes.len() < 2
-            || array_bytes.first() != Some(&b'[')
-            || array_bytes.last() != Some(&b']')
-        {
-            return None;
-        }
-        Some(Self {
-            inner: &array_bytes[1..array_bytes.len() - 1],
-            pos: 0,
-            done: false,
-        })
-    }
-}
-
-impl<'a> Iterator for JsonArrayElementIter<'a> {
-    type Item = Result<&'a [u8]>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let start = skip_ws(self.inner, self.pos);
-        if start >= self.inner.len() {
-            self.done = true;
-            return None;
-        }
-        let Some(end) = skip_json_value(self.inner, start) else {
-            self.done = true;
-            return Some(Err(anyhow::anyhow!("malformed checkpoint JSON element")));
-        };
-        let after = skip_ws(self.inner, end);
-        if after >= self.inner.len() {
-            self.pos = self.inner.len();
-            self.done = true;
-        } else if self.inner[after] == b',' {
-            let next_start = skip_ws(self.inner, after + 1);
-            if next_start >= self.inner.len() {
-                self.done = true;
-                return Some(Err(anyhow::anyhow!(
-                    "trailing comma in checkpoint JSON events array"
-                )));
-            }
-            self.pos = next_start;
-        } else {
-            self.done = true;
-            return Some(Err(anyhow::anyhow!(
-                "unexpected token in checkpoint JSON events array"
-            )));
-        }
-        Some(Ok(&self.inner[start..end]))
-    }
+/// Where a JSON array and its elements stand in a text.
+pub(crate) struct JsonArray {
+    range: Range<usize>,
+    pub(crate) elements: Vec<Range<usize>>,
 }
 
 pub(crate) struct UnitCheckpointStore {
@@ -184,8 +181,60 @@ pub(crate) struct UnitCheckpointStore {
 /// A serialized stream that is invisible to checkpoint readers until its
 /// Store ingestion succeeds. Dropping it removes the private temporary file.
 pub(crate) struct StagedUnitCheckpoint {
+    pub(crate) stored: StoredEvents,
     file: tempfile::NamedTempFile,
     target: PathBuf,
+}
+
+impl StagedUnitCheckpoint {
+    pub(crate) fn events(&self) -> Box<StagedEvents> {
+        Box::new(StagedEvents {
+            stored: self.stored.clone(),
+            path: self.file.path().to_owned(),
+        })
+    }
+}
+
+/// The events of a checkpoint that is neither committed nor dropped yet.
+pub(crate) struct StagedEvents {
+    stored: StoredEvents,
+    path: PathBuf,
+}
+
+impl StagedEvents {
+    /// Has the events stay readable, whatever becomes of the checkpoint. Takes
+    /// neither room on the disk nor an open file.
+    pub(crate) fn keep(self) -> Result<KeptEvents> {
+        let directory = self.path.parent().context("the file has no directory")?;
+        // A link that a killed scan leaves is removed like a result of another scan.
+        let link = tempfile::Builder::new()
+            .prefix(STORED_RESULT_PREFIX)
+            .suffix(".json")
+            .make_in(directory, |link| fs::hard_link(&self.path, link))?
+            .into_temp_path();
+        Ok(KeptEvents {
+            stored: self.stored,
+            link,
+        })
+    }
+}
+
+/// See [`StagedEvents::keep`].
+pub(crate) struct KeptEvents {
+    stored: StoredEvents,
+    link: tempfile::TempPath,
+}
+
+impl KeptEvents {
+    /// Calls `visit` with the JSON texts of the events, some at a time and in
+    /// order.
+    pub(crate) fn visit(
+        &self,
+        checkpoints: &UnitCheckpointStore,
+        visit: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        self.stored.visit_in(&self.link, checkpoints, visit)
+    }
 }
 
 impl UnitCheckpointStore {
@@ -198,22 +247,9 @@ impl UnitCheckpointStore {
     ) -> Result<Option<Vec<crate::analysis_split::AnalysisSplitRefinement>>> {
         let path = self.directory.join(format!("refinements-{key}.json"));
         let limit = self.max_bytes.min(1024 * 1024);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = read_checkpoint_file(&path, limit)? else {
+            return Ok(None);
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit as u64
-        {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        open_checkpoint(&path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Ok(None);
-        }
         let Ok(value) = serde_json::from_slice::<RefinementCheckpoint>(&bytes) else {
             return Ok(None);
         };
@@ -281,53 +317,44 @@ impl UnitCheckpointStore {
         match self.read_raw(key)? {
             None => Ok(None),
             Some(RawCheckpointEvents::Values(events)) => Ok(Some(events)),
-            Some(RawCheckpointEvents::RawArray {
-                bytes,
-                events_range,
-            }) => Ok(serde_json::from_slice(&bytes[events_range]).ok()),
+            Some(RawCheckpointEvents::RawArray { bytes, events }) => {
+                Ok(serde_json::from_slice(&bytes[events.range]).ok())
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_raw(&self, key: &UnitCheckpointKey) -> Result<Option<RawCheckpointEvents>> {
+        Ok(self.read_raw_with_digest(key)?.map(|(events, _)| events))
     }
 
     /// Reads and authenticates a checkpoint without materializing `Vec<Value>`
     /// when the file uses compact JSON formatting (the default writer format).
-    pub(crate) fn read_raw(&self, key: &UnitCheckpointKey) -> Result<Option<RawCheckpointEvents>> {
-        let path = self.directory.join(format!("{}.json", key.digest()?));
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+    /// Answers with the digest of the events, too.
+    pub(crate) fn read_raw_with_digest(
+        &self,
+        key: &UnitCheckpointKey,
+    ) -> Result<Option<(RawCheckpointEvents, String)>> {
+        let path = self.checkpoint_path(key)?;
+        let Some(bytes) = read_checkpoint_file(&path, self.max_bytes)? else {
+            return Ok(None);
         };
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() > self.max_bytes as u64
-        {
-            return Ok(None);
-        }
-        let file = open_checkpoint(&path)?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(self.max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > self.max_bytes {
-            return Ok(None);
-        }
-        if let Some(events_range) = find_top_level_events_range(&bytes) {
-            let mut header_bytes = Vec::with_capacity(bytes.len() - events_range.len() + 2);
-            header_bytes.extend_from_slice(&bytes[..events_range.start]);
+        if let Some(events) = find_top_level_events(&bytes) {
+            let mut header_bytes = Vec::with_capacity(bytes.len() - events.range.len() + 2);
+            header_bytes.extend_from_slice(&bytes[..events.range.start]);
             header_bytes.extend_from_slice(b"[]");
-            header_bytes.extend_from_slice(&bytes[events_range.end..]);
+            header_bytes.extend_from_slice(&bytes[events.range.end..]);
             if let Ok(header) = serde_json::from_slice::<CheckpointHeader>(&header_bytes) {
                 if header.contract != CONTRACT || header.key != *key {
                     return Ok(None);
                 }
-                let raw_digest = format!("{:x}", Sha256::digest(&bytes[events_range.clone()]));
+                let raw_digest = format!("{:x}", Sha256::digest(&bytes[events.range.clone()]));
                 if raw_digest == header.payload_digest {
-                    if !complete_raw_stream(&bytes[events_range.clone()]) {
+                    if !complete_raw_stream(&bytes, &events.elements) {
                         return Ok(None);
                     }
-                    return Ok(Some(RawCheckpointEvents::RawArray {
-                        bytes,
-                        events_range,
-                    }));
+                    let events = RawCheckpointEvents::RawArray { bytes, events };
+                    return Ok(Some((events, raw_digest)));
                 }
             }
         }
@@ -341,17 +368,60 @@ impl UnitCheckpointStore {
         {
             return Ok(None);
         }
-        Ok(Some(RawCheckpointEvents::Values(checkpoint.events)))
+        let events = RawCheckpointEvents::Values(checkpoint.events);
+        Ok(Some((events, checkpoint.payload_digest)))
+    }
+
+    /// Whether the checkpoint of `key` is the file that [`Self::stage_encoded`]
+    /// writes for events with this digest. Reads the file, but parses nothing.
+    pub(crate) fn holds_payload(
+        &self,
+        key: &UnitCheckpointKey,
+        payload_digest: &str,
+    ) -> Result<bool> {
+        let Some(events) = self.open_compact(&self.checkpoint_path(key)?, key, payload_digest)?
+        else {
+            return Ok(false);
+        };
+        let mut hasher = Sha256::new();
+        io::copy(
+            &mut BufReader::with_capacity(1024 * 1024, events),
+            &mut hasher,
+        )?;
+        Ok(format!("{:x}", hasher.finalize()) == payload_digest)
+    }
+
+    /// The array of events in the file at `path`, if the rest of it is what
+    /// [`Self::stage_encoded`] writes for `key` and events with this digest.
+    fn open_compact(
+        &self,
+        path: &Path,
+        key: &UnitCheckpointKey,
+        payload_digest: &str,
+    ) -> Result<Option<io::Take<fs::File>>> {
+        let Some((mut file, bytes)) = open_checkpoint(path, self.max_bytes)? else {
+            return Ok(None);
+        };
+        let prefix = compact_prefix(key, payload_digest)?;
+        let Some(events_bytes) = bytes.checked_sub(prefix.len() as u64 + 1) else {
+            return Ok(None);
+        };
+        let mut observed_prefix = vec![0; prefix.len()];
+        file.read_exact(&mut observed_prefix)?;
+        let mut end = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut end)?;
+        if observed_prefix != prefix || end != *b"}" {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(prefix.len() as u64))?;
+        Ok(Some(file.take(events_bytes)))
     }
 
     /// 検証で一致しなかった読み出し元を破棄する。並行する整理で既に消えた場合も成功。
     pub(crate) fn invalidate(&self, key: &UnitCheckpointKey) -> Result<()> {
-        let path = self.directory.join(format!("{}.json", key.digest()?));
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("failed to invalidate a stale analysis checkpoint"),
-        }
+        remove_if_present(&self.checkpoint_path(key)?)
+            .context("failed to invalidate a stale analysis checkpoint")
     }
 
     /// Stage a supervisor-validated stream directly from compact [`WorkerEvents`]
@@ -361,25 +431,32 @@ impl UnitCheckpointStore {
         key: &UnitCheckpointKey,
         events: &WorkerEvents,
     ) -> Result<Option<StagedUnitCheckpoint>> {
+        let staged = self.write_staged(key, events)?;
+        if let Some(staged) = &staged {
+            staged.file.as_file().sync_all()?;
+        }
+        Ok(staged)
+    }
+
+    /// Like [`Self::stage_encoded`], but the file may be cut or lost if the
+    /// system crashes.
+    fn write_staged(
+        &self,
+        key: &UnitCheckpointKey,
+        events: &WorkerEvents,
+    ) -> Result<Option<StagedUnitCheckpoint>> {
         let encoded = events.as_encoded();
         if !complete_stream_encoded(encoded) {
             bail!("cannot checkpoint an incomplete analysis unit");
         }
         let digest = payload_digest_encoded(encoded);
-        let mut prefix = Vec::with_capacity(512);
-        prefix.extend_from_slice(br#"{"contract":"#);
-        serde_json::to_writer(&mut prefix, CONTRACT)?;
-        prefix.extend_from_slice(br#","key":"#);
-        serde_json::to_writer(&mut prefix, key)?;
-        prefix.extend_from_slice(br#","payload_digest":"#);
-        serde_json::to_writer(&mut prefix, &digest)?;
-        prefix.extend_from_slice(br#","events":["#);
+        let prefix = compact_prefix(key, &digest)?;
         let events_bytes = encoded
             .iter()
             .fold(encoded.len().saturating_sub(1), |total, event| {
                 total.saturating_add(event.as_json().len())
             });
-        let total_bytes = prefix.len().saturating_add(events_bytes).saturating_add(2);
+        let total_bytes = prefix.len().saturating_add(events_bytes).saturating_add(3);
         if total_bytes > self.max_bytes {
             return Ok(None);
         }
@@ -387,6 +464,7 @@ impl UnitCheckpointStore {
         {
             let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file_mut());
             writer.write_all(&prefix)?;
+            writer.write_all(b"[")?;
             for (index, event) in encoded.iter().enumerate() {
                 if index > 0 {
                     writer.write_all(b",")?;
@@ -396,9 +474,45 @@ impl UnitCheckpointStore {
             writer.write_all(b"]}")?;
             writer.flush()?;
         }
-        file.as_file().sync_all()?;
-        let target = self.directory.join(format!("{}.json", key.digest()?));
-        Ok(Some(StagedUnitCheckpoint { file, target }))
+        let target = self.checkpoint_path(key)?;
+        Ok(Some(StagedUnitCheckpoint {
+            stored: StoredEvents {
+                key: key.clone(),
+                payload_digest: digest,
+                count: encoded.len() as u64,
+            },
+            file,
+            target,
+        }))
+    }
+
+    /// Stores what the unit returned in the scan, for the next scan to compare
+    /// with. No unit has the key of the file, so the events never stand for a
+    /// run. No other scan has it either: the events hold the ID of their scan,
+    /// and a scan that fails must not replace those of the last completed one.
+    /// `None` when they are too large.
+    pub(crate) fn store_result(
+        &self,
+        scan_id: &str,
+        unit_id: &str,
+        events: &WorkerEvents,
+    ) -> Result<Option<StoredEvents>> {
+        let key = UnitCheckpointKey {
+            unit_id: format!("{STORED_RESULT_UNIT}{unit_id}"),
+            input_digest: scan_id.to_owned(),
+            execution_digest: String::new(),
+            root_digest: String::new(),
+            reference_digest: None,
+            lockfile_digest: None,
+            declaration_digest: None,
+        };
+        // Every reader checks the digest, so the file need not reach the disk.
+        let Some(staged) = self.write_staged(&key, events)? else {
+            return Ok(None);
+        };
+        let stored = staged.stored.clone();
+        self.commit_without_prune(staged)?;
+        Ok(Some(stored))
     }
 
     /// Stage a supervisor-validated stream without making it reusable yet.
@@ -426,8 +540,16 @@ impl UnitCheckpointStore {
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
-        let target = self.directory.join(format!("{}.json", key.digest()?));
-        Ok(Some(StagedUnitCheckpoint { file, target }))
+        let target = self.checkpoint_path(key)?;
+        Ok(Some(StagedUnitCheckpoint {
+            stored: StoredEvents {
+                key: key.clone(),
+                payload_digest: checkpoint.payload_digest,
+                count: events.len() as u64,
+            },
+            file,
+            target,
+        }))
     }
 
     /// Publish only after Store has accepted the complete unit atomically.
@@ -469,6 +591,7 @@ impl UnitCheckpointStore {
             let Some(stem) = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.starts_with(STORED_RESULT_PREFIX))
                 .filter(|_| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
             else {
                 continue;
@@ -495,6 +618,26 @@ impl UnitCheckpointStore {
     }
 }
 
+/// Removes a file, which another scan may have removed already.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
+/// Drops the checkpoints that no longer count when it goes out of scope. That
+/// is once all are written, and none is read any more.
+pub(crate) struct PruneGuard(pub Arc<UnitCheckpointStore>);
+
+impl Drop for PruneGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.prune() {
+            tracing::warn!(%error, "analysis checkpoint directory could not be pruned");
+        }
+    }
+}
+
 fn remove_oldest(
     mut entries: Vec<(std::time::SystemTime, PathBuf, u64)>,
     max_count: usize,
@@ -509,11 +652,7 @@ fn remove_oldest(
         if count <= max_count && total <= max_total {
             break;
         }
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        remove_if_present(&path)?;
         total = total.saturating_sub(size);
         count -= 1;
     }
@@ -541,6 +680,16 @@ pub(crate) struct LockfileReadIndex {
 pub(crate) const LOCKFILE_READ_INDEX_CONTRACT: &str = "depgraph-lockfile-read-index-v1";
 const SIDE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const SIDE_FILE_PREFIXES: [&str; 3] = ["lockfile-reads-", "node-modules-probes-", "unit-key-"];
+/// The names of the files of [`UnitCheckpointStore::store_result`]. The next
+/// scan removes those that no record of a completed scan names.
+const STORED_RESULT_PREFIX: &str = "returned-";
+/// What stands before the unit ID in their keys.
+const STORED_RESULT_UNIT: &str = "returned:";
+/// There is one such file for all checkpoints. Without the extension of a
+/// checkpoint, it is neither listed as one nor pruned.
+const COMPLETED_SCAN_FILE: &str = "completed-scan";
+/// It has up to about 2 KiB for each unit.
+const COMPLETED_SCAN_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// The `node_modules` paths the last stored runs of a witness-neutral key
 /// probed, most recent first.  Like [`LockfileReadIndex`] it only names what
@@ -587,10 +736,8 @@ impl UnitCheckpointStore {
     /// Whether a checkpoint file exists for `key`; reading it still
     /// authenticates the content.
     pub(crate) fn contains(&self, key: &UnitCheckpointKey) -> bool {
-        key.digest().is_ok_and(|digest| {
-            fs::symlink_metadata(self.directory.join(format!("{digest}.json")))
-                .is_ok_and(|metadata| metadata.is_file())
-        })
+        self.checkpoint_path(key)
+            .is_ok_and(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()))
     }
 
     /// A missing, oversized, malformed or mismatched index is absent; the
@@ -631,28 +778,87 @@ impl UnitCheckpointStore {
         self.write_side_file(&self.unit_key_record_path(&record.unit), record)
     }
 
-    fn read_side_file<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
-        let limit = self.max_bytes.min(SIDE_FILE_MAX_BYTES);
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > limit as u64 {
-            return Ok(None);
+    fn checkpoint_path(&self, key: &UnitCheckpointKey) -> Result<PathBuf> {
+        let is_result = key.unit_id.starts_with(STORED_RESULT_UNIT);
+        let prefix = if is_result { STORED_RESULT_PREFIX } else { "" };
+        let name = format!("{prefix}{}.json", key.digest()?);
+        Ok(self.directory.join(name))
+    }
+
+    /// Removes every file of [`Self::store_result`] but those of `kept`.
+    pub(crate) fn remove_results_except<'a>(
+        &self,
+        kept: impl IntoIterator<Item = &'a UnitCheckpointKey>,
+    ) -> Result<()> {
+        let kept = kept
+            .into_iter()
+            .map(|key| self.checkpoint_path(key))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let is_result = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(STORED_RESULT_PREFIX));
+            if is_result && !kept.contains(&entry.path()) {
+                remove_if_present(&entry.path())?;
+            }
         }
-        let mut bytes = Vec::new();
-        open_checkpoint(path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok((bytes.len() <= limit)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten())
+        Ok(())
+    }
+
+    fn completed_scan_path(&self) -> PathBuf {
+        self.directory.join(COMPLETED_SCAN_FILE)
+    }
+
+    /// The record of the scan before, unless a part of it is missing or changed.
+    pub(crate) fn read_completed_scan(&self) -> Option<CompletedScanRecord> {
+        let sealed: SealedScanRecord<CompletedScanRecord> = self
+            .read_side_file_up_to(COMPLETED_SCAN_MAX_BYTES, &self.completed_scan_path())
+            .ok()??;
+        let digest = json_digest(&sealed.record).ok()?;
+        (digest == sealed.digest).then_some(sealed.record)
+    }
+
+    pub(crate) fn write_completed_scan(&self, record: &CompletedScanRecord) -> Result<()> {
+        self.write_side_file_up_to(
+            COMPLETED_SCAN_MAX_BYTES,
+            &self.completed_scan_path(),
+            &SealedScanRecord {
+                digest: json_digest(record)?,
+                record,
+            },
+        )
+    }
+
+    fn read_side_file<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
+        self.read_side_file_up_to(SIDE_FILE_MAX_BYTES, path)
+    }
+
+    fn read_side_file_up_to<T: serde::de::DeserializeOwned>(
+        &self,
+        limit: usize,
+        path: &Path,
+    ) -> Result<Option<T>> {
+        let limit = self.max_bytes.min(limit);
+        Ok(
+            read_checkpoint_file(path, limit)?
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        )
     }
 
     fn write_side_file(&self, path: &Path, value: &impl Serialize) -> Result<()> {
+        self.write_side_file_up_to(SIDE_FILE_MAX_BYTES, path, value)
+    }
+
+    fn write_side_file_up_to(
+        &self,
+        limit: usize,
+        path: &Path,
+        value: &impl Serialize,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec(value)?;
-        if bytes.len() > self.max_bytes.min(SIDE_FILE_MAX_BYTES) {
+        if bytes.len() > self.max_bytes.min(limit) {
             return Ok(());
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
@@ -754,6 +960,19 @@ pub(crate) fn valid_lockfile_reads(reads: &Value) -> bool {
     }
 }
 
+/// A record with the digest of its JSON. A field that is lost would otherwise
+/// read as its default.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SealedScanRecord<R> {
+    digest: String,
+    record: R,
+}
+
+fn json_digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RefinementCheckpoint {
@@ -763,23 +982,45 @@ struct RefinementCheckpoint {
     refinements: Vec<crate::analysis_split::AnalysisSplitRefinement>,
 }
 
-/// The Go build cache one scan shares across its package-scoped units.
+/// A cache directory that one scan shares across the units of one adapter.
 ///
 /// `go list -export` of a package-bounded unit compiles the export data of
 /// every dependency it references; without a shared cache each unit of the
-/// same module recompiles the same dependencies.  The cache is acceleration
+/// same module recompiles the same dependencies.  Web units of one workspace
+/// read the same context files; without a shared cache each unit prepares
+/// them again.  The cache is acceleration
 /// data for one scan only: it is created beside the checkpoints of the Store
 /// (or in the system temporary directory when the Store has no directory or
 /// lies inside the scan root, which the Go worker rejects), it is private to
 /// the process, and it is removed when the scan's execution ends.
 pub(crate) struct ScanBuildCache {
+    /// Tells other scans that the directory is in use. It is released before the
+    /// directory is removed, which Windows needs.
+    _in_use: Option<fs::File>,
     directory: tempfile::TempDir,
 }
 
 impl ScanBuildCache {
-    /// Open a fresh cache directory outside `root`.  Returns `None` when no
+    /// Open a fresh Go build cache outside `root`.  Returns `None` when no
     /// admissible directory exists; the worker then keeps its private cache.
     pub fn open(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        Self::open_named("go-build-cache", store_path, root)
+    }
+
+    /// Open a fresh cache for the Web units, like [`Self::open`]. Without it
+    /// each unit prepares its context files itself.
+    pub fn open_web(store_path: Option<&Path>, root: &Path) -> Option<Self> {
+        let mut cache = Self::open_named(WEB_SCAN_CACHE, store_path, root)?;
+        let in_use = fs::File::create_new(cache.path().join(IN_USE_FILE)).ok()?;
+        if let Err(error) = in_use.try_lock() {
+            tracing::debug!(%error, "the Web scan cache is not marked as in use");
+        }
+        cache._in_use = Some(in_use);
+        remove_abandoned_web_caches(cache.path());
+        Some(cache)
+    }
+
+    fn open_named(name: &str, store_path: Option<&Path>, root: &Path) -> Option<Self> {
         let root = root.canonicalize().ok()?;
         let mut bases = Vec::new();
         if let Some(parent) = store_path
@@ -788,7 +1029,7 @@ impl ScanBuildCache {
         {
             let base = parent.join(".depgraph");
             if ensure_directory(&base).is_ok() {
-                bases.push(base.join("go-build-cache-v1"));
+                bases.push(base.join(format!("{name}-v1")));
             }
         }
         bases.push(std::env::temp_dir());
@@ -804,17 +1045,110 @@ impl ScanBuildCache {
             {
                 return None;
             }
-            tempfile::Builder::new()
-                .prefix("depgraph-go-build-cache-")
-                .tempdir_in(&base)
-                .ok()
-                .map(|directory| Self { directory })
+            let prefix = scan_cache_prefix(name);
+            let mut directory = tempfile::Builder::new();
+            directory
+                .prefix(&prefix)
+                .rand_bytes(SCAN_CACHE_RANDOM_CHARS);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                directory.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let directory = directory.tempdir_in(&base).ok()?;
+            Some(Self {
+                _in_use: None,
+                directory,
+            })
         })
     }
 
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
+}
+
+const WEB_SCAN_CACHE: &str = "web-scan-cache";
+const IN_USE_FILE: &str = "in-use";
+/// Long enough that nobody gives another directory such a name.
+const SCAN_CACHE_RANDOM_CHARS: usize = 16;
+
+fn scan_cache_prefix(name: &str) -> String {
+    format!("depgraph-{name}-")
+}
+
+/// A scan that is killed cannot remove its directory, so later scans remove the
+/// ones beside their `own`.  That can be the system temporary directory, which
+/// other users and programs share.
+fn remove_abandoned_web_caches(own: &Path) {
+    let (Some(base), Ok(own)) = (own.parent(), fs::symlink_metadata(own)) else {
+        return;
+    };
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        if is_web_scan_cache(&entry.file_name())
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| is_old_directory_of_same_user(&metadata, &own))
+            && is_left_unused(&entry.path())
+            && let Err(error) = remove_marked_directory(&entry.path())
+        {
+            tracing::debug!(%error, "abandoned Web scan cache could not be removed");
+        }
+    }
+}
+
+fn is_web_scan_cache(directory_name: &std::ffi::OsStr) -> bool {
+    directory_name
+        .to_str()
+        .and_then(|name| name.strip_prefix(&scan_cache_prefix(WEB_SCAN_CACHE)))
+        .is_some_and(|random| {
+            random.len() == SCAN_CACHE_RANDOM_CHARS
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+fn is_old_directory_of_same_user(metadata: &fs::Metadata, own: &fs::Metadata) -> bool {
+    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    #[cfg(unix)]
+    let is_same_user = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == own.uid()
+    };
+    // The temporary directory of Windows belongs to one user.
+    #[cfg(not(unix))]
+    let is_same_user = own.is_dir();
+    is_same_user
+        && metadata.is_dir()
+        && metadata
+            .modified()
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER))
+}
+
+/// Whether a scan marked the directory as in use and has ended since. A
+/// directory without the mark can be of another program, and where files cannot
+/// be locked a scan may still run, so both stay.
+fn is_left_unused(directory: &Path) -> bool {
+    let mark = directory.join(IN_USE_FILE);
+    fs::symlink_metadata(&mark).is_ok_and(|metadata| metadata.is_file())
+        // A network file system locks only a file that is open for writing.
+        && fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mark)
+            .is_ok_and(|file| file.try_lock().is_ok())
+}
+
+/// Remove the mark last, so that a later scan can go on when this stops halfway.
+fn remove_marked_directory(directory: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if entry.file_name() != IN_USE_FILE {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(directory)
 }
 
 #[cfg(windows)]
@@ -835,15 +1169,97 @@ fn ensure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_checkpoint(path: &Path) -> Result<fs::File> {
+/// The regular file at `path` with its length, unless there is none or it is
+/// longer than `limit`. Something else in its place is not opened. It is an
+/// error when the file is replaced or removed meanwhile.
+fn open_checkpoint(path: &Path, limit: usize) -> Result<Option<(fs::File, u64)>> {
+    let is_checkpoint =
+        |metadata: &fs::Metadata| metadata.is_file() && metadata.len() <= limit as u64;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_checkpoint(&metadata) => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // A pipe that has replaced the file meanwhile would wait for a writer.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    Ok(is_checkpoint(&metadata).then_some((file, metadata.len())))
+}
+
+/// The bytes of the file that [`open_checkpoint`] opens.
+fn read_checkpoint_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let Some((file, length)) = open_checkpoint(path, limit)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= limit).then_some(bytes))
+}
+
+/// A compact checkpoint file up to its array of events.
+fn compact_prefix(key: &UnitCheckpointKey, payload_digest: &str) -> Result<Vec<u8>> {
+    let mut prefix = Vec::with_capacity(512);
+    prefix.extend_from_slice(br#"{"contract":"#);
+    serde_json::to_writer(&mut prefix, CONTRACT)?;
+    prefix.extend_from_slice(br#","key":"#);
+    serde_json::to_writer(&mut prefix, key)?;
+    prefix.extend_from_slice(br#","payload_digest":"#);
+    serde_json::to_writer(&mut prefix, payload_digest)?;
+    prefix.extend_from_slice(br#","events":"#);
+    Ok(prefix)
+}
+
+/// Calls `visit` with the texts of the elements of a compact JSON array, some at
+/// a time and in order. Fails, possibly after the last call, if it is no array
+/// or has another digest than `payload_digest`.
+fn visit_array(
+    mut array: impl Read,
+    payload_digest: &str,
+    mut visit: impl FnMut(&[&str]) -> Result<()>,
+) -> Result<()> {
+    let mut hasher = Sha256::new();
+    let mut text = Vec::new();
+    loop {
+        let read = Read::by_ref(&mut array)
+            .take(VISITED_BYTES)
+            .read_to_end(&mut text)?;
+        hasher.update(&text[text.len() - read..]);
+        // An element is complete once the character after it is there.
+        let (elements, rest) = complete_elements(&text)?;
+        visit(&elements)?;
+        if read == 0 {
+            ensure!(
+                text[rest..] == *b"]" && format!("{:x}", hasher.finalize()) == payload_digest,
+                "the checkpoint holds other events"
+            );
+            return Ok(());
+        }
+        text.drain(..rest);
+    }
+}
+
+/// The first elements of a compact JSON array, whose `[` or next `,` is the
+/// first byte of `text`, and the place of the byte after them. The last element
+/// may be missing because `text` ends in it.
+fn complete_elements(text: &[u8]) -> Result<(Vec<&str>, usize)> {
+    let mut elements = Vec::new();
+    let mut end = 0;
+    while matches!(text.get(end), Some(b'[' | b','))
+        && let Some(next) = skip_json_value(text, end + 1)
+        && next < text.len()
+    {
+        elements.push(std::str::from_utf8(&text[end + 1..next])?);
+        end = next;
+    }
+    Ok((elements, end))
 }
 
 fn payload_digest(events: &[Value]) -> Result<String> {
@@ -873,29 +1289,14 @@ fn complete_stream_encoded(events: &[EncodedEvent]) -> bool {
         && events.last().and_then(EncodedEvent::name) == Some("scan_completed")
 }
 
-fn complete_raw_stream(array_bytes: &[u8]) -> bool {
-    let Some(iter) = JsonArrayElementIter::new(array_bytes) else {
-        return false;
+fn complete_raw_stream(bytes: &[u8], elements: &[Range<usize>]) -> bool {
+    let is_event = |element: Option<&Range<usize>>, name: &str| {
+        element.is_some_and(|element| {
+            serde_json::from_slice::<EventKindOnly<'_>>(&bytes[element.clone()])
+                .is_ok_and(|value| value.event.as_deref() == Some(name))
+        })
     };
-    let mut first = None;
-    let mut last = None;
-    for item in iter {
-        let Ok(elem) = item else {
-            return false;
-        };
-        if first.is_none() {
-            first = Some(elem);
-        }
-        last = Some(elem);
-    }
-    let (Some(first), Some(last)) = (first, last) else {
-        return false;
-    };
-    let first_ok = serde_json::from_slice::<EventKindOnly<'_>>(first)
-        .is_ok_and(|value| value.event.as_deref() == Some("scan_started"));
-    let last_ok = serde_json::from_slice::<EventKindOnly<'_>>(last)
-        .is_ok_and(|value| value.event.as_deref() == Some("scan_completed"));
-    first_ok && last_ok
+    is_event(elements.first(), "scan_started") && is_event(elements.last(), "scan_completed")
 }
 
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -910,19 +1311,40 @@ fn skip_json_string(bytes: &[u8], pos: usize) -> Option<usize> {
         return None;
     }
     let mut index = pos + 1;
-    while index < bytes.len() {
-        match bytes[index] {
+    loop {
+        index += plain_length(bytes.get(index..)?);
+        index += match bytes.get(index)? {
             b'"' => return Some(index + 1),
-            b'\\' => {
-                index += 2;
-                if index > bytes.len() {
-                    return None;
-                }
+            b'\\' => 2,
+            _ => 1,
+        };
+    }
+}
+
+/// The JSON array that starts at `start`, with nothing of its elements checked
+/// but where they end.
+fn json_array(bytes: &[u8], start: usize) -> Option<JsonArray> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut elements = Vec::new();
+    let mut pos = skip_ws(bytes, start + 1);
+    if bytes.get(pos) != Some(&b']') {
+        loop {
+            let end = skip_json_value(bytes, pos)?;
+            elements.push(pos..end);
+            pos = skip_ws(bytes, end);
+            match bytes.get(pos)? {
+                b',' => pos = skip_ws(bytes, pos + 1),
+                b']' => break,
+                _ => return None,
             }
-            _ => index += 1,
         }
     }
-    None
+    Some(JsonArray {
+        range: start..pos + 1,
+        elements,
+    })
 }
 
 fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -966,13 +1388,13 @@ fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
+fn find_top_level_events(bytes: &[u8]) -> Option<JsonArray> {
     let mut pos = skip_ws(bytes, 0);
     if bytes.get(pos) != Some(&b'{') {
         return None;
     }
     pos += 1;
-    let mut events_range = None;
+    let mut events = None;
     loop {
         pos = skip_ws(bytes, pos);
         if bytes.get(pos) == Some(&b'}') {
@@ -986,13 +1408,14 @@ fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
             return None;
         }
         let value_start = skip_ws(bytes, pos + 1);
-        let value_end = skip_json_value(bytes, value_start)?;
-        if &bytes[key_start..key_end] == br#""events""# {
-            if events_range.is_some() || bytes.get(value_start) != Some(&b'[') {
+        let value_end = if &bytes[key_start..key_end] == br#""events""# {
+            if events.is_some() {
                 return None;
             }
-            events_range = Some(value_start..value_end);
-        }
+            events.insert(json_array(bytes, value_start)?).range.end
+        } else {
+            skip_json_value(bytes, value_start)?
+        };
         pos = skip_ws(bytes, value_end);
         match bytes.get(pos) {
             Some(&b',') => pos += 1,
@@ -1006,7 +1429,7 @@ fn find_top_level_events_range(bytes: &[u8]) -> Option<Range<usize>> {
     if skip_ws(bytes, pos) != bytes.len() {
         return None;
     }
-    events_range
+    events
 }
 
 #[cfg(test)]
@@ -1051,6 +1474,64 @@ mod tests {
             checkpoint.is_file(),
             "the oldest checkpoint survives side files"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_result_is_visited_in_order_and_only_if_intact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&temp.path().join("scan.sqlite"), 1 << 20)?;
+        // Some events are longer than one read, and some reads end in one.
+        let event =
+            |name: &str, length| json!({"event": name, "text": "],\"\u{3042}".repeat(length)});
+        let events = std::iter::once(event("scan_started", 0))
+            .chain((0..18).map(|index| event("custom", index * 3)))
+            .chain([event("scan_completed", 1)])
+            .collect::<Vec<_>>();
+        let result = WorkerEvents::from(events.clone());
+        let stored = store
+            .store_result("scan", "python:.", &result)?
+            .context("the result was not stored")?;
+        // Another scan that returns the same does not replace it.
+        let other = store
+            .store_result("other", "python:.", &result)?
+            .context("the result was not stored")?;
+        assert_ne!(other.key, stored.key);
+        store.remove_results_except([&stored.key])?;
+        assert!(store.contains(&stored.key) && !store.contains(&other.key));
+        assert_eq!(stored.count, 20);
+        let mut visited = Vec::new();
+        let mut visits = 0;
+        stored.visit(&store, |texts| {
+            visits += 1;
+            for text in texts {
+                visited.push(serde_json::from_str::<Value>(text)?);
+            }
+            Ok(())
+        })?;
+        assert!(visits > 1);
+        assert_eq!(visited, events);
+
+        let path = store.checkpoint_path(&stored.key)?;
+        let text = fs::read_to_string(&path)?;
+        fs::write(&path, text.replacen("custom", "forged", 1))?;
+        assert!(stored.visit(&store, |_| Ok(())).is_err());
+        fs::remove_file(&path)?;
+        assert!(stored.visit(&store, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_elements_with_a_byte_after_them_are_complete() -> Result<()> {
+        let of = |text: &'static str| complete_elements(text.as_bytes());
+        assert_eq!(
+            of("[1,\"a,]\",{\"b\":[2]}]")?,
+            (vec!["1", "\"a,]\"", "{\"b\":[2]}"], 18)
+        );
+        assert_eq!(of("[1,22")?, (vec!["1"], 2));
+        assert_eq!(of(",22")?, (vec![], 0));
+        assert_eq!(of("[]")?, (vec![], 0));
+        assert_eq!(of("")?, (vec![], 0));
         Ok(())
     }
 
@@ -1255,6 +1736,149 @@ mod tests {
                 .starts_with(std::env::temp_dir().canonicalize()?)
         );
         assert!(ScanBuildCache::open(None, root.path()).is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_scan_cache_removes_the_directories_that_killed_scans_left() -> Result<()> {
+        let store_dir = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let store_path = store_dir.path().join("scan.sqlite");
+        let two_days = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        // Without a Store the cache is in the system temporary directory.
+        for store_path in [Some(store_path.as_path()), None] {
+            let make_old = |directory: &Path| -> Result<()> {
+                fs::write(directory.join("source.json"), "{}")?;
+                let old = std::time::SystemTime::now() - two_days;
+                Ok(fs::File::open(directory)?.set_modified(old)?)
+            };
+            let running = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            make_old(running.path())?;
+            let ScanBuildCache {
+                _in_use: lock,
+                directory: killed,
+            } = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            // A child of another test can have inherited the file.
+            lock.expect("a lock").unlock()?;
+            let killed = killed.keep();
+            make_old(&killed)?;
+            let base = running.path().parent().expect("a parent");
+            let unrelated = [
+                "depgraph-web-scan-cache-of-mine-",
+                "depgraph-go-build-cache-",
+                // The name of a cache, but no scan marked it.
+                "depgraph-web-scan-cache-",
+            ]
+            .map(|prefix| {
+                tempfile::Builder::new()
+                    .prefix(prefix)
+                    .rand_bytes(SCAN_CACHE_RANDOM_CHARS)
+                    .tempdir_in(base)
+            });
+
+            for unrelated in &unrelated {
+                make_old(unrelated.as_ref().expect("a directory").path())?;
+            }
+            let next = ScanBuildCache::open_web(store_path, root.path()).expect("cache");
+            assert!(!killed.exists());
+            assert!(next.path().is_dir());
+            // A suspended scan writes nothing for long.
+            assert!(running.path().join("source.json").is_file());
+            for unrelated in &unrelated {
+                let unrelated = unrelated.as_ref().expect("a directory").path();
+                assert!(unrelated.join("source.json").is_file());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_record_that_has_lost_a_field_is_not_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
+        let record: CompletedScanRecord = serde_json::from_value(json!({
+            "contract": "contract", "inputs": {"all": "all", "setup": "setup"},
+            "snapshot_id": "snapshot", "results": {"unit": "digest"}, "stored_results": {},
+            "checkpoints": {"unit": {
+                "events": {"key": key(), "payload_digest": "digest", "count": 2},
+                "is_partial": true,
+                "include_targets": [
+                    {"source": "src/lib.rs", "specifier": "page.html", "is_resolved": true},
+                ],
+            }},
+        }))?;
+        store.write_completed_scan(&record)?;
+        assert_eq!(store.read_completed_scan(), Some(record));
+
+        let path = store.completed_scan_path();
+        let written: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for field in ["include_targets", "is_partial"] {
+            let mut changed = written.clone();
+            let known = changed["record"]["checkpoints"]["unit"].as_object_mut();
+            assert!(known.is_some_and(|known| known.remove(field).is_some()));
+            fs::write(&path, serde_json::to_vec(&changed)?)?;
+            assert_eq!(store.read_completed_scan(), None, "{field}");
+        }
+        Ok(())
+    }
+
+    // A pipe that nobody writes to would block whoever opens it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_is_not_opened() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
+        for path in [store.checkpoint_path(&key())?, store.completed_scan_path()] {
+            let is_made = std::process::Command::new("mkfifo").arg(path).status()?;
+            assert!(is_made.success());
+        }
+        let (sender, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let is_held = store.holds_payload(&key(), "digest").ok();
+            let is_absent = store.read_raw(&key()).is_ok_and(|events| events.is_none());
+            sender.send((is_held, is_absent, store.read_completed_scan()))
+        });
+        let observed = finished.recv_timeout(std::time::Duration::from_secs(30))?;
+        assert_eq!(observed, (Some(false), true, None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_payload_is_held_only_while_the_file_has_the_same_bytes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = UnitCheckpointStore::open(&directory.path().join("graph.db"), 1024 * 1024)?;
+        let staged = store
+            .stage_encoded(&key(), &events().into())?
+            .context("not staged")?;
+        let digest = staged.stored.payload_digest.clone();
+        let path = staged.target.clone();
+        assert!(!store.holds_payload(&key(), &digest)?);
+        store.commit_without_prune(staged)?;
+        assert!(store.holds_payload(&key(), &digest)?);
+        assert_eq!(
+            store
+                .read_raw_with_digest(&key())?
+                .map(|(_, digest)| digest),
+            Some(digest.clone())
+        );
+        assert!(!store.holds_payload(&key(), &"0".repeat(64))?);
+
+        let bytes = fs::read(&path)?;
+        let mut other_event = bytes.clone();
+        *other_event.iter_mut().nth_back(3).context("no event")? ^= 1;
+        let mut other_key = bytes.clone();
+        other_key[60] ^= 1;
+        for changed in [
+            other_event,
+            other_key,
+            [&bytes[..], b"\n"].concat(),
+            bytes[..bytes.len() - 1].to_vec(),
+            b"{}".to_vec(),
+        ] {
+            fs::write(&path, changed)?;
+            assert!(!store.holds_payload(&key(), &digest)?);
+        }
         Ok(())
     }
 

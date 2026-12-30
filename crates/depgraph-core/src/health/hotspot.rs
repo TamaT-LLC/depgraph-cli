@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ops::Range,
+};
 
 use depgraph_protocol::parallel::map_ahead;
 use depgraph_store::{EdgeEndpoints, GraphSnapshot, NodeRecord};
@@ -199,9 +202,9 @@ pub fn score_hotspots_cancellable(
     availability: HotspotLayerAvailability,
     maximum_subjects: usize,
     maximum_work: usize,
-    is_cancelled: impl FnMut() -> bool,
+    mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
-    score_hotspots_filtered_cancellable(
+    let ranked = rank_hotspots(
         &snapshot.nodes,
         snapshot,
         weights,
@@ -211,8 +214,10 @@ pub fn score_hotspots_cancellable(
         maximum_subjects,
         maximum_work,
         |_, _| true,
-        is_cancelled,
-    )
+        &mut is_cancelled,
+    )?;
+    let ids = ranked.ids(&mut is_cancelled)?;
+    ranked.findings(&ids, 0..ranked.len(), is_cancelled)
 }
 
 /// The edges that decide the fan, reverse-impact and runtime layers.
@@ -237,10 +242,27 @@ impl HotspotEdges for EdgeEndpoints {
     }
 }
 
-/// Scores the nodes of the [`HOTSPOT_SUBJECT_KINDS`] among `nodes`.
+/// Subjects by descending score, which become findings only on demand.
+pub(crate) struct RankedHotspots<'a> {
+    subjects: Vec<ScoredSubject<'a>>,
+    weights: HotspotWeights,
+    availability: HotspotLayerAvailability,
+    blockers: Vec<FindingBlocker>,
+    pub(crate) confidence: Confidence,
+}
+
+struct ScoredSubject<'a> {
+    node: &'a NodeRecord,
+    scores: HotspotLayerScores,
+    raw: [u64; 5],
+    path: Option<String>,
+}
+
+/// Scores the nodes of the [`HOTSPOT_SUBJECT_KINDS`] among `nodes`, and ranks
+/// those that `keep_subject` accepts.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_hotspots_filtered_cancellable(
-    nodes: &[NodeRecord],
+pub(crate) fn rank_hotspots<'a>(
+    nodes: &'a [NodeRecord],
     edges: &impl HotspotEdges,
     weights: HotspotWeights,
     churn: &BTreeMap<String, u64>,
@@ -250,7 +272,7 @@ pub(crate) fn score_hotspots_filtered_cancellable(
     maximum_work: usize,
     mut keep_subject: impl FnMut(&str, Option<&str>) -> bool,
     mut is_cancelled: impl FnMut() -> bool,
-) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
+) -> Result<RankedHotspots<'a>, HotspotAnalysisError> {
     weights
         .validate()
         .map_err(|_| HotspotAnalysisError::InvalidInput)?;
@@ -293,9 +315,6 @@ pub(crate) fn score_hotspots_filtered_cancellable(
         } else {
             0
         });
-    }
-    if subjects.is_empty() {
-        return Ok(Vec::new());
     }
     let fan_in_n = rank_normalize_basis_points(&fan_in);
     let fan_out_n = rank_normalize_basis_points(&fan_out);
@@ -340,36 +359,87 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             .cmp(&left.1.total)
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
-    let mut blockers_template = Vec::new();
+    let mut blockers = Vec::new();
     if !availability.churn {
-        blockers_template.push(FindingBlocker {
+        blockers.push(FindingBlocker {
             kind: BlockerKind::ChurnUnavailable,
             detail: "git churn was not available; layer contributed 0".to_owned(),
         });
     }
     if !availability.runtime {
-        blockers_template.push(FindingBlocker {
+        blockers.push(FindingBlocker {
             kind: BlockerKind::RuntimeNotObserved,
             detail: "runtime observation was not available; layer contributed 0".to_owned(),
         });
     }
-    let confidence =
-        apply_confidence_guards(false, false, &blockers_template).min(Confidence::Probable);
-    let weights_value = json!(weights.as_map());
-    let remediation_template = Remediation {
-        kind: "use-health-hotspots".to_owned(),
-        detail: "inspect layer evidence before treating rank as a deletion signal".to_owned(),
-    };
     let mut kept = Vec::with_capacity(scored.len());
     for (node, scores, raw) in scored {
         work.step(&mut is_cancelled)?;
         let path = node_path(node);
         if keep_subject(node.kind.as_str(), path.as_deref()) {
-            kept.push((node, scores, raw, path));
+            kept.push(ScoredSubject {
+                node,
+                scores,
+                raw,
+                path,
+            });
         }
     }
-    type Scored<'a> = (&'a NodeRecord, HotspotLayerScores, [u64; 5], Option<String>);
-    let finding = |(node, scores, raw, path): &Scored<'_>| {
+    Ok(RankedHotspots {
+        subjects: kept,
+        weights,
+        availability,
+        confidence: apply_confidence_guards(false, false, &blockers).min(Confidence::Probable),
+        blockers,
+    })
+}
+
+impl RankedHotspots<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.subjects.len()
+    }
+
+    /// The IDs of the findings, by rank.
+    pub(crate) fn ids(
+        &self,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<String>, HotspotAnalysisError> {
+        let weights = json!(self.weights.as_map());
+        let id = |subject: &ScoredSubject<'_>| {
+            finding_id(&FindingIdentity {
+                kind: FindingKind::Hotspot,
+                subject_id: subject.node.id.clone(),
+                profile_scope: None,
+                witness_key: json!({
+                    "subject_id": subject.node.id,
+                    "weights": weights,
+                }),
+            })
+        };
+        map_unless_cancelled(&self.subjects, id, is_cancelled)
+    }
+
+    /// The findings with these ranks. `ids` are those of all findings.
+    pub(crate) fn findings(
+        &self,
+        ids: &[String],
+        ranks: Range<usize>,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
+        let subjects = self.subjects[ranks.clone()].iter().zip(&ids[ranks]);
+        let subjects = subjects.collect::<Vec<_>>();
+        let finding = |&(subject, id): &(_, &String)| self.finding(subject, id.clone());
+        map_unless_cancelled(&subjects, finding, is_cancelled)
+    }
+
+    fn finding(&self, subject: &ScoredSubject<'_>, id: String) -> HealthFinding {
+        let (weights, availability) = (&self.weights, &self.availability);
+        let ScoredSubject {
+            node,
+            scores,
+            raw,
+            path,
+        } = subject;
         let location = path.clone().map(|path| SourceLocation {
             path,
             start_line: super::unused::span_position(node, "start_line"),
@@ -410,21 +480,12 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             },
             total: scores.total,
         };
-        let identity = FindingIdentity {
-            kind: FindingKind::Hotspot,
-            subject_id: node.id.clone(),
-            profile_scope: None,
-            witness_key: json!({
-                "subject_id": node.id,
-                "weights": weights_value,
-            }),
-        };
         let mut finding = HealthFinding {
-            id: finding_id(&identity),
+            id,
             kind: FindingKind::Hotspot,
             severity: FindingKind::Hotspot.default_severity(),
-            confidence,
-            subject_id: identity.subject_id,
+            confidence: self.confidence,
+            subject_id: node.id.clone(),
             subject_kind: node.kind.clone(),
             location,
             profile_scope: None,
@@ -443,27 +504,38 @@ pub(crate) fn score_hotspots_filtered_cancellable(
                 raw[4],
             ),
             hotspot_scores: Some(hotspot_scores),
-            blockers: blockers_template.clone(),
+            blockers: self.blockers.clone(),
             evidence: Vec::new(),
-            remediations: vec![remediation_template.clone()],
+            remediations: vec![Remediation {
+                kind: "use-health-hotspots".to_owned(),
+                detail: "inspect layer evidence before treating rank as a deletion signal"
+                    .to_owned(),
+            }],
             suppressions: Vec::new(),
             analyzer_version: HEALTH_ANALYZER_VERSION.to_owned(),
             fingerprint: String::new(),
         };
         finding.fingerprint = super::finding_fingerprint(&finding);
         finding
-    };
+    }
+}
+
+fn map_unless_cancelled<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    map: impl Fn(&'a T) -> R + Sync,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<Vec<R>, HotspotAnalysisError> {
     map_ahead(
-        &kept,
+        items,
         || (),
-        |(), subject| finding(subject),
-        |findings| {
-            findings
-                .map(|finding| {
+        |(), item| map(item),
+        |results| {
+            results
+                .map(|result| {
                     if is_cancelled() {
                         return Err(HotspotAnalysisError::Cancelled);
                     }
-                    Ok(finding)
+                    Ok(result)
                 })
                 .collect()
         },
