@@ -11,6 +11,7 @@ use std::{
 };
 
 use depgraph_protocol::{parallel, read_bounded_repository_file};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -271,39 +272,66 @@ fn file_type_without_symlinks(
     Some(found)
 }
 
-/// Whether `include!`, `include_str!` and `include_bytes!` still find the files
-/// that they found for this result, and miss the others. The key covers the
-/// files of the inventory, but a target can be a file that Git ignores.
-pub(crate) fn include_targets_are_unchanged(root: &Path, events: &WorkerEvents) -> bool {
-    let Ok(canonical_root) = root.canonicalize() else {
-        return false;
-    };
-    !parallel::any(events.as_encoded(), |event| {
-        // Few sites are includes, so most are told apart without parsing them.
-        event.name() == Some("dependency_site")
-            && event.as_json().contains("\"include")
-            && event
-                .value()
-                .is_ok_and(|event| include_target_changed(&canonical_root, &event["site"]))
-    })
+/// The target of an `include!`, `include_str!` or `include_bytes!`. The key of
+/// a Rust unit covers the files of the inventory, but a target can be a file
+/// that Git ignores.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IncludeTarget {
+    source: Option<String>,
+    specifier: Option<String>,
+    is_resolved: bool,
 }
 
-fn include_target_changed(canonical_root: &Path, site: &Value) -> bool {
-    let is_include = ["include", "include_str", "include_bytes"]
-        .iter()
-        .any(|kind| site["kind"] == *kind);
-    if !is_include {
-        return false;
-    }
-    let exists = site["evidence"][0]["path"]
-        .as_str()
-        .zip(site["specifier"].as_str())
-        .and_then(|(source, target)| {
-            join_relative(parent_directory(source), &slash_separated(target))
+impl IncludeTarget {
+    fn from_site(site: &Value) -> Option<Self> {
+        let is_include = ["include", "include_str", "include_bytes"]
+            .iter()
+            .any(|kind| site["kind"] == *kind);
+        is_include.then(|| Self {
+            source: site["evidence"][0]["path"].as_str().map(str::to_owned),
+            specifier: site["specifier"].as_str().map(str::to_owned),
+            is_resolved: site["resolution_status"] == "resolved",
         })
-        .and_then(|target| canonical_root.join(target).canonicalize().ok())
-        .is_some_and(|target| target.starts_with(canonical_root) && target.is_file());
-    exists != (site["resolution_status"] == "resolved")
+    }
+
+    fn exists(&self, canonical_root: &Path) -> bool {
+        self.source
+            .as_deref()
+            .zip(self.specifier.as_deref())
+            .and_then(|(source, target)| {
+                join_relative(parent_directory(source), &slash_separated(target))
+            })
+            .and_then(|target| canonical_root.join(target).canonicalize().ok())
+            .is_some_and(|target| target.starts_with(canonical_root) && target.is_file())
+    }
+}
+
+/// The include targets that a Rust unit reported.
+pub(crate) fn include_targets(events: &WorkerEvents) -> Vec<IncludeTarget> {
+    parallel::map_ahead(
+        events.as_encoded(),
+        || (),
+        |(), event| {
+            // Few sites are includes, so most are told apart without parsing them.
+            (event.name() == Some("dependency_site") && event.as_json().contains("\"include"))
+                .then(|| event.value().ok())
+                .flatten()
+                .and_then(|event| IncludeTarget::from_site(&event["site"]))
+        },
+        |found| found.flatten().collect(),
+    )
+}
+
+/// Whether the includes of an earlier result still find the files that they
+/// found, and miss the others.
+pub(crate) fn includes_are_unchanged(root: &Path, targets: &[IncludeTarget]) -> bool {
+    targets.is_empty()
+        || root.canonicalize().is_ok_and(|root| {
+            targets
+                .iter()
+                .all(|target| target.exists(&root) == target.is_resolved)
+        })
 }
 
 #[cfg(test)]
@@ -499,8 +527,9 @@ mod tests {
                 "evidence": [{"path": "src/lib.rs"}],
             }})
         };
-        let is_unchanged =
-            |site: Value| include_targets_are_unchanged(root, &WorkerEvents::from_iter([site]));
+        let is_unchanged = |site: Value| {
+            includes_are_unchanged(root, &include_targets(&WorkerEvents::from_iter([site])))
+        };
         let page = "../dist/page.html";
         assert!(is_unchanged(site("include_str", page, "unresolved")));
         assert!(!is_unchanged(site("include_str", page, "resolved")));

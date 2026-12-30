@@ -155,11 +155,11 @@ A Web semantic key replaces the `pnpm-lock.yaml` bytes with the projection of th
 The worker is the only lockfile parser: when the lockfile bytes are new, the unit's syntax run of the same scan answers the projection of the stored read set, and a missing or invalid answer re-runs the semantic unit.
 A Web key binds the current state of the `node_modules` paths its stored run looked up, absent candidates included, and of the paths it looked up under a `node_modules` link's target elsewhere in the root; without a usable list it binds every installed declaration in the root. A result whose read files no longer hold the bytes the worker read is not stored.
 Core asks for the read witness only when the cache is on, by sending the protocol line and output limits (`witness_line_bytes`, `witness_stream_bytes`) in the unit request; the worker drops witness parts that would not fit, and a staged checkpoint stores the stream without the witness.
-The read sets are lookup hints only: a key that uses them still requires the checkpoint file of that exact key, and every replay is validated.
+The read sets are lookup hints only: a key that uses them still requires the checkpoint file of that exact key, and the events of every replay are validated before Store takes them.
 `DEPGRAPH_VERIFY_CHECKPOINTS=1` runs units whose checkpoints would be reused and compares the results, without changing the scan result.
 A per-unit key record (`unit-key-*.json`) keeps the parts of the last committed key so that a re-run can name the parts that changed; it never decides reuse.
 A scan whose units all return what they returned in the scan of the current snapshot completes with that snapshot instead of storing the graph again.
-`completed-scan` holds the digests to compare; the attempt still replays every checkpoint and keeps its own unit ledger, and Store checks the snapshot's seal, root, revision, plan and units.
+`completed-scan` holds the digests to compare. The attempt checks the digest of every checkpoint, but parses and validates only those that differ from the ones the snapshot came of or whose events Store takes after all, and keeps its own unit ledger, and Store checks the snapshot's seal, root, revision, plan and units.
 A result that differs, a policy, a strict failure or an input that changes during the scan gives the attempt rows of its own. A cancelled attempt gets none, since the current snapshot has them.
 Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.
 A checksum entry alone does not certify the bytes in an external module cache, so unproved remote dependencies disable typed/semantic reuse while retaining syntax checkpoints.

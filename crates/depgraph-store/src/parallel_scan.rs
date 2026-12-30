@@ -28,6 +28,8 @@ const MIN_ROWS_PER_CONNECTION: usize = if cfg!(test) { 4 } else { 16 * 1024 };
 /// How many steps of SQLite's virtual machine a reader takes before it looks
 /// whether it still has to go on.
 const STEPS_BETWEEN_STOP_CHECKS: i32 = 10_000;
+/// One connection reads sooner than it would after a wait for the others.
+const TIME_TO_WAIT_FOR_HELP: Duration = Duration::ZERO;
 const TIME_BETWEEN_CANCELLATION_CHECKS: Duration = Duration::from_millis(1);
 
 thread_local! {
@@ -49,6 +51,7 @@ impl CommitWatch {
     pub(crate) fn start(connection: &Connection) -> Option<Self> {
         open_same_file(connection, |path| {
             let connection = open_read_only(path)?;
+            connection.busy_timeout(TIME_TO_WAIT_FOR_HELP)?;
             let data_version = data_version(&connection)?;
             Ok(Self {
                 connection,
@@ -104,10 +107,7 @@ fn data_version(connection: &Connection) -> Result<i64> {
 fn open_read_only(path: &str) -> Result<Connection> {
     // One pass over a table gains nothing from the larger cache of a store.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(path, flags)?;
-    // Whoever is alone reads sooner than somebody who waits for help.
-    connection.busy_timeout(Duration::ZERO)?;
-    Ok(connection)
+    Ok(Connection::open_with_flags(path, flags)?)
 }
 
 /// Splits the rows of `scan_id` into parts in storage order, and folds each
@@ -259,18 +259,26 @@ fn open_reader(connection: &Connection, must_stop: &Arc<AtomicBool>) -> Option<C
             .as_ref()
             .filter(|(key, _)| *key == connection_key(connection))?;
         open_same_file(connection, |path| {
-            let reader = open_read_only(path)?;
-            reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+            let reader = open_stoppable_reader(path, must_stop)?;
+            reader.busy_timeout(TIME_TO_WAIT_FOR_HELP)?;
             reader
                 .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
                 .context("the state of the second connection is not fixed")?;
             ensure!(watch.has_seen_no_commit());
-            let must_stop = Arc::clone(must_stop);
-            let stops = move || must_stop.load(Ordering::Relaxed);
-            reader.progress_handler(STEPS_BETWEEN_STOP_CHECKS, Some(stops));
             Ok(reader)
         })
     })
+}
+
+/// A connection with a read transaction whose statements fail once `must_stop`
+/// is set.
+pub(crate) fn open_stoppable_reader(path: &str, must_stop: &Arc<AtomicBool>) -> Result<Connection> {
+    let reader = open_read_only(path)?;
+    reader.execute_batch("BEGIN DEFERRED TRANSACTION")?;
+    let must_stop = Arc::clone(must_stop);
+    let stops = move || must_stop.load(Ordering::Relaxed);
+    reader.progress_handler(STEPS_BETWEEN_STOP_CHECKS, Some(stops));
+    Ok(reader)
 }
 
 #[cfg(test)]

@@ -271,6 +271,20 @@ pub struct WorkerOutput<A = AdapterKind> {
 }
 
 impl WorkerOutput {
+    /// The output of a worker that wrote nothing.
+    pub(crate) fn empty(adapter: AdapterKind) -> Self {
+        Self {
+            adapter,
+            events: WorkerEvents::default(),
+            stderr: String::new(),
+            stderr_truncated: false,
+            error: None,
+            failure_kind: None,
+            security_violation: false,
+            peak_memory_bytes: None,
+        }
+    }
+
     /// The memory that the output holds, without its small fixed part.
     pub(crate) fn memory_bytes(&self) -> usize {
         self.events.memory_bytes() + self.log_bytes()
