@@ -7,7 +7,7 @@ use depgraph_protocol::parallel::{MIN_ITEMS_PER_THREAD, joined, thread_count};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    CoverageRecord, Store, ValidatedScan, read, read_cache::has_moved,
+    CoverageRecord, Store, ValidatedScan, read, read_cache::open_same_file,
     snapshot::completed_snapshot_identity,
 };
 
@@ -188,12 +188,10 @@ impl Store {
     /// Another handle that sees the same rows, if `scan_id` has work for two and
     /// the store has a file to open again.
     fn second_reader(&self, scan_id: &str) -> Option<Self> {
-        let path = self.connection.path().filter(|path| !path.is_empty())?;
         let is_worthwhile = self.connection.is_autocommit()
             && thread_count(self.some_evidence_rows(scan_id).ok()?) > 1;
-        let reader = is_worthwhile.then(|| Self::open_read_only(path).ok())??;
-        // The path still names the file of this handle after it was opened.
-        (has_moved(&self.connection) == Some(false)).then_some(reader)
+        is_worthwhile
+            .then(|| open_same_file(&self.connection, |path| Self::open_read_only(path)))?
     }
 
     /// The number of evidence rows of `scan_id`, counted up to what two threads

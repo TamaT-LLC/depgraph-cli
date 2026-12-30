@@ -58,6 +58,7 @@ pub mod report;
 pub(crate) mod repository_inventory;
 pub mod runtime_trace;
 pub mod rust_build_observer;
+mod rust_unit_inputs;
 pub mod scan;
 pub mod service;
 mod service_agent;

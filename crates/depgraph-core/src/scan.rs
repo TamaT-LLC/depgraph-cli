@@ -709,11 +709,12 @@ async fn prepare_scan_with_cache_mode_and_cancellation(
         .unwrap_or(Ok(()))?;
     let mut filter = InventoryFilter::new(&effective)?;
     filter.store_path = store.database_path();
-    let mut outcome = SCAN_FILTER
+    let mut store = store.with_background_checkpoints()?;
+    let scanned = SCAN_FILTER
         .scope(
             filter,
             run_scan_with_cache_mode_and_cancellation_inner(
-                store,
+                &mut store,
                 root,
                 &effective,
                 strict,
@@ -722,7 +723,10 @@ async fn prepare_scan_with_cache_mode_and_cancellation(
                 &mut promotion,
             ),
         )
-        .await?;
+        .await;
+    let stopped = store.stop();
+    let mut outcome = scanned?;
+    stopped?;
     if scan_profile_enabled() {
         let dependency_sites = outcome.coverage.dependency_sites;
         let performance = outcome

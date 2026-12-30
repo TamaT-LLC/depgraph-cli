@@ -86,6 +86,7 @@ A conflicting payload aborts that unit's ingestion instead of silently replacing
 
 A Go worker advertising only `analysis-unit-v1` retains the module/stage v1 request.
 Rust and workers without unit support retain repository requests.
+The checkpoint of the Rust request binds the paths of all files, and the content of all but the sources of other languages, which the Rust worker does not open.
 Discovery or input-proof failure also preserves this fallback and its existing diagnostics.
 
 ## Resources and progress

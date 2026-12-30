@@ -142,7 +142,7 @@ impl Store {
         };
 
         if !options.dry_run {
-            match reclaim_sqlite_space(&self.connection, options.vacuum, auto_vacuum_mode) {
+            match reclaim_sqlite_space(self, options.vacuum, auto_vacuum_mode) {
                 Ok(vacuum_executed) => {
                     report.vacuum_executed = vacuum_executed.to_owned();
                 }
@@ -718,11 +718,11 @@ fn read_sqlite_space_stats(connection: &Connection) -> Result<(u64, u64, i64)> {
 }
 
 fn reclaim_sqlite_space(
-    connection: &Connection,
+    store: &mut Store,
     mode: crate::RetentionVacuumMode,
     auto_vacuum_mode: i64,
 ) -> Result<&'static str> {
-    let (page_count, freelist_count, _) = read_sqlite_space_stats(connection)?;
+    let (page_count, freelist_count, _) = read_sqlite_space_stats(&store.connection)?;
     let should_reclaim = match mode {
         crate::RetentionVacuumMode::None => false,
         crate::RetentionVacuumMode::ForceFull => true,
@@ -738,6 +738,9 @@ fn reclaim_sqlite_space(
     if !should_reclaim {
         return Ok("none");
     }
+    // The log cannot be truncated during a copy.
+    store.stop_background_checkpoints()?;
+    let connection = &store.connection;
 
     let executed = match mode {
         crate::RetentionVacuumMode::ForceFull => {

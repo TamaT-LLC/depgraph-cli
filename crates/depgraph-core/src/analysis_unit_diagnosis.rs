@@ -13,6 +13,7 @@ use crate::{
     analysis_canonical::parse_framework_ledger,
     analysis_plan::{AnalysisDependencyResolution, AnalysisUnit},
     worker::WorkerEvents,
+    worker_web_semantic::WEB_FRAMEWORK_COMPLETENESS_LEDGER_PROPERTY,
 };
 
 /// Examples kept per category; counts are always complete.
@@ -22,16 +23,25 @@ const V2: &str = "depgraph-analysis-unit-v2";
 
 /// Incompleteness reasons whose value is a pure function of the checkpoint
 /// key's inputs: owned and context sources, configuration, the installed
-/// declaration witness, and the worker/toolchain identity.  Every other
-/// reason (definition-graph failure, framework or syntax gaps, a graph that
-/// was not emitted) re-runs the unit, except a framework gap that only
-/// [`SPLIT_FRAMEWORK_RELATIONS`] explains.
-const PARTIAL_REUSABLE_REASONS: [&str; 4] = [
+/// declaration witness, and the worker/toolchain identity.  A framework gap
+/// counts only with the reasons of its ledger, see
+/// [`framework_gaps_are_deterministic`], and a syntax gap only with the
+/// reasons of the skipped files, see [`syntax_gaps_are_deterministic`].
+/// Every other reason (definition-graph failure, a TypeScript graph that was
+/// not emitted) re-runs the unit.
+const PARTIAL_REUSABLE_REASONS: [&str; 7] = [
+    "skipped_sites",
     "typescript_definition_graph_incomplete",
     "typescript_emitted_semantic_diagnostics_present",
     "typescript_semantic_diagnostics_present",
     "unresolved_dependency_sites",
+    "unsupported_file_kind",
+    "unsupported_syntax",
 ];
+
+/// A framework in the unit has constructs that the static analysis cannot
+/// follow. The worker lists why in its framework ledger.
+const FRAMEWORK_GAP_REASON: &str = "framework_semantic_incomplete";
 
 /// The ledger reason of every framework batch of a split package. It follows
 /// from the split plan alone, so running the batch again cannot remove it.
@@ -45,7 +55,8 @@ const DETERMINISTIC_TRUNCATION_CODE: &str =
 /// Words that mark a bounded, budgeted, failed or I/O-dependent outcome, such
 /// as `web.file_read_failed`.  A partial result that mentions one is never
 /// reused.
-const NON_DETERMINISTIC_MARKERS: [&str; 7] = [
+const NON_DETERMINISTIC_MARKERS: [&str; 8] = [
+    "discarded",
     "failed",
     "limit",
     "exceeded",
@@ -74,34 +85,22 @@ impl CheckpointReusability {
     }
 }
 
-/// Whether [`SPLIT_FRAMEWORK_RELATIONS`] is the only gap of a framework ledger.
-fn framework_gap_is_only_the_split(profile_properties: &Value) -> bool {
-    parse_framework_ledger(&profile_properties["web_framework_completeness_ledger"]).is_ok_and(
-        |entries| {
-            let mut reasons = entries.values().flat_map(|entry| &entry.reasons).peekable();
-            reasons.peek().is_some() && reasons.all(|reason| reason == SPLIT_FRAMEWORK_RELATIONS)
-        },
-    )
-}
-
 /// Decide whether an incomplete Web semantic stream can be kept as a partial
 /// checkpoint.  `events` must contain at least the stream's
-/// `profile_declared`, `profile_completed`, `scan_completed` and `diagnostic`
-/// events.
+/// `profile_declared`, `file_completed`, `profile_completed`,
+/// `scan_completed` and `diagnostic` events.
 pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String> {
     let named = |name: &'static str| events.iter().filter(move |event| event["event"] == name);
     let mut declared = named("profile_declared").peekable();
     if declared.peek().is_none() {
         return Err("partial-requires-profile".into());
     }
-    let mut framework_gap_reusable = true;
     for event in declared {
         let profile = &event["profile"];
         let properties = &profile["properties"];
         if profile["language"] != "web" || properties["analysis_unit_contract"] != V2 {
             return Err("partial-requires-web-analysis-unit".into());
         }
-        framework_gap_reusable &= framework_gap_is_only_the_split(properties);
         for (key, expected) in [
             ("typescript_project_model_status", "ready"),
             ("typescript_definition_graph_status", "ready"),
@@ -121,7 +120,9 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
     for event in named("profile_completed").chain(named("scan_completed")) {
         let coverage = &event["coverage"];
         let levels = coverage["completeness"].as_array();
-        if !levels.is_some_and(|levels| levels.iter().any(|level| level == "syntax-complete")) {
+        if !levels.is_some_and(|levels| levels.iter().any(|level| level == "syntax-complete"))
+            && !syntax_gaps_are_deterministic(coverage, named("file_completed"))
+        {
             return Err("semantic-incomplete:syntax-incomplete".into());
         }
         if coverage["project_code_executed"] != Value::Bool(false) {
@@ -136,9 +137,12 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
         }
         for reason in reasons {
             let reason = reason.as_str().unwrap_or("non-string-reason");
-            let reusable = PARTIAL_REUSABLE_REASONS.contains(&reason)
-                || (reason == "framework_semantic_incomplete" && framework_gap_reusable);
-            if !reusable {
+            let is_reusable = if reason == FRAMEWORK_GAP_REASON {
+                named("profile_declared").all(framework_gaps_are_deterministic)
+            } else {
+                PARTIAL_REUSABLE_REASONS.contains(&reason)
+            };
+            if !is_reusable {
                 return Err(format!("semantic-incomplete:{reason}"));
             }
         }
@@ -152,16 +156,58 @@ pub(crate) fn partial_semantic_checkpoint(events: &[Value]) -> Result<(), String
             .as_str()
             .unwrap_or_default();
         for text in [code, reason] {
-            let lower = text.to_ascii_lowercase();
-            if NON_DETERMINISTIC_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker))
-            {
+            if mentions_non_deterministic_outcome(text) {
                 return Err(format!("semantic-incomplete:{text}"));
             }
         }
     }
     Ok(())
+}
+
+fn mentions_non_deterministic_outcome(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    NON_DETERMINISTIC_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Whether every gap in the syntax follows from the sources: a file of a kind
+/// that the worker does not parse, or a construct that the parser rejects.
+/// Every other gap, such as a file or metadata that could not be read, skips a
+/// file for another reason.
+fn syntax_gaps_are_deterministic<'a>(
+    coverage: &Value,
+    files: impl Iterator<Item = &'a Value>,
+) -> bool {
+    let mut skipped = files.filter(|file| file["skipped"] != false).peekable();
+    (skipped.peek().is_some() || coverage["unsupported_syntax"].as_u64() > Some(0))
+        && skipped.all(|file| file["reason"] == "unsupported_file_kind")
+}
+
+/// The reasons in a framework ledger that name no site or diagnostic, and
+/// follow from the sources or the split plan alone.
+const REUSABLE_LEDGER_REASONS: [&str; 4] = [
+    "framework_semantic_graph_not_emitted",
+    SPLIT_FRAMEWORK_RELATIONS,
+    "typescript_definition_graph_unavailable",
+    "typescript_semantic_prerequisite_incomplete",
+];
+
+/// Whether every reason in the framework ledger of a declared profile follows
+/// from the sources. A ledger that is missing or unreadable proves nothing.
+fn framework_gaps_are_deterministic(declared: &Value) -> bool {
+    let ledger = &declared["profile"]["properties"][WEB_FRAMEWORK_COMPLETENESS_LEDGER_PROPERTY];
+    parse_framework_ledger(ledger).is_ok_and(|entries| {
+        let mut reasons = entries.values().flat_map(|entry| &entry.reasons).peekable();
+        reasons.peek().is_some()
+            && reasons.all(|reason| {
+                let is_known = REUSABLE_LEDGER_REASONS.contains(&reason.as_str())
+                    || ["unresolved:", "diagnostic:"]
+                        .iter()
+                        .any(|family| reason.starts_with(family));
+                is_known && !mentions_non_deterministic_outcome(reason)
+            })
+    })
 }
 
 /// One representative reference behind a count.
@@ -439,31 +485,72 @@ mod tests {
     }
 
     #[test]
-    fn a_framework_gap_is_partial_only_when_the_split_explains_it() {
-        let stream = |ledger: Value| {
+    fn framework_gaps_are_reusable_only_with_reasons_from_the_sources() {
+        let with_ledger = |ledger: Value| {
             let mut events = web_stream(&["framework_semantic_incomplete"]);
             events[0]["profile"]["properties"]["web_framework_completeness_ledger"] = ledger;
-            events
+            partial_semantic_checkpoint(&events)
         };
-        let ledger = |reasons: &[&str]| {
-            json!(json!([{"framework":"next","status":"incomplete","required_capabilities":["next"],"emitted_capabilities":["next"],"reasons":reasons}]).to_string())
+        let entry = |reasons: &[&str]| {
+            json!(
+                json!([{
+                    "framework": "next",
+                    "required_capabilities": ["routes"],
+                    "emitted_capabilities": [],
+                    "status": "incomplete",
+                    "reasons": reasons,
+                }])
+                .to_string()
+            )
         };
         assert_eq!(
-            partial_semantic_checkpoint(&stream(ledger(&[SPLIT_FRAMEWORK_RELATIONS]))),
+            with_ledger(entry(&[
+                "framework_semantic_graph_not_emitted",
+                SPLIT_FRAMEWORK_RELATIONS,
+                "typescript_semantic_prerequisite_incomplete",
+                "unresolved:framework_target_unresolved",
+            ])),
             Ok(())
         );
-        for rejected in [
-            ledger(&["collector_delta_discarded", SPLIT_FRAMEWORK_RELATIONS]),
+        let rejected = Err("semantic-incomplete:framework_semantic_incomplete".to_owned());
+        for ledger in [
+            json!(null),
             json!("[]"),
-            json!("not a ledger"),
-            Value::Null,
+            json!("not JSON"),
+            entry(&[]),
+            entry(&["collector_delta_discarded"]),
+            entry(&["collector_delta_discarded", SPLIT_FRAMEWORK_RELATIONS]),
+            entry(&["collector_aborted"]),
+            entry(&["unresolved:source_read_failed"]),
+            entry(&["diagnostic:web.typescript_semantic_ast_limit_exceeded"]),
         ] {
-            assert_eq!(
-                partial_semantic_checkpoint(&stream(rejected.clone())),
-                Err("semantic-incomplete:framework_semantic_incomplete".into()),
-                "{rejected}"
-            );
+            assert_eq!(with_ledger(ledger.clone()), rejected, "{ledger}");
         }
+    }
+
+    #[test]
+    fn syntax_gaps_are_reusable_only_when_they_follow_from_the_sources() {
+        let with_gaps =
+            |unsupported_syntax: u64, skip_reasons: &[&str]| {
+                let mut events = web_stream(&["skipped_sites", "unsupported_file_kind"]);
+                for event in &mut events[2..] {
+                    event["coverage"]["completeness"] = json!([]);
+                    event["coverage"]["unsupported_syntax"] = json!(unsupported_syntax);
+                }
+                events.push(json!({"event":"file_completed","skipped":false,"reason":null}));
+                events.extend(skip_reasons.iter().map(
+                    |reason| json!({"event":"file_completed","skipped":true,"reason":reason}),
+                ));
+                partial_semantic_checkpoint(&events)
+            };
+        let kind = "unsupported_file_kind";
+        assert_eq!(with_gaps(0, &[kind, kind]), Ok(()));
+        assert_eq!(with_gaps(2, &[]), Ok(()));
+        assert_eq!(with_gaps(2, &[kind]), Ok(()));
+        let rejected = Err("semantic-incomplete:syntax-incomplete".to_owned());
+        assert_eq!(with_gaps(0, &[]), rejected);
+        assert_eq!(with_gaps(1, &["file_or_site_skipped"]), rejected);
+        assert_eq!(with_gaps(1, &[kind, "file_or_site_skipped"]), rejected);
     }
 
     #[test]
