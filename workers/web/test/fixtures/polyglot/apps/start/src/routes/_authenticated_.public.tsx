@@ -4,4 +4,4 @@ export function PublicPage() {
   return null;
 }
 
-export const Route = createFileRoute("/public")({ component: PublicPage });
+export const Route = createFileRoute("/_authenticated_/public")({ component: PublicPage });
