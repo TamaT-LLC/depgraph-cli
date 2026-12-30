@@ -6,7 +6,9 @@
 //! records stable inputs that make an offline Go load eligible for reuse:
 //! module requirements and replacements, workspace membership/replacements,
 //! checksum files, and vendor manifests. A missing or ambiguous input makes
-//! the witness unavailable, which deliberately disables semantic reuse.
+//! the witness unavailable, which deliberately disables semantic reuse. With
+//! [`compute_go_module_witness`], the module-cache contents of the modules the
+//! checksum files list are inputs too, and can prove a requirement.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +19,10 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::repository_inventory::build_repository_file_inventory;
+use crate::{
+    go_module_cache::{CachedModule, CachedModules, GoModuleCache, ListedModules, ModuleVersion},
+    repository_inventory::build_repository_file_inventory,
+};
 
 pub(crate) const GO_DEPENDENCY_WITNESS_SCHEMA: &str = "depgraph-go-dependency-witness-v1";
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
@@ -110,6 +115,15 @@ struct WitnessReplacement {
     target: String,
 }
 
+/// What the module cache holds for one entry of the checksum files.
+#[derive(Clone, Debug, Serialize)]
+struct WitnessCachedModule {
+    module: String,
+    version: String,
+    source: String,
+    manifest: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct WitnessPayload {
     schema: &'static str,
@@ -117,6 +131,8 @@ struct WitnessPayload {
     inputs: Vec<WitnessInput>,
     requirements: Vec<WitnessRequirement>,
     replacements: Vec<WitnessReplacement>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cached_modules: Vec<WitnessCachedModule>,
     reasons: Vec<String>,
 }
 
@@ -126,6 +142,24 @@ struct WitnessPayload {
 pub(crate) fn compute_go_dependency_witness(
     root: &Path,
     inventory_paths: &[String],
+) -> GoDependencyWitness {
+    compute_witness(root, inventory_paths, None)
+}
+
+/// As [`compute_go_dependency_witness`], but a requirement is proved as well
+/// when the module cache holds what its checksums say.
+pub(crate) fn compute_go_module_witness(
+    root: &Path,
+    inventory_paths: &[String],
+    module_cache: &mut GoModuleCache,
+) -> GoDependencyWitness {
+    compute_witness(root, inventory_paths, Some(module_cache))
+}
+
+fn compute_witness(
+    root: &Path,
+    inventory_paths: &[String],
+    module_cache: Option<&mut GoModuleCache>,
 ) -> GoDependencyWitness {
     let canonical_root = match root.canonicalize() {
         Ok(path) if path.is_dir() => path,
@@ -140,7 +174,7 @@ pub(crate) fn compute_go_dependency_witness(
         inventory_paths.to_owned()
     };
     let mut source = SourceReader::new(&canonical_root, paths);
-    source.run()
+    source.run(module_cache)
 }
 
 /// Recomputes the witness used by cache-hit validation. Keeping this as a
@@ -152,7 +186,14 @@ pub(crate) fn recompute_go_dependency_witness(root: &Path) -> GoDependencyWitnes
 
 fn unavailable(reasons: Vec<&'static str>) -> GoDependencyWitness {
     let reasons = reasons.into_iter().map(str::to_owned).collect::<Vec<_>>();
-    make_witness("unavailable", Vec::new(), Vec::new(), Vec::new(), reasons)
+    make_witness(
+        "unavailable",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        reasons,
+    )
 }
 
 struct SourceReader<'a> {
@@ -161,7 +202,8 @@ struct SourceReader<'a> {
     inputs: Vec<WitnessInput>,
     manifests: Vec<ModuleManifest>,
     workspace: Option<WorkspaceManifest>,
-    checksums: BTreeSet<String>,
+    checksums: ListedModules,
+    cached_modules: CachedModules,
     vendored: BTreeMap<String, BTreeSet<String>>,
     vendor_source_witnesses: BTreeSet<(String, String)>,
     reasons: BTreeSet<String>,
@@ -177,14 +219,15 @@ impl<'a> SourceReader<'a> {
             inputs: Vec::new(),
             manifests: Vec::new(),
             workspace: None,
-            checksums: BTreeSet::new(),
+            checksums: BTreeMap::new(),
+            cached_modules: BTreeMap::new(),
             vendored: BTreeMap::new(),
             vendor_source_witnesses: BTreeSet::new(),
             reasons: BTreeSet::new(),
         }
     }
 
-    fn run(&mut self) -> GoDependencyWitness {
+    fn run(&mut self, module_cache: Option<&mut GoModuleCache>) -> GoDependencyWitness {
         let paths = self.paths.clone();
         for relative in paths {
             if !valid_relative_path(&relative) {
@@ -232,7 +275,25 @@ impl<'a> SourceReader<'a> {
         }
         self.validate_workspace_members();
         self.collect_vendor_source_witnesses();
-        self.finish()
+        let Some(module_cache) = module_cache.filter(|_| self.reasons.is_empty()) else {
+            return self.finish();
+        };
+        // What Go recorded rules out most of the units that can't be proved,
+        // without reading any module.
+        self.cached_modules = module_cache.recorded_states(&self.checksums);
+        let recorded = self.finish();
+        if !recorded.is_cacheable() {
+            return recorded;
+        }
+        self.cached_modules = module_cache.states(&self.checksums);
+        if (self.cached_modules.values()).any(CachedModule::is_unreadable) {
+            self.reasons.insert("module-cache-unreadable".to_owned());
+        }
+        let witness = self.finish();
+        if witness.is_cacheable() {
+            module_cache.note_witness(witness.fingerprint(), &self.checksums);
+        }
+        witness
     }
 
     fn validate_workspace_members(&mut self) {
@@ -352,8 +413,23 @@ impl<'a> SourceReader<'a> {
         for line in contents.lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.len() == 3 && fields[2].starts_with("h1:") {
-                let version = fields[1].trim_end_matches("/go.mod");
-                self.checksums.insert(format!("{}@{}", fields[0], version));
+                let (version, is_manifest) = match fields[1].strip_suffix("/go.mod") {
+                    Some(version) => (version, true),
+                    None => (fields[1], false),
+                };
+                let checksums = self
+                    .checksums
+                    .entry(ModuleVersion {
+                        module: fields[0].to_owned(),
+                        version: version.to_owned(),
+                    })
+                    .or_default();
+                let checksums = if is_manifest {
+                    &mut checksums.manifest
+                } else {
+                    &mut checksums.source
+                };
+                checksums.insert(fields[2].to_owned());
             }
         }
     }
@@ -448,6 +524,7 @@ impl<'a> SourceReader<'a> {
                 self.inputs.clone(),
                 requirements,
                 replacements,
+                self.witness_cached_modules(),
                 self.reasons.iter().cloned().collect(),
             );
         }
@@ -467,7 +544,10 @@ impl<'a> SourceReader<'a> {
         {
             self.reasons.insert("module-path-unavailable".to_owned());
         }
-        if has_dependency && requirements.is_empty() {
+        // Checksums that no requirement of these modules uses are often those
+        // of a module around them. What the module cache holds for them is an
+        // input, when it was read.
+        if has_dependency && requirements.is_empty() && self.cached_modules.is_empty() {
             self.reasons
                 .insert("dependency-resolution-unavailable".to_owned());
         }
@@ -483,8 +563,21 @@ impl<'a> SourceReader<'a> {
             self.inputs.clone(),
             requirements,
             replacements,
+            self.witness_cached_modules(),
             self.reasons.iter().cloned().collect(),
         )
+    }
+
+    fn witness_cached_modules(&self) -> Vec<WitnessCachedModule> {
+        self.cached_modules
+            .iter()
+            .map(|(module, cached)| WitnessCachedModule {
+                module: module.module.clone(),
+                version: module.version.clone(),
+                source: cached.source.as_str().to_owned(),
+                manifest: cached.manifest.as_str().to_owned(),
+            })
+            .collect()
     }
 
     fn validate_replacement_ambiguity(&mut self, member_paths: &BTreeMap<String, String>) {
@@ -618,16 +711,25 @@ impl<'a> SourceReader<'a> {
         let key = format!("{module}@{version}");
         // A go.sum h1 line authenticates a module version, but it does not
         // prove that the exact module-cache bytes used by the prior scan are
-        // still present. Only an inventory-visible vendor manifest is a
-        // complete local source witness here. Runtime snapshots may extend
-        // this set once their source files are persisted by the executor.
-        self.vendored.iter().any(|(path, values)| {
-            manifest_directory(&owner.path) == path
-                && values.contains(&key)
-                && self
-                    .vendor_source_witnesses
-                    .contains(&(path.clone(), key.clone()))
-        })
+        // still present. The bytes there now have to hash to it, or an
+        // inventory-visible vendor manifest has to witness the source.
+        let cached = ModuleVersion {
+            module: module.to_owned(),
+            version: version.to_owned(),
+        };
+        let is_proved = self
+            .checksums
+            .get(&cached)
+            .zip(self.cached_modules.get(&cached))
+            .is_some_and(|(checksums, module)| module.is_proved(checksums));
+        is_proved
+            || self.vendored.iter().any(|(path, values)| {
+                manifest_directory(&owner.path) == path
+                    && values.contains(&key)
+                    && self
+                        .vendor_source_witnesses
+                        .contains(&(path.clone(), key.clone()))
+            })
     }
 
     fn witness_replacement(
@@ -690,14 +792,14 @@ fn vendor_source_prefix(owner: &str, module: &str) -> String {
     } else {
         format!("{}/vendor", owner)
     };
-    format!("{}/{}/", vendor_root, escape_vendor_module_path(module))
+    format!("{}/{}/", vendor_root, escape_module_path(module))
 }
 
-// Go escapes uppercase module path elements in vendor directories with a
+// Go escapes uppercase module path elements in cache directories with a
 // leading ! followed by the lowercase letter. Requiring an exact escaped
 // module prefix avoids treating an unrelated vendored package as proof for a
 // declared dependency.
-fn escape_vendor_module_path(module: &str) -> String {
+pub(crate) fn escape_module_path(module: &str) -> String {
     module
         .chars()
         .map(|character| {
@@ -1036,6 +1138,7 @@ fn make_witness(
     mut inputs: Vec<WitnessInput>,
     mut requirements: Vec<WitnessRequirement>,
     mut replacements: Vec<WitnessReplacement>,
+    cached_modules: Vec<WitnessCachedModule>,
     mut reasons: Vec<String>,
 ) -> GoDependencyWitness {
     inputs.sort_by(|left, right| left.path.cmp(&right.path));
@@ -1069,6 +1172,7 @@ fn make_witness(
         inputs,
         requirements,
         replacements,
+        cached_modules,
         reasons: reasons.clone(),
     };
     let bytes = serde_json::to_vec(&payload).expect("witness payload is serializable");
@@ -1429,5 +1533,76 @@ mod tests {
         assert_eq!(first.status(), "unavailable");
         assert_eq!(second.status(), "unavailable");
         assert_ne!(first.fingerprint(), second.fingerprint());
+    }
+
+    #[test]
+    fn a_module_cache_that_matches_the_checksums_proves_a_requirement() {
+        use crate::go_module_cache::tests::{go_sum, install_module};
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("go.mod"),
+            "module example.test/app\n\nrequire example.test/Dep v1.0.0\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("go.sum"), go_sum()).unwrap();
+        let witness =
+            || compute_go_module_witness(root.path(), &[], &mut GoModuleCache::at(cache.path()));
+        assert_eq!(witness().status(), "unavailable");
+
+        let source = install_module(cache.path());
+        let proved = witness();
+        assert_eq!(proved.status(), "complete");
+        assert!(proved.is_cacheable());
+
+        fs::write(source.join("dep.go"), "package dep // edited\n").unwrap();
+        let edited = witness();
+        assert_eq!(edited.status(), "unavailable");
+        assert_ne!(edited.fingerprint(), proved.fingerprint());
+        fs::write(source.join("dep.go"), "package dep\n").unwrap();
+        assert_eq!(witness(), proved);
+    }
+
+    #[test]
+    fn checksums_without_a_requirement_need_the_module_cache_to_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("go.mod"), "module example.test/app\n").unwrap();
+        fs::write(
+            root.path().join("go.sum"),
+            "example.test/dep v1.0.0 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n",
+        )
+        .unwrap();
+        assert_eq!(witness(root.path()).status(), "unavailable");
+        let read =
+            compute_go_module_witness(root.path(), &[], &mut GoModuleCache::at(cache.path()));
+        assert_eq!(read.status(), "complete");
+    }
+
+    #[test]
+    fn a_listed_module_nothing_requires_is_still_an_input() {
+        use crate::go_module_cache::tests::{go_sum, install_module};
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dep")).unwrap();
+        fs::write(
+            root.path().join("go.mod"),
+            "module example.test/app\n\nrequire example.test/local v1.0.0\nreplace example.test/local => ./dep\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("dep/go.mod"),
+            "module example.test/local\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("go.sum"), go_sum()).unwrap();
+        let witness =
+            || compute_go_module_witness(root.path(), &[], &mut GoModuleCache::at(cache.path()));
+        let absent = witness();
+        assert_eq!(absent.status(), "complete");
+        install_module(cache.path());
+        let present = witness();
+        assert_eq!(present.status(), "complete");
+        assert_ne!(absent.fingerprint(), present.fingerprint());
     }
 }

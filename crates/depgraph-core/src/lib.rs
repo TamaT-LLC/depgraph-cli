@@ -30,6 +30,7 @@ pub mod edge_kind_selection;
 pub mod export;
 pub mod ffi_link;
 pub(crate) mod go_dependency_witness;
+pub(crate) mod go_module_cache;
 mod graphml;
 pub mod health;
 pub mod http_operation_correlation;
