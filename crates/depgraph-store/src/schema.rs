@@ -76,9 +76,24 @@ const SCAN_OPERATION_STAGING_PENDING_INDEX_SQL: &str =
     "CREATE INDEX scan_operation_staging_pending_cancelled
         ON scan_operation_staging(operation_id COLLATE BINARY, scan_id)";
 
+/// The settings that belong to a connection, not to the database file.
+pub(crate) fn configure_writing_connection(
+    connection: &Connection,
+    cache_size_kib: i64,
+) -> Result<()> {
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    connection.pragma_update(None, "cache_size", -cache_size_kib)?;
+    connection.set_prepared_statement_cache_capacity(STORE_STATEMENT_CACHE_CAPACITY);
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn migrate(&mut self) -> Result<()> {
-        self.connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        configure_writing_connection(&self.connection, STORE_CACHE_SIZE_KIB)?;
         let current = self.schema_version()?;
         if current == 0 {
             self.connection
@@ -86,15 +101,8 @@ impl Store {
             self.connection
                 .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
-        self.connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;",
-        )?;
         self.connection
-            .pragma_update(None, "cache_size", -STORE_CACHE_SIZE_KIB)?;
-        self.connection
-            .set_prepared_statement_cache_capacity(STORE_STATEMENT_CACHE_CAPACITY);
+            .execute_batch("PRAGMA journal_mode = WAL;")?;
         if current > STORE_SCHEMA_VERSION {
             bail!("store schema {current} is newer than supported schema {STORE_SCHEMA_VERSION}");
         }

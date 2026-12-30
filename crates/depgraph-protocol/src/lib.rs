@@ -54,7 +54,7 @@ pub use event::{
     GraphObject, NodeUpsert, ProfileCompleted, ProfileDeclared, ProtocolEvent, ScanCompleted,
     ScanStarted,
 };
-pub use json_tape::{JsonKind, JsonRef, JsonTape};
+pub use json_tape::{JsonKind, JsonRef, JsonTape, plain_length};
 pub use model::{
     CompletenessLevel, Coverage, DependencySite, Diagnostic, DiagnosticSeverity, Evidence,
     EvidenceKind, GraphEdge, GraphNode, Phase, Precision, Profile, Properties, ResolutionStatus,

@@ -506,6 +506,8 @@ fn classify_control_path(path: &str) -> ControlPath {
     match name {
         "Cargo.lock" => ControlPath::Lockfile("rust"),
         "go.sum" | "go.work" | "go.work.sum" => ControlPath::Lockfile("go"),
+        // Holds the catalogs that `catalog:` ranges read.
+        ".yarnrc.yml" => ControlPath::Config(Some("web")),
         "package-lock.json"
         | "npm-shrinkwrap.json"
         | "pnpm-lock.yaml"
@@ -514,13 +516,17 @@ fn classify_control_path(path: &str) -> ControlPath {
         | "bun.lockb" => ControlPath::Lockfile("web"),
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
-        _ if name == "tsconfig.json"
-            || name == "jsconfig.json"
+        // Others often reference or extend a config with a longer name. One
+        // whose name starts otherwise is planned as a source.
+        _ if name == "tsr.config.json"
             || name.starts_with("tsconfig.")
+            || (name.ends_with(".json")
+                && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
             || name.starts_with("next.config.")
             || name.starts_with("astro.config.")
             || name.starts_with("vite.config.")
-            || name.starts_with("svelte.config.") =>
+            || name.starts_with("svelte.config.")
+            || matches!(name, "wrangler.json" | "wrangler.jsonc" | "wrangler.toml") =>
         {
             ControlPath::Config(Some("web"))
         }
@@ -997,6 +1003,17 @@ mod tests {
             ["rust:a", "rust:b", "rust:d"]
         );
 
+        let yarn_catalogs = plan_incremental_invalidation(
+            "snapshot:base",
+            &snapshot(),
+            &[IncrementalFileChange::modified(".yarnrc.yml")],
+        )
+        .unwrap();
+        assert_eq!(
+            yarn_catalogs.replacement_scope.replanned_profile_ids,
+            ["web:c"]
+        );
+
         let global = plan_incremental_invalidation(
             "snapshot:base",
             &snapshot(),
@@ -1011,6 +1028,20 @@ mod tests {
             global.replacement_scope.replanned_profile_ids,
             global.affected_profile_ids
         );
+    }
+
+    #[test]
+    fn wrangler_configuration_replans_every_web_package() {
+        for path in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+            let plan = plan_incremental_invalidation(
+                "snapshot:base",
+                &snapshot(),
+                &[IncrementalFileChange::modified(path)],
+            )
+            .unwrap();
+            assert_eq!(plan.mode, IncrementalInvalidationMode::WorkspaceReplan);
+            assert_eq!(plan.affected_profile_ids, ["web:c"], "{path}");
+        }
     }
 
     #[test]

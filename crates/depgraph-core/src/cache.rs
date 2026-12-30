@@ -33,8 +33,8 @@ use crate::{
         is_explicitly_excluded, supplemental_go_sources,
     },
     worker::{
-        self, AdapterKind, WorkerSpec, repository::AdapterKind as RepositoryAdapter,
-        resolve_safe_executable, sanitized_path,
+        self, AdapterKind, WorkerSpec, path_outside_root,
+        repository::AdapterKind as RepositoryAdapter, resolve_safe_executable, sanitized_path,
     },
 };
 
@@ -1026,6 +1026,17 @@ fn fingerprint_inventory_inner(
         symlink_proofs,
         witness,
     })
+}
+
+/// The paths and content hashes of the repository inputs as they are now, or
+/// `None` when the cache does not cover the repository.
+pub(crate) fn capture_input_witness(
+    root: &Path,
+    store_path: Option<&Path>,
+) -> Option<PreflightInventorySnapshot> {
+    fingerprint_inventory_inner(root, store_path, None, true)
+        .ok()?
+        .witness
 }
 
 /// Fast verification of repository inputs against a preflight witness for
@@ -2200,15 +2211,10 @@ fn copy_safe_tool_environment(command: &mut Command, root: &Path) -> Result<(), 
         "GOPATH",
         "GOMODCACHE",
     ] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(&value);
-            let safe = path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|canonical| !canonical.starts_with(root));
-            if safe {
-                command.env(key, value);
-            }
+        if let Some(value) = std::env::var_os(key)
+            && path_outside_root(root, Path::new(&value)).is_some()
+        {
+            command.env(key, value);
         }
     }
     for key in ["LANG", "LC_ALL"] {
@@ -2267,7 +2273,7 @@ fn update_inventory_entry_digest(hasher: &mut Sha256, file: &InventoryFile, byte
     hasher.update(bytes);
 }
 
-fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
+pub(crate) fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
     hasher.update((path.len() as u64).to_be_bytes());
     hasher.update(path.as_bytes());
     hasher.update((bytes.len() as u64).to_be_bytes());

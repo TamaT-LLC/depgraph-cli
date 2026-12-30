@@ -58,6 +58,14 @@ test("analysis fingerprint retains evidence positions, graph-affecting tokens, a
   );
 });
 
+test("analysis fingerprint keeps Astro code after markup that looks like a comment", () => {
+  const page = (script: string) => `<p>See https://example.com</p><script src=${script}></script>\n`;
+  assert.notEqual(
+    analysisContentHash(page("./a"), "src/pages/index.astro"),
+    analysisContentHash(page("./b"), "src/pages/index.astro"),
+  );
+});
+
 test("analysis fingerprint tokenizes JSX with the JSX language variant", () => {
   assert.notEqual(
     analysisContentHash("export const View = () => <Before />;\n", "src/view.tsx"),

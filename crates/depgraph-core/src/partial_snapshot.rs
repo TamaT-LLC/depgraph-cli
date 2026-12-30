@@ -24,20 +24,22 @@ use crate::{
         indexed_paths, map_changed_set_cancellable, node_paths,
     },
     query::{
-        CycleResult, GraphQueryFilter, UnresolvedResult, filter_allows, load_selector_candidates,
-        resolve_selector_among,
+        CycleResult, GraphQueryFilter, InteractiveQuerySummary, UnresolvedResult, filter_allows,
+        load_selector_candidates, resolve_selector_among, unresolved_summary_of_listed,
     },
     service::{
         DepgraphResourceLimit, DepgraphServiceError, DepgraphServiceResult, SnapshotReadRequest,
     },
     service_graph::{
         CyclesRequest, DependenciesRequest, ExplainPathRequest, ImpactRequest,
-        MAX_UNRESOLVED_EVIDENCE_PER_SITE, UnresolvedRequest, cycles_of_topology,
-        explain_path_bounded, load_pinned_snapshot, unresolved_bounded_with_budget,
+        MAX_UNRESOLVED_EVIDENCE_PER_SITE, MAX_UNRESOLVED_TARGETS_PER_SITE, UnresolvedRequest,
+        cycles_of_topology, explain_path_bounded, load_pinned_snapshot,
+        unresolved_bounded_with_budget,
     },
     service_limits::{
         MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS, MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
-        MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_UNRESOLVED_PHASES,
+        MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_UNRESOLVED_CORRELATION_REASONS,
+        MAX_UNRESOLVED_PHASES,
     },
 };
 
@@ -652,6 +654,16 @@ pub(crate) fn cycles_from_part(
     .transpose()
 }
 
+/// Whether the edges have so many phases that one site could have too many.
+fn may_exceed_unresolved_phases(index: &EdgeIndex) -> bool {
+    let phases = index
+        .axes()
+        .iter()
+        .map(|axes| axes.phase.as_str())
+        .collect::<BTreeSet<_>>();
+    phases.len() > MAX_UNRESOLVED_PHASES
+}
+
 /// The scan and the sites that `unresolved` lists. `None` when it takes the
 /// whole snapshot.
 pub(crate) fn unresolved_from_part(
@@ -661,36 +673,107 @@ pub(crate) fn unresolved_from_part(
 ) -> DepgraphServiceResult<Option<(String, Vec<UnresolvedResult>)>> {
     read_part(request, cancellation, |source| {
         let index = source.edge_index()?;
-        let mut phases = index
-            .axes()
-            .iter()
-            .map(|axes| axes.phase.as_str())
-            .collect::<Vec<_>>();
-        phases.sort_unstable();
-        phases.dedup();
-        if phases.len() > MAX_UNRESOLVED_PHASES {
+        if may_exceed_unresolved_phases(&index) {
             return Ok(None);
         }
         let (graph, whole) = source.graph_of_sites(&index, "unresolved", |site| {
             filter_allows(query.kinds(), &site.kind)
         })?;
-        if whole.evidence_per_owner > MAX_UNRESOLVED_EVIDENCE_PER_SITE {
+        let items = unresolved_of_part(&graph, &whole, 0, query, cancellation);
+        Ok(items.map(|items| items.map(|items| (source.scan_id().to_owned(), items))))
+    })?
+    .transpose()
+}
+
+/// The unresolved sites of `graph`, a part of a snapshot of the size `whole`,
+/// where listing the others takes `other_steps` beside visiting them. `None`
+/// when a limit could apply to the whole snapshot.
+fn unresolved_of_part(
+    graph: &GraphSnapshot,
+    whole: &GraphSize,
+    other_steps: usize,
+    query: &UnresolvedRequest,
+    cancellation: &CancellationToken,
+) -> Option<DepgraphServiceResult<Vec<UnresolvedResult>>> {
+    if whole.evidence_per_owner > MAX_UNRESOLVED_EVIDENCE_PER_SITE {
+        return None;
+    }
+    // Every site is visited once itself, once in its correlation, and has at
+    // most one correlation of its own.
+    let skipped = 3 * (whole.sites - graph.sites.len())
+        + (whole.edges - graph.edges.len())
+        + (whole.evidence - graph.evidence.len())
+        + other_steps;
+    unless_scan_limit(unresolved_bounded_with_budget(
+        graph,
+        query,
+        MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS.saturating_sub(skipped),
+        &mut || cancellation.is_cancelled(),
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FoundUnresolvedPage {
+    pub(crate) scan_id: String,
+    pub(crate) offset: usize,
+    pub(crate) total: usize,
+    pub(crate) items: Vec<UnresolvedResult>,
+    /// Of every site that the listing has.
+    pub(crate) summary: InteractiveQuerySummary,
+}
+
+/// The page of [`UnresolvedRequest::page_items`] sites after the first
+/// `offset`. `None` when it takes the whole snapshot, or when a limit is
+/// reached.
+pub(crate) fn unresolved_page_from_part(
+    request: &mut SnapshotReadRequest,
+    query: &UnresolvedRequest,
+    offset: usize,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<Option<FoundUnresolvedPage>> {
+    read_part(request, cancellation, |source| {
+        let index = source.edge_index()?;
+        if may_exceed_unresolved_phases(&index) {
             return Ok(None);
         }
-        // Every site is visited once itself, once in its correlation, and has
-        // at most one correlation of its own.
-        let skipped = 3 * (whole.sites - graph.sites.len())
-            + (whole.edges - graph.edges.len())
-            + (whole.evidence - graph.evidence.len());
-        Ok(unless_scan_limit(
-            unresolved_bounded_with_budget(
-                &graph,
-                query,
-                MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS.saturating_sub(skipped),
-                &mut || cancellation.is_cancelled(),
-            )
-            .map(|items| (source.scan_id().to_owned(), items)),
-        ))
+        let Some(sites) = source.listed_sites(&index, "unresolved", |kind| {
+            filter_allows(query.kinds(), kind)
+        })?
+        else {
+            return Ok(None);
+        };
+        let total = sites.len();
+        let page_items = query.page_items().unwrap_or(usize::MAX);
+        if page_items.min(total) > query.max_traversal()
+            || (sites.iter()).any(|site| site.targets > MAX_UNRESOLVED_TARGETS_PER_SITE)
+        {
+            return Ok(None);
+        }
+        let offset = offset.min(total);
+        let page = &sites[offset..total.min(offset.saturating_add(page_items))];
+        let (graph, whole) = source.graph_of_listed_sites(&index, page)?;
+        // Listing every site also copies the coverage of its phases and the
+        // reasons of its correlation, and orders it.
+        let steps_per_site = graph
+            .profile_matrix
+            .entries
+            .iter()
+            .map(|entry| entry.phase_coverage.len())
+            .max()
+            .unwrap_or(0)
+            + MAX_UNRESOLVED_CORRELATION_REASONS
+            + 2;
+        let other_steps = steps_per_site * (total - page.len());
+        let items = unresolved_of_part(&graph, &whole, other_steps, query, cancellation);
+        Ok(items.map(|items| {
+            items.map(|items| FoundUnresolvedPage {
+                scan_id: source.scan_id().to_owned(),
+                offset,
+                total,
+                items,
+                summary: unresolved_summary_of_listed(&sites),
+            })
+        }))
     })?
     .transpose()
 }
@@ -1139,6 +1222,7 @@ mod tests {
 
     #[test]
     fn a_part_answers_queries_like_the_whole_snapshot() {
+        let (hotspot_pages, unresolved_pages) = (Cell::new(0), Cell::new(0));
         let answers = RefCell::default();
         let (selections, removals, conftests) = (Cell::new(0), Cell::new(0), Cell::new(0));
         check("partial-snapshot", 12, |random| {
@@ -1276,6 +1360,23 @@ mod tests {
                 assert_same_answer(&answers, "hotspots", &name, || {
                     service.health_hotspots(&mut snapshot()?, &hotspots, &token)
                 });
+                let all = service.health_hotspots(&mut snapshot()?, &hotspots, &token)?;
+                let (offset, items) = (random.below(6), random.below(4));
+                let page = service.health_hotspots_page(
+                    &mut snapshot()?,
+                    &hotspots,
+                    offset..offset + items,
+                    &token,
+                )?;
+                let expected = all.findings().iter().skip(offset).take(items);
+                anyhow::ensure!(
+                    page.window().items.iter().eq(expected)
+                        && page.window().total == all.findings().len()
+                        && page.collection_digest() == all.collection_digest(),
+                    "the page {offset} {items} has other hotspots"
+                );
+                let is_inner = offset > 0 && !page.window().items.is_empty();
+                hotspot_pages.set(hotspot_pages.get() + usize::from(is_inner));
             }
             for limit in [1, 30, 1_000] {
                 for level in [CycleLevel::File, CycleLevel::Symbol, CycleLevel::Package] {
@@ -1290,6 +1391,16 @@ mod tests {
                     assert_same_answer(&answers, "unresolved", &limit.to_string(), || {
                         service.unresolved(&mut snapshot()?, &unresolved, &token)
                     });
+                    let page = unresolved.with_page_items(random.below(20) + 1)?;
+                    let offset = random.below(40);
+                    let name = format!("{limit} {offset} {page:?}");
+                    assert_same_answer(&answers, "unresolved page", &name, || {
+                        let page =
+                            service.unresolved_page(&mut snapshot()?, &page, offset, &token)?;
+                        let is_inner = offset > 0 && !page.window().items.is_empty();
+                        unresolved_pages.set(unresolved_pages.get() + usize::from(is_inner));
+                        Ok(page)
+                    });
                 }
             }
             Ok(())
@@ -1297,8 +1408,11 @@ mod tests {
         assert!(selections.get() > 20, "{} with tests", selections.get());
         assert!(conftests.get() > 5, "{} by a conftest", conftests.get());
         assert!(removals.get() > 0, "{} without a unit", removals.get());
+        for pages in [&hotspot_pages, &unresolved_pages] {
+            assert!(pages.get() > 10, "{} later pages with items", pages.get());
+        }
         let answers = answers.into_inner();
-        assert_eq!(answers.len(), 9);
+        assert_eq!(answers.len(), 10);
         for (query, found) in answers {
             let asked = found.results + found.errors;
             assert!(

@@ -5,6 +5,7 @@ pub mod analysis_execution;
 pub mod analysis_plan;
 mod analysis_read_witness;
 mod analysis_schedule;
+mod analysis_slots;
 pub mod analysis_split;
 pub mod analysis_unit_diagnosis;
 pub mod bounded_query;
@@ -15,6 +16,7 @@ pub mod build;
 pub mod build_evidence;
 pub mod cache;
 pub mod cancellation;
+mod changed_records;
 pub mod compiler_invocation;
 pub mod compiler_mir;
 pub mod compiler_pack;
@@ -29,12 +31,14 @@ pub mod edge_kind_selection;
 pub mod export;
 pub mod ffi_link;
 pub(crate) mod go_dependency_witness;
+pub(crate) mod go_module_cache;
 mod graphml;
 pub mod health;
 pub mod http_operation_correlation;
 pub mod impact;
 pub mod import_evidence;
 pub mod incremental;
+mod known_checkpoint;
 mod partial_snapshot;
 pub mod policy;
 mod policy_engine;
@@ -53,10 +57,12 @@ pub mod query;
 mod random_graph;
 mod release_compatibility;
 mod release_health;
+mod repeated_scan;
 pub mod report;
 pub(crate) mod repository_inventory;
 pub mod runtime_trace;
 pub mod rust_build_observer;
+mod rust_unit_inputs;
 pub mod scan;
 pub mod service;
 mod service_agent;
@@ -411,13 +417,14 @@ pub use query::{
     BoundedTraversalResult, CycleLevel, CycleResult, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
     DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL, GraphQueryFilter,
     INTERACTIVE_QUERY_PAGE_CONTRACT_VERSION, InteractiveQueryPage, InteractiveQueryPageRequest,
-    InteractiveQuerySummary, MAX_INTERACTIVE_QUERY_BYTES, MAX_INTERACTIVE_QUERY_ITEMS,
-    MAX_INTERACTIVE_QUERY_TRAVERSAL, QueryCountGroup, QueryCountSummary, QueryPageDiagnostic,
-    SelectorFailure, SelectorFailureKind, TraversalPageItem, TraversalResult, UnresolvedResult,
-    WhyResult, cycles, cycles_from_topology, paginate_interactive_query, render_condition,
-    resolve_selector, traversal_page_items, traversal_summary, traverse, traverse_bounded_filtered,
-    traverse_filtered, unresolved, unresolved_summary, validate_interactive_query_bounds, why,
-    why_filtered,
+    InteractiveQuerySummary, InteractiveQueryWindow, MAX_INTERACTIVE_QUERY_BYTES,
+    MAX_INTERACTIVE_QUERY_ITEMS, MAX_INTERACTIVE_QUERY_TRAVERSAL, QueryCountGroup,
+    QueryCountSummary, QueryPageDiagnostic, SelectorFailure, SelectorFailureKind,
+    TraversalPageItem, TraversalResult, UnresolvedResult, WhyResult, cycles, cycles_from_topology,
+    interactive_query_offset, paginate_interactive_query, paginate_interactive_query_window,
+    render_condition, resolve_selector, traversal_page_items, traversal_summary, traverse,
+    traverse_bounded_filtered, traverse_filtered, unresolved, unresolved_summary,
+    validate_interactive_query_bounds, why, why_filtered,
 };
 pub use report::{
     PrImpact, render_changed_set_impact_html, render_health_findings_sarif, render_health_sarif,
@@ -453,12 +460,13 @@ pub use service::{
     DepgraphServiceLimit, DepgraphServiceLimits, DepgraphServiceResult, DoctorRequest,
     DoctorResponse, ExplainPathRequest, ExplainPathResult, HealthAuditReadScope,
     HealthAuditRequest, HealthAuditResult, HealthCoverageOverview, HealthFindingGetRequest,
-    HealthFindingsRequest, HealthFindingsResult, HealthHotspotsRequest, HealthHotspotsResult,
-    HealthSummaryRequest, HealthSummaryResult, ImpactRequest, ImpactServiceResult,
-    OpenedRepositoryFile, PartialSnapshotMetadata, PinnedHealthSnapshot, ProfilePlanRequest,
-    RepositoryFileError, RepositoryPathError, RepositoryPathSelector, RepositoryRelativePath,
-    RequestReadStore, RequestReadStoreFactory, ResolvedSnapshotId, SnapshotLocator,
-    SnapshotReadRequest, UnresolvedRequest, UnresolvedServiceResult,
+    HealthFindingsRequest, HealthFindingsResult, HealthHotspotsPageResult, HealthHotspotsRequest,
+    HealthHotspotsResult, HealthSummaryRequest, HealthSummaryResult, ImpactRequest,
+    ImpactServiceResult, OpenedRepositoryFile, PartialSnapshotMetadata, PinnedHealthSnapshot,
+    ProfilePlanRequest, RepositoryFileError, RepositoryPathError, RepositoryPathSelector,
+    RepositoryRelativePath, RequestReadStore, RequestReadStoreFactory, ResolvedSnapshotId,
+    SnapshotLocator, SnapshotReadRequest, UnresolvedPageServiceResult, UnresolvedRequest,
+    UnresolvedServiceResult,
 };
 
 pub use doctor::{

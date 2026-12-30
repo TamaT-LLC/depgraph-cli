@@ -1281,6 +1281,22 @@ pub(crate) fn visit_adapter_logs(
     rows.try_for_each(|row| visit(row?))
 }
 
+/// The coverage that the workers of a scan reported when they completed.
+pub(crate) fn load_final_coverage(
+    connection: &Connection,
+    scan_id: &str,
+) -> Result<CoverageRecord> {
+    let coverage = connection
+        .query_row(
+            "SELECT json FROM coverage WHERE scan_id=?1",
+            [scan_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .with_context(|| format!("scan {scan_id} has no final coverage"))?;
+    Ok(serde_json::from_str(&coverage)?)
+}
+
 /// Refresh staging coverage from normalized counters without reconstructing
 /// the graph, evidence, diagnostics, or profile correlations. Failure
 /// bookkeeping must stay bounded by metadata even for a large partial scan.

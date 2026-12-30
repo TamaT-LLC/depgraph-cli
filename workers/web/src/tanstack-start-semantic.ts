@@ -1,26 +1,15 @@
 import path from "node:path";
 import { nodeSourceSpan as spanFor } from "./source-positions";
 import {
-  SyntaxKind,
-  isArrayLiteralExpression,
   isCallExpression,
   isIdentifier,
-  isImportDeclaration,
-  isNamedImports,
-  isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
-  isParenthesizedExpression,
-  isPropertyAccessExpression,
   isPropertyAssignment,
-  isShorthandPropertyAssignment,
-  isStringLiteral,
-  isVariableStatement,
-  NodeFlags,
   type CallExpression,
   type Expression,
+  type Identifier,
   type Node,
   type ObjectLiteralExpression,
-  type SourceFile,
 } from "typescript/unstable/ast";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
@@ -29,20 +18,30 @@ import {
   frameworkEnvironmentCondition as condition,
   emitFrameworkCodeLinks,
   frameworkCodeLinkEmitter,
+  frameworkSemanticResult,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import type { RouteEntry } from "./routes";
-import { collectTanStackRouterSemanticDelta } from "./tanstack-router-semantic";
-import type { TypeScriptRawDefinition, TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import { appendGroupedItem } from "./semantic-validation-utils";
+import { effectiveExpression, effectiveItem, literal, namedImports, propertyExpression, replacementsOf, unwrap, visit, withoutTypes } from "./tanstack-ast";
+import { CALLED, type ChainStep } from "./tanstack-call-chain";
+import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
+import { definitionLookup } from "./tanstack-definitions";
+import { routeOption } from "./tanstack-route-options";
+import { declarationFinder, declaredValue, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
+import { isLocalName } from "./tanstack-scope";
+import { collectTanStackRouterSemanticDelta, type DeclaredRoute, type TanStackRouterSemanticInput } from "./tanstack-router-semantic";
+import { asObject, chainDeclarations, listItems, returnedObject, routeHandlers, type ChainDeclaration } from "./tanstack-start-syntax";
+import type { TypeScriptRawDefinition } from "./typescript-semantic";
 import {
   compareUtf8,
+  conditionStates,
   preferredWebEnvironment,
   PROFILE_ID,
   type Condition,
   type Diagnostic,
   type Evidence,
+  type GraphEdge,
   type GraphNode,
   type JsonValue,
   type ResolutionStatus,
@@ -51,8 +50,16 @@ import type { PackageRecord } from "./workspace";
 
 const FRAMEWORK = "tanstack-start" as const;
 const EXTRACTOR = "tanstack-start-static-adapter";
-const START_MODULES = new Set(["@tanstack/react-start", "@tanstack/start"]);
-const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
+const ROOT_ROUTE_KINDS: ReadonlySet<JsonValue | undefined> = new Set(["tanstack-file-root-route", "tanstack-code-root-route"]);
+/** The chain that each function of Start begins. */
+const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<string, StartedChain>([
+  ["createServerFn", { factory: "createServerFn", defaultType: "function", steps: [] }],
+  ["createMiddleware", { factory: "createMiddleware", defaultType: "function", steps: [] }],
+  ["createCsrfMiddleware", { factory: "createMiddleware", defaultType: "request", steps: [] }],
+]);
+/** The options of `createStart` that hold middleware. */
+const GLOBAL_MIDDLEWARE = ["requestMiddleware", "functionMiddleware"];
+const START_MODULES = new Set(START_PACKAGES);
 
 type Span = {
   start_line: number;
@@ -61,57 +68,119 @@ type Span = {
   end_column: number;
 };
 
-interface ImportBinding {
-  local: string;
-  imported: string;
-  moduleSpecifier: string;
-  node: Node;
-}
-
-interface ChainStep {
-  name: string;
-  call: CallExpression;
-  arguments: readonly Expression[];
-}
-
-interface ServerFunctionDeclaration {
-  name: string;
+interface StartStep extends ChainStep {
   relativePath: string;
-  declaration: Node;
+  /** Whether the step is one of the declaration that this one starts from. */
+  isInherited: boolean;
+}
+
+/** A chain with the steps of the declarations that it starts from. */
+interface StartedChain {
+  factory: "createServerFn" | "createMiddleware";
+  /** The type of middleware that does not state one. */
+  defaultType: string;
+  steps: StartStep[];
+}
+
+interface ServerFunctionDeclaration extends FileName {
   factoryCall: CallExpression;
-  definition: TypeScriptRawDefinition | null;
-  symbol: GraphNode | null;
   sourceSymbol: GraphNode | null;
-  exported: boolean;
-  method: string;
-  handler: Expression | null;
-  validator: Expression | null;
-  middleware: Array<{ name: string; node: Node }>;
+  handler: Expression;
+  handlerNode: GraphNode | null;
+  steps: readonly StartStep[];
   node: GraphNode;
 }
 
-interface MiddlewareDeclaration {
-  name: string;
+interface MiddlewareDeclaration extends FileName {
+  /** Whether each call makes the middleware: `allow("admin")`. */
+  isFunction: boolean;
+  steps: readonly StartStep[];
+  node: GraphNode;
+}
+
+const FILE_START: Span = { start_line: 1, start_column: 1, end_line: 1, end_column: 1 };
+
+/** The reports of a package for which v1 of Start is not certain. */
+const VERSION_REPORTS = {
+  unsupported: (declared: string, versions: readonly string[]) => ({
+    severity: "warning" as const,
+    code: "web.tanstack_start_version_unsupported",
+    message: `TanStack Start server-function semantics are unsupported for declared version ${declared}${versions.length > 0 ? ` (locked: ${versions.join(", ")})` : ""}`,
+  }),
+  assumed: (declared: string, versions: readonly string[]) => ({
+    severity: "info" as const,
+    code: "web.tanstack_start_version_unresolved",
+    message: `TanStack Start version ${declared} ${versions.length > 0 ? `has several locked versions (${versions.join(", ")})` : "has no locked version"}, so the code was read as v1`,
+  }),
+};
+
+interface ItemMeaning {
+  chain: ChainDeclaration | undefined;
+  declaration: MiddlewareDeclaration | undefined;
+  added: MiddlewareItem[] | null;
+}
+
+/** A route and the file that states it. */
+interface RouteRecord {
   relativePath: string;
-  declaration: Node;
-  definition: TypeScriptRawDefinition | null;
-  symbol: GraphNode | null;
-  exported: boolean;
-  scope: string;
-  handler: Expression | null;
   node: GraphNode;
 }
 
-export interface TanStackStartSemanticInput {
-  entries: readonly RouteEntry[];
-  sources: ReadonlyMap<string, string>;
-  sourceFiles: ReadonlyMap<string, SourceFile>;
-  definitions: TypeScriptRawDefinitionDelta;
-  dependencies: TypeScriptRawDependencyDelta;
-  definitionNode(key: string): GraphNode | null;
-  fileNode(relativePath: string): GraphNode | null;
-  ownerForPath(relativePath: string): PackageRecord;
-  unknownTarget(): GraphNode;
+/** An item of a list of middleware. */
+interface MiddlewareItem {
+  relativePath: string;
+  expression: Expression;
+  isInherited: boolean;
+}
+
+interface MiddlewareUse extends MiddlewareItem {
+  declaration: MiddlewareDeclaration;
+}
+
+/** Where a list of middleware is written. */
+interface MiddlewarePlace {
+  label: string;
+  scope: string;
+  /** The scope of the items that a factory adds, where it is told apart. */
+  inheritedScope?: string;
+  occurrence: string;
+  condition?: Record<string, string>;
+}
+
+const DEPENDENCY_PLACE: MiddlewarePlace = { label: "dependency", scope: "middleware", inheritedScope: "middleware-inherited", occurrence: "tanstack_start_middleware_dependency" };
+const HANDLER_PLACE: MiddlewarePlace = { label: "handler", scope: "handler", inheritedScope: "handler-inherited", occurrence: "tanstack_start_handler_middleware" };
+const ROUTE_PLACE: MiddlewarePlace = { label: "route", scope: "route-direct", occurrence: "tanstack_start_route_middleware" };
+const INHERITED_ROOT_PLACE: MiddlewarePlace = { label: "route", scope: "route-inherited-root", occurrence: "tanstack_start_inherited_root_middleware" };
+const INHERITED_LAYOUT_PLACE: MiddlewarePlace = { label: "route", scope: "route-inherited-layout", occurrence: "tanstack_start_inherited_layout_middleware" };
+const REQUEST_PLACE: MiddlewarePlace = { label: "request", scope: "global-request", occurrence: "tanstack_start_global_request_middleware" };
+const FUNCTION_PLACE: MiddlewarePlace = { label: "function", scope: "global-function", occurrence: "tanstack_start_global_function_middleware" };
+
+const isRootRoute = ({ properties }: GraphNode): boolean => ROOT_ROUTE_KINDS.has(properties.route_kind);
+
+const lastSegment = (route: JsonValue | undefined): string => String(route ?? "").split("/").at(-1)!;
+
+/** The segment of a layout that the URL leaves out, or an empty text. */
+function pathlessSegment(routeId: JsonValue | undefined, pattern: JsonValue | undefined): string {
+  const segment = lastSegment(routeId);
+  // `posts_` only leaves the layout `posts`. The URL has it without the underscore.
+  return [segment, segment.replace(/_$/u, "")].includes(lastSegment(pattern)) ? "" : segment;
+}
+
+/** The place of the middleware that a route takes from one above it. */
+function inheritedPlace(route: GraphNode, treeRouteId: string | undefined): MiddlewarePlace {
+  if (isRootRoute(route)) return INHERITED_ROOT_PLACE;
+  const layout = pathlessSegment(treeRouteId ?? route.properties.route_id, route.properties.route_pattern);
+  return layout ? {
+    label: "route",
+    scope: "route-inherited-pathless",
+    occurrence: "tanstack_start_inherited_pathless_middleware",
+    condition: { "tanstack.start.pathless_layout": layout },
+  } : INHERITED_LAYOUT_PLACE;
+}
+
+export interface TanStackStartSemanticInput extends TanStackRouterSemanticInput {
+  moduleFile: ModuleFile;
+  packageVersions: PackageVersions;
 }
 
 export interface TanStackStartSemanticResult {
@@ -143,115 +212,81 @@ function evidence(
   ];
 }
 
-function visit(node: Node, action: (node: Node) => void): void {
-  action(node);
-  node.forEachChild((child) => visit(child, action));
-}
-
-function unwrap(expression: Expression): Expression {
-  let current = expression;
-  while (isParenthesizedExpression(current)) current = current.expression;
-  return current;
-}
-
-function literal(expression: Expression | null | undefined): string | null {
-  if (!expression) return null;
-  const value = unwrap(expression);
-  return isStringLiteral(value) || isNoSubstitutionTemplateLiteral(value) ? value.text : null;
-}
-
-function propertyName(node: Node): string | null {
-  return isIdentifier(node) || isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node) ? node.text : null;
-}
-
-function propertyExpression(object: ObjectLiteralExpression | null, name: string): Expression | null {
-  if (!object) return null;
-  for (const item of object.properties) {
-    if (!isPropertyAssignment(item) && !isShorthandPropertyAssignment(item)) continue;
-    if (propertyName(item.name) !== name) continue;
-    if (isPropertyAssignment(item)) return item.initializer;
-    if (isShorthandPropertyAssignment(item) && isIdentifier(item.name)) return item.name;
-  }
-  return null;
-}
-
-function importBindings(sourceFile: SourceFile, modules: ReadonlySet<string>): ImportBinding[] {
-  const result: ImportBinding[] = [];
-  for (const statement of sourceFile.statements) {
-    if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier)
-      || !modules.has(statement.moduleSpecifier.text)) continue;
-    const named = statement.importClause?.namedBindings;
-    if (!named || !isNamedImports(named)) continue;
-    for (const element of named.elements) result.push({
-      local: element.name.text,
-      imported: element.propertyName?.text ?? element.name.text,
-      moduleSpecifier: statement.moduleSpecifier.text,
-      node: element,
-    });
-  }
-  return result;
-}
-
-function allImportBindings(sourceFile: SourceFile): ImportBinding[] {
-  const result: ImportBinding[] = [];
-  for (const statement of sourceFile.statements) {
-    if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier)) continue;
-    const named = statement.importClause?.namedBindings;
-    if (!named || !isNamedImports(named)) continue;
-    for (const element of named.elements) result.push({
-      local: element.name.text,
-      imported: element.propertyName?.text ?? element.name.text,
-      moduleSpecifier: statement.moduleSpecifier.text,
-      node: element,
-    });
-  }
-  return result;
-}
-
-function callChain(call: CallExpression, factoryBindings: ReadonlyMap<string, string>): {
-  factory: string;
-  factoryCall: CallExpression;
-  steps: ChainStep[];
-} | null {
-  const steps: ChainStep[] = [];
-  let current = call;
-  while (isPropertyAccessExpression(current.expression)) {
-    steps.unshift({ name: current.expression.name.text, call: current, arguments: current.arguments });
-    const receiver = unwrap(current.expression.expression);
-    if (!isCallExpression(receiver)) return null;
-    current = receiver;
-  }
-  if (isCallExpression(current.expression)) {
-    steps.push({ name: "configure", call: current, arguments: current.arguments });
-    current = current.expression;
-  }
-  if (!isIdentifier(current.expression)) return null;
-  const factory = factoryBindings.get(current.expression.text);
-  return factory ? { factory, factoryCall: current, steps } : null;
-}
-
-function identifierText(expression: Expression | null): string | null {
+function identifierText(expression: Expression | null | undefined): string | null {
   if (!expression) return null;
   const value = unwrap(expression);
   return isIdentifier(value) ? value.text : null;
 }
 
-function hasModifier(node: Node, kind: SyntaxKind): boolean {
-  const modifiers = (node as Node & { readonly modifiers?: readonly Node[] }).modifiers;
-  return modifiers?.some((modifier) => modifier.kind === kind) ?? false;
+/** The name of an expression, unless the code around it declares the name for something else. */
+function topLevelName(expression: Expression | undefined): string | null {
+  const name = identifierText(expression);
+  return name !== null && isLocalName(expression!, name) ? null : name;
 }
 
+/** The names of the functions that the router calls to load a route. */
+function routeHooks(options: ObjectLiteralExpression | null): Identifier[] {
+  return options ? ["loader", "beforeLoad"].map((name) => routeOption(options, name)).filter((value) => value !== null && isIdentifier(value)) : [];
+}
+
+function stepNamed<Step extends ChainStep>(steps: readonly Step[], ...names: string[]): Step | undefined {
+  return steps.findLast(({ name }) => names.includes(name));
+}
+
+/** The object that a step gets as its options. */
+function optionsOf(step: ChainStep | undefined): ObjectLiteralExpression | null {
+  const options = step?.call.arguments[0];
+  return options && isObjectLiteralExpression(options) ? options : null;
+}
+
+/** The method of an object: undefined without one, null where only running the code tells it. */
+function methodOf(object: ObjectLiteralExpression): string | null | undefined {
+  const method = effectiveItem(object, "method");
+  return method && (isPropertyAssignment(method) ? literal(withoutTypes(method.initializer)) : null);
+}
+
+function statedMethod({ call: { arguments: [options] } }: ChainStep): string | null | undefined {
+  if (!options) return undefined;
+  const value = withoutTypes(options);
+  return isObjectLiteralExpression(value) ? methodOf(value) : literal(value);
+}
+
+/** The last options with a method win: `authedFn({ method: "POST" })` changes the method of its factory. */
+function httpMethod(steps: readonly ChainStep[]): string | null {
+  const methods = steps.filter(({ name }) => name === CALLED).map(statedMethod);
+  const last = methods.findLast((method) => method !== undefined);
+  return last === undefined ? "GET" : last && last.toUpperCase();
+}
+
+function itemsIn(relativePath: string, list: Expression | null | undefined, isInherited = false): MiddlewareItem[] {
+  return listItems(list).map((expression) => ({ relativePath, expression, isInherited }));
+}
+
+/** Each `middleware()` of a server function adds to those before it. That of middleware replaces them. */
+function middlewareItems({ factory, steps }: { factory: StartedChain["factory"]; steps: readonly StartStep[] }): MiddlewareItem[] {
+  return steps
+    .filter(({ name }) => name === "middleware")
+    .slice(factory === "createMiddleware" ? -1 : 0)
+    .flatMap(({ call, relativePath, isInherited }) => itemsIn(relativePath, call.arguments[0], isInherited));
+}
+
+/** The name that an item uses, called or not. It is empty for other expressions. */
+function usedName({ expression }: MiddlewareItem): { name: string; isCalled: boolean } {
+  const value = withoutTypes(expression);
+  const isCalled = isCallExpression(value);
+  return { name: identifierText(isCalled ? value.expression : value) ?? "", isCalled };
+}
 
 function serverFunctionNode(
   owner: PackageRecord,
   symbol: GraphNode | null,
   relativePath: string,
   name: string,
-  method: string,
+  method: string | null,
   handler: GraphNode | null,
   validator: GraphNode | null,
   declarationSpan: Span,
-): GraphNode | null {
+): GraphNode {
   const semanticResolver = symbol?.properties.resolver_identity;
   const resolverIdentity = typeof semanticResolver === "string" && semanticResolver.length > 0
     ? semanticResolver
@@ -302,7 +337,7 @@ function middlewareNode(
   name: string,
   scope: string,
   handler: GraphNode | null,
-): GraphNode | null {
+): GraphNode {
   const semanticResolver = symbol?.properties.resolver_identity;
   const resolverIdentity = typeof semanticResolver === "string" && semanticResolver.length > 0
     ? semanticResolver
@@ -376,69 +411,6 @@ function breakoutMiddlewareNode(owner: PackageRecord, relativePath: string, layo
   };
 }
 
-function resolveRelativeModule(
-  fromPath: string,
-  specifier: string,
-  sources: ReadonlyMap<string, string>,
-): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromPath), specifier));
-  const candidates = [
-    base,
-    ...[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].map((extension) => `${base}${extension}`),
-    ...[".ts", ".tsx", ".js", ".jsx"].map((extension) => `${base}/index${extension}`),
-  ];
-  return candidates.find((candidate) => sources.has(candidate)) ?? null;
-}
-
-function targetsSupportedMajor(range: string): boolean {
-  const versionPattern = "v?\\d+(?:\\.(?:\\d+|x|\\*)){0,2}(?:-[0-9A-Za-z.-]+)?";
-  const parseAlternative = (value: string): Array<{ operator: string | null; version: string }> | null => {
-    const normalized = value
-      .replace(/^([~^=])\s+/u, "$1")
-      .replace(/(>=|<=|>|<)\s+/gu, "$1")
-      .trim();
-    const simple = normalized.match(new RegExp(`^([~^=])?(${versionPattern})$`, "iu"));
-    if (simple?.[2]) return [{ operator: simple[1] ?? null, version: simple[2] }];
-    const hyphen = normalized.match(new RegExp(`^(${versionPattern})\\s+-\\s+(${versionPattern})$`, "iu"));
-    if (hyphen?.[1] && hyphen[2]) return [
-      { operator: null, version: hyphen[1] },
-      { operator: null, version: hyphen[2] },
-    ];
-    const comparators = normalized.split(/[\s,]+/u).filter(Boolean).map((part) => (
-      part.match(new RegExp(`^(>=|<=|>|<)(${versionPattern})$`, "iu"))
-    ));
-    if (comparators.length === 0 || comparators.some((token) => !token?.[1] || !token[2])) return null;
-    return comparators.map((token) => ({ operator: token![1]!, version: token![2]! }));
-  };
-  const alternatives = range.trim().split("||").map((value) => value.trim()).filter(Boolean);
-  if (alternatives.length === 0) return false;
-  return alternatives.every((alternative) => {
-    const tokens = parseAlternative(alternative);
-    if (!tokens) return false;
-    let includesVersionOne = false;
-    for (const token of tokens) {
-      const version = token.version.replace(/^v/iu, "");
-      const major = Number(version.match(/^\d+/u)?.[0]);
-      if (major === 1) {
-        includesVersionOne = true;
-        continue;
-      }
-      const exclusiveVersionTwoUpperBound = major === 2
-        && token.operator === "<"
-        && /^2(?:\.0){0,2}$/u.test(version);
-      if (!exclusiveVersionTwoUpperBound) return false;
-    }
-    return includesVersionOne;
-  });
-}
-
-function supportedVersion(owner: PackageRecord): boolean {
-  const range = owner.dependencies.get("@tanstack/react-start")?.range
-    ?? owner.dependencies.get("@tanstack/start")?.range;
-  return typeof range === "string" && targetsSupportedMajor(range);
-}
-
 export function collectTanStackStartSemanticDelta(
   input: TanStackStartSemanticInput,
 ): TanStackStartSemanticResult {
@@ -485,235 +457,256 @@ export function collectTanStackStartSemanticDelta(
   };
 
   const codeLinks = frameworkCodeLinkEmitter({ sites, edges }, PROFILE_ID, (relativePath) => input.fileNode(relativePath), evidence, "TanStack Start collector");
-  const definitionsByPath = new Map<string, TypeScriptRawDefinition[]>();
-  for (const definition of input.definitions.definitions) {
-    if (definition.graphKind !== "symbol") continue;
-    const values = definitionsByPath.get(definition.relativePath) ?? [];
-    values.push(definition);
-    definitionsByPath.set(definition.relativePath, values);
-  }
-  const definitionNamed = (relativePath: string, name: string): TypeScriptRawDefinition | null => (
-    (definitionsByPath.get(relativePath) ?? [])
-      .filter((definition) => definition.displayName === name)
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0] ?? null
-  );
-  const containingDefinition = (relativePath: string, node: Node): TypeScriptRawDefinition | null => {
-    const sourceFile = input.sourceFiles.get(relativePath);
-    if (!sourceFile) return null;
-    const start = node.getStart(sourceFile);
-    const end = node.getEnd();
-    return (definitionsByPath.get(relativePath) ?? [])
-      .filter((definition) => definition.startOffset <= start && definition.endOffset >= end)
-      .sort((left, right) => (left.endOffset - left.startOffset) - (right.endOffset - right.startOffset) || compareUtf8(left.key, right.key))[0] ?? null;
-  };
+  const { definitionsOf, definitionNamed, containingDefinitions } = definitionLookup(input.definitions.definitions, input.sourceFiles);
   const moduleInitializerFor = (relativePath: string): GraphNode | null => {
-    const definition = (definitionsByPath.get(relativePath) ?? []).find((candidate) => (
+    const definition = definitionsOf(relativePath).find((candidate) => (
       candidate.semanticKind === "generated_module_initializer"
       || candidate.displayName.endsWith(" module initializer")
     ));
     return definition ? input.definitionNode(definition.key) : null;
   };
 
-  const owners = new Map(input.entries.map((entry) => {
-    const owner = input.ownerForPath(entry.relativeFile);
-    return [owner.locator, owner];
-  }));
-  for (const owner of owners.values()) {
-    if (supportedVersion(owner)) continue;
+  /** The packages with routes, each with its first route file. */
+  const owners = new Map<string, { owner: PackageRecord; routeFile: string }>();
+  for (const routeFile of input.routeFiles) {
+    const owner = input.ownerForPath(routeFile);
+    if (!owners.has(owner.locator)) owners.set(owner.locator, { owner, routeFile });
+  }
+  const supportedOwners = new Set<string>();
+  for (const [locator, { owner, routeFile }] of owners) {
+    const { declared, versions, support } = startVersion(owner, input.packageVersions);
+    if (support !== "unsupported") supportedOwners.add(locator);
+    if (support === "supported") continue;
+    // The route file keeps the report in the analysis unit that has it. No unit has the manifest and the routes.
     addDiagnostic({
-      severity: "warning",
-      code: "web.tanstack_start_version_unsupported",
-      message: `TanStack Start server-function semantics are unsupported for declared version ${owner.dependencies.get("@tanstack/react-start")?.range ?? owner.dependencies.get("@tanstack/start")?.range ?? "unknown"}`,
+      ...VERSION_REPORTS[support](declared, versions),
       path: owner.manifestPath,
       profile_id: PROFILE_ID,
+      evidence: evidence(routeFile, FILE_START, "tanstack_start_version"),
       properties: { framework_semantic_issue: true },
     });
   }
-  const supportedOwners = new Set([...owners.values()].filter(supportedVersion).map((owner) => owner.locator));
 
   const serverFunctions = new Map<string, ServerFunctionDeclaration>();
   const middleware = new Map<string, MiddlewareDeclaration>();
-  const middlewareBySymbolName = new Map<string, MiddlewareDeclaration[]>();
-  for (const [relativePath, sourceFile] of input.sourceFiles) {
-    const owner = input.ownerForPath(relativePath);
-    if (!supportedOwners.has(owner.locator)) continue;
-    const bindings = new Map(importBindings(sourceFile, START_MODULES).map((binding) => [binding.local, binding.imported]));
-    if (![...bindings.values()].some((value) => value === "createServerFn" || value === "createMiddleware")) continue;
-    const source = input.sources.get(relativePath) ?? "";
-    for (const statement of sourceFile.statements) {
-      if (!isVariableStatement(statement)) continue;
-      for (const declaration of statement.declarationList.declarations) {
-        if (!isIdentifier(declaration.name) || !declaration.initializer || !isCallExpression(declaration.initializer)) continue;
-        const chain = callChain(declaration.initializer, bindings);
-        if (!chain || (chain.factory !== "createServerFn" && chain.factory !== "createMiddleware")) continue;
-        if ((((statement.declarationList as Node & { readonly flags: number }).flags) & NodeFlags.Const) === 0) {
-          addDiagnostic({
-            severity: "warning",
-            code: "web.tanstack_start_mutable_declaration_unsupported",
-            message: `TanStack Start ${chain.factory} declaration ${declaration.name.text} is mutable and was not promoted to a canonical semantic node`,
-            path: relativePath,
-            profile_id: PROFILE_ID,
-            evidence: evidence(relativePath, spanFor(source, declaration), "tanstack_start_mutable_declaration_unsupported"),
-            properties: { framework_semantic_issue: true },
-          });
-          continue;
-        }
-        const definition = definitionNamed(relativePath, declaration.name.text);
-        const symbol = definition ? input.definitionNode(definition.key) : null;
-        const exported = hasModifier(statement, SyntaxKind.ExportKeyword);
-        const factoryOptions = chain.factoryCall.arguments[0];
-        const options = factoryOptions && isObjectLiteralExpression(factoryOptions) ? factoryOptions : null;
-        if (chain.factory === "createMiddleware") {
-          const serverStep = chain.steps.find((step) => step.name === "server");
-          const handlerExpression = serverStep?.arguments[0] ?? null;
-          const handlerName = identifierText(handlerExpression);
-          const handlerDefinition = handlerName
-            ? definitionNamed(relativePath, handlerName)
-            : handlerExpression ? containingDefinition(relativePath, handlerExpression) : null;
-          const handler = handlerDefinition ? input.definitionNode(handlerDefinition.key) : null;
-          const scope = literal(propertyExpression(options, "type")) ?? "function";
-          const semanticNode = middlewareNode(owner, symbol, relativePath, declaration.name.text, scope, handler);
-          if (!semanticNode) continue;
-          const item: MiddlewareDeclaration = {
-            name: declaration.name.text,
-            relativePath,
-            declaration,
-            definition,
-            symbol,
-            exported,
-            scope,
-            handler: handlerExpression,
-            node: addNode(semanticNode),
-          };
-          middleware.set(`${relativePath}\0${item.name}`, item);
-          const byName = middlewareBySymbolName.get(item.name) ?? [];
-          byName.push(item);
-          middlewareBySymbolName.set(item.name, byName);
-          continue;
-        }
-        const handlerStep = chain.steps.find((step) => step.name === "handler");
-        const validatorStep = chain.steps.find((step) => step.name === "validator" || step.name === "inputValidator");
-        const middlewareStep = chain.steps.find((step) => step.name === "middleware");
-        const handlerExpression = handlerStep?.arguments[0] ?? null;
-        const validatorExpression = validatorStep?.arguments[0] ?? null;
-        const handlerName = identifierText(handlerExpression);
-        const validatorName = identifierText(validatorExpression);
-        const handlerDefinition = handlerName
-          ? definitionNamed(relativePath, handlerName)
-          : handlerExpression ? containingDefinition(relativePath, handlerExpression) : null;
-        const validatorDefinition = validatorName
-          ? definitionNamed(relativePath, validatorName)
-          : validatorExpression ? containingDefinition(relativePath, validatorExpression) : null;
-        const handler = handlerDefinition ? input.definitionNode(handlerDefinition.key) : null;
-        const validator = validatorDefinition ? input.definitionNode(validatorDefinition.key) : null;
-        const method = (literal(propertyExpression(options, "method")) ?? "GET").toUpperCase();
-        const semanticNode = serverFunctionNode(
-          owner, symbol, relativePath, declaration.name.text, method, handler, validator, spanFor(source, declaration),
-        );
-        if (!semanticNode) continue;
-        const middlewareReferences: ServerFunctionDeclaration["middleware"] = [];
-        const middlewareArgument = middlewareStep?.arguments[0];
-        if (middlewareArgument && isArrayLiteralExpression(middlewareArgument)) {
-          for (const item of middlewareArgument.elements) if (isIdentifier(item)) middlewareReferences.push({ name: item.text, node: item });
-        }
-        const item: ServerFunctionDeclaration = {
-          name: declaration.name.text,
-          relativePath,
-          declaration,
-          factoryCall: chain.factoryCall,
-          definition,
-          symbol,
-          sourceSymbol: symbol ?? moduleInitializerFor(relativePath),
-          exported,
-          method,
-          handler: handlerExpression,
-          validator: validatorExpression,
-          middleware: middlewareReferences,
-          node: addNode(semanticNode),
-        };
-        emitFrameworkCodeLinks(codeLinks, item.node, symbol);
-        serverFunctions.set(`${relativePath}\0${item.name}`, item);
-      }
+  const supportedSourceFiles = new Map([...input.sourceFiles].filter(([relativePath]) => supportedOwners.has(input.ownerForPath(relativePath).locator)));
+  const startImports = new Map([...supportedSourceFiles].map(([relativePath, sourceFile]) => [relativePath, namedImports(sourceFile, START_MODULES)]));
+  const chains = [...supportedSourceFiles].flatMap(([relativePath, sourceFile]) => chainDeclarations(relativePath, sourceFile));
+  const chainByName = new Map(chains.map((chain) => [fileNameKey(chain), chain]));
+  const declarationOf = declarationFinder(supportedSourceFiles, input.moduleFile);
+  const declared = <Declaration>(declarations: ReadonlyMap<string, Declaration>, used: FileName): Declaration | undefined => {
+    const reference = declarationOf(used);
+    return reference ? declarations.get(fileNameKey(reference)) : undefined;
+  };
+  /** The function that runs on the server. Before `.handler()` existed, it was the second argument: `createServerFn("GET", fn)`. */
+  const handlerOf = (chain: ChainDeclaration): Expression | undefined => {
+    const step = stepNamed(chain.steps, "handler");
+    if (step) return step.call.arguments[0];
+    return startFactory(chain) === "createServerFn" ? chain.steps[0]?.call.arguments[1] : undefined;
+  };
+  /** Whether other chains can start from this one. */
+  const isExtensible = (chain: ChainDeclaration): boolean => chain.isConstant && !handlerOf(chain);
+  const factoryOf = ({ relativePath, root: name }: ChainDeclaration): ChainDeclaration | null => {
+    const factory = declared(chainByName, { relativePath, name });
+    return factory && isExtensible(factory) ? factory : null;
+  };
+  const startFactory = ({ relativePath, root }: ChainDeclaration): string | undefined => startImports.get(relativePath)?.get(root);
+  const makesServerFunctions = ({ isFunction }: ChainDeclaration, { factory }: StartedChain): boolean => isFunction && factory === "createServerFn";
+  const extensionsOf = Map.groupBy(chains, factoryOf);
+  /** The Start API that each chain comes from, also through other declarations. */
+  const startedFrom = new Map<ChainDeclaration, StartedChain>();
+  const addStarted = (chain: ChainDeclaration, base: StartedChain | undefined): void => {
+    // The arguments of a function that makes server functions are not the options of one, so it is not read.
+    if (base && !makesServerFunctions(chain, base)) startedFrom.set(chain, base);
+  };
+  for (const chain of chains) addStarted(chain, STARTED_CHAINS.get(startFactory(chain)));
+  for (const [factory, base] of startedFrom) for (const chain of extensionsOf.get(factory) ?? []) addStarted(chain, base);
+  /** Reads a chain together with the declarations that it starts from. Null when it does not come from a Start API. */
+  const startedChain = (chain: ChainDeclaration): StartedChain | null => {
+    const base = startedFrom.get(chain);
+    if (!base) return null;
+    const line = [chain];
+    while (!STARTED_CHAINS.has(startFactory(line.at(-1)!))) line.push(factoryOf(line.at(-1)!)!);
+    const steps = line.reverse().flatMap((declaration) => (
+      declaration.steps.map((step) => ({ ...step, relativePath: declaration.relativePath, isInherited: declaration !== chain }))
+    ));
+    return { ...base, steps };
+  };
+  const spanIn = (relativePath: string, node: Node): Span => spanFor(input.sources.get(relativePath) ?? "", node);
+  const definitionNode = (definition: TypeScriptRawDefinition | null): GraphNode | null => (definition ? input.definitionNode(definition.key) : null);
+  const importedDefinition = (used: FileName): TypeScriptRawDefinition | null => {
+    const found = declarationOf(used);
+    return found && definitionNamed(found.relativePath, found.name);
+  };
+  /** The definition that an expression names or that is around it. */
+  const definitionAt = (relativePath: string, node: Node): TypeScriptRawDefinition | null => {
+    if (!isIdentifier(node)) return containingDefinitions(relativePath, node)[0] ?? null;
+    return isLocalName(node, node.text) ? null : importedDefinition({ relativePath, name: node.text });
+  };
+  const definitionNodeOf = (relativePath: string, expression: Expression | undefined): GraphNode | null => (
+    expression ? definitionNode(definitionAt(relativePath, unwrap(expression))) : null
+  );
+  /** The places that have a warning. The same text can be true of several places in a file. */
+  const warnedPlaces = new Set<string>();
+  const warnAt = (relativePath: string, node: Node, code: string, message: string, occurrenceKind: string): void => {
+    const span = spanIn(relativePath, node);
+    const place = JSON.stringify([relativePath, span, code, message]);
+    if (!warnedPlaces.has(place)) diagnostics.push({
+      severity: "warning",
+      code,
+      message,
+      path: relativePath,
+      profile_id: PROFILE_ID,
+      evidence: evidence(relativePath, span, occurrenceKind),
+      properties: { framework_semantic_issue: true },
+    });
+    warnedPlaces.add(place);
+  };
+  /** Whether a node names a constant like `{ middleware, handler }`, which is no function. */
+  const namesObject = (relativePath: string, node: Node): boolean => {
+    const found = isIdentifier(node) ? declarationOf({ relativePath, name: node.text }) : null;
+    const sourceFile = found && input.sourceFiles.get(found.relativePath);
+    return sourceFile ? asObject(declaredValue(sourceFile, found.name)) !== null : false;
+  };
+  const functionDefinition = (relativePath: string, handler: Node): TypeScriptRawDefinition | null => {
+    const definition = definitionAt(relativePath, handler);
+    // Of `wrap(run)` only the definition around it is known.
+    return isIdentifier(handler) || definition?.endOffset === handler.getEnd() ? definition : null;
+  };
+  /** The function that a handler names or states in place. */
+  const functionNode = (relativePath: string, handler: Node): GraphNode | null => (
+    namesObject(relativePath, handler) ? null : definitionNode(functionDefinition(relativePath, handler))
+  );
+  const addMiddleware = (chain: ChainDeclaration, { steps, defaultType }: StartedChain, symbol: GraphNode | null): void => {
+    const { relativePath, name, isFunction } = chain;
+    const server = stepNamed(steps, "server");
+    const handler = server ? definitionNodeOf(server.relativePath, server.call.arguments[0]) : null;
+    const scope = literal(propertyExpression(optionsOf(steps[0]), "type")) ?? defaultType;
+    const node = addNode(middlewareNode(input.ownerForPath(relativePath), symbol, relativePath, name, scope, handler));
+    middleware.set(fileNameKey(chain), { relativePath, name, isFunction, steps, node });
+  };
+  const addServerFunction = (chain: ChainDeclaration, steps: readonly StartStep[], handler: Expression, symbol: GraphNode | null): void => {
+    const { relativePath, name, declaration } = chain;
+    const validator = stepNamed(steps, "validator", "inputValidator");
+    const handlerNode = definitionNodeOf(relativePath, handler);
+    const node = addNode(serverFunctionNode(
+      input.ownerForPath(relativePath),
+      symbol,
+      relativePath,
+      name,
+      httpMethod(steps),
+      handlerNode,
+      validator ? definitionNodeOf(validator.relativePath, validator.call.arguments[0]) : null,
+      spanIn(relativePath, declaration),
+    ));
+    emitFrameworkCodeLinks(codeLinks, node, symbol);
+    serverFunctions.set(fileNameKey(chain), {
+      relativePath,
+      name,
+      factoryCall: chain.steps[0]!.call,
+      sourceSymbol: symbol ?? moduleInitializerFor(relativePath),
+      handler,
+      handlerNode,
+      steps,
+      node,
+    });
+  };
+  for (const chain of chains) {
+    const { relativePath, name, declaration } = chain;
+    const base = startedFrom.get(chain);
+    if (!base) continue;
+    const { factory } = base;
+    const isMiddleware = factory === "createMiddleware";
+    if (!chain.isConstant) {
+      warnAt(relativePath, declaration, "web.tanstack_start_mutable_declaration_unsupported",
+        `TanStack Start ${factory} declaration ${name} is mutable and was not promoted to a canonical semantic node`,
+        "tanstack_start_mutable_declaration_unsupported");
+      continue;
     }
+    const handler = handlerOf(chain);
+    // Without a handler it is a factory, which no code can call as a server function.
+    if (!isMiddleware && !handler) continue;
+    const symbol = definitionNode(definitionNamed(relativePath, name));
+    if (isMiddleware) addMiddleware(chain, startedChain(chain)!, symbol);
+    else if (handler) addServerFunction(chain, startedChain(chain)!.steps, handler, symbol);
   }
 
-  const exportedProofs = new Map(input.dependencies.moduleExports.map((proof) => [
-    JSON.stringify([proof.relativePath, proof.exportPath]),
-    new Set(proof.definitionKeys),
-  ]));
-  const serverFunctionForImport = (fromPath: string, binding: ImportBinding): ServerFunctionDeclaration | null => {
-    const targetPath = resolveRelativeModule(fromPath, binding.moduleSpecifier, input.sources);
-    if (!targetPath) return null;
-    const candidate = serverFunctions.get(`${targetPath}\0${binding.imported}`);
-    if (!candidate) return null;
-    const proof = exportedProofs.get(JSON.stringify([targetPath, [binding.imported]]));
-    return candidate.definition ? proof?.has(candidate.definition.key) ? candidate : null : candidate.exported ? candidate : null;
+  /** The middleware that a chain stands for in a list. */
+  const middlewareIn = (chain: ChainDeclaration, isCalled: boolean): MiddlewareDeclaration | undefined => {
+    const declaration = middleware.get(fileNameKey(chain));
+    return declaration?.isFunction === isCalled ? declaration : undefined;
   };
-  const middlewareForImport = (fromPath: string, binding: ImportBinding): MiddlewareDeclaration | null => {
-    const targetPath = resolveRelativeModule(fromPath, binding.moduleSpecifier, input.sources);
-    if (!targetPath) return null;
-    const candidate = middleware.get(`${targetPath}\0${binding.imported}`);
-    if (!candidate) return null;
-    const proof = exportedProofs.get(JSON.stringify([targetPath, [binding.imported]]));
-    return candidate.definition ? proof?.has(candidate.definition.key) ? candidate : null : candidate.exported ? candidate : null;
+  /** A factory for server functions in a list stands for the middleware that it adds. */
+  const factoryItems = (chain: ChainDeclaration): MiddlewareItem[] | null => {
+    const started = isExtensible(chain) ? startedChain(chain) : null;
+    return started?.factory === "createServerFn" ? middlewareItems(started).map((item) => ({ ...item, isInherited: true })) : null;
   };
+  const chainIn = (item: MiddlewareItem): ChainDeclaration | undefined => {
+    const { name } = usedName(item);
+    return isLocalName(item.expression, name) ? undefined : declared(chainByName, { relativePath: item.relativePath, name });
+  };
+  /** The declaration that an item names, and the items that a factory adds in its place. */
+  const itemMeaning = (item: MiddlewareItem): ItemMeaning => {
+    const chain = chainIn(item);
+    const declaration = chain && middlewareIn(chain, usedName(item).isCalled);
+    return { chain, declaration, added: chain && !declaration ? factoryItems(chain) : null };
+  };
+  /** The declarations of a list. Reports the items for which the code does not state one. */
+  const usesIn = (items: readonly MiddlewareItem[], place: MiddlewarePlace): MiddlewareUse[] => {
+    const uses: MiddlewareUse[] = [];
+    const queue = [...items];
+    // Several lists can hold one factory, and its middleware is the same in each.
+    const expanded = new Set<ChainDeclaration>();
+    for (const item of queue) {
+      const { chain, declaration, added } = itemMeaning(item);
+      if (declaration) uses.push({ ...item, declaration });
+      else if (!chain || !added) warnUndeclared(item, usedName(item).name || "<dynamic>", place);
+      else if (!expanded.has(chain)) {
+        expanded.add(chain);
+        queue.push(...added);
+      }
+    }
+    return uses;
+  };
+  const warnUndeclared = ({ relativePath, expression }: MiddlewareItem, name: string, { label }: MiddlewarePlace): void => warnAt(
+    relativePath, expression, "web.tanstack_start_middleware_unresolved",
+    `TanStack Start ${label} middleware ${name} could not be correlated to an immutable createMiddleware declaration`,
+    `tanstack_start_${label.replace(" ", "_")}_middleware_unresolved`,
+  );
+  const addMiddlewareUses = (source: GraphNode, uses: readonly MiddlewareUse[], place: MiddlewarePlace): void => {
+    for (const { relativePath, expression, isInherited, declaration } of uses) addRelation(
+      source,
+      [declaration.node],
+      "uses_middleware",
+      declaration.name,
+      relativePath,
+      spanIn(relativePath, expression),
+      condition("server", { ...place.condition, "tanstack.start.middleware_scope": (isInherited && place.inheritedScope) || place.scope }),
+      "server",
+      place.occurrence,
+    );
+  };
+  for (const { node, steps } of middleware.values()) {
+    addMiddlewareUses(node, usesIn(middlewareItems({ factory: "createMiddleware", steps }), DEPENDENCY_PLACE), DEPENDENCY_PLACE);
+  }
 
   for (const serverFunction of serverFunctions.values()) {
     const source = input.sources.get(serverFunction.relativePath) ?? "";
-    const importedMiddleware = new Map<string, MiddlewareDeclaration>();
-    const sourceFile = input.sourceFiles.get(serverFunction.relativePath);
-    if (sourceFile) for (const binding of allImportBindings(sourceFile)) {
-      const target = middlewareForImport(serverFunction.relativePath, binding);
-      if (target) importedMiddleware.set(binding.local, target);
-    }
-    if (serverFunction.handler) {
-      const handlerName = identifierText(serverFunction.handler);
-      const handlerDefinition = handlerName
-        ? definitionNamed(serverFunction.relativePath, handlerName)
-        : containingDefinition(serverFunction.relativePath, serverFunction.handler);
-      const handler = handlerDefinition ? input.definitionNode(handlerDefinition.key) : null;
-      addRelation(
-        serverFunction.node,
-        [handler ?? input.unknownTarget()],
-        "handled_by",
-        handler?.display_name ?? "<unresolved-handler>",
-        serverFunction.relativePath,
-        spanFor(source, serverFunction.handler),
-        condition("server", { "tanstack.start.handler": "server-function" }),
-        "server",
-        "tanstack_start_server_handler",
-        handler ? "resolved" : "unresolved",
-        handler ? null : "tanstack_start_handler_definition_unresolved",
-      );
-    }
-    for (const reference of serverFunction.middleware) {
-      const target = middleware.get(`${serverFunction.relativePath}\0${reference.name}`)
-        ?? middlewareBySymbolName.get(reference.name)?.find((item) => item.relativePath === serverFunction.relativePath)
-        ?? importedMiddleware.get(reference.name);
-      if (!target) {
-        addDiagnostic({
-          severity: "warning",
-          code: "web.tanstack_start_middleware_unresolved",
-          message: `TanStack Start handler middleware ${reference.name} could not be correlated to an immutable createMiddleware declaration`,
-          path: serverFunction.relativePath,
-          profile_id: PROFILE_ID,
-          evidence: evidence(serverFunction.relativePath, spanFor(source, reference.node), "tanstack_start_handler_middleware_unresolved"),
-          properties: { framework_semantic_issue: true },
-        });
-        continue;
-      }
-      addRelation(
-        serverFunction.node,
-        [target.node],
-        "uses_middleware",
-        reference.name,
-        serverFunction.relativePath,
-        spanFor(source, reference.node),
-        condition("server", { "tanstack.start.middleware_scope": "handler" }),
-        "server",
-        "tanstack_start_handler_middleware",
-      );
-    }
+    const handler = serverFunction.handlerNode;
+    addRelation(
+      serverFunction.node,
+      [handler ?? input.unknownTarget()],
+      "handled_by",
+      handler?.display_name ?? "<unresolved-handler>",
+      serverFunction.relativePath,
+      spanFor(source, serverFunction.handler),
+      condition("server", { "tanstack.start.handler": "server-function" }),
+      "server",
+      "tanstack_start_server_handler",
+      handler ? "resolved" : "unresolved",
+      handler ? null : "tanstack_start_handler_definition_unresolved",
+    );
+    addMiddlewareUses(serverFunction.node, usesIn(middlewareItems({ factory: "createServerFn", steps: serverFunction.steps }), HANDLER_PLACE), HANDLER_PLACE);
     if (serverFunction.sourceSymbol) addRelation(
       serverFunction.sourceSymbol,
       [input.unknownTarget()],
@@ -738,6 +731,12 @@ export function collectTanStackStartSemanticDelta(
     });
   }
 
+  const { declaredRoutes, treeRouteIds, leftLayouts } = routeResult;
+  // Only the unit of a route knows the components that it renders. For the unit of any other file they are functions like others.
+  const ownComponents = new Set<string>();
+  for (const { kind, target, evidence: [place] } of edges.values()) {
+    if (kind === "renders" && place?.path === nodes.get(target)?.properties.source_path) ownComponents.add(target);
+  }
   const routeNodesByPath = new Map<string, GraphNode[]>();
   const componentsByDefinitionId = new Map<string, GraphNode>();
   for (const node of nodes.values()) {
@@ -748,192 +747,213 @@ export function collectTanStackStartSemanticDelta(
       values.push(node);
       routeNodesByPath.set(sourcePath, values);
     }
-    if (node.kind === "component" && typeof node.properties.typescript_definition_id === "string") {
+    if (ownComponents.has(node.id) && typeof node.properties.typescript_definition_id === "string") {
       componentsByDefinitionId.set(node.properties.typescript_definition_id, node);
     }
   }
 
-  for (const [relativePath, sourceFile] of input.sourceFiles) {
-    const owner = input.ownerForPath(relativePath);
-    if (!supportedOwners.has(owner.locator)) continue;
-    const bindings = allImportBindings(sourceFile);
-    const rpcBindings = new Map<string, ServerFunctionDeclaration>();
-    const middlewareBindings = new Map<string, MiddlewareDeclaration>();
-    for (const binding of bindings) {
-      const serverFunction = serverFunctionForImport(relativePath, binding);
-      if (serverFunction) rpcBindings.set(binding.local, serverFunction);
-      const middlewareValue = middlewareForImport(relativePath, binding);
-      if (middlewareValue) middlewareBindings.set(binding.local, middlewareValue);
-    }
-    for (const serverFunction of serverFunctions.values()) if (serverFunction.relativePath === relativePath) rpcBindings.set(serverFunction.name, serverFunction);
-    for (const middlewareValue of middleware.values()) if (middlewareValue.relativePath === relativePath) middlewareBindings.set(middlewareValue.name, middlewareValue);
-    const source = input.sources.get(relativePath) ?? "";
-
+  const routeAt = (relativePath: string, node: Node): GraphNode | undefined => {
+    const routes = declaredRoutes.filter((route) => route.relativePath === relativePath);
+    const containing = routes.find(({ declaration }) => declaration.pos <= node.pos && declaration.end >= node.end);
+    if (containing?.node) return containing.node;
+    // Code beside several routes belongs to none of them.
+    return routes.length > 1 ? undefined : routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
+  };
+  const callerOf = (relativePath: string, node: Node): GraphNode | null => {
+    const definitions = containingDefinitions(relativePath, node);
+    // A callback belongs to the component around it.
+    const component = definitions
+      .flatMap((definition) => componentsByDefinitionId.get(definitionNode(definition)?.id ?? "") ?? [])[0];
+    return component ?? routeAt(relativePath, node) ?? definitionNode(definitions[0] ?? null);
+  };
+  /** Adds the call of a server function at `node`, if the expression names one. */
+  const addRpcCall = (relativePath: string, expression: Expression | undefined, node: Node): void => {
+    const name = topLevelName(expression);
+    if (name === null) return;
+    const target = declared(serverFunctions, { relativePath, name });
+    const caller = target && callerOf(relativePath, node);
+    if (caller) addRelation(
+      caller,
+      [target.node],
+      "rpc_call",
+      name,
+      relativePath,
+      spanIn(relativePath, node),
+      condition("browser", { "tanstack.start.rpc": "client-call" }),
+      "browser",
+      "tanstack_start_client_rpc_call",
+    );
+  };
+  for (const [relativePath, sourceFile] of supportedSourceFiles) {
+    const imports = startImports.get(relativePath);
+    // The hook gives the component a function that calls the server function.
+    const isHook = (called: Expression): boolean => imports?.get(topLevelName(called) ?? "") === "useServerFn";
     visit(sourceFile, (node) => {
-      if (!isCallExpression(node) || !isIdentifier(node.expression)) return;
-      const target = rpcBindings.get(node.expression.text);
-      if (!target) return;
-      const definition = containingDefinition(relativePath, node);
-      const symbol = definition ? input.definitionNode(definition.key) : null;
-      const component = symbol ? componentsByDefinitionId.get(symbol.id) : null;
-      const route = routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0] ?? null;
-      const sourceNode = component ?? route ?? symbol;
-      if (!sourceNode) return;
-      addRelation(
-        sourceNode,
-        [target.node],
-        "rpc_call",
-        node.expression.text,
-        relativePath,
-        spanFor(source, node),
-        condition("browser", { "tanstack.start.rpc": "client-call" }),
-        "browser",
-        "tanstack_start_client_rpc_call",
-      );
+      if (isCallExpression(node)) addRpcCall(relativePath, isHook(node.expression) ? node.arguments[0] : node.expression, node);
     });
+  }
 
-    const routerBindings = new Map(importBindings(sourceFile, ROUTER_MODULES).map((binding) => [binding.local, binding.imported]));
-    for (const statement of sourceFile.statements) {
-      if (!isVariableStatement(statement)) continue;
-      for (const declaration of statement.declarationList.declarations) {
-        if (!isIdentifier(declaration.name) || !declaration.initializer || !isCallExpression(declaration.initializer)) continue;
-        const chain = callChain(declaration.initializer, routerBindings);
-        if (!chain || !["createFileRoute", "createRootRoute", "createRootRouteWithContext"].includes(chain.factory)) continue;
-        const optionsExpression = chain.factory === "createRootRoute"
-          ? chain.factoryCall.arguments[0]
-          : chain.steps.at(-1)?.arguments[0];
-        const options = optionsExpression && isObjectLiteralExpression(optionsExpression) ? optionsExpression : null;
-        const server = propertyExpression(options, "server");
-        const serverOptions = server && isObjectLiteralExpression(server) ? server : null;
-        const middlewareExpression = propertyExpression(serverOptions, "middleware");
-        if (!middlewareExpression || !isArrayLiteralExpression(middlewareExpression)) continue;
-        const route = routeNodesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.id, right.id))[0];
-        if (!route) continue;
-        for (const item of middlewareExpression.elements) {
-          if (!isIdentifier(item)) continue;
-          const target = middlewareBindings.get(item.text);
-          if (!target) {
-            addDiagnostic({
-              severity: "warning",
-              code: "web.tanstack_start_middleware_unresolved",
-              message: `TanStack Start route middleware ${item.text} could not be correlated to an immutable createMiddleware declaration`,
-              path: relativePath,
-              profile_id: PROFILE_ID,
-              evidence: evidence(relativePath, spanFor(source, item), "tanstack_start_route_middleware_unresolved"),
-              properties: { framework_semantic_issue: true },
-            });
-            continue;
-          }
-          addRelation(
-            route,
-            [target.node],
-            "uses_middleware",
-            item.text,
-            relativePath,
-            spanFor(source, item),
-            condition("server", { "tanstack.start.middleware_scope": "route-direct" }),
-            "server",
-            "tanstack_start_route_middleware",
-          );
-        }
-      }
+  const addRouteHandlers = (route: GraphNode, relativePath: string, server: Expression | null): void => {
+    const { handlers, unread } = routeHandlers(server);
+    for (const { method, handler, middleware: list, node, unclear } of handlers) {
+      const target = handler && functionNode(relativePath, handler);
+      const methodCondition = { "tanstack.start.http_method": method };
+      // A method can state only middleware.
+      if (handler || unclear.length > 0) addRelation(
+        route,
+        [target ?? input.unknownTarget()],
+        "handled_by",
+        target?.display_name ?? "<unresolved-handler>",
+        relativePath,
+        spanIn(relativePath, handler ?? node),
+        condition("server", { ...methodCondition, "tanstack.start.handler": "server-route" }),
+        "server",
+        "tanstack_start_server_route_handler",
+        target ? "resolved" : "unresolved",
+        target ? null : "tanstack_start_handler_definition_unresolved",
+      );
+      const place = { label: "route handler", scope: "route-handler", occurrence: "tanstack_start_route_handler_middleware", condition: methodCondition };
+      addMiddlewareUses(route, usesIn(itemsIn(relativePath, list), place), place);
     }
+    warnUnread(relativePath, unread);
+  };
+  const warnUnread = (relativePath: string, unread: readonly Node[]): void => {
+    for (const node of unread) warnAt(relativePath, node, "web.tanstack_start_server_handlers_unresolved",
+      "TanStack Start server options of a route are not all stated as an object, so handlers or middleware can be missing",
+      "tanstack_start_server_handlers_unresolved");
+  };
+  /** The middleware that the options of a route state, by node ID of the route. */
+  const directMiddleware = new Map<string, MiddlewareUse[]>();
+  const routesWithPath = new Set<string>();
+  for (const { relativePath, declaration, options } of declaredRoutes) {
+    if (!supportedSourceFiles.has(relativePath)) continue;
+    for (const value of routeHooks(options)) addRpcCall(relativePath, value, value);
+    const route = routeAt(relativePath, declaration);
+    if (!route) continue;
+    const server = effectiveExpression(options, "server");
+    const uses = usesIn(itemsIn(relativePath, effectiveExpression(asObject(server), "middleware")), ROUTE_PLACE);
+    addMiddlewareUses(route, uses, ROUTE_PLACE);
+    for (const use of uses) appendGroupedItem(directMiddleware, route.id, use);
+    addRouteHandlers(route, relativePath, server);
+    if (options) warnUnread(relativePath, replacementsOf(options, "server"));
+    // The URL has the path of a code route, also when its ID differs.
+    if (propertyExpression(options, "path")) routesWithPath.add(route.id);
   }
 
   const routeRecords = [...routeNodesByPath].flatMap(([relativePath, routeNodes]) => routeNodes.map((node) => ({ relativePath, node })));
-  const directMiddlewareByPath = new Map<string, Array<{
-    declaration: MiddlewareDeclaration;
-    span: Span;
-  }>>();
-  for (const site of sites.values()) {
-    if (site.kind !== "uses_middleware" || site.evidence[0]?.properties?.framework !== FRAMEWORK
-      || site.evidence[0]?.properties?.occurrence_kind !== "tanstack_start_route_middleware") continue;
-    const target = nodes.get(site.target_ids[0] ?? "");
-    if (!target) continue;
-    const declaration = [...middleware.values()].find((item) => item.node.id === target.id);
-    if (!declaration) continue;
-    const primary = site.evidence[0]!;
-    const values = directMiddlewareByPath.get(site.evidence[0]!.path) ?? [];
-    values.push({
-      declaration,
-      span: {
-        start_line: primary.start_line!,
-        start_column: primary.start_column!,
-        end_line: primary.end_line!,
-        end_column: primary.end_column!,
-      },
-    });
-    directMiddlewareByPath.set(site.evidence[0]!.path, values);
+  const rootRoutes = routeRecords.filter(({ node }) => isRootRoute(node));
+  const codeRootInstances = new Set(rootRoutes
+    .filter(({ node }) => node.properties.route_kind === "tanstack-code-root-route")
+    .map(({ node }) => node.properties.router_instance));
+  /** Whether two routes of a file belong to different trees. The code routes below a file root have an instance of their own. */
+  const isOtherTree = (root: GraphNode, route: GraphNode): boolean => {
+    const [rootInstance, routeInstance] = [root, route].map(({ properties }) => properties.router_instance);
+    return rootInstance !== routeInstance && [rootInstance, routeInstance].some((instance) => codeRootInstances.has(instance));
+  };
+  const parentsOf = new Map<string, GraphNode[]>();
+  const parentEdges = [...edges.values()].filter(({ kind, resolution_status: status }) => kind === "parent_route" && status === "resolved");
+  const isDeclaredParent = (edge: GraphEdge): boolean => conditionStates(edge.condition, "tanstack.parent_basis", ["declared"]);
+  const withDeclaredParent = new Set(parentEdges.filter(isDeclaredParent).map(({ source }) => source));
+  for (const edge of parentEdges) {
+    const parent = nodes.get(edge.target);
+    // The router runs the middleware of `getParentRoute`, also when another route registers the child.
+    if (parent && (isDeclaredParent(edge) || !withDeclaredParent.has(edge.source))) appendGroupedItem(parentsOf, edge.source, parent);
   }
-  const rootRoutes = routeRecords.filter((record) => (
-    ["tanstack-file-root-route", "tanstack-code-root-route"].includes(String(record.node.properties.route_kind))
-  ));
+  const routesAbove = (route: GraphNode): GraphNode[] => {
+    const above = new Set<GraphNode>(parentsOf.get(route.id));
+    for (const parent of above) for (const next of parentsOf.get(parent.id) ?? []) above.add(next);
+    above.delete(route);
+    return [...above];
+  };
+  /** The roots of the package, for a route whose parents do not lead to one. */
+  const likelyRoots = (record: RouteRecord): GraphNode[] => rootRoutes
+    .filter((root) => root.node.properties.package_locator === record.node.properties.package_locator)
+    .filter((root) => root.relativePath !== record.relativePath || !isOtherTree(root.node, record.node))
+    .map(({ node }) => node);
+  const routesByName = new Map(declaredRoutes.map((route) => [fileNameKey(route), route]));
+  const declaredParentOf = ({ relativePath, parentName }: DeclaredRoute): DeclaredRoute | undefined => (
+    parentName === null ? undefined : declared(routesByName, { relativePath, name: parentName })
+  );
+  /** The route at the end of the `getParentRoute` functions, or null when one of them does not say which route it returns. Only `createRoute` needs one. */
+  const topRoute = (route: DeclaredRoute): GraphNode | null => {
+    const lineage = new Set([route]);
+    for (const child of lineage) {
+      const parent = declaredParentOf(child);
+      if (parent) lineage.add(parent);
+    }
+    const top = [...lineage].at(-1)!;
+    return top.kind === "code" ? null : top.node;
+  };
+  const declarationsByNode = Map.groupBy(declaredRoutes, ({ node }) => node);
+  /** The roots whose middleware runs before a route. */
+  const rootsOf = (record: RouteRecord): GraphNode[] => {
+    if (isRootRoute(record.node)) return [];
+    const tops = declarationsByNode.get(record.node)?.map(topRoute) ?? [record.node];
+    const roots = new Set(tops.flatMap((top) => (top ? [top, ...routesAbove(top)].filter(isRootRoute) : [])));
+    return roots.size > 0 ? [...roots] : likelyRoots(record);
+  };
+  const addBreakout = (record: RouteRecord, sourceFile: Node, breakout: string): void => {
+    const boundary = addNode(breakoutMiddlewareNode(input.ownerForPath(record.relativePath), record.relativePath, breakout));
+    addRelation(
+      record.node,
+      [boundary],
+      "uses_middleware",
+      breakout,
+      record.relativePath,
+      spanIn(record.relativePath, sourceFile),
+      condition("server", { "tanstack.start.middleware_inheritance": "break-out", "tanstack.start.pathless_layout": breakout }),
+      "server",
+      "tanstack_start_middleware_breakout",
+    );
+  };
+  /** The other files of a route: `posts.tsx` for `posts.lazy.tsx`. */
+  const otherHalves = ({ node }: RouteRecord): GraphNode[] => {
+    const treeRouteId = treeRouteIds.get(node.id);
+    if (!treeRouteId) return [];
+    return routeRecords.map((record) => record.node).filter((other) => (
+      other !== node && other.properties.package_locator === node.properties.package_locator && treeRouteIds.get(other.id) === treeRouteId
+    ));
+  };
   for (const record of routeRecords) {
-    const source = input.sources.get(record.relativePath) ?? "";
+    for (const half of otherHalves(record)) addMiddlewareUses(record.node, directMiddleware.get(half.id) ?? [], ROUTE_PLACE);
+    const layouts = routesAbove(record.node).filter((route) => !isRootRoute(route));
+    for (const ancestor of [...layouts, ...rootsOf(record)]) {
+      const place = routesWithPath.has(ancestor.id) ? INHERITED_LAYOUT_PLACE : inheritedPlace(ancestor, treeRouteIds.get(ancestor.id));
+      addMiddlewareUses(record.node, directMiddleware.get(ancestor.id) ?? [], place);
+    }
     const sourceFile = input.sourceFiles.get(record.relativePath);
-    const anchor = sourceFile ?? null;
-    if (!anchor) continue;
-    const recordOwner = input.ownerForPath(record.relativePath).locator;
-    const recordDirectory = path.posix.dirname(record.relativePath);
-    for (const root of rootRoutes) {
-      if (root.relativePath === record.relativePath || root.node.properties.package_locator !== record.node.properties.package_locator) continue;
-      for (const inherited of directMiddlewareByPath.get(root.relativePath) ?? []) addRelation(
-        record.node,
-        [inherited.declaration.node],
-        "uses_middleware",
-        inherited.declaration.name,
-        root.relativePath,
-        inherited.span,
-        condition("server", { "tanstack.start.middleware_scope": "route-inherited-root" }),
-        "server",
-        "tanstack_start_inherited_root_middleware",
-      );
-    }
-    const basename = path.posix.basename(record.relativePath).replace(/\.[^.]+$/u, "");
-    const breakout = basename.match(/^(_[^.]+_)\./u)?.[1] ?? null;
-    if (breakout) {
-      const layout = breakout.slice(0, -1);
-      const owner = input.ownerForPath(record.relativePath);
-      const boundary = addNode(breakoutMiddlewareNode(owner, record.relativePath, layout));
-      addRelation(
-        record.node,
-        [boundary],
-        "uses_middleware",
-        layout,
-        record.relativePath,
-        spanFor(source, anchor),
-        condition("server", { "tanstack.start.middleware_inheritance": "break-out" }),
-        "server",
-        "tanstack_start_middleware_breakout",
-      );
-      continue;
-    }
-    for (const [layoutPath, inheritedMiddleware] of directMiddlewareByPath) {
-      if (input.ownerForPath(layoutPath).locator !== recordOwner
-        || path.posix.dirname(layoutPath) !== recordDirectory) continue;
-      const layoutStem = path.posix.basename(layoutPath).replace(/\.[^.]+$/u, "");
-      if (!layoutStem.startsWith("_") || layoutStem.endsWith("_") || !basename.startsWith(`${layoutStem}.`)) continue;
-      for (const inherited of inheritedMiddleware) addRelation(
-        record.node,
-        [inherited.declaration.node],
-        "uses_middleware",
-        inherited.declaration.name,
-        layoutPath,
-        inherited.span,
-        condition("server", { "tanstack.start.middleware_scope": "route-inherited-pathless", "tanstack.start.pathless_layout": layoutStem }),
-        "server",
-        "tanstack_start_inherited_pathless_middleware",
-      );
+    if (!sourceFile) continue;
+    for (const breakout of leftLayouts.get(record.node.id) ?? []) addBreakout(record, sourceFile, breakout);
+  }
+
+  /** Whether a variable keeps the result of `createStart`. A changed one and a function can stand for other options. */
+  const isStartInstance = (chain: ChainDeclaration): boolean => (
+    chain.isConstant && !chain.isFunction && chain.steps.length === 1 && startFactory(chain) === "createStart"
+  );
+  // Start loads `startInstance` of `src/start.ts` and runs its middleware around every request of the package.
+  for (const [relativePath, sourceFile] of supportedSourceFiles) {
+    const { manifestPath, locator } = input.ownerForPath(relativePath);
+    if (path.posix.join(path.posix.dirname(manifestPath), "src/start") !== relativePath.replace(/\.[^./]+$/u, "")) continue;
+    const instance = new Map(sourceFile.statements.flatMap(exportedNames)).get("startInstance");
+    if (instance === undefined) continue;
+    const chain = typeof instance === "string" ? chainByName.get(fileNameKey({ relativePath, name: instance })) : undefined;
+    const call = chain && isStartInstance(chain) ? chain.steps[0]!.call : undefined;
+    const options = returnedObject(call?.arguments[0]);
+    if (!options || GLOBAL_MIDDLEWARE.some((name) => effectiveItem(options, name) === null)) warnAt(relativePath, call ?? sourceFile, "web.tanstack_start_instance_unresolved",
+      "TanStack Start options of startInstance are not all stated as an object in createStart, so global middleware can be missing",
+      "tanstack_start_instance_unresolved");
+    const usesOf = (name: string, place: MiddlewarePlace): MiddlewareUse[] => (
+      usesIn(itemsIn(relativePath, effectiveExpression(options, name)), place)
+    );
+    const [requestUses, functionUses] = [usesOf("requestMiddleware", REQUEST_PLACE), usesOf("functionMiddleware", FUNCTION_PLACE)];
+    const isInPackage = (sourcePath: string): boolean => input.ownerForPath(sourcePath).locator === locator;
+    for (const record of routeRecords) if (isInPackage(record.relativePath)) addMiddlewareUses(record.node, requestUses, REQUEST_PLACE);
+    for (const serverFunction of serverFunctions.values()) {
+      if (!isInPackage(serverFunction.relativePath)) continue;
+      addMiddlewareUses(serverFunction.node, requestUses, REQUEST_PLACE);
+      addMiddlewareUses(serverFunction.node, functionUses, FUNCTION_PLACE);
     }
   }
 
-  diagnostics.sort((left, right) => compareUtf8(`${left.path ?? ""}\0${left.code}\0${left.message}`, `${right.path ?? ""}\0${right.code}\0${right.message}`));
-  return {
-    delta: {
-      nodes: [...nodes.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      sites: [...sites.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-      edges: [...edges.values()].sort((left, right) => compareUtf8(left.id, right.id)),
-    },
-    diagnostics,
-  };
+  return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
 }
