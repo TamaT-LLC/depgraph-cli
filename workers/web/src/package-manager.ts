@@ -6,6 +6,11 @@ const MANAGER_LOCKFILES: ReadonlyArray<readonly [manager: string, lockfiles: rea
   ["npm", ["npm-shrinkwrap.json", "package-lock.json"]],
 ];
 
+/** Each lockfile name with the package manager that writes it. */
+export const LOCKFILE_MANAGERS: ReadonlyMap<string, string> = new Map(
+  MANAGER_LOCKFILES.flatMap(([manager, lockfiles]) => lockfiles.map((lockfile) => [lockfile, manager])),
+);
+
 export interface ManagerDetection {
   manager: string;
   lockfile: string | null;
@@ -72,7 +77,7 @@ function undeclaredManager(engines: readonly string[], present: readonly Present
  *
  * `packageManager` and `devEngines.packageManager` have equal weight, because
  * the tools differ in which of the two they prefer: when they name different
- * managers and both have a lockfile, neither is taken.
+ * managers and more than one of those has a lockfile, none is taken.
  */
 export function detectManager(manifest: Record<string, unknown> | null, files: ReadonlySet<string>): ManagerDetection {
   const present = presentLockfiles(files);

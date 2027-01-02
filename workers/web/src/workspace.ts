@@ -2,7 +2,7 @@ import path from "node:path";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
-import { detectManager, type ManagerDetection } from "./package-manager";
+import { detectManager, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -2067,16 +2067,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   if (lockfile !== null && lockLoad.invalidReason !== null) {
     issues.push({ code: "web.lockfile_invalid", path: lockfile, reason: lockLoad.invalidReason });
   }
-  const knownLocks = new Map([
-    ["pnpm-lock.yaml", "pnpm"],
-    ["yarn.lock", "yarn"],
-    [".pnp.data.json", "yarn"],
-    ["bun.lock", "bun"],
-    ["bun.lockb", "bun"],
-    ["npm-shrinkwrap.json", "npm"],
-    ["package-lock.json", "npm"],
-  ]);
-  for (const [candidate, candidateManager] of knownLocks) {
+  for (const [candidate, candidateManager] of LOCKFILE_MANAGERS) {
     if (!relativeFiles.has(candidate) || candidate === lockfile || rootDetection.ambiguousLockfiles.includes(candidate)) continue;
     if (candidate === ".pnp.data.json" && manager === "yarn") continue;
     if (candidate === "bun.lockb") {
@@ -2308,20 +2299,10 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
   };
 }
 
-const MANAGER_LOCKFILES = [
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  ".pnp.data.json",
-  "bun.lock",
-  "bun.lockb",
-  "npm-shrinkwrap.json",
-  "package-lock.json",
-] as const;
-
 function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: string): Set<string> {
   const scopeFiles = new Set<string>();
   const prefix = `${workspaceRoot}/`;
-  for (const lockName of MANAGER_LOCKFILES) {
+  for (const lockName of LOCKFILE_MANAGERS.keys()) {
     if (relativeFiles.has(`${prefix}${lockName}`)) scopeFiles.add(lockName);
   }
   return scopeFiles;
