@@ -26,6 +26,7 @@ const TAG_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
   SyntaxKind.CloseBraceToken,
   SyntaxKind.GreaterThanToken,
   SyntaxKind.JsxText,
+  SyntaxKind.JsxTextAllWhiteSpaces,
 ]);
 
 /** Whether the kinds start with the type parameters of `<T,>(item: T) => item` or `<T extends Post>(…) => …`. */

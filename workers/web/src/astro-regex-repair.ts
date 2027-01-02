@@ -29,28 +29,42 @@ export interface AstroParse extends ParseResult {
 export const EXPRESSION_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
   undefined,
   SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.AsteriskToken,
   SyntaxKind.BarBarToken,
+  SyntaxKind.CaseKeyword,
   SyntaxKind.ColonToken,
   SyntaxKind.CommaToken,
+  SyntaxKind.DotDotDotToken,
+  SyntaxKind.EqualsEqualsEqualsToken,
+  SyntaxKind.EqualsEqualsToken,
   SyntaxKind.EqualsGreaterThanToken,
   SyntaxKind.EqualsToken,
+  SyntaxKind.ExclamationEqualsEqualsToken,
+  SyntaxKind.ExclamationEqualsToken,
+  SyntaxKind.MinusToken,
   SyntaxKind.OpenBraceToken,
   SyntaxKind.OpenBracketToken,
   SyntaxKind.OpenParenToken,
+  SyntaxKind.PercentToken,
+  SyntaxKind.PlusToken,
   SyntaxKind.QuestionQuestionToken,
   SyntaxKind.QuestionToken,
   SyntaxKind.ReturnKeyword,
   SyntaxKind.SemicolonToken,
+  SyntaxKind.TypeOfKeyword,
+  SyntaxKind.VoidKeyword,
 ]);
 
 /** More repairs than this leave the template misread. Each one compiles the template again. */
-const MAX_REPAIRS = 16;
+const MAX_REPAIRS = 64;
 
 /** What the compiler takes for a string or a brace also inside a regular expression. */
 const MISLEADING = /["'`{}]/gu;
 
-/** A regular expression as an argument, which is where most of them are. */
-const REGEX_ARGUMENT = /(?<=[(,]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n[])+\//gu;
+const REGEX_BODY = /\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n[])+\/[a-z]*/u.source;
+
+/** A regular expression that is the first argument of a method, or whose `test` or `exec` is called. Text has hardly any of these. */
+const CLEAR_REGEX = new RegExp(`(?<=\\.[\\w$]+\\(\\s*)${REGEX_BODY}(?=\\s*[,)])|(?<=[{(=!&|?:]\\s*)${REGEX_BODY}(?=\\.(?:exec|test)\\()`, "gu");
 
 /** How each bracket changes the depth of the code after it. */
 export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
@@ -65,7 +79,11 @@ export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
 const isRegex = ({ kind }: Token): boolean => kind === SyntaxKind.RegularExpressionLiteral;
 
 /** Whether the token before the one at an index lets a regular expression start there. The scanner also takes `a! / 2` for the start of one. */
-const hasExpressionPrefix = (tokens: readonly Token[], index: number): boolean => EXPRESSION_PREFIXES.has(tokens[index - 1]?.kind);
+function hasExpressionPrefix(tokens: readonly Token[], index: number): boolean {
+  const previous = tokens[index - 1]?.kind;
+  // `!` comes before a value in `!/a/.test(name)`, and after one in `a! / 2`.
+  return previous === SyntaxKind.ExclamationToken ? hasExpressionPrefix(tokens, index - 1) : EXPRESSION_PREFIXES.has(previous);
+}
 
 /** Whether the brackets of the code say that the expression ends too early or too late. */
 function isMisread({ tokens }: ExpressionCode): boolean {
@@ -78,12 +96,12 @@ function isMisread({ tokens }: ExpressionCode): boolean {
   return closesMore || depth !== 0;
 }
 
-/** Replaces the misleading characters of the first regular expression after an offset, and of all that are arguments. */
+/** Replaces the misleading characters of the first regular expression after an offset, and of all that are clear without the tokens. */
 function withoutMisleadingRegex(source: string, tokens: readonly Token[], offset: number): string {
   const regex = tokens.find((token, index) => isRegex(token) && hasExpressionPrefix(tokens, index) && token.text.search(MISLEADING) >= 0);
   if (!regex) return source;
   const start = offset + regex.start;
-  const rest = source.slice(start + regex.text.length).replace(REGEX_ARGUMENT, (text) => text.replace(MISLEADING, "_"));
+  const rest = source.slice(start + regex.text.length).replace(CLEAR_REGEX, (text) => text.replace(MISLEADING, "_"));
   return source.slice(0, start) + regex.text.replace(MISLEADING, "_") + rest;
 }
 
