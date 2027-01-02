@@ -925,18 +925,14 @@ impl QueryGraphSource<'_> {
         self.graph_with_sites(index, sites)
     }
 
-    /// The sites that have `resolution_status` and one of `specifiers`.
-    pub fn sites_naming(
-        &self,
-        resolution_status: &str,
-        specifiers: &[&str],
-    ) -> Result<Vec<SiteRecord>> {
+    /// The sites that have one of `specifiers`.
+    pub fn sites_naming(&self, specifiers: &[&str]) -> Result<Vec<SiteRecord>> {
         let specifiers = serde_json::to_string(specifiers)?;
         select_many_records(
             self.connection,
             &SITES,
-            "scan_id=?1 AND resolution_status=?2 AND specifier IN (SELECT value FROM json_each(?3))",
-            std::iter::once([self.scan_id.as_str(), resolution_status, &specifiers]),
+            "scan_id=?1 AND specifier IN (SELECT value FROM json_each(?2))",
+            std::iter::once([self.scan_id.as_str(), &specifiers]),
             site_record,
         )
     }

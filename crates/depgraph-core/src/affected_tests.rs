@@ -22,7 +22,6 @@ use crate::{
 const TEST_ENVIRONMENT: &str = "test";
 const BUILD_UNIT: &str = "build_unit";
 const CONTAINS: &str = "contains";
-const EXTERNAL: &str = "external";
 const PACKAGE_KINDS: [&str; 2] = ["package", "package_instance"];
 /// テストを宣言する関数を import させるモジュール。
 const WEB_TEST_RUNNERS: [&str; 5] = [
@@ -177,9 +176,7 @@ fn web_test_file_name(name: &str) -> bool {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
     };
-    web_path(name)
-        // `.d.ts` などの型の宣言は実行できない。
-        && !stem.ends_with(".d")
+    runnable_web_path(name)
         && (matches!(stem, "test" | "spec")
             // この名前を集めるのは `node --test` だけで、JSX は対象にしない。
             || (stem.starts_with("test-") && !extension.ends_with('x'))
@@ -207,8 +204,7 @@ fn test_path(path: &str) -> bool {
 /// テストランナーの関数を import している。型だけの import と、`vitest/config` のような
 /// 別の入口の import は含まない。
 fn imports_test_runner(site: &SiteRecord) -> bool {
-    site.resolution_status == EXTERNAL
-        && matches!(site.kind.as_str(), "import" | "require" | "dynamic_import")
+    matches!(site.kind.as_str(), "import" | "require" | "dynamic_import")
         && site
             .specifier
             .as_deref()
@@ -218,7 +214,7 @@ fn imports_test_runner(site: &SiteRecord) -> bool {
 /// 名前ではテストと分からないが、テストランナーを import していればテストとみなすファイル。
 /// `playwright.config.ts` などの設定も同じモジュールを import するが、テストではない。
 fn may_be_test_by_import(path: &str) -> bool {
-    web_path(path)
+    runnable_web_path(path)
         && !test_path(path)
         && !fixture_path(path)
         && !file_name(path).contains(".config.")
@@ -264,8 +260,12 @@ pub fn test_match_reason(
     }
 }
 
-fn web_path(path: &str) -> bool {
+/// 実行できる JavaScript と TypeScript。`.d.ts` などの型の宣言は除く。
+fn runnable_web_path(path: &str) -> bool {
     matches!(path_language(Some(path)), "typescript" | "javascript")
+        && !path
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with(".d"))
 }
 
 fn path_language(path: Option<&str>) -> &'static str {
@@ -738,7 +738,7 @@ fn add_test_runner_imports(
     {
         return Ok(());
     }
-    let mut sites = source.sites_naming(EXTERNAL, &WEB_TEST_RUNNERS)?;
+    let mut sites = source.sites_naming(&WEB_TEST_RUNNERS)?;
     sites.retain(imports_test_runner);
     source.add_nodes(
         graph,
@@ -1227,7 +1227,12 @@ mod tests {
             let mut graph = fixture();
             graph.nodes = vec![node("core", "file", Some("src/lib.js"))];
             graph.edges.clear();
-            for path in ["checks/lib.js", "playwright.config.ts", "fixtures/lib.js"] {
+            for path in [
+                "checks/lib.js",
+                "playwright.config.ts",
+                "fixtures/lib.js",
+                "src/vitest.d.ts",
+            ] {
                 graph.nodes.push(node(path, "file", Some(path)));
                 let symbol = format!("{path} initializer");
                 graph.nodes.push(node(&symbol, "symbol", Some(path)));
