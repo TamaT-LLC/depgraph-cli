@@ -3049,7 +3049,7 @@ fn apply_auto_store_retention(store: &mut Store, store_config: &StoreConfig, sca
         Err(error) => {
             tracing::warn!(
                 scan_id,
-                error = %error,
+                error = format!("{error:#}"),
                 "completed scan retention cleanup failed"
             );
         }

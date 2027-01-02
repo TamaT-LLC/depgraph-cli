@@ -17,6 +17,11 @@ const TEMP_TABLES: [&str; 6] = [
     "_gc_deleted_scans",
 ];
 
+/// The error of a scan that a retention is about to delete, and whose snapshot
+/// is gone if it had one. Nobody finds such a scan any more. If the process ends
+/// before all of its rows are deleted, the next retention deletes the rest.
+pub(crate) const REMOVED_SCAN_ERROR: &str = "this scan is being removed by the retention";
+
 const REQUIRED_RETENTION_TABLES: [&str; 17] = [
     "completed_snapshots",
     "snapshot_names",
@@ -118,7 +123,7 @@ impl Store {
             .as_deref()
             .and_then(store_files_total_bytes);
 
-        let mut report = {
+        let (mut report, removed_scans) = {
             let tx = self.connection.transaction()?;
             let report = compute_retention_report(
                 &tx,
@@ -128,9 +133,11 @@ impl Store {
                 db_bytes_before,
             )?;
 
-            if !options.dry_run {
-                delete_unprotected_rows(&tx)?;
-            }
+            let removed_scans = if options.dry_run {
+                Vec::new()
+            } else {
+                remove_unprotected_snapshots(&tx)?
+            };
 
             drop_temp_gc_tables(&tx)?;
             if options.dry_run {
@@ -138,8 +145,11 @@ impl Store {
             } else {
                 tx.commit()?;
             }
-            report
+            (report, removed_scans)
         };
+        self.delete_removed_scans(&removed_scans).context(
+            "the old scans and snapshots are removed, but not all of their rows are deleted; the next retention deletes the rest",
+        )?;
 
         if !options.dry_run {
             match reclaim_sqlite_space(self, options.vacuum, auto_vacuum_mode) {
@@ -166,6 +176,19 @@ impl Store {
         }
 
         Ok(report)
+    }
+
+    fn delete_removed_scans(&mut self, scan_ids: &[String]) -> Result<()> {
+        if scan_ids.is_empty() {
+            return Ok(());
+        }
+        self.delete_graphs_in_steps(scan_ids)?;
+        let tx = self.connection.transaction()?;
+        for scan_id in scan_ids {
+            tx.prepare_cached("DELETE FROM scans WHERE id=?1")?
+                .execute([scan_id])?;
+        }
+        Ok(tx.commit()?)
     }
 }
 
@@ -644,15 +667,17 @@ fn populate_protected_dependents(
     )?;
 
     if !prune_unreferenced_attempts {
-        connection.execute_batch(
+        connection.execute(
             "INSERT OR IGNORE INTO temp._gc_protected_scans(id)
              SELECT s.id
                FROM scans AS s
               WHERE s.status!='staging'
+                AND (s.status!='cancelled' OR s.error IS NOT ?1)
                 AND NOT EXISTS (
                     SELECT 1 FROM snapshot_sources AS ss
                      WHERE ss.source_kind='scan' AND ss.source_attempt_id=s.id
-                );",
+                )",
+            [REMOVED_SCAN_ERROR],
         )?;
     }
 
@@ -688,7 +713,9 @@ fn count_unprotected_cache_entries(connection: &Connection) -> Result<u64> {
     Ok(total.saturating_add(compiler_precise))
 }
 
-fn delete_unprotected_rows(connection: &Connection) -> Result<()> {
+/// Deletes what is not protected, except for the scans. Marks these and answers
+/// with their identifiers. They still have to be deleted.
+fn remove_unprotected_snapshots(connection: &Connection) -> Result<Vec<String>> {
     connection.execute_batch(
         "DELETE FROM compiler_precise_cache
           WHERE source_snapshot_id NOT IN (SELECT id FROM temp._gc_protected_snapshots)
@@ -725,20 +752,23 @@ fn delete_unprotected_rows(connection: &Connection) -> Result<()> {
          SELECT id FROM scans
           WHERE id NOT IN (SELECT id FROM temp._gc_protected_scans);
 
-         DELETE FROM edges
-          WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);
-
-         DELETE FROM sites
-          WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);
-
          DELETE FROM snapshot_sources
           WHERE source_kind='scan'
             AND source_attempt_id IN (SELECT id FROM temp._gc_deleted_scans);
 
-         DELETE FROM scans
-          WHERE id IN (SELECT id FROM temp._gc_deleted_scans);",
+         -- Its operation must not find a cancelled attempt to clean up.
+         DELETE FROM scan_operation_staging
+          WHERE scan_id IN (SELECT id FROM temp._gc_deleted_scans);",
     )?;
-    Ok(())
+    connection
+        .prepare(
+            "UPDATE scans SET status='cancelled', error=?1
+              WHERE id IN (SELECT id FROM temp._gc_deleted_scans)
+             RETURNING id",
+        )?
+        .query_map([REMOVED_SCAN_ERROR], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()
+        .context("failed to mark the scans of removed snapshots")
 }
 
 fn read_sqlite_space_stats(connection: &Connection) -> Result<(u64, u64, i64)> {
@@ -907,6 +937,8 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::graph_copy::{GRAPH_TABLES, delete_rows_of_scan};
+    use crate::snapshot::identity_tests::stage_fixture;
     use crate::{
         CoverageRecord, ProfileRecord, RetentionVacuumMode, RuntimeSessionDelta,
         RuntimeSessionRecord, STORE_SCHEMA_VERSION, SnapshotRetentionOptions, Store,
@@ -1637,6 +1669,91 @@ pub(crate) mod tests {
         assert!(store.completed_snapshot(&f1)?.is_none());
         assert!(store.completed_snapshot(&f2)?.is_some());
         assert!(store.verify_snapshot_integrity(&n1)?.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn the_rows_of_a_removed_scan_are_found_by_an_index() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        for table in GRAPH_TABLES {
+            let plan: String = store.connection.query_row(
+                &format!("EXPLAIN QUERY PLAN {}", delete_rows_of_scan(table)),
+                ["scan"],
+                |row| row.get(3),
+            )?;
+            assert!(
+                plan.starts_with(&format!("SEARCH {table} USING ")) && plan.contains("(scan_id=?)"),
+                "{plan}"
+            );
+        }
+        Ok(())
+    }
+
+    fn scan_ids(store: &Store) -> Result<Vec<String>> {
+        Ok(store
+            .connection
+            .prepare("SELECT id FROM scans ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn the_next_retention_finishes_one_that_was_interrupted() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        let root = Path::new("/fixture");
+        stage_fixture(&mut store, "old")?;
+        let old = store.validate_scan_for_completion("old")?;
+        store.finish_validated_scan(old, true)?;
+        stage_and_finish_scan(&mut store, "current", root, 5, "", true)?;
+        store.connection.execute(
+            "INSERT INTO scan_operation_staging(
+                 operation_id, scan_id, repository_binding_digest, configuration_digest,
+                 strict, cache_enabled, created_at)
+             VALUES ('operation', 'old', zeroblob(32), zeroblob(32), 0, 0, 'now')",
+            [],
+        )?;
+        store.start_scan("stopped", root, false)?;
+        store.finish_scan("stopped", "cancelled", Some("cancelled by the user"), false)?;
+        let options = SnapshotRetentionOptions {
+            keep_recent_anonymous: 1,
+            prune_unreferenced_attempts: false,
+            include_runtime_sessions: false,
+            dry_run: false,
+            vacuum: RetentionVacuumMode::None,
+        };
+
+        let transaction = store.connection.transaction()?;
+        let report = compute_retention_report(&transaction, options, 0, 0, None)?;
+        assert_eq!(report.scans_deleted, 1);
+        assert_eq!(remove_unprotected_snapshots(&transaction)?, ["old"]);
+        drop_temp_gc_tables(&transaction)?;
+        transaction.commit()?;
+        assert!(store.snapshot_id_for_source("scan", "old")?.is_none());
+        assert!(
+            store
+                .pending_cancelled_scan_operations()?
+                .operation_ids()
+                .is_empty()
+        );
+        assert!(store.scan("old")?.is_none());
+        assert!(store.scan_attempt_summary("old").is_err());
+        assert!(crate::snapshot::load_scan_record(&store.connection, "old").is_err());
+        assert_eq!(scan_ids(&store)?, ["current", "old", "stopped"]);
+        let rows_of_others = |store: &Store| {
+            GRAPH_TABLES
+                .iter()
+                .map(|table| {
+                    let count = format!("SELECT count(*) FROM {table} WHERE scan_id<>'current'");
+                    Ok(store.connection.query_row(&count, [], |row| row.get(0))?)
+                })
+                .collect::<Result<Vec<u64>>>()
+        };
+        assert!(!rows_of_others(&store)?.contains(&0));
+
+        let report = store.prune_anonymous_snapshots(options)?;
+        assert_eq!((report.snapshots_deleted, report.scans_deleted), (0, 1));
+        assert_eq!(scan_ids(&store)?, ["current", "stopped"]);
+        assert_eq!(rows_of_others(&store)?, [0; 4]);
         Ok(())
     }
 

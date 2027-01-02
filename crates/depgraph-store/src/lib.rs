@@ -2621,9 +2621,11 @@ impl Store {
     pub fn latest_attempt_id(&self) -> Result<Option<String>> {
         self.connection
             .query_row(
-                "SELECT id FROM scans WHERE ?1 IS NULL OR root IN (SELECT value FROM json_each(?1))
+                "SELECT id FROM scans
+                  WHERE (?1 IS NULL OR root IN (SELECT value FROM json_each(?1)))
+                    AND error IS NOT ?2
                  ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                [&self.snapshot_roots_json],
+                params![self.snapshot_roots_json, retention::REMOVED_SCAN_ERROR],
                 |row| row.get(0),
             )
             .optional()
@@ -2651,8 +2653,14 @@ impl Store {
                         project_code_executed, error, parent_snapshot_id, source_revision,
                         health_policy_config_digest, health_analyzer_version,
                         health_finding_contract_version
-                 FROM scans WHERE id = ?1 AND (?2 IS NULL OR root IN (SELECT value FROM json_each(?2)))",
-                params![scan_id, self.snapshot_roots_json],
+                 FROM scans
+                 WHERE id = ?1 AND (?2 IS NULL OR root IN (SELECT value FROM json_each(?2)))
+                   AND error IS NOT ?3",
+                params![
+                    scan_id,
+                    self.snapshot_roots_json,
+                    retention::REMOVED_SCAN_ERROR
+                ],
                 |row| {
                     Ok(ScanRecord {
                         id: row.get(0)?,

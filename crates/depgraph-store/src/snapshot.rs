@@ -44,6 +44,7 @@ use crate::{
         EDGES, EVIDENCE, EvidenceExtraFields, NODES, SITES, evidence_record, load_staging_coverage,
         site_record, sort_evidence, visit_adapter_logs,
     },
+    retention::REMOVED_SCAN_ERROR,
     root_notation::RootNotations,
     row_scan::{
         RecordTable, RowBatch, RowCells, load_some_records, map_ordered_rows, select_records,
@@ -1153,10 +1154,10 @@ pub(crate) fn load_scan_record(connection: &Connection, scan_id: &str) -> Result
         "SELECT id, root, status, strict, started_at, completed_at,
                     project_code_executed, error, parent_snapshot_id, source_revision,
                     {health_projection}
-               FROM scans WHERE id=?1"
+               FROM scans WHERE id=?1 AND error IS NOT ?2"
     );
     connection
-        .query_row(&scan_query, [scan_id], |row| {
+        .query_row(&scan_query, [scan_id, REMOVED_SCAN_ERROR], |row| {
             Ok(ScanRecord {
                 id: row.get(0)?,
                 root: row.get(1)?,
