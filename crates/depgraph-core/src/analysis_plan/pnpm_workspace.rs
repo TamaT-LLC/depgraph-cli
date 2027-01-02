@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::{REPOSITORY_ROOT, is_within, join_relative, parent_directory};
+use super::{REPOSITORY_ROOT, join_relative, parent_directory, relative_to};
 
 /// The `packages` of a workspace, or `None` when they could not all be read.
 pub(super) struct PnpmPackages {
@@ -86,15 +86,13 @@ fn pattern_of_workspace(workspace: &str, file: &str, pattern: &str) -> String {
         directory = directory.and_then(|directory| join_relative(&directory, name));
         rest = after.trim_start_matches('/');
     }
-    let base = match directory.as_deref() {
-        // `workspace_globs` applies no pattern that leaves the workspace.
-        None => "..",
-        Some(directory) if directory.contains(is_pattern_character) => "..",
-        Some(directory) if directory == workspace => "",
-        Some(directory) if workspace == REPOSITORY_ROOT => directory,
-        Some(directory) if is_within(directory, workspace) => &directory[workspace.len() + 1..],
-        Some(_) => "..",
-    };
+    // `workspace_globs` applies no pattern that leaves the workspace.
+    let base = directory
+        .as_deref()
+        .filter(|directory| !directory.contains(is_pattern_character))
+        .and_then(|directory| relative_to(directory, workspace))
+        .unwrap_or("..");
+    let base = if base == REPOSITORY_ROOT { "" } else { base };
     let path = [base, rest]
         .into_iter()
         .filter(|part| !part.is_empty())

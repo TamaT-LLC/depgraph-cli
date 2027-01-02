@@ -12,6 +12,7 @@ import { unquoteLockScalar } from "./lock-scalar";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 import { parsePnpmPattern } from "./pnpm-scalar";
+import { packagesWithoutJson, unreadManifestsReason } from "./pnpm-manifests";
 import { pnpmWorkspaceFlag } from "./pnpm-workspace";
 import { pnpmPackages } from "./pnpm-workspace-include";
 
@@ -138,6 +139,7 @@ export interface WorkspaceIssue {
     | "web.lockfile_invalid"
     | "web.package_manager_ambiguous"
     | "web.workspace_pattern_unsupported"
+    | "web.package_manifest_unsupported"
     | "web.pnpm_workspace_unsupported";
   path: string;
   reason: string;
@@ -861,6 +863,14 @@ interface WorkspaceRule {
   globs: WorkspaceGlobs;
   /** Whether the declaration has a form that is not read. */
   isUnread: boolean;
+  /** The `pnpm-workspace.yaml` that declares it. */
+  pnpmFile: string | null;
+}
+
+/** Whether a package in the directory belongs to the workspace, which has the directory. */
+function isMember(rule: WorkspaceRule, directory: string): boolean {
+  const local = normalizeRelative(path.relative(rule.root, directory));
+  return local === "." || rule.globs.includes(local);
 }
 
 function normalizeRemote(value: string): string {
@@ -2074,7 +2084,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       : await pnpmPackages(yamlPath!, yaml, { root, files: relativeFiles });
     if (unread !== null) issues.push({ code: "web.pnpm_workspace_unsupported", path: yamlPath!, reason: unread });
     const globs = workspaceGlobs(patterns);
-    workspaceRules.push({ root: workspaceRoot, globs, isUnread: unread !== null });
+    workspaceRules.push({ root: workspaceRoot, globs, isUnread: unread !== null, pnpmFile: yamlPath });
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),
@@ -2087,6 +2097,14 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       return local === "." || (local !== ".." && !local.startsWith("../"));
     })
     .sort((left, right) => right.root.length - left.root.length || compareUtf8(left.root, right.root))[0];
+  const pnpmRuleOf = (manifest: string): WorkspaceRule | undefined => {
+    const directory = path.posix.dirname(manifest);
+    const rule = containingWorkspaceRule(directory);
+    return rule?.pnpmFile && isMember(rule, directory) ? rule : undefined;
+  };
+  for (const [rule, manifests] of Map.groupBy(packagesWithoutJson(relativeFiles), pnpmRuleOf)) {
+    if (rule?.pnpmFile) issues.push({ code: "web.package_manifest_unsupported", path: rule.pnpmFile, reason: unreadManifestsReason(manifests) });
+  }
   // Every manifest is an analysis unit. A manifest excluded by its nearest
   // workspace declaration keeps an isolated package/lock scope, so it can be
   // scanned and its own dependencies can be resolved without becoming a
@@ -2102,7 +2120,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       continue;
     }
     const local = normalizeRelative(path.relative(rule.root, candidate.relative));
-    const included = local === "." || rule.globs.includes(local);
+    const included = isMember(rule, candidate.relative);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
     if (included) continue;
     standalonePackagePaths.add(candidate.relative);

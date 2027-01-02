@@ -425,6 +425,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 委ねた先がリポジトリのファイルでないとき、そのファイルがないとき、`include` を読めない形のとき、2つ以上のファイルが `packages` を書いているときは、診断 `web.pnpm_workspace_unsupported` を `pnpm-workspace.yaml` に出し、どのパッケージもワークスペースに入れません。`packages` も `'*'` も委ねない include には、診断を出しません。
 - 含めたファイルの内容はキャッシュのキーに入ります。
 
+## package.yaml と package.json5 のパッケージを読んでいないことを知らせる
+
+- pnpm のワークスペースのパッケージに `package.json` がなく、`package.yaml` か `package.json5` があるとき、新しい診断 `web.package_manifest_unsupported` を `pnpm-workspace.yaml` に出し、そのファイルを最大10件まで並べます（#725）。そのワークスペースのパッケージの結果は不完全とします。
+- この2つの形の中身は、まだ読みません。そのパッケージは結果に入らず、中のファイルは外側のパッケージのものとして数えます。これまでは、このことを知らせていませんでした。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。

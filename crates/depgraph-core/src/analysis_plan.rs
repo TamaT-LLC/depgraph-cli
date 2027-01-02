@@ -683,7 +683,7 @@ fn discover_analysis_plan_with_exclusions(
         bail!("analysis plan exceeds its closed unit limit");
     }
     attach_active_go_workspace_manifests(&mut units, &parsed);
-    let web_scopes = attach_web_workspace_manifests(&mut units, &parsed);
+    let web_scopes = attach_web_workspace_manifests(&mut units, &parsed, &files);
     let active_go_workspace_member_ids = active_go_workspace_member_ids(&units, &parsed);
 
     let manifest_to_package_id = units
@@ -1036,8 +1036,8 @@ fn classify_file(path: &str) -> FileKind {
         "go.work" => FileKind::GoWorkspace,
         "package.json" => FileKind::WebManifest,
         "pnpm-workspace.yaml" | "pnpm-workspace.yml" => FileKind::WebWorkspace,
-        ".depgraph.toml" | ".npmrc" | ".pnpmfile.cjs" | ".pnpmfile.js" | ".pnp.cjs"
-        | ".pnp.data.json" | ".yarnrc" | ".yarnrc.yml" | ".yarnrc.yaml" | "go.sum"
+        ".depgraph.toml" | ".npmrc" | ".pnpmfile.cjs" | ".pnpmfile.js" | "package.json5"
+        | ".pnp.cjs" | ".pnp.data.json" | ".yarnrc" | ".yarnrc.yml" | ".yarnrc.yaml" | "go.sum"
         | "go.work.sum" | "Cargo.lock" | "tsconfig.json" | "jsconfig.json" | "lerna.json"
         | "nx.json" | "project.json" | "rush.json" | "turbo.json" | "workspace.json"
         | "wrangler.toml" => FileKind::Config,
@@ -1838,7 +1838,9 @@ pub(crate) fn file_name(path: &str) -> &str {
 fn attach_web_workspace_manifests(
     units: &mut [AnalysisUnit],
     parsed: &[ParsedManifest],
+    files: &BTreeMap<String, FileKind>,
 ) -> BTreeMap<String, String> {
+    let other_manifests = other_pnpm_manifests(files);
     let mut workspaces = BTreeMap::<String, (&ParsedManifest, Vec<String>)>::new();
     for manifest in parsed
         .iter()
@@ -1855,7 +1857,18 @@ fn attach_web_workspace_manifests(
         .into_iter()
         .map(|(root, (manifest, paths))| {
             let globs = workspace_globs(&manifest.workspace_members);
-            (root, (globs, paths, &manifest.included_paths))
+            let is_member = |path: &str| {
+                relative_to(parent_directory(path), &root).is_some_and(|directory| {
+                    directory == REPOSITORY_ROOT || workspace_includes(&globs, directory)
+                })
+            };
+            let mut config_paths = manifest.included_paths.clone();
+            if classify_file(&manifest.path) == FileKind::WebWorkspace {
+                // The worker reports them, but does not read them.
+                let unread = other_manifests.iter().filter(|path| is_member(path));
+                config_paths.extend(unread.map(|path| path.to_string()));
+            }
+            (root, (globs, paths, config_paths))
         })
         .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeMap::new();
@@ -1867,19 +1880,11 @@ fn attach_web_workspace_manifests(
             .iter()
             .filter(|(root, _)| is_within(&unit.unit_root, root))
             .max_by_key(|(root, _)| root.len());
-        let Some((root, (globs, paths, included))) = owner else {
+        let Some((root, (globs, paths, config_paths))) = owner else {
             scopes.insert(unit.id.clone(), unit.unit_root.clone());
             continue;
         };
-        let relative = if unit.unit_root == *root {
-            REPOSITORY_ROOT
-        } else if root == REPOSITORY_ROOT {
-            &unit.unit_root
-        } else {
-            unit.unit_root
-                .strip_prefix(&(root.clone() + "/"))
-                .unwrap_or_default()
-        };
+        let relative = relative_to(&unit.unit_root, root).unwrap_or_default();
         let is_member = relative == REPOSITORY_ROOT || workspace_includes(globs, relative);
         let scope = if is_member { root } else { &unit.unit_root };
         scopes.insert(unit.id.clone(), scope.clone());
@@ -1887,12 +1892,37 @@ fn attach_web_workspace_manifests(
         // result depends on the declaration too.
         if is_member || workspace_may_include(globs, relative) {
             unit.manifest_paths.extend(paths.iter().cloned());
-            unit.config_paths.extend(included.iter().cloned());
+            unit.config_paths.extend(config_paths.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
         }
     }
     scopes
+}
+
+/// The manifests that pnpm takes for a package without a `package.json`.
+fn other_pnpm_manifests(files: &BTreeMap<String, FileKind>) -> Vec<&str> {
+    files
+        .keys()
+        .map(String::as_str)
+        .filter(|path| {
+            let (directory, name) = path.rsplit_once('/').unwrap_or((REPOSITORY_ROOT, path));
+            matches!(name, "package.yaml" | "package.json5")
+                && join_relative(directory, "package.json")
+                    .is_some_and(|manifest| !files.contains_key(&manifest))
+        })
+        .collect()
+}
+
+/// The path from a directory that has it.
+fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if path == root {
+        return Some(REPOSITORY_ROOT);
+    }
+    if root == REPOSITORY_ROOT {
+        return Some(path);
+    }
+    path.strip_prefix(root)?.strip_prefix('/')
 }
 
 fn add_web_workspace_members(
@@ -4585,6 +4615,43 @@ mod tests {
         // Without the file the packages are not known, so each keeps its own scope.
         fs::remove_file(root.path().join("config/ws.yaml"))?;
         assert!(project("packages/app")?.dependency_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_read_is_an_input_of_its_pnpm_workspace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write = |path: &str, text: &str| -> Result<()> {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().context("no parent")?)?;
+            Ok(fs::write(path, text)?)
+        };
+        write("package.json", r#"{"name":"root"}"#)?;
+        write("pnpm-workspace.yaml", "packages:\n  - packages/*\n")?;
+        write("packages/app/package.json", r#"{"name":"app"}"#)?;
+        write("packages/app/index.ts", "export {};\n")?;
+        let configs = || -> Result<Vec<String>> {
+            let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
+            let app = plan
+                .units
+                .into_iter()
+                .find(|unit| unit.unit_root == "packages/app");
+            Ok(app.context("no unit")?.config_paths)
+        };
+        let before = configs()?;
+        write("packages/a/package.yaml", "name: a\n")?;
+        write("packages/b/package.json5", "{name: 'b'}\n")?;
+        // Outside the workspace, and beside the manifest that pnpm takes first.
+        write("other/package.yaml", "name: other\n")?;
+        write("packages/c/package.json", r#"{"name":"c"}"#)?;
+        write("packages/c/package.yaml", "name: c\n")?;
+        let mut expected = before;
+        expected.extend([
+            "packages/a/package.yaml".to_owned(),
+            "packages/b/package.json5".to_owned(),
+        ]);
+        expected.sort();
+        assert_eq!(configs()?, expected);
         Ok(())
     }
 

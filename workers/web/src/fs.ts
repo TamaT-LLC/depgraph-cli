@@ -76,7 +76,7 @@ const WEB_RESOURCE_EXTENSIONS = new Set([
 function isRelevantFileName(name: string): boolean {
   return WEB_SOURCE_EXTENSIONS.has(path.extname(name).toLowerCase())
     || WEB_RESOURCE_EXTENSIONS.has(path.extname(name).toLowerCase())
-    || /^(?:package\.json|pnpm-workspace\.yaml|pnpm-lock(?:\..+)?\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json)$/u.test(name)
+    || /^(?:package\.json5?|pnpm-workspace\.yaml|pnpm-lock(?:\..+)?\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json)$/u.test(name)
     || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(name)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\./u.test(name)
     || /^(?:wrangler\.(?:jsonc|toml)|routeTree\.gen\..*)$/u.test(name);
