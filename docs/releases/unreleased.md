@@ -495,4 +495,4 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `depgraph agent-config --host vscode` の出力の最上位を、`servers` から `mcpServers` に変えました（#836）。`type`、`command`、`args` は変わりません。
 - 出力は、ワークスペースのルートの `.mcp.json` か、利用者ごとの `~/.copilot/mcp-config.json`（`COPILOT_HOME` を設定しているときは `$COPILOT_HOME/mcp-config.json`）の `mcpServers` に足してください。`servers` を使う `.vscode/mcp.json` とプロファイルの `mcp.json` には、この出力をそのまま足せません。VS Code は、この 2 つを読む Local harness を 2027 年 2 月に削除すると告知しています。
-- `depgraph mcp setup --host claude` は、ワークスペースのルートの `.mcp.json` に同じ `depgraph` という名前の項目を書きます。このコマンドを使うリポジトリでは、出力を利用者ごとのファイルに足してください。`type` の付いた項目は、`mcp setup`、`status`、`update`、`uninstall` が自分の項目と見なさず、エラーになります。
+- `depgraph mcp setup --host claude` を使うリポジトリでは、利用者ごとのファイルに足してください。このコマンドは同じ `.mcp.json` の `depgraph` という項目を管理し、`type` の付いた項目があるとエラーになります。
