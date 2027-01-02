@@ -3672,7 +3672,8 @@ test("quoted star and equals exports and binding-scheme modules survive semantic
     && site.evidence[0]?.properties.occurrence_kind === "side_effect_import"
   ));
   assert.equal(bindingScheme?.evidence[0]?.properties.module_specifier, 'binding:["pkg","X"]');
-  assert.equal(bindingScheme?.resolution_status, "external");
+  assert.equal(bindingScheme?.resolution_status, "unresolved");
+  assert.equal(bindingScheme?.reason, "virtual_module_unresolved");
 });
 
 test("calls on long expressions keep the TypeScript semantic graph and separate bounded targets", async (context) => {

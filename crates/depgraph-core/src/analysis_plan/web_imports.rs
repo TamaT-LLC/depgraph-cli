@@ -833,11 +833,81 @@ fn escaped(text: &str, at: &mut usize) -> Option<char> {
     }
 }
 
-/// Modules a host runtime supplies instead of a package installation. Only the
-/// exact specifier is recognized: a misspelling or another scheme stays an
-/// unknown dependency rather than being promoted to a runtime boundary.
+/// Modules a host runtime or a framework supplies instead of a package installation.
+/// The Web worker keeps the same list in `RUNTIME_PROVIDED_MODULES`.
+const RUNTIME_PROVIDED_MODULES: [&str; 30] = [
+    "astro:actions",
+    "astro:assets",
+    "astro:components",
+    "astro:config/client",
+    "astro:config/server",
+    "astro:container",
+    "astro:content",
+    "astro:db",
+    "astro:env/client",
+    "astro:env/server",
+    "astro:i18n",
+    "astro:middleware",
+    "astro:prefetch",
+    "astro:schema",
+    "astro:static-paths",
+    "astro:transitions",
+    "astro:transitions/client",
+    "bun:bundle",
+    "bun:ffi",
+    "bun:jsc",
+    "bun:sqlite",
+    "bun:test",
+    "cloudflare:durable-objects",
+    "cloudflare:email",
+    "cloudflare:node",
+    "cloudflare:pipelines",
+    "cloudflare:sockets",
+    "cloudflare:test",
+    "cloudflare:workers",
+    "cloudflare:workflows",
+];
+
+/// Only the exact specifier is recognized: a misspelling or another scheme
+/// stays an unknown dependency rather than being promoted to a runtime boundary.
 pub(super) fn runtime_provided_module(specifier: &str) -> bool {
-    specifier == "cloudflare:workers"
+    RUNTIME_PROVIDED_MODULES.contains(&specifier)
+}
+
+/// The scheme of `virtual:x` or `https://host/x`, and what follows its `:`.
+fn split_scheme(specifier: &str) -> Option<(&str, &str)> {
+    specifier.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+    })
+}
+
+/// Whether the specifier names what a host or Deno loads, as `https://host/x`
+/// and `npm:x` do. A virtual module can carry a URL in its query, as in
+/// `virtual:x?base=https://host/`. The Web worker does the same in `isAddress`.
+pub(super) fn address(specifier: &str) -> bool {
+    split_scheme(specifier).is_some_and(|(scheme, rest)| {
+        rest.starts_with("//")
+            || ["blob", "data", "file", "jsr", "npm"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Drops a bundler query such as `?raw`, or a fragment, which names no package.
+/// A scheme reads its own query, and so does a loader in `loader?option!./x`.
+/// The Web worker does the same in `withoutQuery`.
+pub(super) fn without_query(specifier: &str) -> &str {
+    if split_scheme(specifier).is_some() || specifier.contains('!') {
+        return specifier;
+    }
+    // A `#` at the start names an import of the package itself.
+    let end = specifier
+        .match_indices(['?', '#'])
+        .find(|(index, _)| *index > 0);
+    end.map_or(specifier, |(index, _)| &specifier[..index])
 }
 
 /// Builtins that Node resolves without the `node:` prefix, in Node 24 or 26.
@@ -922,18 +992,32 @@ pub(super) fn node_builtin(specifier: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn worker_list<'a>(worker: &'a str, name: &str) -> Vec<&'a str> {
+        let (_, list) = worker
+            .split_once(&format!("const {name} = ["))
+            .expect("worker list");
+        let (list, _) = list.split_once("] as const;").expect("end of worker list");
+        list.lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+            .collect()
+    }
+
     #[test]
     fn unprefixed_node_builtins_match_the_web_worker() {
         let worker = include_str!("../../../../workers/web/src/node-builtins.ts");
-        let (_, list) = worker
-            .split_once("const UNPREFIXED_NODE_BUILTINS = [")
-            .expect("worker list");
-        let (list, _) = list.split_once("] as const;").expect("end of worker list");
-        let worker_names: Vec<_> = list
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
-            .collect();
-        assert_eq!(worker_names, UNPREFIXED_NODE_BUILTINS);
+        assert_eq!(
+            worker_list(worker, "UNPREFIXED_NODE_BUILTINS"),
+            UNPREFIXED_NODE_BUILTINS
+        );
+    }
+
+    #[test]
+    fn runtime_provided_modules_match_the_web_worker() {
+        let worker = include_str!("../../../../workers/web/src/runtime-modules.ts");
+        assert_eq!(
+            worker_list(worker, "RUNTIME_PROVIDED_MODULES"),
+            RUNTIME_PROVIDED_MODULES
+        );
     }
 
     #[test]
