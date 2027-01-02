@@ -45,6 +45,7 @@ const Chosen = Astro.props.isMenu ? Menu.Other : Counter;
 <Counter client:load />
 <Panels client:idle />
 <Menu.Item />
+<Menu.Item.Title />
 <Chosen />
 <Missing />
 `,
@@ -57,6 +58,7 @@ const Chosen = Astro.props.isMenu ? Menu.Other : Counter;
     "renders Chosen -> multiple_closed_frontmatter_component_targets",
     "renders Counter -> Counter",
     "renders Menu.Item -> Item",
+    "renders Menu.Item.Title -> astro_template_component_import_missing",
     "renders Missing -> astro_component_export_unresolved",
     "renders Panels -> Tabs",
   ]);

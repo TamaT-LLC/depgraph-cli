@@ -567,11 +567,9 @@ function parseFrontmatter(source: string, frontmatter: FrontmatterNode | null): 
   const contentBinding = (expression: readonly SyntaxToken[]): "getCollection" | "getEntry" | null => {
     const name = dottedName(expression);
     if (name === null) return null;
-    const [root, member] = name.split(".");
-    if (!root) return null;
-    const imported = result.bindings.get(root);
-    if (!imported || imported.record.moduleSpecifier !== "astro:content") return null;
-    const candidate = imported.binding.namespace ? member : imported.binding.importedName;
+    const imported = importedReference(result, name);
+    if (imported?.record.moduleSpecifier !== "astro:content") return null;
+    const candidate = imported.importedName;
     return candidate === "getCollection" || candidate === "getEntry" ? candidate : null;
   };
   for (let index = 0; index < tokens.length; index += 1) {
@@ -612,22 +610,22 @@ function collectAstroComponents(node: AstroNode, result: AstroComponentNode[]): 
   if ("children" in node) for (const child of node.children) collectAstroComponents(child, result);
 }
 
-interface ImportedComponent {
+interface ImportedReference {
   binding: ImportBinding;
   record: ImportRecord;
   importedName: string;
 }
 
-function importedNameOf(binding: ImportBinding, member: string | undefined): string | undefined {
-  if (binding.namespace) return member;
-  return member === undefined ? binding.importedName : undefined;
+function importedNameOf({ namespace, importedName }: ImportBinding, members: readonly string[]): string | undefined {
+  const names = namespace ? members : [importedName, ...members];
+  return names.length === 1 ? names[0] : undefined;
 }
 
-/** What a name such as `Card`, or `Ui.Card` of a namespace, imports. */
-function importedComponent(parsed: ParsedFrontmatter, reference: string): ImportedComponent | null {
-  const [root, member] = reference.split(".");
+/** What a name such as `Card`, or `Ui.Card` of a namespace, imports. A property of an export is not known. */
+function importedReference(parsed: ParsedFrontmatter, reference: string): ImportedReference | null {
+  const [root, ...members] = reference.split(".");
   const imported = parsed.bindings.get(root!);
-  const importedName = imported && importedNameOf(imported.binding, member);
+  const importedName = imported && importedNameOf(imported.binding, members);
   return importedName ? { ...imported, importedName } : null;
 }
 
@@ -635,7 +633,7 @@ function frontmatterOf(root: RootNode): FrontmatterNode | null {
   return root.children.find((node): node is FrontmatterNode => node.type === "frontmatter") ?? null;
 }
 
-/** The names under which the modules that a template takes its components from export them. */
+/** The names under which scripts export the components of a template. */
 export function astroComponentExportNames(source: string): string[] {
   let root: RootNode;
   // The scan reports a file that the compiler cannot read when it collects the graph.
@@ -643,9 +641,11 @@ export function astroComponentExportNames(source: string): string[] {
   const components: AstroComponentNode[] = [];
   collectAstroComponents(root, components);
   const parsed = parseFrontmatter(source, frontmatterOf(root));
-  return components
-    .flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []])
-    .flatMap((reference) => importedComponent(parsed, reference)?.importedName ?? []);
+  const references = components.flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []]);
+  return references
+    .flatMap((reference) => importedReference(parsed, reference) ?? [])
+    .filter(({ record }) => !ASTRO_COMPONENT_EXTENSIONS.has(path.posix.extname(record.moduleSpecifier).toLowerCase()))
+    .map(({ importedName }) => importedName);
 }
 
 function directiveFor(node: AstroComponentNode): { directive: AstroDirective | null; multiple: boolean } {
@@ -880,7 +880,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
   };
   const componentTargets = async (
     relativePath: string,
-    { binding, record, importedName }: ImportedComponent,
+    { binding, record, importedName }: ImportedReference,
     environment: string,
   ): Promise<ResolvedTag> => {
     const properties = {
@@ -955,7 +955,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     reference: string,
     environment: string,
   ): Promise<ResolvedTag | null> => {
-    const component = importedComponent(parsed, reference);
+    const component = importedReference(parsed, reference);
     return component && await componentTargets(relativePath, component, environment);
   };
   const resolveTag = async (

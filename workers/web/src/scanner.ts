@@ -2744,7 +2744,8 @@ function frameworkExportPaths(entries: readonly RouteEntry[], astroSources: Read
   const nextExportNames = entries
     .filter((entry) => entry.framework === "next")
     .flatMap(nextEntryExportNames);
-  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames, ...[...astroSources.values()].flatMap(astroComponentExportNames)])].map((name) => [name]);
+  const componentNames = [...astroSources.values()].flatMap(astroComponentExportNames);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames, ...componentNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -3423,20 +3424,9 @@ export async function scan(
     context_source_files: compilerFiles.length,
   });
   if (analysisUnit === null) {
-    for (let offset = 0; offset < compilerFiles.length; offset += SOURCE_READ_CONCURRENCY) {
-      const batch = compilerFiles.slice(offset, offset + SOURCE_READ_CONCURRENCY);
-      const sources = await readUtf8Batch(root, batch);
-      for (let index = 0; index < batch.length; index += 1) {
-        const file = batch[index]!;
-        const source = sources[index] ?? null;
-        sourceCache.set(path.resolve(file), source);
-        if (source !== null) compilerSources.set(normalizeRelative(path.relative(root, file)), source);
-      }
-      progress.checkpoint("source_read", {
-        completed_files: Math.min(offset + batch.length, compilerFiles.length),
-        compiler_files: compilerFiles.length,
-      });
-    }
+    await readSources(root, compilerFiles, sourceCache, compilerSources, (completedFiles) => {
+      progress.checkpoint("source_read", { completed_files: completedFiles, compiler_files: compilerFiles.length });
+    });
     progress.complete("source_read", { compiler_files: compilerFiles.length });
   } else {
     const pathToFile = new Map(sourceFiles.map((file) => [normalizeRelative(path.relative(root, file)), file]));
@@ -3561,7 +3551,10 @@ export async function scan(
   );
   const astroEntries = outputRouteEntries.filter((entry) => entry.framework === "astro");
   const hasAstroSemantics = astroEntries.length > 0 && (analysisUnit === null || analysisUnit.stage === "semantic");
-  const astroSources = hasAstroSemantics ? await readAstroSources(root, scanFiles, sourceCache) : new Map<string, string>();
+  const astroSources = new Map<string, string>();
+  if (hasAstroSemantics) {
+    await readSources(root, scanFiles.filter((file) => path.extname(file).toLowerCase() === ".astro"), sourceCache, astroSources);
+  }
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
@@ -4419,19 +4412,23 @@ function normalizedJson(text: string, maxBytes: number): string | null {
   }
 }
 
-/** Reads the Astro files by their path in the repository, and keeps what it read in the cache. */
-async function readAstroSources(root: string, files: readonly string[], sourceCache: Map<string, string | null>): Promise<Map<string, string>> {
-  const astroFiles = files.filter((file) => path.extname(file).toLowerCase() === ".astro");
-  const astroSources = new Map<string, string>();
-  for (let offset = 0; offset < astroFiles.length; offset += SOURCE_READ_CONCURRENCY) {
-    const batch = astroFiles.slice(offset, offset + SOURCE_READ_CONCURRENCY);
-    const sources = await readUtf8Batch(root, batch);
-    for (const [index, source] of sources.entries()) {
-      sourceCache.set(path.resolve(batch[index]!), source);
-      if (source !== null) astroSources.set(normalizeRelative(path.relative(root, batch[index]!)), source);
+/** Reads files and keeps the text in the cache, and by path in the repository when there is one. */
+async function readSources(
+  root: string,
+  files: readonly string[],
+  sourceCache: Map<string, string | null>,
+  sourcesByPath: Map<string, string>,
+  onProgress: (completedFiles: number) => void = () => {},
+): Promise<void> {
+  for (let offset = 0; offset < files.length; offset += SOURCE_READ_CONCURRENCY) {
+    const batch = files.slice(offset, offset + SOURCE_READ_CONCURRENCY);
+    for (const [index, source] of (await readUtf8Batch(root, batch)).entries()) {
+      const file = batch[index]!;
+      sourceCache.set(path.resolve(file), source);
+      if (source !== null) sourcesByPath.set(normalizeRelative(path.relative(root, file)), source);
     }
+    onProgress(offset + batch.length);
   }
-  return astroSources;
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {
