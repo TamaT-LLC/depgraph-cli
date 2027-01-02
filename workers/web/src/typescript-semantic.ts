@@ -56,6 +56,8 @@ const MAX_TYPE_DESCRIPTOR_NODES = MAX_TYPE_ARGUMENT_DESCRIPTOR_CHARS;
 const MAX_SYMBOL_DECLARATIONS = 4_096;
 const MAX_TYPECHECKER_QUERIES = 1_000_000;
 const ANONYMOUS_FUNCTION = "anonymous function";
+const COMPUTED_MEMBER_SKIPPED = "typescript_semantic_computed_member_skipped";
+const COMPUTED_NAME = "A computed method name could not be canonicalized without evaluating project code";
 
 export type TypeScriptSemanticLanguage = "typescript" | "javascript";
 export type TypeScriptRawGraphKind = "symbol" | "type";
@@ -648,10 +650,7 @@ function declarationCandidate(
     case SyntaxKind.MethodDeclaration: {
       const declaration = node as MethodDeclaration;
       const name = memberName(declaration.name);
-      if (name === null) skip(
-        "typescript_semantic_computed_member_skipped",
-        "A computed method name could not be canonicalized without evaluating project code",
-      );
+      if (name === null) skip(COMPUTED_MEMBER_SKIPPED, COMPUTED_NAME);
       return {
         ...common,
         graphKind: "symbol",
@@ -666,7 +665,7 @@ function declarationCandidate(
       const name = memberName(declaration.name);
       if (name === null) {
         return skip(
-          "typescript_semantic_computed_member_skipped",
+          COMPUTED_MEMBER_SKIPPED,
           "A computed method signature name could not be canonicalized without evaluating project code",
         );
       }
@@ -1070,6 +1069,7 @@ async function applyShadowedSymbols(
   candidates: readonly Candidate[],
   sourceByCompilerPath: ReadonlyMap<string, TypeScriptSemanticSource>,
   counter: QueryCounter,
+  issues: IssueCollector,
 ): Promise<void> {
   const named = candidates.flatMap((candidate) => {
     const symbol = candidate.nameNode && isComputedPropertyName(candidate.nameNode) ? wellKnownSymbol(candidate.nameNode) : null;
@@ -1079,6 +1079,7 @@ async function applyShadowedSymbols(
   const symbols = await querySymbols(checker, named.map(({ object }) => object), counter, "well-known symbol");
   for (const [index, { candidate }] of named.entries()) {
     if (symbols[index]?.declarations.some((declaration) => !isOfProject(declaration))) continue;
+    addIssue(issues, issue(COMPUTED_MEMBER_SKIPPED, COMPUTED_NAME, candidate.source.relativePath));
     candidate.displayName = ANONYMOUS_FUNCTION;
     candidate.hasComputedName = true;
     // A signature has no body, so it is nothing without its name.
@@ -1177,7 +1178,8 @@ function rawDefinitionKey(
 }
 
 function candidateGroupKey(candidate: Candidate): string {
-  if (candidate.symbol !== null) return `symbol:${candidate.symbol.id}:${candidate.graphKind}`;
+  // The TypeChecker can know that `[key]` is a member with a name. It does not take that name here, so it must not join that member.
+  if (candidate.symbol !== null && !candidate.hasComputedName) return `symbol:${candidate.symbol.id}:${candidate.graphKind}`;
   if (candidate.node.kind === SyntaxKind.Constructor && candidate.owner !== null) return `constructor:${candidate.owner.index}`;
   return `candidate:${candidate.index}`;
 }
@@ -2363,7 +2365,7 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     sourceByCompilerPath.set(compilerInternalPathKey(String(source.sourceFile.path)), source);
     sourceByCompilerPath.set(compilerInternalPathKey(source.sourceFile.fileName), source);
   }
-  await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter);
+  await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter, issueCollector);
   for (const candidate of collection.candidates) {
     candidate.resolverIdentity = candidateResolver(candidate);
     candidate.identityKind = candidateIdentityKind(candidate, candidate.resolverIdentity);

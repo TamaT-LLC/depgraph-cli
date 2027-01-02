@@ -4580,7 +4580,12 @@ export class Resource { [key]() { close() } [Symbol.other]() { close() } }
   const shadowed = await closeCalls(context, `
 export function shadow() { const Symbol = { dispose: "x" as const }; return class Inner { [Symbol.dispose]() { close() } } }
 `);
-  assert.deepEqual(shadowed.callers, ["anonymous_function anonymous function: resolved"]);
+  assert.deepEqual(shadowed, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed] });
+  // The TypeChecker knows that both are one member.
+  const merged = await closeCalls(context, `
+const key = "run"; export interface Merged { run(): void } export class Merged { [key]() { close() } }
+`);
+  assert.deepEqual(merged, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed] });
 });
 
 test("two members that look alike do not discard the other definitions", async (context) => {
