@@ -40,8 +40,9 @@ pub const MAX_OPENAPI_REFERENCE_DEPTH: usize = 64;
 const EXTRACTOR: &str = "depgraph-openapi-adapter";
 const MAX_PARTICIPATING_PROFILES: usize = 64;
 const MAX_REASON_BYTES: usize = 256;
+const OPENAPI_VERSION_MISSING: &str = "openapi-version-is-missing";
 
-/// Safely inventories repository-local OpenAPI 3.1 JSON/YAML files and builds
+/// Safely inventories repository-local OpenAPI 3.0/3.1 JSON/YAML files and builds
 /// one common-contract closure. No project code, custom loader, command, or
 /// network client is involved.
 ///
@@ -192,10 +193,31 @@ struct InputRecord {
 struct OpenApiDocument {
     locator: String,
     version: String,
+    feature_set: OpenApiFeatureSet,
     digest: String,
     root: Value,
     end_line: u32,
     end_column: u32,
+}
+
+/// The `major.minor` part of an OpenAPI version, which alone designates the
+/// feature set. Tooling must not distinguish patch versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenApiFeatureSet {
+    V3_0,
+    V3_1,
+}
+
+fn openapi_feature_set(version: &str) -> Option<OpenApiFeatureSet> {
+    let (feature_set, patch) = version.rsplit_once('.')?;
+    if patch.is_empty() || !patch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match feature_set {
+        "3.0" => Some(OpenApiFeatureSet::V3_0),
+        "3.1" => Some(OpenApiFeatureSet::V3_1),
+        _ => None,
+    }
 }
 
 fn inventory_openapi_documents(root: &Path) -> Result<Vec<InputRecord>> {
@@ -263,11 +285,14 @@ fn inventory_openapi_documents(root: &Path) -> Result<Vec<InputRecord>> {
             continue;
         }
         probed_bytes = total_bytes;
-        if !named_candidate && !contains_openapi_marker(&bytes) {
+        let openapi_candidate = named_candidate || contains_openapi_marker(&bytes);
+        if !openapi_candidate && !contains_swagger_version_field(&bytes) {
             continue;
         }
         let digest = sha256_prefixed(&bytes);
         match parse_openapi_document(&locator, &digest, &bytes) {
+            // The nested `swagger` field of an unrelated document is not a contract.
+            Err(reason) if !openapi_candidate && reason == OPENAPI_VERSION_MISSING => continue,
             Ok(document) => push_openapi_inventory_record(
                 &mut records,
                 InputRecord {
@@ -350,6 +375,32 @@ fn contains_openapi_marker(bytes: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(b"openapi"))
 }
 
+/// Finds a `swagger` mapping key whose value starts with a version digit, such as
+/// `"swagger": "2.0"` or `swagger: '2.0'`. The word alone is too common to
+/// admit a file: package manifests name `swagger-ui` and similar packages.
+fn contains_swagger_version_field(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"swagger";
+    bytes
+        .windows(KEY.len())
+        .enumerate()
+        .filter(|(_, window)| *window == KEY)
+        .any(|(index, _)| {
+            let after_key = strip_optional_quote(&bytes[index + KEY.len()..]).trim_ascii_start();
+            after_key.strip_prefix(b":").is_some_and(|value| {
+                strip_optional_quote(value.trim_ascii_start())
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            })
+        })
+}
+
+fn strip_optional_quote(bytes: &[u8]) -> &[u8] {
+    match bytes {
+        [b'"' | b'\'', rest @ ..] => rest,
+        _ => bytes,
+    }
+}
+
 fn repository_locator(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
@@ -393,13 +444,16 @@ fn parse_openapi_document(
     let object = root
         .as_object()
         .ok_or_else(|| "openapi-root-is-not-an-object".to_owned())?;
-    let version = object
-        .get("openapi")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "openapi-version-is-missing".to_owned())?;
-    if !matches!(version, "3.1.0" | "3.1.1") {
-        return Err("unsupported-openapi-version".to_owned());
-    }
+    let Some(version) = object.get("openapi").and_then(Value::as_str) else {
+        let reason = if object.contains_key("swagger") {
+            "unsupported-swagger-version"
+        } else {
+            OPENAPI_VERSION_MISSING
+        };
+        return Err(reason.to_owned());
+    };
+    let feature_set =
+        openapi_feature_set(version).ok_or_else(|| "unsupported-openapi-version".to_owned())?;
     if object.contains_key("overlay") {
         return Err("openapi-overlay-is-not-supported".to_owned());
     }
@@ -408,7 +462,8 @@ fn parse_openapi_document(
     {
         return Err("openapi-paths-is-not-an-object".to_owned());
     }
-    if let Some(webhooks) = object.get("webhooks")
+    if feature_set != OpenApiFeatureSet::V3_0
+        && let Some(webhooks) = object.get("webhooks")
         && !webhooks.is_object()
     {
         return Err("openapi-webhooks-is-not-an-object".to_owned());
@@ -417,6 +472,7 @@ fn parse_openapi_document(
     Ok(OpenApiDocument {
         locator: locator.to_owned(),
         version: version.to_owned(),
+        feature_set,
         digest: digest.to_owned(),
         root,
         end_line,
@@ -1178,6 +1234,7 @@ impl OpenApiGraphBuilder {
         let webhooks = self
             .documents
             .get(locator)
+            .filter(|document| document.feature_set != OpenApiFeatureSet::V3_0)
             .and_then(|document| document.root.get("webhooks"))
             .and_then(Value::as_object)
             .cloned()
@@ -1753,7 +1810,12 @@ impl OpenApiGraphBuilder {
             return Ok(());
         }
         let mut references = Vec::new();
-        collect_schema_references(schema, pointer, 0, &mut references)?;
+        let feature_set = self
+            .documents
+            .get(locator)
+            .context("OpenAPI schema belongs to an unknown document")?
+            .feature_set;
+        collect_schema_references(schema, pointer, feature_set, 0, &mut references)?;
         for (reference_pointer, reference) in references {
             self.reference_count += 1;
             if self.reference_count > MAX_OPENAPI_REFERENCES {
@@ -2333,6 +2395,7 @@ fn normalize_path_template(path: &str) -> Option<String> {
 fn collect_schema_references(
     schema: &Value,
     pointer: &str,
+    feature_set: OpenApiFeatureSet,
     depth: usize,
     output: &mut Vec<(String, String)>,
 ) -> Result<()> {
@@ -2344,6 +2407,10 @@ fn collect_schema_references(
     };
     if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
         output.push((format!("{pointer}/$ref"), reference.to_owned()));
+        // OpenAPI 3.0 has a Reference Object here, whose other members are ignored.
+        if feature_set == OpenApiFeatureSet::V3_0 {
+            return Ok(());
+        }
     }
     for key in [
         "properties",
@@ -2357,6 +2424,7 @@ fn collect_schema_references(
                 collect_schema_references(
                     &child,
                     &format!("{pointer}/{key}/{}", pointer_escape(&name)),
+                    feature_set,
                     depth + 1,
                     output,
                 )?;
@@ -2377,7 +2445,13 @@ fn collect_schema_references(
         if let Some(child) = object.get(key)
             && child.is_object()
         {
-            collect_schema_references(child, &format!("{pointer}/{key}"), depth + 1, output)?;
+            collect_schema_references(
+                child,
+                &format!("{pointer}/{key}"),
+                feature_set,
+                depth + 1,
+                output,
+            )?;
         }
     }
     for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
@@ -2386,6 +2460,7 @@ fn collect_schema_references(
                 collect_schema_references(
                     child,
                     &format!("{pointer}/{key}/{index}"),
+                    feature_set,
                     depth + 1,
                     output,
                 )?;
@@ -2900,5 +2975,162 @@ components:
                 .reasons
                 .contains(&"input-byte-limit-exceeded".to_owned())
         );
+    }
+
+    fn document_with_version(version: &str) -> String {
+        format!(
+            r##"{{"openapi":"{version}","info":{{"title":"t","version":"1"}},
+              "paths":{{"/pets":{{"get":{{"responses":{{"200":{{"description":"ok",
+                "content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/Pet"}}}}}}}}}}}}}}}},
+              "webhooks":{{"petAdded":{{"post":{{"responses":{{"200":{{"description":"ok"}}}}}}}}}},
+              "components":{{"schemas":{{"Pet":{{"type":"object"}},"Owner":{{"type":"object"}},
+                "Alias":{{"$ref":"#/components/schemas/Pet",
+                  "properties":{{"owner":{{"$ref":"#/components/schemas/Owner"}}}}}}}}}}}}"##
+        )
+    }
+
+    fn scan_single_file(name: &str, source: &str) -> Option<CrossLanguageAdapterDelta> {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(name), source).unwrap();
+        scan_openapi_repository(root.path(), &participating_profiles()).unwrap()
+    }
+
+    fn node_coordinates(delta: &CrossLanguageAdapterDelta, kind: &str) -> Vec<String> {
+        let mut coordinates = delta
+            .nodes
+            .iter()
+            .filter(|node| node.kind == kind)
+            .map(|node| {
+                node.properties["canonical_identity"]["coordinate"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        coordinates.sort();
+        coordinates
+    }
+
+    /// Targets of the resolved schema references whose source is `source`.
+    fn referenced_schemas(delta: &CrossLanguageAdapterDelta, source: &str) -> Vec<String> {
+        let coordinates = delta
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let coordinate =
+                    node.properties.get("canonical_identity")?["coordinate"].as_str()?;
+                Some((node.id.as_str(), coordinate))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut targets = delta
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kind == "references_schema"
+                    && edge.resolution_status == ResolutionStatus::Resolved
+                    && coordinates[edge.source.as_str()] == source
+            })
+            .map(|edge| coordinates[edge.target.as_str()].to_owned())
+            .collect::<Vec<_>>();
+        targets.sort();
+        targets
+    }
+
+    #[test]
+    fn every_patch_version_of_3_0_and_3_1_is_admitted_with_its_own_feature_set() {
+        for (version, operations, alias_targets) in [
+            (
+                "3.0.3",
+                vec!["get /pets"],
+                vec!["schema #/components/schemas/Pet"],
+            ),
+            (
+                "3.0.4",
+                vec!["get /pets"],
+                vec!["schema #/components/schemas/Pet"],
+            ),
+            (
+                "3.1.2",
+                vec![
+                    "get /pets",
+                    "webhook petAdded #/webhooks/petAdded/post post",
+                ],
+                vec![
+                    "schema #/components/schemas/Owner",
+                    "schema #/components/schemas/Pet",
+                ],
+            ),
+        ] {
+            let delta = scan_single_file("api.json", &document_with_version(version)).unwrap();
+            let entry = &ledger(&delta).entries[0];
+            assert_eq!(
+                entry.status,
+                CrossLanguageCapabilityStatus::Complete,
+                "{version}: {:?}",
+                entry.reasons
+            );
+            assert_eq!(
+                node_coordinates(&delta, "operation"),
+                operations,
+                "{version}"
+            );
+            assert_eq!(
+                referenced_schemas(&delta, "schema #/components/schemas/Alias"),
+                alias_targets,
+                "{version}"
+            );
+            assert!(delta.nodes.iter().all(|node| {
+                node.properties["canonical_identity"]["format_version"] == version
+            }));
+        }
+    }
+
+    #[test]
+    fn unknown_feature_sets_and_malformed_versions_stay_unsupported() {
+        for version in [
+            "3.3.0",
+            "4.0.0",
+            "3.1",
+            "3.1.",
+            "3.1.x",
+            "3.1.0-rc1",
+            "3.10.0",
+        ] {
+            let delta = scan_single_file("api.json", &document_with_version(version)).unwrap();
+            assert_eq!(
+                ledger(&delta).entries[0].reasons,
+                ["unsupported-openapi-version"],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn swagger_2_documents_are_ledgered_whatever_their_file_name() {
+        for (name, source) in [
+            ("api.json", r#"{"swagger":"2.0","paths":{}}"#),
+            ("api.json", r#"{ "swagger" : "2.0", "paths": {} }"#),
+            ("api.yaml", "swagger: '2.0'\npaths: {}\n"),
+            ("api.yaml", "swagger: 2.0\npaths: {}\n"),
+            ("swagger.json", r#"{"swagger":"2.0","paths":{}}"#),
+        ] {
+            let delta = scan_single_file(name, source).unwrap();
+            let entry = &ledger(&delta).entries[0];
+            assert_eq!((entry.input_count, entry.skipped_count), (1, 1), "{source}");
+            assert_eq!(entry.reasons, ["unsupported-swagger-version"], "{source}");
+        }
+    }
+
+    #[test]
+    fn files_that_only_mention_swagger_are_not_contract_inputs() {
+        for source in [
+            r#"{"dependencies":{"swagger-ui":"5.0.0"}}"#,
+            r#"{"dependencies":{"swagger":"2.0.0"}}"#,
+        ] {
+            assert!(
+                scan_single_file("package.json", source).is_none(),
+                "{source}"
+            );
+        }
     }
 }

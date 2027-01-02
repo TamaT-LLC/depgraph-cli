@@ -17,8 +17,8 @@ use walkdir::WalkDir;
 use super::{
     MAX_OPENAPI_DOCUMENT_BYTES, MAX_OPENAPI_DOCUMENTS, MAX_OPENAPI_REFERENCES,
     MAX_OPENAPI_TOTAL_BYTES, OpenApiGraphBuilder, RelationRecord, bounded_contract_text,
-    bounded_text, digest_value, insert_identical, inventory_entry_allowed, parse_bounded_json,
-    repository_locator, sha256_prefixed, source_end_position,
+    bounded_text, digest_value, insert_identical, inventory_entry_allowed, openapi_feature_set,
+    parse_bounded_json, repository_locator, sha256_prefixed, source_end_position,
 };
 
 pub use depgraph_protocol::OPENAPI_GENERATED_MAPPING_SCHEMA_VERSION;
@@ -401,7 +401,7 @@ fn validate_manifest(manifest: &mut GeneratedManifest) -> std::result::Result<()
         || !bounded_contract_text(&manifest.generator.version)
         || !valid_repository_path(&manifest.contract.path)
         || !valid_digest(&manifest.contract.digest)
-        || !matches!(manifest.contract.format_version.as_str(), "3.1.0" | "3.1.1")
+        || openapi_feature_set(&manifest.contract.format_version).is_none()
         || manifest.mappings.is_empty()
         || manifest.mappings.len() > MAX_OPENAPI_REFERENCES
     {

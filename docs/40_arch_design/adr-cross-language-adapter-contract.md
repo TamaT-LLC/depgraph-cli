@@ -246,11 +246,15 @@ profile and never upgrades another profile.
 
 ### OpenAPI
 
-The first `openapi-contract-v1` slice admits repository-local OpenAPI 3.1.0 and
-3.1.1 JSON or YAML regular files. It parses path items, operations, parameters,
-request bodies, responses, callbacks, and schema references needed by the
-common graph. OpenAPI 3.2.x, overlays, arbitrary extension semantics, and remote
-reference bodies require a later explicit capability.
+The first `openapi-contract-v1` slice admits repository-local OpenAPI 3.0.x and
+3.1.x JSON or YAML regular files. The patch number never changes how a document
+is read; the declared version string stays in `format_version`. It parses path
+items, operations, parameters, request bodies, responses, callbacks, and schema
+references needed by the common graph. In a 3.0.x document the members beside a
+schema `$ref` are ignored and `webhooks` is not a contract field. OpenAPI
+3.2.x, overlays, arbitrary extension semantics, and remote reference bodies
+require a later explicit capability. A Swagger 2.0 document is not parsed; it
+is counted as a skipped input with `unsupported-swagger-version`.
 
 Only repository-relative references inside the admitted inventory are
 followed. JSON Pointer, object count, depth, scalar size, total bytes, reference
@@ -604,7 +608,8 @@ of silently treating them as scanned.
 
 ## References
 
-- OpenAPI Specification 3.1.1: https://spec.openapis.org/oas/v3.1.1.html
+- OpenAPI Specification 3.0.4: https://spec.openapis.org/oas/v3.0.4.html
+- OpenAPI Specification 3.1.2: https://spec.openapis.org/oas/v3.1.2.html
 - OpenAPI Specification 3.2.0: https://spec.openapis.org/oas/v3.2.0.html
 - GraphQL Specification, September 2025:
   https://spec.graphql.org/September2025/
