@@ -814,6 +814,38 @@ test("same-source conditional routing entries remain distinct while exact duplic
   assert.equal(graph.edges.filter((edge) => edge.kind === "routes_in_phase").length, 2);
 });
 
+test("routing patterns and external destinations of the Next config are observed", async () => {
+  const context = buildContext();
+  const entries = [
+    ["/blog/:path*", "https://user:must-not-be-persisted@Example.com:8443/blog/:path*?token=must-not-be-persisted"],
+    ["/tenant/:name", "https://:name.example.com/"],
+    ["/post/:slug(\\d{1,})", "/news/$1"],
+    ["/docs/:path?", "/?path=$1"],
+    ["/:path((?!another-page$).*)", undefined],
+  ] as const;
+  context.routing.beforeFiles = entries.map(([source, destination]) => ({ source, sourceRegex: "^/x$", ...(destination === undefined ? {} : { destination }) }));
+  const observed = await collectNextBuildObservation(context, () => digest("a"));
+  assert.deepEqual(new Map(observed.routing.map(({ source, destination }) => [source, destination])), new Map<string, string | null>([
+    ["/blog/:path*", "https://example.com:8443"],
+    ["/tenant/:name", "https://:name.example.com"],
+    ["/post/:slug(\\d{1,})", "/news/$1"],
+    ["/docs/:path?", "/"],
+    ["/:path((?!another-page$).*)", null],
+  ]));
+  assert.equal(JSON.stringify(observed).includes("must-not-be-persisted"), false);
+  const { nodes } = buildNextObservedGraph({ observation: observed, baseNodes: [], provenance });
+  assert.equal(nodes.filter(({ properties }) => properties.routing_phase === "beforeFiles" && properties.route_pattern !== undefined).length, entries.length);
+});
+
+test("a prerendered path with spaces is observed in its encoded form", async () => {
+  const context = buildContext();
+  const [page] = context.outputs.appPages as Array<Record<string, unknown>>;
+  Object.assign(page!, { pathname: "/docs/my page", sourcePage: "/my page/page" });
+  const observed = await collectNextBuildObservation(context, () => digest("a"));
+  assert.deepEqual(observed.outputs.map(({ pathname, source_page }) => [pathname, source_page]), [["/docs/my%20page", "/my page/page"]]);
+  assert.doesNotThrow(() => buildNextObservedGraph({ observation: observed, baseNodes: [], provenance }));
+});
+
 test("observer failures carry bounded pathname-only detail for the failing value", async () => {
   const invalidDestination = buildContext();
   invalidDestination.routing.dynamicRoutes = [{

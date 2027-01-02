@@ -131,6 +131,11 @@ target identity are rechecked to reject changes during observation.
 Edge asset hints relative to Next's configured build directory are accepted
 only when they identify exactly the same confined artifact as its absolute
 path; recorded artifact paths remain repository-relative.
+The `source` of a rewrite, redirect, or header is recorded as the pattern in
+the Next config, including modifiers and regular expressions. A `destination`
+in another site is recorded only as its origin, without credentials, path, or
+query, and never correlates with a route. Spaces in an output pathname are
+recorded percent-encoded.
 Next output IDs are scoped by type and semantic variant. Prerenders may reuse
 their page's raw ID, but each parent reference must resolve to one primary
 request route; duplicate variants and missing or ambiguous parents fail closed.

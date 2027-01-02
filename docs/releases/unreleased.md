@@ -490,3 +490,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## Next.js の外部への rewrite や正規表現つきのパスがあっても `resolve --build` が通る
+
+- `next.config` の rewrite、redirect、header に、外部の URL への `destination`、`/post/:slug(\d{1,})` のような正規表現、`/docs/:path?` のような省略の記号が 1 つでもあると、`web.next_build_manifest_invalid` でビルドの観測がすべて捨てられていた誤りを直しました（#763）。`source` は設定に書いたパターンのまま記録します。
+- 外部の `destination` は `https://example.com` のようなオリジンだけを記録します。認証情報、パス、クエリは残しません。
+- `generateStaticParams` が空白を含む値を返すと `web.next_build_output_pathname_unsafe` で失敗していた誤りも直しました。空白は `%20` にそろえて記録します。

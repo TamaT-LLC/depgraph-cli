@@ -418,21 +418,35 @@ function unsafeArtifactDetail(
 function canonicalPathname(value: unknown, allowEmpty = false): string | null {
   const raw = boundedString(value);
   if (raw === null) return allowEmpty && value === "" ? "" : null;
-  if (!raw.startsWith("/") || raw.includes("\\") || raw.includes("?") || raw.includes("#") || /\s/u.test(raw)) return null;
-  const normalized = raw.replace(/\/{2,}/gu, "/");
+  if (!raw.startsWith("/") || raw.includes("\\") || raw.includes("?") || raw.includes("#")) return null;
+  // `generateStaticParams` can give a value with spaces. A URL has them only encoded.
+  const normalized = raw.replace(/\s/gu, encodeURIComponent).replace(/\/{2,}/gu, "/");
   return normalized.length > 1 ? normalized.replace(/\/$/u, "") : normalized;
 }
 
-function routingDestinationPathname(value: unknown): string | null {
+/** The `source` of a rewrite, a redirect or a header: a path, or a pattern such as `/post/:slug(\\d{1,})`. */
+function canonicalRoutingSource(value: unknown): string | null {
+  const raw = boundedString(value);
+  return canonicalPathname(value) ?? (raw?.startsWith("/") ? raw : null);
+}
+
+/** The origin of a URL in another site. Its host can have parameters, and can come after credentials. */
+function externalOrigin(value: string): string | null {
+  const [, scheme, host] = /^(https?):\/\/(?:[^/?#@]*@)?([^/?#@\s\\]+)/iu.exec(value) ?? [];
+  return host === undefined ? null : `${scheme}://${host}`.toLowerCase();
+}
+
+/** The path of a destination in the app, or the origin of one in another site. */
+function canonicalRoutingDestination(value: unknown): string | null {
   const raw = boundedString(value);
   if (raw === null) return null;
   const separator = raw.search(/[?#]/u);
-  return canonicalPathname(separator === -1 ? raw : raw.slice(0, separator));
+  return externalOrigin(raw) ?? canonicalPathname(separator === -1 ? raw : raw.slice(0, separator));
 }
 
 function canonicalSourcePage(value: unknown): string | null {
   const raw = boundedString(value);
-  if (raw === null || raw.includes("\\") || raw.includes("?") || raw.includes("#") || /\s/u.test(raw)) return null;
+  if (raw === null || raw.includes("\\") || raw.includes("?") || raw.includes("#")) return null;
   const portable = raw.replace(/^\/+/u, "");
   if (portable === "") return "/";
   const normalized = path.posix.normalize(portable);
@@ -747,8 +761,8 @@ function sanitizeRouting(
       if (route === null || boundedString(route.sourceRegex) === null) {
         fail("web.next_build_manifest_invalid", { phase, reason: "route entry contract" });
       }
-      const rawSource = canonicalPathname(route.source);
-      const rawDestination = routingDestinationPathname(route.destination);
+      const rawSource = canonicalRoutingSource(route.source);
+      const rawDestination = canonicalRoutingDestination(route.destination);
       if ((route.source !== undefined && rawSource === null)
         || (route.destination !== undefined && rawDestination === null)) {
         const detail: Record<string, string> = { phase };
@@ -1429,8 +1443,8 @@ function validateNextBuildObservation(observation: NextBuildObservation): void {
   for (const routing of observation.routing) {
     if (!ROUTING_PHASES.includes(routing.phase)
       || !/^[a-f0-9]{64}$/u.test(routing.source_regex_digest)
-      || (routing.source !== null && canonicalPathname(routing.source) !== routing.source)
-      || (routing.destination !== null && canonicalPathname(routing.destination) !== routing.destination)
+      || (routing.source !== null && canonicalRoutingSource(routing.source) !== routing.source)
+      || (routing.destination !== null && canonicalRoutingDestination(routing.destination) !== routing.destination)
       || (routing.canonical_route_pattern !== null
         && canonicalPathname(routing.canonical_route_pattern) !== routing.canonical_route_pattern)
       || routing.source_present !== (routing.source !== null)
