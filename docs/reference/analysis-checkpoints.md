@@ -18,7 +18,7 @@ Checkpoints are files next to the Store, not rows in it:
 ```
 
 The directory holds one `<sha256 of the key>.json` file per checkpoint
-(contract `depgraph-analysis-checkpoint-v1`), and three kinds of side files:
+(contract `depgraph-analysis-checkpoint-v1`), and five kinds of side files:
 
 - `lockfile-reads-<sha256>.json` (contract `depgraph-lockfile-read-index-v1`)
   holds the lockfile facts a Web semantic run read, once as the unit's latest
@@ -31,15 +31,25 @@ The directory holds one `<sha256 of the key>.json` file per checkpoint
 - `unit-key-<sha256>.json` (contract `depgraph-unit-key-record-v1`) holds the
   key and key parts of the last committed or reused checkpoint of each plan
   unit and stage (see [Why a unit was not reused](#why-a-unit-was-not-reused)).
+- `completed-scan` (contract `depgraph-completed-scan-v2`) holds a digest
+  of what each unit returned in the scan that the current snapshot came of, and
+  where that result is stored (see
+  [Scans that change nothing](#scans-that-change-nothing) and
+  [Scans that change something](#scans-that-change-something)).
+- `returned-<sha256>.json` holds what a unit without a checkpoint, such as the
+  Python unit, returned in that scan. The next scan that compares its results
+  with it removes those that `completed-scan` does not name. A scan with
+  `--no-cache` compares nothing.
 
 A checkpoint stores the unit's output without the lists and read marks the
 worker reported for these side files.
 
-A side file that is unreadable, larger than 4 MiB, not JSON or of another
-contract is treated as absent. After each commit, the oldest checkpoints are
-removed beyond 4,096 files, and the oldest side files beyond 16,384 files.
-Each group is also limited to 8 times the checkpoint size limit in bytes.
-Side files never take the place of a checkpoint.
+A side file that is unreadable, larger than 4 MiB (`completed-scan`: 64 MiB),
+not JSON or of another contract is treated as absent. At the end of a scan, the
+oldest checkpoints are removed beyond 4,096 files, and the oldest side files
+beyond 16,384 files. Each group is also limited to 8 times the checkpoint size
+limit in bytes; `completed-scan` and `returned-*.json` count in neither. Side
+files never take the place of a checkpoint.
 
 ## What a checkpoint key binds
 
@@ -48,7 +58,7 @@ A checkpoint is reused only when every part of its key is equal:
 | Key part | Contents |
 | --- | --- |
 | `unit_id` | The execution unit. |
-| `input_digest` | The unit's input fingerprint (sources, manifests, configuration files such as `tsconfig.json` and lockfiles, and the profile) plus the owned files of its dependency closure. For a Web unit, the bytes of `pnpm-lock.yaml` files and the installed packages are left out; `lockfile_digest` and `declaration_digest` bind them. |
+| `input_digest` | The unit's input fingerprint (sources, manifests, configuration files such as `tsconfig.json` and lockfiles, and the profile) plus the owned files of its dependency closure. For a Web unit, the bytes of `pnpm-lock.yaml` files and the installed packages are left out; `lockfile_digest` and `declaration_digest` bind them. For a typed or semantic Go unit that external modules prove, it also holds those modules (see below). |
 | `execution_digest` | The worker artifact and toolchain identities, the worker program path and arguments, and the scan configuration from `.depgraph.toml`. |
 | `root_digest` | The SHA-256 of the scanned root path. A checkout at another path does not reuse checkpoints. |
 | `reference_digest` | The reference closure, for units that bind one. |
@@ -118,7 +128,7 @@ cannot be read.
 JavaScript runtime files are never run, and the observations never leave the
 root.
 
-## Reusing incomplete Web semantic results
+## Reusing incomplete results
 
 A complete result is always stored. An incomplete Web semantic result is
 stored as a **partial** checkpoint only when all of the following hold:
@@ -126,19 +136,47 @@ stored as a **partial** checkpoint only when all of the following hold:
 - The stream is a Web `depgraph-analysis-unit-v2` stream whose TypeScript
   project model and definition graph are `ready`, and the type checker
   emitted the definition, import, type and call graph.
-- Every profile and scan completion is `syntax-complete` and reports
-  `project_code_executed: false`.
+- Every profile and scan completion reports `project_code_executed: false`.
+- Every profile and scan completion is `syntax-complete`, or each gap in the
+  syntax follows from the sources: a construct that the parser rejects, or a
+  file skipped with the reason `unsupported_file_kind`, such as a README. A
+  file skipped for another reason, such as a lockfile that the worker cannot
+  interpret, prevents reuse.
 - Every incompleteness reason is one of
+  `framework_semantic_incomplete`,
+  `skipped_sites`,
   `typescript_definition_graph_incomplete`,
   `typescript_emitted_semantic_diagnostics_present`,
-  `typescript_semantic_diagnostics_present` and
-  `unresolved_dependency_sites`. These reasons depend only on the inputs the
+  `typescript_semantic_diagnostics_present`,
+  `unresolved_dependency_sites`,
+  `unsupported_file_kind` and
+  `unsupported_syntax`. These reasons depend only on the inputs the
   key binds.
+- With `framework_semantic_incomplete`, the profile's
+  `web_framework_completeness_ledger` lists the reasons for each framework
+  (including `relations_between_source_batches_not_emitted`, which every
+  framework batch of a split package has), and none of them mentions an
+  outcome that the next item excludes.
 - No diagnostic's code or `reason` property mentions a failure (such as
-  `web.file_read_failed`), a limit, a budget, a timeout, truncation (other
+  `web.file_read_failed`), a discarded graph, a limit, a budget, a timeout, truncation (other
   than the sorted TypeScript diagnostic emission cap) or an unreadable file. The worker keeps at most 128 external declaration issues
   per list and reports `external_declaration_issues_truncated` when it drops
   one, so a dropped issue also prevents reuse.
+
+An incomplete Go typed or semantic result is stored as a partial checkpoint
+only when all of the following hold:
+
+- The stream is a Go `depgraph-analysis-unit-v2` stream whose
+  `go_packages_status` is `loaded`: no module fell back to the parser.
+- Every profile and scan completion is `syntax-complete` and reports
+  `project_code_executed: false`.
+- Every incompleteness reason is one of `go-typed-incomplete`,
+  `go-semantic-incomplete` and `unresolved-sites`.
+- Every diagnostic is one of `go_call_unresolved`, `go_callgraph_limit`,
+  `go_generate_not_executed`, `go_module_version_best_effort`,
+  `go_semantic_owner`, `go_ssa_candidate_incomplete` and
+  `go_value_reference_unresolved`. Each names a construct in sources that were
+  loaded, or a Go version that the key binds.
 
 A semantic run that hit a file system error other than absence (for example a
 symbolic link loop, an I/O error, or a type declaration that changed while it
@@ -150,6 +188,58 @@ A replayed partial result keeps its diagnostics and its incomplete coverage.
 It never counts as `semantic-complete`, so `semantic_complete_units`,
 `--strict` and the exit code are the same as with `--no-cache`. Any other
 incomplete result is not stored, and the unit runs on every scan.
+
+## Go typed and semantic results
+
+The key of a typed or semantic Go unit also binds the external modules that
+the unit is loaded with. When the repository doesn't hold everything the unit
+needs (as local replacements or workspace members), Core reads the module cache
+that the worker will use. A `vendor` directory does not count, because the
+worker loads with `-mod=readonly` and never reads modules from it:
+
+- It hashes every module that the `go.sum` files of the unit and of its local
+  dependencies list, as `go mod verify` does, together with the hash that Go
+  recorded for it and with its `go.mod`.
+- The unit has a key only when each module that a `go.mod` requires is there
+  and matches `go.sum`. A module that `go.sum` lists only with its `go.mod`
+  needs no source, because Go refuses to load it.
+- The unit has no key, and runs on every scan, when a required module is
+  missing, was changed, or is only partly downloaded, when the files of a
+  listed module cannot be read, when `go.sum` files contradict each other, when
+  a `go.mod` in the module cache is larger than 8 MiB, and when the modules that
+  one scan reads would hold more than 400,000 files or 4 GiB together.
+- A unit that needs the module cache has no key when the repository has a
+  `go.work`. In a Go workspace, Go also loads modules that no checksum file
+  lists.
+- A result is stored, or used again, only if its modules still are what they
+  were before the first unit ran. Results that are used again one after another
+  share one check, and their modules are checked once more before the scan is
+  published. A scan that finds a change there ends as one whose files changed. What
+  Go downloaded or extracted meanwhile is no change.
+
+The key of a syntax unit doesn't depend on the module cache.
+
+## Rust results
+
+The Rust worker analyzes the repository as one unit. Its key binds the paths
+of all files in the root, and the bytes of each file, except for these:
+
+- `.depgraph.toml`, whose settings the execution digest binds.
+- Go, Python, JavaScript, TypeScript, Astro, Vue, Svelte, Markdown and HTML
+  files. The Rust worker does not open them. It asks at most whether one
+  exists, for example for `include_str!`.
+
+An edit to such a file therefore keeps the Rust result, and adding, removing
+or renaming a file runs the unit again. A file that Git ignores counts only
+where the worker looks for it. The key binds the Cargo targets of each
+package, and the bytes of `Cargo.lock` and of a toolchain file. The target of
+an `include!`, `include_str!` or `include_bytes!` is looked up again before a
+result is reused: the unit runs again when a target that the result found is
+gone, or one that it missed exists. When the root contains a symbolic
+link, or a Cargo target may be behind one or in an unreadable directory, the key binds the inputs of the
+whole repository instead, as for a worker without unit support, and any edit
+runs the unit again. On Windows, a manifest that contains an absolute path or
+a `\` has the same effect.
 
 ## Lockfile updates
 
@@ -195,6 +285,72 @@ receives the same data with or without the cache.
 Changes to type declarations, `tsconfig.json`, `.depgraph.toml`, the worker
 or the toolchain change other key parts and also re-run the unit.
 
+## Scans that change nothing
+
+When every unit returns what it returned in the scan that the current snapshot
+came of, the Store does not take the graph again. The scan completes with that
+snapshot, and the snapshot ID stays the same. Units that ran count like those
+that were reused; the time and memory a loader reports do not. The scan still
+checks the digest of every checkpoint, and records its own unit ledger and logs.
+
+`completed-scan` also notes the payload digest of each checkpoint, with the
+event count, the loader observations, the diagnosis and the include targets that
+the scan took from it. A checkpoint with the same key and digest is not parsed
+again unless one of the include targets has changed, or the Store has to take
+its events after all. With
+`DEPGRAPH_VERIFY_CHECKPOINTS=1` these notes are not used.
+
+The scan stores its graph as a new snapshot when the files, configuration,
+revision, profiles or workers differ from those of the current snapshot, when a
+unit returns something else, and when `[policy]` has rules.
+
+A strict scan that fails leaves the current snapshot, and the failed attempt
+keeps its own copy of the graph. A cancelled scan drops the results that
+it had not stored yet.
+
+## Scans that change something
+
+Most scans find most of the graph as it was. The Store then copies the nodes,
+sites and edges of the current snapshot, with their evidence, while the units
+run. At the end the scan compares the result of each unit with the one it
+returned before. It writes again only the records with an ID whose events
+differ, from the events of all units that carry the ID, in the order of the
+units. Everything else that a unit reports, such as profiles, coverage and
+diagnostics, is taken from its result as usual. The rows, the snapshot ID and
+the output are those of a scan that stores every result.
+
+The result of a unit without a reusable checkpoint, such as the Python unit, is
+kept for this comparison in `returned-<sha256>.json`. It never takes the place
+of a run.
+
+The copied rows belong to the staging scan. They are stored in one transaction
+as soon as all of them are there, and what differs is replaced in another one
+after the last unit. A scan that is cancelled before that, or runs out of
+`total_budget_seconds`, removes the copy and drops the results that it had not
+stored yet. The checkpoints of the units that had finished stay, and the next
+scan uses them. A scan that is killed leaves the rows that it had stored, copied
+ones included.
+
+The scan removes the copy and stores every result when:
+
+- a unit fails or returns an incomplete stream;
+- what a changed or removed unit returned before is no longer stored, for one
+  because a new checkpoint has the same key;
+- more than one record in 4 events has changed;
+- the stored graph of the current snapshot was damaged when it was copied, or
+  the check of it did not finish.
+
+It stores every result from the start when:
+
+- the configuration, the workers or the version of depgraph differ from those of
+  the current snapshot;
+- the current snapshot holds build or runtime data;
+- no second connection to the Store can be opened, as on Windows;
+- the database has a trigger that depgraph did not create;
+- `depgraph-mcp` runs the scan, or `--no-cache` is given;
+- `completed-scan` is absent or larger than 64 MiB, or its content does not match
+  the digest in it.
+
 ## Why a unit was not reused
 
 `depgraph scan --json` reports `analysis.units[].diagnosis` for each
@@ -221,9 +377,10 @@ execution unit:
 | `dependencies` | The inputs of the unit's dependency closure. |
 | `execution`, `root`, `references` | The key part of the same name. |
 | `lockfile-reads` | `lockfile_digest`: the `pnpm-lock.yaml` bytes of a Web unit, or the projection of the lockfile facts a Web semantic run read. |
+| `go-modules` | The external Go modules that a typed or semantic unit is loaded with: what `go.sum` lists, or what the module cache holds for it. |
 | `shared-metadata` | What this unit reports for other units: which lockfiles and TypeScript configs outside its root it owns, or the configs of a unit that reads a TypeScript config it owns. |
 | `context` | Only the input digest, for a reason no other part names. |
-| `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored. |
+| `checkpoint-unavailable` | Nothing: the key is the same, but the checkpoint file is missing, unreadable or was not stored, or a Go module changed after the scan had started. |
 | `no-previous-checkpoint` | There is no record for this plan unit, stage and chunk position. |
 
 When a re-run Web unit's output is not stored because its read witness

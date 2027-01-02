@@ -246,13 +246,13 @@ fn documented_launch_profiles(
         DOCUMENTED_REQUIREMENT,
     );
     let mut expected_command_lines = vec![format!("{expected_executable} \\")];
-    for (index, pair) in command_arguments.chunks_exact(2).enumerate() {
+    for (index, [flag, value]) in command_arguments.as_chunks::<2>().0.iter().enumerate() {
         let continuation = if index + 1 == command_arguments.len() / 2 {
             ""
         } else {
             " \\"
         };
-        expected_command_lines.push(format!("  {} {}{continuation}", pair[0], pair[1]));
+        expected_command_lines.push(format!("  {flag} {value}{continuation}"));
     }
     let expected_command = expected_command_lines.join("\n");
     let command = marked_code_block(&runbook, "command", "sh")?;
@@ -1978,7 +1978,7 @@ fn fixture_release_asset_set_sha256(assets: &[FixtureReleaseAsset]) -> String {
         digest.update(asset.bytes.to_string().as_bytes());
         digest.update([0]);
         digest.update(asset.sha256.as_bytes());
-        digest.update([b'\n']);
+        digest.update(b"\n");
     }
     hex::encode(digest.finalize())
 }

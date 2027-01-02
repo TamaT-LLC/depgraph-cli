@@ -4,6 +4,7 @@ pub mod contract;
 pub mod dependency;
 mod dependency_projection;
 pub mod hotspot;
+pub(crate) mod python_manifest;
 pub mod range_checkpoint;
 pub mod ranged;
 pub mod surface;

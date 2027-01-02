@@ -85,8 +85,41 @@ def normalized(name):
     return "".join(result)
 
 
+def table(value, *keys):
+    """入れ子のテーブルを読む。途中がテーブルでなければ空とみなす。"""
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def entry_paths(data):
+    """宣言されたエントリポイントを探す場所ごとに、ファイルの候補をマニフェストからの相対パスで優先順に返す。"""
+    groups = [table(data, "project", "scripts"), table(data, "project", "gui-scripts"),
+              table(data, "tool", "poetry", "scripts"),
+              *(table(group) for groups in (table(data, "project", "entry-points"),
+                                            table(data, "tool", "poetry", "plugins"))
+                for group in groups.values())]
+    for reference in (value for group in groups for value in group.values()):
+        is_file = False
+        if isinstance(reference, dict):
+            is_file = reference.get("type") == "file"
+            reference = reference.get("reference", reference.get("callable"))
+        if not isinstance(reference, str):
+            continue
+        if is_file:
+            yield (reference,)
+            continue
+        parts = reference.partition(":")[0].partition("[")[0].strip().split(".")
+        if all(part.isidentifier() for part in parts):
+            module = "/".join(parts)
+            # どちらの配置をビルドが使うかは分からないので、別々に探す。
+            for base in ("src/", ""):
+                yield f"{base}{module}/__init__.py", f"{base}{module}.py"
+
+
 def manifest(filename, text):
     name = None
+    entries = []
     if filename == "pyproject.toml":
         data = tomllib.loads(text)
         project = data.get("project", {})
@@ -97,6 +130,7 @@ def manifest(filename, text):
             raise ValueError
         requirements.extend(key for key in poetry.get("dependencies", {}).keys()
                             if key.lower() != "python")
+        entries = sorted(set(entry_paths(data)))
     elif filename == "setup.cfg":
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read_string(text)
@@ -118,7 +152,7 @@ def manifest(filename, text):
             unsupported = True
     if name is not None and (not isinstance(name, str) or distribution_name(name) != name):
         raise ValueError
-    return name, dependencies, unsupported
+    return name, dependencies, entries, unsupported
 
 
 def module_parts(path):
@@ -303,16 +337,21 @@ class Graph:
         root = PurePosixPath(".")
         anchors = {root: min(files)}
         names = {}
+        entry_files = set()
         self.dependencies[root] = {}
         for path in sorted(files):
             if path in manifests:
                 anchors.setdefault(path.parent, path)
-                name, deps = manifests[path]
+                name, deps, entries = manifests[path]
                 if name:
                     names.setdefault(path.parent, name)
                 declared = self.dependencies.setdefault(path.parent, {})
                 for dep in deps:
                     declared[normalized(dep)] = self.external(normalized(dep), "pypi")
+                for entry in entries:
+                    found = [target for candidate in entry
+                             if (target := path.parent / candidate) in files]
+                    entry_files.update(found[:1])
             elif path.name in ("__init__.py", "__init__.pyi"):
                 anchors[path.parent] = path
         # パスの辞書順に依存せず、ルートから親、子の順で登録する。
@@ -335,7 +374,8 @@ class Graph:
             digest = files[path][2]
             key = self.stream.node("file", f"file://{path}", str(path), path=str(path),
                                    package_id=owner, package_locator=f"package://python/{directory}",
-                                   test=test, **({"content_hash": digest} if digest else {}))
+                                   test=test, **({"entry_point": True} if path in entry_files else {}),
+                                   **({"content_hash": digest} if digest else {}))
             self.files[path] = key
             self.stream.relation(owner, key, "contains", path, file_span(""))
             if source:
@@ -432,7 +472,7 @@ def scan(stream, files):
             errors[path] = error
         elif not path.name.endswith(SOURCE):
             try:
-                name, deps, unsupported = manifest(path.name, text)
+                name, deps, entries, unsupported = manifest(path.name, text)
             except (ValueError, AttributeError, TypeError, RecursionError, configparser.Error):
                 errors[path] = "invalid_manifest"
                 continue
@@ -443,7 +483,7 @@ def scan(stream, files):
             if unsupported:
                 stream.diagnostic("unsupported_requirement", "未対応の依存指定を除外しました。", path)
             graph.remaining -= len(deps)
-            manifests[path] = name, deps
+            manifests[path] = name, deps, entries
     if files:
         graph.index(files, manifests)
     # 参照元が初期化ファイルより先に並んでも、採用済みの属性だけで解決する。

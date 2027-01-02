@@ -31,6 +31,8 @@ import {
   type TypeParameterDeclaration,
   type VariableDeclaration,
 } from "typescript/unstable/ast";
+import { memoize, perSourceFile } from "./memoize";
+import { appendAll } from "./semantic-validation-utils";
 
 export const TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES = 50_000;
 const MAX_AST_NODES = 1_000_000;
@@ -157,21 +159,30 @@ export interface TypeScriptRawDefinitionDelta {
   typeCheckerQueries: number;
 }
 
-interface Candidate {
+export type TypeScriptDefinitionRecords = Pick<TypeScriptRawDefinitionDelta, "definitions" | "relations">;
+
+/** A definition as its syntax alone tells it. `index` counts within its file. */
+interface Declaration {
   readonly index: number;
   readonly node: Node;
-  readonly source: TypeScriptSemanticSource;
   readonly graphKind: TypeScriptRawGraphKind;
   readonly initialSemanticKind: string;
   readonly displayName: string;
   readonly nameNode: Node | null;
-  readonly owner: Candidate | null;
+  readonly owner: Declaration | null;
   readonly lexicalPath: readonly string[];
   readonly moduleScoped: boolean;
-  exported: boolean;
+  readonly exported: boolean;
   readonly startOffset: number;
   readonly endOffset: number;
   readonly depth: number;
+}
+
+/** A declaration of this run, with what the TypeChecker says about it. `index` counts over all files. */
+interface Candidate extends Declaration {
+  readonly source: TypeScriptSemanticSource;
+  readonly owner: Candidate | null;
+  exported: boolean;
   symbol: CompilerSymbol | null;
   type: CompilerType | null;
   resolverIdentity: string | null;
@@ -198,18 +209,55 @@ interface CandidateGroup {
   skipped: boolean;
 }
 
-interface HeritageCandidate {
-  readonly owner: Candidate;
+interface HeritageDeclaration {
+  readonly owner: Declaration;
   readonly node: ExpressionWithTypeArguments;
   readonly relationKind: "extends" | "implements";
+}
+
+interface HeritageCandidate extends HeritageDeclaration {
+  readonly owner: Candidate;
   targetSymbol: CompilerSymbol | null;
 }
 
-interface TypeParameterCandidate {
-  readonly owner: Candidate;
+interface OwnedTypeParameter {
+  readonly owner: Declaration;
   readonly node: TypeParameterDeclaration;
   readonly index: number;
+}
+
+interface TypeParameterCandidate extends OwnedTypeParameter {
+  readonly owner: Candidate;
   symbol: CompilerSymbol | null;
+}
+
+const SOURCE_LIMITS = {
+  depth: {
+    code: "typescript_semantic_ast_depth_exceeded",
+    message: `TypeScript semantic definition extraction exceeded AST depth ${MAX_AST_DEPTH}`,
+  },
+  nodes: {
+    code: "typescript_semantic_ast_limit_exceeded",
+    message: `TypeScript semantic definition extraction exceeded ${MAX_AST_NODES} AST nodes`,
+  },
+} as const;
+
+/** A declaration without an identity, and the number of declarations found before it. */
+interface SkippedDeclaration {
+  readonly code: string;
+  readonly message: string;
+  readonly declarationsBefore: number;
+}
+
+/** What the AST of one file declares. Many units share it. */
+interface SourceDeclarations {
+  readonly declarations: readonly Declaration[];
+  readonly heritage: readonly HeritageDeclaration[];
+  readonly localExports: readonly LocalExportReference[];
+  readonly typeParameters: readonly OwnedTypeParameter[];
+  readonly skipped: readonly SkippedDeclaration[];
+  /** The limit that stopped the walk. What it had found until then is incomplete. */
+  readonly limit: keyof typeof SOURCE_LIMITS | null;
 }
 
 interface Collection {
@@ -217,9 +265,6 @@ interface Collection {
   readonly heritage: HeritageCandidate[];
   readonly localExports: LocalExportReference[];
   readonly typeParameters: TypeParameterCandidate[];
-  readonly astNodesBySource: Map<string, number>;
-  readonly sourceLimitReasons: Map<string, "depth" | "nodes">;
-  astNodes: number;
   limitIssue: TypeScriptSemanticIssue | null;
 }
 
@@ -323,8 +368,11 @@ function compilerPathKey(value: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+/** Every declaration names its file, so the same paths come again and again. There are only as many as files. */
+const internalPathKeys = new Map<string, string>();
+
 function compilerInternalPathKey(value: string): string {
-  return compilerPathKey(value).toLowerCase();
+  return memoize(internalPathKeys, value, () => compilerPathKey(value).toLowerCase());
 }
 
 function sourceMatchesInventory(source: TypeScriptSemanticSource): boolean {
@@ -469,18 +517,21 @@ function isDirectModuleExport(
 
 function declarationCandidate(
   node: Node,
-  source: TypeScriptSemanticSource,
-  owner: Candidate | null,
+  sourceFile: SourceFile,
+  owner: Declaration | null,
   lexicalPath: readonly string[],
   moduleScoped: boolean,
-  index: number,
-  issues: IssueCollector,
-): Candidate | null {
-  const sourceFile = source.sourceFile;
+  declarations: readonly Declaration[],
+  skipped: SkippedDeclaration[],
+): Declaration | null {
+  const skip = (code: string, message: string): null => {
+    // Of more than this, the issues tell only that there were more.
+    if (skipped.length <= MAX_ISSUES) skipped.push({ code, message, declarationsBefore: declarations.length });
+    return null;
+  };
   const common = {
-    index,
+    index: declarations.length,
     node,
-    source,
     owner,
     lexicalPath,
     moduleScoped,
@@ -488,10 +539,6 @@ function declarationCandidate(
     startOffset: nodeStart(node, sourceFile),
     endOffset: nodeEnd(node, sourceFile),
     depth: owner === null ? 0 : owner.depth + 1,
-    symbol: null,
-    type: null,
-    resolverIdentity: null,
-    identityKind: null,
   } as const;
 
   switch (node.kind) {
@@ -500,18 +547,15 @@ function declarationCandidate(
       const name = declaration.name?.text
         ?? ((declaration.modifierFlags & ModifierFlags.Default) !== 0 ? "default" : null);
       if (name === null) {
-        addIssue(issues, issue(
+        return skip(
           "typescript_semantic_anonymous_class_skipped",
           "An anonymous non-default class declaration has no canonical definition identity",
-          source.relativePath,
-        ));
-        return null;
+        );
       }
       return {
         ...common,
         graphKind: "type",
         initialSemanticKind: "class",
-        semanticKind: "class",
         displayName: name,
         nameNode: declaration.name ?? null,
       };
@@ -522,7 +566,6 @@ function declarationCandidate(
         ...common,
         graphKind: "type",
         initialSemanticKind: "interface",
-        semanticKind: "interface",
         displayName: declaration.name.text,
         nameNode: declaration.name,
       };
@@ -533,7 +576,6 @@ function declarationCandidate(
         ...common,
         graphKind: "type",
         initialSemanticKind: "type_alias",
-        semanticKind: "type_alias",
         displayName: declaration.name.text,
         nameNode: declaration.name,
       };
@@ -544,7 +586,6 @@ function declarationCandidate(
         ...common,
         graphKind: "type",
         initialSemanticKind: "enum",
-        semanticKind: "enum",
         displayName: declaration.name.text,
         nameNode: declaration.name,
       };
@@ -557,7 +598,6 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "function",
-        semanticKind: "function",
         displayName,
         nameNode: declaration.name ?? null,
       };
@@ -566,18 +606,15 @@ function declarationCandidate(
       const declaration = node as MethodDeclaration;
       const name = propertyName(declaration.name);
       if (name === null) {
-        addIssue(issues, issue(
+        return skip(
           "typescript_semantic_computed_member_skipped",
           "A computed method name could not be canonicalized without evaluating project code",
-          source.relativePath,
-        ));
-        return null;
+        );
       }
       return {
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "method",
-        semanticKind: "method",
         displayName: name,
         nameNode: declaration.name,
       };
@@ -586,18 +623,15 @@ function declarationCandidate(
       const declaration = node as MethodSignatureDeclaration;
       const name = propertyName(declaration.name);
       if (name === null) {
-        addIssue(issues, issue(
+        return skip(
           "typescript_semantic_computed_member_skipped",
           "A computed method signature name could not be canonicalized without evaluating project code",
-          source.relativePath,
-        ));
-        return null;
+        );
       }
       return {
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "method",
-        semanticKind: "method",
         displayName: name,
         nameNode: declaration.name,
       };
@@ -607,7 +641,6 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "constructor",
-        semanticKind: "constructor",
         displayName: "constructor",
         nameNode: null,
       };
@@ -625,7 +658,6 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: callable ? "function_variable" : "variable",
-        semanticKind: callable ? "function_variable" : "variable",
         displayName: declaration.name.text,
         nameNode: declaration.name,
       };
@@ -635,7 +667,6 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "anonymous_function",
-        semanticKind: "anonymous_function",
         displayName: "anonymous function",
         nameNode: null,
       };
@@ -645,7 +676,6 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: expression.name === undefined ? "anonymous_function" : "local_function",
-        semanticKind: expression.name === undefined ? "anonymous_function" : "local_function",
         displayName: expression.name?.text ?? "anonymous function",
         nameNode: expression.name ?? null,
       };
@@ -655,7 +685,7 @@ function declarationCandidate(
   }
 }
 
-function hasCanonicalMemberOwner(node: Node, owner: Candidate | null): owner is Candidate {
+function hasCanonicalMemberOwner<T extends Declaration>(node: Node, owner: T | null): owner is T {
   if (owner?.graphKind !== "type") return false;
   if (owner.node === node.parent) return true;
   return node.kind === SyntaxKind.MethodSignature
@@ -663,31 +693,32 @@ function hasCanonicalMemberOwner(node: Node, owner: Candidate | null): owner is 
     && (owner.node as TypeAliasDeclaration).type === node.parent;
 }
 
-function collectSourceNodes(
-  collection: Collection,
-  source: TypeScriptSemanticSource,
-  issues: IssueCollector,
-): void {
+function walkSourceDeclarations(sourceFile: SourceFile): SourceDeclarations {
+  const declarations: Declaration[] = [];
+  const heritage: HeritageDeclaration[] = [];
+  const localExports: LocalExportReference[] = [];
+  const typeParameters: OwnedTypeParameter[] = [];
+  const skipped: SkippedDeclaration[] = [];
+  let limit: SourceDeclarations["limit"] = null;
+  let astNodes = 0;
   const visit = (
     node: Node,
-    owner: Candidate | null,
+    owner: Declaration | null,
     lexicalPath: readonly string[],
     moduleScoped: boolean,
     astDepth: number,
   ): void => {
-    if (collection.limitIssue !== null || collection.sourceLimitReasons.has(source.relativePath)) return;
+    if (limit !== null || declarations.length > MAX_DEFINITION_CANDIDATES) return;
     if (astDepth > MAX_AST_DEPTH) {
-      collection.sourceLimitReasons.set(source.relativePath, "depth");
+      limit = "depth";
       return;
     }
-    collection.astNodes += 1;
-    const sourceAstNodes = (collection.astNodesBySource.get(source.relativePath) ?? 0) + 1;
-    collection.astNodesBySource.set(source.relativePath, sourceAstNodes);
-    if (sourceAstNodes > MAX_AST_NODES) {
-      collection.sourceLimitReasons.set(source.relativePath, "nodes");
+    astNodes += 1;
+    if (astNodes > MAX_AST_NODES) {
+      limit = "nodes";
       return;
     }
-    collectLocalExportReferences(node, collection.localExports);
+    collectLocalExportReferences(node, localExports);
 
     // Members can only inherit a semantic owner when it represents their
     // actual syntax container. A direct type-literal body is also the public
@@ -695,44 +726,35 @@ function collectSourceNodes(
     // not have definition candidates, so inheriting an outer type would
     // fabricate that outer type's member identity and can collide with a real
     // member.
-    const candidateOwner = (
+    const declarationOwner = (
       node.kind === SyntaxKind.MethodDeclaration
       || node.kind === SyntaxKind.Constructor
       || node.kind === SyntaxKind.MethodSignature
     ) && !hasCanonicalMemberOwner(node, owner)
       ? null
       : owner;
-    const candidate = declarationCandidate(
+    const declaration = declarationCandidate(
       node,
-      source,
-      candidateOwner,
+      sourceFile,
+      declarationOwner,
       lexicalPath,
       moduleScoped,
-      collection.candidates.length,
-      issues,
+      declarations,
+      skipped,
     );
     let childOwner = owner;
-    if (candidate !== null) {
-      collection.candidates.push(candidate);
-      if (candidate.initialSemanticKind !== "variable") childOwner = candidate;
-      if (collection.candidates.length > MAX_DEFINITION_CANDIDATES) {
-        collection.limitIssue = issue(
-          "typescript_semantic_definition_limit_exceeded",
-          `TypeScript semantic definition extraction exceeded ${MAX_DEFINITION_CANDIDATES} candidates`,
-          source.relativePath,
-          true,
-        );
-        return;
-      }
+    if (declaration !== null) {
+      declarations.push(declaration);
+      if (declaration.initialSemanticKind !== "variable") childOwner = declaration;
       for (const [parameterIndex, parameter] of typeParametersOf(node).entries()) {
-        collection.typeParameters.push({ owner: candidate, node: parameter, index: parameterIndex, symbol: null });
+        typeParameters.push({ owner: declaration, node: parameter, index: parameterIndex });
       }
-      if (candidate.graphKind === "type") {
+      if (declaration.graphKind === "type") {
         const clauses = (node as ClassDeclaration | InterfaceDeclaration).heritageClauses ?? [];
         for (const clause of clauses) {
           const relationKind = clause.token === SyntaxKind.ImplementsKeyword ? "implements" : "extends";
           for (const heritageType of clause.types) {
-            collection.heritage.push({ owner: candidate, node: heritageType, relationKind, targetSymbol: null });
+            heritage.push({ owner: declaration, node: heritageType, relationKind });
           }
         }
       }
@@ -752,7 +774,7 @@ function collectSourceNodes(
     );
     // A computed method that could not be represented must not leak nested
     // definitions with the containing class as a fabricated direct owner.
-    if (candidate !== null || node.kind !== SyntaxKind.MethodDeclaration) {
+    if (declaration !== null || node.kind !== SyntaxKind.MethodDeclaration) {
       node.forEachChild((child) => {
         visit(child, childOwner, childLexicalPath, childModuleScoped, astDepth + 1);
         return undefined;
@@ -760,28 +782,74 @@ function collectSourceNodes(
     }
   };
 
-  const candidateStart = collection.candidates.length;
-  const heritageStart = collection.heritage.length;
-  const localExportStart = collection.localExports.length;
-  const typeParameterStart = collection.typeParameters.length;
-  visit(source.sourceFile, null, [], true, 0);
-  const sourceLimit = collection.sourceLimitReasons.get(source.relativePath);
-  if (sourceLimit === undefined) return;
+  visit(sourceFile, null, [], true, 0);
+  return { declarations, heritage, localExports, typeParameters, skipped, limit };
+}
 
-  // A bounded source is discarded atomically. Definitions and relations from
-  // a partially traversed AST cannot be safely correlated, while other files
-  // can still use this compiler context and complete.
-  collection.candidates.length = candidateStart;
-  collection.heritage.length = heritageStart;
-  collection.localExports.length = localExportStart;
-  collection.typeParameters.length = typeParameterStart;
-  addIssue(issues, issue(
-    sourceLimit === "depth" ? "typescript_semantic_ast_depth_exceeded" : "typescript_semantic_ast_limit_exceeded",
-    sourceLimit === "depth"
-      ? `TypeScript semantic definition extraction exceeded AST depth ${MAX_AST_DEPTH}`
-      : `TypeScript semantic definition extraction exceeded ${MAX_AST_NODES} AST nodes`,
-    source.relativePath,
-  ));
+const sourceDeclarations = perSourceFile(walkSourceDeclarations);
+
+/** `room` is what the files before left of the definition limit. A declaration skipped after that limit is not reported. */
+function addSkippedDeclarations(
+  { skipped }: SourceDeclarations,
+  room: number,
+  relativePath: string,
+  issues: IssueCollector,
+): void {
+  for (const { code, message, declarationsBefore } of skipped) {
+    if (declarationsBefore <= room) addIssue(issues, issue(code, message, relativePath));
+  }
+}
+
+function addCandidates(
+  collection: Collection,
+  source: TypeScriptSemanticSource,
+  { declarations, heritage, localExports, typeParameters }: SourceDeclarations,
+): void {
+  const first = collection.candidates.length;
+  const candidateOf = (declaration: Declaration): Candidate => collection.candidates[first + declaration.index]!;
+  for (const declaration of declarations) {
+    collection.candidates.push({
+      ...declaration,
+      index: first + declaration.index,
+      source,
+      // An owner is declared before what it owns.
+      owner: declaration.owner && candidateOf(declaration.owner),
+      symbol: null,
+      type: null,
+      resolverIdentity: null,
+      identityKind: null,
+      semanticKind: declaration.initialSemanticKind,
+    });
+  }
+  appendAll(collection.heritage, heritage.map((item) => ({ ...item, owner: candidateOf(item.owner), targetSymbol: null })));
+  appendAll(collection.typeParameters, typeParameters.map((item) => ({ ...item, owner: candidateOf(item.owner), symbol: null })));
+  appendAll(collection.localExports, localExports);
+}
+
+function addSourceDeclarations(
+  collection: Collection,
+  source: TypeScriptSemanticSource,
+  issues: IssueCollector,
+): void {
+  const found = sourceDeclarations(source.sourceFile);
+  const room = MAX_DEFINITION_CANDIDATES - collection.candidates.length;
+  addSkippedDeclarations(found, room, source.relativePath, issues);
+  if (found.declarations.length > room) {
+    collection.limitIssue = issue(
+      "typescript_semantic_definition_limit_exceeded",
+      `TypeScript semantic definition extraction exceeded ${MAX_DEFINITION_CANDIDATES} candidates`,
+      source.relativePath,
+      true,
+    );
+  } else if (found.limit === null) {
+    addCandidates(collection, source, found);
+  } else {
+    // A bounded source is discarded atomically. Definitions and relations from
+    // a partially traversed AST cannot be safely correlated, while other files
+    // can still use this compiler context and complete.
+    const { code, message } = SOURCE_LIMITS[found.limit];
+    addIssue(issues, issue(code, message, source.relativePath));
+  }
 }
 
 function collectSources(
@@ -793,9 +861,6 @@ function collectSources(
     heritage: [],
     localExports: [],
     typeParameters: [],
-    astNodesBySource: new Map(),
-    sourceLimitReasons: new Map(),
-    astNodes: 0,
     limitIssue: null,
   };
   if (sources.length > TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES) {
@@ -846,7 +911,7 @@ function collectSources(
       ));
       continue;
     }
-    collectSourceNodes(collection, source, issues);
+    if (collection.limitIssue === null) addSourceDeclarations(collection, source, issues);
   }
   return collection;
 }
@@ -1029,7 +1094,10 @@ function candidateResolver(candidate: Candidate): string | null {
   ])}`;
 }
 
-function candidateIdentityKind(candidate: Candidate): TypeScriptRawSymbolIdentityKind | null {
+function candidateIdentityKind(
+  candidate: Candidate,
+  resolverIdentity: string | null,
+): TypeScriptRawSymbolIdentityKind | null {
   if (candidate.graphKind === "type") return null;
   if (candidate.node.kind === SyntaxKind.ArrowFunction) return "anonymous";
   if (candidate.node.kind === SyntaxKind.FunctionExpression) {
@@ -1037,12 +1105,11 @@ function candidateIdentityKind(candidate: Candidate): TypeScriptRawSymbolIdentit
       ? "anonymous"
       : "local";
   }
-  if (candidateResolver(candidate) !== null) return "named";
+  if (resolverIdentity !== null) return "named";
   return candidate.owner?.graphKind === "symbol" ? "local" : "anonymous";
 }
 
-function candidateSemanticKind(candidate: Candidate): string {
-  const identityKind = candidateIdentityKind(candidate);
+function candidateSemanticKind(candidate: Candidate, identityKind: TypeScriptRawSymbolIdentityKind | null): string {
   if (identityKind === "anonymous") return "anonymous_function";
   if (candidate.initialSemanticKind === "function" && identityKind === "local") return "local_function";
   if (candidate.initialSemanticKind === "function_variable" && identityKind === "local") return "local_function_variable";
@@ -1680,13 +1747,17 @@ function sortDefinitions(left: TypeScriptRawDefinition, right: TypeScriptRawDefi
   return compareStrings(left.key, right.key);
 }
 
-function endpointKey(endpoint: TypeScriptRawDefinitionEndpoint): string {
-  return endpoint.kind === "file" ? `file:${endpoint.relativePath}` : `definition:${endpoint.key}`;
+function compareEndpoints(left: TypeScriptRawDefinitionEndpoint, right: TypeScriptRawDefinitionEndpoint): number {
+  return compareStrings(left.kind, right.kind)
+    || compareStrings(
+      left.kind === "file" ? left.relativePath : left.key,
+      right.kind === "file" ? right.relativePath : right.key,
+    );
 }
 
 function sortRelations(left: TypeScriptRawDefinitionRelation, right: TypeScriptRawDefinitionRelation): number {
   return compareStrings(left.kind, right.kind)
-    || compareStrings(endpointKey(left.source), endpointKey(right.source))
+    || compareEndpoints(left.source, right.source)
     || compareStrings(left.target, right.target)
     || compareStrings(left.evidence.relativePath, right.evidence.relativePath)
     || left.evidence.startOffset - right.evidence.startOffset
@@ -1702,12 +1773,9 @@ function sortIssues(left: TypeScriptSemanticIssue, right: TypeScriptSemanticIssu
 }
 
 function deduplicateRelations(relations: readonly TypeScriptRawDefinitionRelation[]): TypeScriptRawDefinitionRelation[] {
-  const result = new Map<string, TypeScriptRawDefinitionRelation>();
-  for (const relation of relations) {
-    const key = JSON.stringify(relation);
-    result.set(key, relation);
-  }
-  return [...result.values()].sort(sortRelations);
+  // The order looks at every field, so equal relations end up side by side.
+  return [...relations].sort(sortRelations)
+    .filter((relation, index, sorted) => index === 0 || sortRelations(sorted[index - 1]!, relation) !== 0);
 }
 
 function deduplicateIssues(collector: IssueCollector): TypeScriptSemanticIssue[] {
@@ -1734,7 +1802,7 @@ function deduplicateIssues(collector: IssueCollector): TypeScriptSemanticIssue[]
  * can never be merged piecemeal into the syntax graph.
  */
 export function validateTypeScriptRawDefinitionDelta(
-  delta: Pick<TypeScriptRawDefinitionDelta, "definitions" | "relations">,
+  delta: TypeScriptDefinitionRecords,
   sources: readonly TypeScriptSemanticSource[],
 ): void {
   if (sources.length > TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES) throw new DeltaValidationError("raw delta source inventory exceeds its limit");
@@ -2101,7 +2169,7 @@ export function validateTypeScriptRawDefinitionDelta(
       throw new DeltaValidationError("relation evidence is not anchored to its source endpoint");
     }
     if (relation.kind === "declares") {
-      if (target.semanticKind === "generic_instance" || endpointKey(relation.source) !== endpointKey(target.owner)) {
+      if (target.semanticKind === "generic_instance" || compareEndpoints(relation.source, target.owner) !== 0) {
         throw new DeltaValidationError("declares relation does not match its definition owner");
       }
       declaredTargets.add(target.key);
@@ -2234,8 +2302,8 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
 
   for (const candidate of collection.candidates) {
     candidate.resolverIdentity = candidateResolver(candidate);
-    candidate.identityKind = candidateIdentityKind(candidate);
-    candidate.semanticKind = candidateSemanticKind(candidate);
+    candidate.identityKind = candidateIdentityKind(candidate, candidate.resolverIdentity);
+    candidate.semanticKind = candidateSemanticKind(candidate, candidate.identityKind);
     if (candidate.graphKind === "type" && candidate.symbol === null) {
       addIssue(issueCollector, issue(
         "typescript_semantic_definition_symbol_missing",

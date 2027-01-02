@@ -85,12 +85,30 @@ function isRelevantFileName(name: string): boolean {
     || /^(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json)$/u.test(name)
     || /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(name)
     || /^(?:next|astro|vite|tanstack|router|webpack|rollup)\.config\./u.test(name)
-    || /^routeTree\.gen\./u.test(name);
+    || /^(?:wrangler\.(?:jsonc|toml)|routeTree\.gen\..*)$/u.test(name);
 }
 
 export function normalizeRelative(value: string): string {
   const normalized = value.replaceAll("\\", "/").replace(/^\.\//u, "");
   return normalized === "" ? "." : normalized;
+}
+
+export function portableRelativePath(value: string): string | null {
+  const portable = value.replaceAll("\\", "/");
+  if (
+    portable.includes("\0")
+    || path.posix.isAbsolute(portable)
+    || /^[A-Za-z]:/u.test(portable)
+  ) return null;
+  return portable;
+}
+
+/** A repository-relative path, or `null` for one that leaves the repository. */
+export function resolvePortableRepositoryPath(baseRelative: string, value: string): string | null {
+  const portable = portableRelativePath(value);
+  if (portable === null) return null;
+  const resolved = path.posix.join(baseRelative, portable);
+  return resolved === ".." || resolved.startsWith("../") ? null : resolved;
 }
 
 let unexpectedFailure = false;
@@ -107,17 +125,23 @@ export function hadUnexpectedFailure(): boolean {
 }
 
 /**
- * Every path this process resolved or looked up, so a unit run can report
- * the `node_modules` paths it probed, absent ones included. One worker
- * process runs one unit, so its in-memory lookup caches cannot hide a probe.
+ * Every path this unit resolved or looked up, so its run can report the
+ * `node_modules` paths it probed, absent ones included. The in-memory lookup
+ * caches last no longer than a unit, so they cannot hide a probe of the next.
  */
 const probedPaths = new Set<string>();
 /** Canonical targets outside `node_modules` that a `node_modules` path resolved to. */
 const linkTargets = new Set<string>();
 /** Canonical location of each path resolved before a read. */
 const resolvedPaths = new Map<string, string>();
-/** SHA-256 of the bytes this process read, by canonical path. */
+/** SHA-256 of the bytes this unit read, by canonical path. */
 const readDigests = new Map<string, string>();
+
+/** Starts the records of what a unit reads. A process may run several units. */
+export function startReadRecords(): void {
+  unexpectedFailure = false;
+  for (const records of [probedPaths, linkTargets, resolvedPaths, readDigests]) records.clear();
+}
 /**
  * Core accepts protocol lines up to 1 MiB; the probe list, its read marks
  * and the lockfile reads share one profile event.

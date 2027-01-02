@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    ops::Range,
     path::Path,
 };
 
 use depgraph_store::{
     CoverageRecord, GraphSnapshot, HealthInputIdentity, HealthInputSelector, HealthRangeLimits,
-    ScanRecord, Store,
+    NodeRecord, ScanRecord, Store,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -32,8 +33,8 @@ use crate::{
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
         finding_fingerprint,
-        hotspot::score_hotspots_filtered_cancellable,
-        is_hotspot_subject_kind,
+        hotspot::{HotspotEdges, rank_hotspots},
+        is_hotspot_subject_kind, python_manifest,
         range_checkpoint::HealthRangeCheckpointStore,
         ranged::{
             HealthRangeDiagnostics, RangeOrder, RangedHealthError, RangedUnusedOptions,
@@ -44,6 +45,8 @@ use crate::{
         GitChangedSet, is_resource_exhausted, map_changed_set_cancellable,
         read_git_changed_set_cancellable, read_git_churn_cancellable,
     },
+    partial_snapshot::load_hotspot_records,
+    query::InteractiveQueryWindow,
     service::{
         DepgraphService, DepgraphServiceError, DepgraphServiceResult, RepositoryRelativePath,
         ResolvedSnapshotId, SnapshotLocator, SnapshotReadRequest,
@@ -57,7 +60,8 @@ use crate::{
         MAX_HEALTH_MANIFESTS, MAX_HEALTH_PLANNER_ROWS, MAX_HEALTH_RANGE_CHECKPOINT_BYTES,
         MAX_HEALTH_RANGE_RESPLIT_DEPTH, MAX_HEALTH_RANGES, MAX_HEALTH_REMEDIATIONS_PER_FINDING,
         MAX_HEALTH_SUPPRESSIONS_PER_FINDING, MAX_HEALTH_TOTAL_MANIFEST_BYTES,
-        MAX_HOTSPOT_PATH_BYTES, MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_HOTSPOT_SUBJECTS,
+        MAX_HEALTH_UNDECLARING_MANIFESTS, MAX_HOTSPOT_PATH_BYTES,
+        MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS, MAX_HOTSPOT_SUBJECTS,
     },
 };
 
@@ -620,6 +624,48 @@ impl HealthHotspotsResult {
     }
 }
 
+/// Some of the ranked hotspots, and what counts all of them.
+#[derive(Clone, Debug)]
+pub struct HealthHotspotsPageResult {
+    /// With only the findings of the page, but the digest of all findings.
+    page: HealthHotspotsResult,
+    offset: usize,
+    total: usize,
+    confidence: Confidence,
+}
+
+impl HealthHotspotsPageResult {
+    #[must_use]
+    pub const fn snapshot_id(&self) -> &ResolvedSnapshotId {
+        self.page.snapshot_id()
+    }
+
+    #[must_use]
+    pub fn scan_id(&self) -> &str {
+        self.page.scan_id()
+    }
+
+    #[must_use]
+    pub fn collection_digest(&self) -> &str {
+        self.page.collection_digest()
+    }
+
+    #[must_use]
+    pub fn window(&self) -> InteractiveQueryWindow<'_, HealthFinding> {
+        InteractiveQueryWindow {
+            items: &self.page.findings,
+            offset: self.offset,
+            total: self.total,
+        }
+    }
+
+    /// The confidence of every finding, also of those outside the page.
+    #[must_use]
+    pub const fn confidence(&self) -> Confidence {
+        self.confidence
+    }
+}
+
 impl DepgraphService {
     pub fn health_summary(
         &self,
@@ -770,9 +816,9 @@ impl DepgraphService {
                     },
                     cancellation,
                 );
-                // The projection is connection-scoped scratch space; a failure
-                // to drop it only costs memory until the connection closes.
-                let _ = store.release_health_range_projection();
+                // What planning and loading kept for this request; a failure to
+                // drop it only costs memory until the store closes.
+                let _ = store.release_health_facts();
                 Ok(Ok(collected))
             },
         );
@@ -996,79 +1042,140 @@ impl DepgraphService {
         request: &HealthHotspotsRequest,
         cancellation: &CancellationToken,
     ) -> DepgraphServiceResult<HealthHotspotsResult> {
+        self.health_hotspots_page(snapshot_request, request, 0..usize::MAX, cancellation)
+            .map(|ranked| ranked.page)
+    }
+
+    /// The findings of [`Self::health_hotspots`] with these ranks.
+    pub fn health_hotspots_page(
+        &self,
+        snapshot_request: &mut SnapshotReadRequest,
+        request: &HealthHotspotsRequest,
+        ranks: Range<usize>,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<HealthHotspotsPageResult> {
         request
             .weights
             .validate()
             .map_err(|_| DepgraphServiceError::InvalidInput)?;
         let snapshot_id = snapshot_request.snapshot_id().clone();
+        if let Some(records) = load_hotspot_records(snapshot_request, cancellation)? {
+            return self.hotspots_of(
+                (snapshot_id, records.scan_id),
+                &records.subjects,
+                &records.edges,
+                // Every node counts, also those that were not read.
+                MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS.saturating_sub(records.other_nodes),
+                request,
+                ranks,
+                cancellation,
+            );
+        }
         let snapshot = load_pinned_snapshot(snapshot_request, cancellation)?;
+        self.hotspots_of(
+            (snapshot_id, snapshot.scan.id.clone()),
+            &snapshot.nodes,
+            &*snapshot,
+            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            request,
+            ranks,
+            cancellation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hotspots_of(
+        &self,
+        (snapshot_id, scan_id): (ResolvedSnapshotId, String),
+        nodes: &[NodeRecord],
+        edges: &impl HotspotEdges,
+        maximum_work: usize,
+        request: &HealthHotspotsRequest,
+        ranks: Range<usize>,
+        cancellation: &CancellationToken,
+    ) -> DepgraphServiceResult<HealthHotspotsPageResult> {
         let (churn, churn_oid, churn_ok) = collect_churn(
             self.config().canonical_root(),
             request.churn_commit_limit,
             &request.churn_path_filter,
             cancellation,
         )?;
-        let runtime = collect_runtime_observations(&snapshot, cancellation)?;
+        let runtime = collect_runtime_observations(edges, cancellation)?;
         let availability = HotspotLayerAvailability {
             churn: churn_ok,
             runtime: !runtime.is_empty(),
         };
         // Filter only after the complete ranking is scored so normalized
         // layers, IDs, and fingerprints do not depend on the filter.
-        let findings = score_hotspots_filtered_cancellable(
-            &snapshot,
+        let ranked = rank_hotspots(
+            nodes,
+            edges,
             request.weights,
             &churn,
             &runtime,
             availability,
             MAX_HOTSPOT_SUBJECTS,
-            MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS,
+            maximum_work,
             |subject_kind, path| request.keeps_subject(subject_kind, path),
             || cancellation.is_cancelled(),
         )
-        .map_err(|error| match error {
-            HotspotAnalysisError::InvalidInput => DepgraphServiceError::InvalidInput,
-            HotspotAnalysisError::Cancelled => DepgraphServiceError::Cancelled,
-            HotspotAnalysisError::ResourceExhausted => DepgraphServiceError::resource_limit(
-                DepgraphResourceLimit::PreprocessingWorkItems,
-                saturating_u64(MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS),
-                None,
-            ),
-            HotspotAnalysisError::SubjectLimit => DepgraphServiceError::resource_limit(
-                DepgraphResourceLimit::HealthFindings,
-                saturating_u64(MAX_HOTSPOT_SUBJECTS),
-                None,
-            ),
-        })?;
+        .map_err(hotspot_error)?;
+        let is_cancelled = || cancellation.is_cancelled();
+        let ids = ranked.ids(is_cancelled).map_err(hotspot_error)?;
+        let collection_digest = collection_digest(
+            &CollectionIdentity {
+                snapshot_ids: vec![snapshot_id.as_str().to_owned()],
+                manifest_digest: None,
+                changed_oid: None,
+                changed_set_digest: None,
+                churn_start_oid: churn_oid,
+                churn_commit_limit: Some(request.churn_commit_limit),
+                churn_path_filter: request.churn_path_filter.clone(),
+                hotspot_weights: Some(request.weights.as_map()),
+                hotspot_path_prefixes: request.path_prefixes.clone(),
+                hotspot_node_kinds: request.node_kinds.clone(),
+                partial_ranges: None,
+            },
+            &ids,
+        );
+        let total = ranked.len();
+        let offset = ranks.start.min(total);
+        let end = ranks.end.clamp(offset, total);
+        let findings = ranked
+            .findings(&ids, offset..end, is_cancelled)
+            .map_err(hotspot_error)?;
         let findings = bound_findings_to(findings, MAX_HOTSPOT_SUBJECTS)?;
         if cancellation.is_cancelled() {
             return Err(DepgraphServiceError::Cancelled);
         }
-        let ids = findings
-            .iter()
-            .map(|finding| finding.id.clone())
-            .collect::<Vec<_>>();
-        Ok(HealthHotspotsResult {
-            snapshot_id: snapshot_id.clone(),
-            scan_id: snapshot.scan.id.clone(),
-            collection_digest: collection_digest(
-                &CollectionIdentity {
-                    snapshot_ids: vec![snapshot_id.as_str().to_owned()],
-                    manifest_digest: None,
-                    changed_oid: None,
-                    changed_set_digest: None,
-                    churn_start_oid: churn_oid,
-                    churn_commit_limit: Some(request.churn_commit_limit),
-                    churn_path_filter: request.churn_path_filter.clone(),
-                    hotspot_weights: Some(request.weights.as_map()),
-                    hotspot_path_prefixes: request.path_prefixes.clone(),
-                    hotspot_node_kinds: request.node_kinds.clone(),
-                    partial_ranges: None,
-                },
-                &ids,
-            ),
-            findings,
+        Ok(HealthHotspotsPageResult {
+            page: HealthHotspotsResult {
+                snapshot_id,
+                scan_id,
+                collection_digest,
+                findings,
+            },
+            offset,
+            total,
+            confidence: ranked.confidence,
         })
+    }
+}
+
+fn hotspot_error(error: HotspotAnalysisError) -> DepgraphServiceError {
+    match error {
+        HotspotAnalysisError::InvalidInput => DepgraphServiceError::InvalidInput,
+        HotspotAnalysisError::Cancelled => DepgraphServiceError::Cancelled,
+        HotspotAnalysisError::ResourceExhausted => DepgraphServiceError::resource_limit(
+            DepgraphResourceLimit::PreprocessingWorkItems,
+            saturating_u64(MAX_HOTSPOT_PREPROCESSING_WORK_ITEMS),
+            None,
+        ),
+        HotspotAnalysisError::SubjectLimit => DepgraphServiceError::resource_limit(
+            DepgraphResourceLimit::HealthFindings,
+            saturating_u64(MAX_HOTSPOT_SUBJECTS),
+            None,
+        ),
     }
 }
 
@@ -1266,8 +1373,8 @@ fn collect_ranged(
     .map_err(map_ranged_error)?;
     let mut diagnostics = unused.diagnostics;
 
-    // Dependency findings read the trimmed projection (no evidence or
-    // diagnostics) under two more budgets: one for loading, one for matching.
+    // Dependency findings read the trimmed projection (no diagnostics, and only
+    // the evidence that names a manifest) under two more budgets: one for loading, one for matching.
     let projection = load_dependency_projection(store, identity, &limits, &diagnostics, || {
         cancellation.is_cancelled()
     })
@@ -1441,7 +1548,7 @@ fn load_manifests(
         || cancellation.is_cancelled(),
     )
     .map_err(map_health_analysis_error)?;
-    for default in ["Cargo.toml", "go.mod", "package.json"] {
+    for default in depgraph_store::DEFAULT_MANIFEST_PATHS {
         if fs::symlink_metadata(root.join(default)).is_ok() {
             paths.insert(default.to_owned());
         }
@@ -1455,6 +1562,7 @@ fn load_manifests(
     }
     let mut snapshot_hashes_by_path = BTreeMap::<String, BTreeSet<String>>::new();
     let mut snapshot_hash_work = 0_usize;
+    let mut undeclaring_paths = BTreeSet::new();
     for node in &snapshot.nodes {
         health_service_step(
             &mut snapshot_hash_work,
@@ -1475,6 +1583,11 @@ fn load_manifests(
                     .insert(hash.to_owned());
             }
         }
+        if let Some(path) = python_manifest::scanned_manifest_path(node)
+            && !paths.contains(path)
+        {
+            undeclaring_paths.insert(path);
+        }
     }
     let mut manifests = Vec::new();
     let mut total_bytes = 0_usize;
@@ -1484,7 +1597,7 @@ fn load_manifests(
         }
         let relative =
             RepositoryRelativePath::parse(&path).map_err(|_| DepgraphServiceError::InvalidInput)?;
-        match read_confined_manifest(root, relative.as_str()) {
+        match read_confined_manifest(root, relative.as_str(), MAX_HEALTH_MANIFEST_BYTES) {
             Ok((digest, bytes)) => {
                 total_bytes = total_bytes
                     .checked_add(bytes.len())
@@ -1538,7 +1651,67 @@ fn load_manifests(
             Err(_) => return Err(DepgraphServiceError::InvalidInput),
         }
     }
+    extend_with_first_declarations(
+        &mut manifests,
+        root,
+        &undeclaring_paths,
+        &snapshot_hashes_by_path,
+        MAX_HEALTH_TOTAL_MANIFEST_BYTES,
+        cancellation,
+    )?;
     Ok(manifests)
+}
+
+/// Add the manifests that had no declaration when they were scanned and have one now.
+/// Most of them only configure tools, so neither one that cannot be read nor the limits
+/// fail the request.
+fn extend_with_first_declarations(
+    manifests: &mut Vec<ManifestIdentity>,
+    root: &Path,
+    undeclaring_paths: &BTreeSet<&str>,
+    snapshot_hashes_by_path: &BTreeMap<String, BTreeSet<String>>,
+    maximum_total_bytes: usize,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<()> {
+    let mut remaining_bytes = maximum_total_bytes;
+    for path in undeclaring_paths
+        .iter()
+        .copied()
+        .take(MAX_HEALTH_UNDECLARING_MANIFESTS)
+    {
+        if cancellation.is_cancelled() {
+            return Err(DepgraphServiceError::Cancelled);
+        }
+        if remaining_bytes == 0 {
+            break;
+        }
+        let Ok(relative) = RepositoryRelativePath::parse(path) else {
+            continue;
+        };
+        let maximum_bytes = remaining_bytes.min(MAX_HEALTH_MANIFEST_BYTES);
+        let Ok((digest, bytes)) = read_confined_manifest(root, relative.as_str(), maximum_bytes)
+        else {
+            continue;
+        };
+        remaining_bytes -= bytes.len();
+        // The worker found no declaration in these bytes, or rejected them.
+        if snapshot_hashes_by_path
+            .get(path)
+            .is_some_and(|hashes| hashes.contains(&digest))
+        {
+            continue;
+        }
+        let declared = parse_declared_dependencies(path, &bytes).unwrap_or_default();
+        if !declared.is_empty() {
+            manifests.push(ManifestIdentity {
+                path: path.to_owned(),
+                digest,
+                declared,
+                drifted: true,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn health_service_step(
@@ -1563,20 +1736,27 @@ fn health_service_step(
 fn read_confined_manifest(
     root: &Path,
     relative: &str,
+    maximum_bytes: usize,
 ) -> Result<(String, Vec<u8>), crate::QueryDiagnostic> {
-    let bytes = read_bounded_repository_file(root, Path::new(relative), MAX_HEALTH_MANIFEST_BYTES)?;
+    let bytes = read_bounded_repository_file(root, Path::new(relative), maximum_bytes)?;
     Ok((
         format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
         bytes,
     ))
 }
 
+/// Names in the sections that the language workers record sites for. The other
+/// sections have nothing in the graph to compare with: `devDependencies`, and
+/// `[workspace.dependencies]`, which only a member that inherits from it declares.
 fn parse_declared_dependencies(path: &str, bytes: &[u8]) -> Option<BTreeSet<String>> {
     let text = std::str::from_utf8(bytes).ok()?;
     match Path::new(path).file_name().and_then(|name| name.to_str()) {
         Some("Cargo.toml") => parse_cargo_dependencies(text),
         Some("go.mod") => parse_go_mod(text),
         Some("package.json") => parse_package_json(text),
+        _ if python_manifest::is_python_manifest(path) => {
+            python_manifest::parse_declared_dependencies(path, text)
+        }
         _ if text.trim_start().starts_with('{') => parse_package_json(text),
         _ if text.lines().any(|line| {
             let line = line.trim();
@@ -1594,9 +1774,6 @@ fn parse_cargo_dependencies(text: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         extend_cargo_dependency_table(&mut names, value.get(table));
-    }
-    if let Some(workspace) = value.get("workspace") {
-        extend_cargo_dependency_table(&mut names, workspace.get("dependencies"));
     }
     if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
@@ -1655,12 +1832,7 @@ fn parse_package_json(text: &str) -> Option<BTreeSet<String>> {
     let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     value.as_object()?;
     let mut names = BTreeSet::new();
-    for key in [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ] {
+    for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
         if let Some(section) = value.get(key) {
             let deps = section.as_object()?;
             names.extend(deps.keys().cloned());
@@ -1860,20 +2032,21 @@ fn collect_churn(
 }
 
 fn collect_runtime_observations(
-    snapshot: &GraphSnapshot,
+    edges: &impl HotspotEdges,
     cancellation: &CancellationToken,
 ) -> DepgraphServiceResult<BTreeMap<String, u64>> {
     let mut counts = BTreeMap::<String, u64>::new();
     let mut work = 0_usize;
-    for edge in &snapshot.edges {
+    for (source, target, is_runtime) in edges.endpoints() {
         health_service_step(
             &mut work,
             MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
             cancellation,
         )?;
-        if edge.phase == "runtime" {
-            *counts.entry(edge.source.clone()).or_insert(0) += 1;
-            *counts.entry(edge.target.clone()).or_insert(0) += 1;
+        if is_runtime {
+            for id in [source, target] {
+                *counts.entry(id.to_owned()).or_insert(0) += 1;
+            }
         }
     }
     Ok(counts)
@@ -2130,7 +2303,9 @@ exclude example.test/excluded v1.2.3
 [workspace]
 members = []
 [workspace.dependencies]
-serde = "1"
+inheritable = "1"
+[dependencies]
+serde.workspace = true
 [target."cfg(unix)".dependencies]
 libc = "1"
 "#,
@@ -2142,11 +2317,13 @@ libc = "1"
         );
 
         let package =
-            parse_package_json(r#"{"dependencies":{"prod":"1"},"devDependencies":{"test":"1"}}"#)
-                .expect("valid package.json");
+            parse_package_json(
+                r#"{"dependencies":{"prod":"1"},"peerDependencies":{"host":"1"},"devDependencies":{"host":"1","test":"1"}}"#,
+            )
+            .expect("valid package.json");
         assert_eq!(
             package,
-            BTreeSet::from(["prod".to_owned(), "test".to_owned()])
+            BTreeSet::from(["host".to_owned(), "prod".to_owned()])
         );
 
         assert!(parse_cargo_dependencies("[dependencies\nserde = 1").is_none());
@@ -2301,8 +2478,42 @@ libc = "1"
         )
         .expect("outside manifest");
         symlink(outside.path(), repository.path().join("linked")).expect("symlink");
-        let error = read_confined_manifest(repository.path(), "linked/Cargo.toml")
-            .expect_err("symlinked manifest must fail closed");
+        let error = read_confined_manifest(
+            repository.path(),
+            "linked/Cargo.toml",
+            MAX_HEALTH_MANIFEST_BYTES,
+        )
+        .expect_err("symlinked manifest must fail closed");
         assert_eq!(error.class, QueryFailureClass::Security);
+    }
+
+    #[test]
+    fn issue_829_manifests_without_declarations_are_read_within_the_total() {
+        let repository = tempfile::tempdir().unwrap();
+        let paths = ["a", "b", "c"].map(|name| format!("requirements-{name}.txt"));
+        for (path, text) in paths.iter().zip(["first\n", "too-long\n", "x\n"]) {
+            fs::write(repository.path().join(path), text).unwrap();
+        }
+        let compared = |maximum_total_bytes| {
+            let mut manifests = Vec::new();
+            extend_with_first_declarations(
+                &mut manifests,
+                repository.path(),
+                &paths.iter().map(String::as_str).collect(),
+                &BTreeMap::new(),
+                maximum_total_bytes,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            manifests
+                .into_iter()
+                .map(|manifest| manifest.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(compared(17), paths);
+        // The second one is larger than what is left for it, and the third one is not.
+        assert_eq!(compared(8), [paths[0].clone(), paths[2].clone()]);
+        assert_eq!(compared(6), [paths[0].clone()]);
+        assert_eq!(compared(0), Vec::<String>::new());
     }
 }

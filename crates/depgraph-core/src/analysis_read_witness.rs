@@ -142,7 +142,7 @@ fn probes(digest: &str) -> String {
     format!("probes:{digest}")
 }
 
-fn stage(item: &AnalysisWorkItem) -> Option<&str> {
+pub(crate) fn stage(item: &AnalysisWorkItem) -> Option<&str> {
     item.request.as_ref()?["stage"].as_str()
 }
 
