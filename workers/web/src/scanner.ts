@@ -3066,7 +3066,7 @@ const requested = [...ownedPaths]
  return { paths: state.selected, definitionPaths: state.expandDependencies, contextTargetFiles, truncated: state.truncated };
 }
 
-const baselineProblem = (baseline: string | null): string => (baseline === null ? "has no verified baseline" : `is outside the verified ${baseline} baseline`);
+const baselineProblem = (baseline: string | undefined): string => (baseline === undefined ? "has no verified baseline" : `is outside the verified ${baseline} baseline`);
 
 export async function scan(
   root: string,
@@ -3113,15 +3113,15 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
-  // A package of TanStack for another UI library has no baseline, and is read as that for React.
-  const packageBaselines = new Map<string, string | null>([
-    ...UI_PACKAGES.map((name) => [name, null] as const),
+  const packageBaselines = new Map([
     ["next", "16.2.10"],
     ["astro", "7.0.9"],
     ["@tanstack/react-router", "1.170.18"],
     ["@tanstack/react-start", "1.168.28"],
   ]);
-  for (const [name, baseline] of packageBaselines) {
+  // A package of TanStack for another UI library has no baseline, and is read as that for React.
+  for (const name of new Set([...packageBaselines.keys(), ...UI_PACKAGES])) {
+    const baseline = packageBaselines.get(name);
     const versions = [...new Set((workspace.lockInstances.get(name) ?? []).map((instance) => instance.version))];
     for (const version of versions.filter((candidate) => candidate !== baseline)) {
       graph.addDiagnostic({

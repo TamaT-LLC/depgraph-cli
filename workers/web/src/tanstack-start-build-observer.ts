@@ -29,6 +29,7 @@ import {
   statedPluginNames,
   withFirstFailure,
 } from "./vite-build-hooks";
+import { UI_LIBRARIES } from "./tanstack-packages";
 import {
   conditionStates,
   compareUtf8,
@@ -453,7 +454,7 @@ function requiresRuntimeImport(
   runtime: "client-rpc" | "ssr-rpc" | "server-rpc",
 ): void {
   const expression = new RegExp(
-    `\\bimport\\s*\\{[^}]*\\b${symbol}\\b[^}]*\\}\\s*from\\s*["']@tanstack/(?:react|solid|vue)-start/${runtime}["']`,
+    `\\bimport\\s*\\{[^}]*\\b${symbol}\\b[^}]*\\}\\s*from\\s*["']@tanstack/(?:${UI_LIBRARIES.join("|")})-start/${runtime}["']`,
     "u",
   );
   if (!expression.test(code)) fail("web.tanstack_start_build_rpc_runtime_import_missing");

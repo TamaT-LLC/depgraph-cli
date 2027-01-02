@@ -1,5 +1,5 @@
 /** The UI libraries with their own packages of TanStack Router and Start. The packages have the same functions. */
-const UI_LIBRARIES = ["react", "solid", "vue"];
+export const UI_LIBRARIES = ["react", "solid", "vue"];
 const UI_ROUTER_PACKAGES = UI_LIBRARIES.map((library) => `@tanstack/${library}-router`);
 const UI_START_PACKAGES = UI_LIBRARIES.map((library) => `@tanstack/${library}-start`);
 

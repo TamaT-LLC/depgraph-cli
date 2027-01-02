@@ -90,7 +90,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## コードだけで書いた TanStack Router のルートを検出する
 
 - `createRootRoute`、`createRootRouteWithContext`、`createRoute` をファイルの最上位の変数で宣言していれば、ファイルルートや設定ファイルの有無によらず TanStack Router を検出し、`addChildren` で登録したコードのルートを出します。これまでは、`vite.config.ts` があると `scan` が `worker-failure:web:malformed-protocol` と終了コード 4 で失敗し、モノレポでは無関係なパッケージの結果も残りませんでした。設定ファイルがないと、ルートも診断も出ませんでした。
-- 対象は、`package.json` で TanStack Router か TanStack Start に依存するパッケージです。判定に使うのは、`@tanstack/react-router` か `@tanstack/router-core` から名前を指定して import した関数だけです。`import * as` で取り込んだ関数は対象外で、別のパッケージの `createRoute` も同じです。テストのファイルも区別せず、そこにある `createRootRoute` もルートとして数えます。`@tanstack/react-start` に依存するパッケージでは、TanStack Start のルートとして出します。
+- 対象は、`package.json` で TanStack Router か TanStack Start に依存するパッケージです。判定に使うのは、`@tanstack/react-router`（Solid 版と Vue 版も同じ）か `@tanstack/router-core` から名前を指定して import した関数だけです。`import * as` で取り込んだ関数は対象外で、別のパッケージの `createRoute` も同じです。テストのファイルも区別せず、そこにある `createRootRoute` もルートとして数えます。`@tanstack/react-start`（Solid 版と Vue 版も同じ）に依存するパッケージでは、TanStack Start のルートとして出します。
 - 読み取れる登録の書き方は、下の「コード方式の TanStack Router で、入れ子の登録、遅延読み込み、URL を正しく読む」に書きます。大きなパッケージを複数の解析単位に分けたときは、宣言と登録が別の単位にあるルートは出さず、登録されていないルートとして診断 `web.tanstack_route_declaration_unregistered` を出します。
 - `virtualRouteConfig` をオブジェクトのリテラルで書いた設定だけがあるパッケージと、`vite.config.ts` があり `Link` だけを使うパッケージでも、同じ失敗が起きていました。前者は仮想ルートを出し、後者は TanStack Router の検出対象にしません。TanStack Start のパッケージでは、仮想ルートだけでは検出しません。
 - `virtualRouteConfig` の木は、設定ファイルだけから読みます。これまでは、ほかのルートがあるパッケージで、説明用のコードなどに書いた同じ名前のプロパティからもルートを出していました。`build.mjs` や `vite.config.prod.ts` のような名前のファイルに書いた木は、読まなくなります。読む設定ファイルの名前は、下の「TanStack Router の仮想ルートを、公式の書き方で読む」に書きます。
