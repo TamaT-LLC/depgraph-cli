@@ -15,7 +15,7 @@
 | 対象 | 上限と扱い |
 | --- | --- |
 | ディレクトリ | ルート直下から32階層。除外名はエントリ数に含めない |
-| コアと共通の除外名 | `.cache`、`.depgraph`、`.git`、`.hg`、`.next`、`.output`、`.svn`、`.turbo`、`.astro`、`node_modules`、`target` |
+| コアと共通の除外名 | `.cache`、`.depgraph`、`.git`、`.hg`、`.next`、`.output`、`.svn`、`.turbo`、`.astro`、`.yarn`、`node_modules`、`target` |
 | Python の検出と解析で追加する除外名 | `build`、`dist`、`.venv`、`venv`、`.tox`、`__pycache__` |
 | コアから渡す一覧 | JSON は64 MiB まで。対象ファイルとその親ディレクトリを重複なく数え、50,000エントリを超えると一覧を拒否する |
 | 一覧を指定しない単独実行 | 列挙は全体で50,000エントリまで。途中で上限を超えたディレクトリは `entry_limit` を記録し、その内容を採用しない |

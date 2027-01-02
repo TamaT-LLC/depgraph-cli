@@ -190,6 +190,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `depgraph-mcp` の `snapshot_diff_get`、`policy_evaluate`、`graph_export` が、結果を書き出している途中で中断されるか期限を過ぎると、応答を返した後も裏の処理が CPU を使い続け、同時に実行できる読み取りの枠を 1 つ占めたままになることがありました。どちらの場合も、裏の処理を終わらせて枠を空けます。
 - `export_file` の operation も、グラフを書き出している途中で中断されるか期限を過ぎると、処理が終わらないことがありました。どちらの場合も終わらせます。
 
+## Yarn が作るファイルを解析から外す
+
+- コミットされた `.yarn` の下（`releases`、`plugins`、`sdks` など）と `.pnp.loader.mjs` を、`.next` や `node_modules` と同じ「道具が作るもの」として、すべての言語の解析から外します（#736）。これまでは利用者のコードとして解析していたので、`.yarn/sdks` の `pnpapi` の読み込みなどが未解決になり、`semantic-complete` も付きませんでした。
+- `.pnp.cjs` と `.pnp.data.json` の扱いは変わりません。
+
 ## go.work の仲間のモジュールを require なしで解決する
 
 - リポジトリ直下の go.work の `use` にあるモジュール同士は、go.mod に `require` がなくても import できます。これまでは `require` がない import と呼び出しをリポジトリの外への依存（`external`）と記録し、`semantic-complete` も付けていました（[#815](https://github.com/TamaT-LLC/depgraph-cli/issues/815)）。今後は仲間のモジュールに `resolved` で結び付けます。

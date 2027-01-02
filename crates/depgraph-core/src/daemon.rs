@@ -66,6 +66,8 @@ const DEFAULT_IGNORED_COMPONENTS: &[&str] = &[
     ".astro",
     ".turbo",
     ".cache",
+    ".yarn",
+    ".pnp.loader.mjs",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2817,6 +2819,10 @@ mod tests {
         let rules = WatchIgnoreRules::new(root.path(), &["vendor/cache".to_owned()], Some(&store))?;
         assert_eq!(rules.classify(&root.path().join(".git/index"))?, None);
         assert_eq!(rules.classify(&root.path().join("target/debug/app"))?, None);
+        for path in [".yarn/sdks/index.cjs", "packages/app/.pnp.loader.mjs"] {
+            assert_eq!(rules.classify(&root.path().join(path))?, None, "{path}");
+        }
+        assert!(rules.classify(&root.path().join(".pnp.cjs"))?.is_some());
         assert_eq!(
             rules.classify(&root.path().join("vendor/cache/item"))?,
             None
