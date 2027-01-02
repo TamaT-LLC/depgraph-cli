@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { compareUtf8, reportedPropertyBytes } from "./types";
 
@@ -242,6 +242,44 @@ export async function readUtf8(root: string, file: string): Promise<string | nul
     noteFailure(error);
     return null;
   }
+}
+
+/** Reads a file only when it has at most `maxBytes` and is valid UTF-8. */
+export async function readUtf8Within(root: string, file: string, maxBytes: number): Promise<string | null> {
+  const resolved = await resolveWithinRoot(root, file);
+  return resolved === null ? null : await readResolvedUtf8Within(resolved, maxBytes);
+}
+
+/** As `readUtf8Within`, for a path from `resolveWithinRoot`. */
+export async function readResolvedUtf8Within(resolved: string, maxBytes: number): Promise<string | null> {
+  try {
+    const handle = await open(resolved, "r");
+    try { return await readHandleWithin(resolved, handle, maxBytes); }
+    finally { await handle.close(); }
+  } catch (error) {
+    noteFailure(error);
+    return null;
+  }
+}
+
+async function readHandleWithin(file: string, handle: FileHandle, maxBytes: number): Promise<string | null> {
+  const before = await handle.stat();
+  if (!isReadableWithin(before, maxBytes)) return null;
+  const buffer = Buffer.alloc(before.size + 1);
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+  const after = await handle.stat();
+  if (!isConsistentRead(bytesRead, before, after)) { noteFailure(new Error("file changed while read")); return null; }
+  recordRead(file, buffer.subarray(0, bytesRead));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead)); }
+  catch { return null; }
+}
+
+function isReadableWithin(metadata: { isFile(): boolean; size: number }, maxBytes: number): boolean {
+  return metadata.isFile() && metadata.size <= maxBytes;
+}
+
+function isConsistentRead(bytesRead: number, before: { size: number; mtimeMs: number }, after: { size: number; mtimeMs: number }): boolean {
+  return bytesRead === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs;
 }
 
 export async function readJson(root: string, file: string): Promise<Record<string, unknown> | null> {

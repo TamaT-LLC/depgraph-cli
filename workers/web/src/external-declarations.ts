@@ -1,8 +1,8 @@
-import { open, realpath, type FileHandle } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { extractDependencies, MAX_EXTERNAL_DECLARATION_ISSUES, MAX_ISSUE_SPECIFIER_LENGTH, type ModuleResolver, type RawDependency, type ResolverIssue, type TypeScriptPathRequest } from "./imports";
 import { jsdocModules } from "./jsdoc-modules";
-import { normalizeRelative, noteFailure, recordRead, resolveWithinRoot } from "./fs";
+import { normalizeRelative, noteFailure, readResolvedUtf8Within, resolveWithinRoot } from "./fs";
 import { compareUtf8 } from "./types";
 
 export const EXTERNAL_DECLARATION_LIMITS = Object.freeze({ files: 1_024, bytes: 16 * 1024 * 1024, fileBytes: 1024 * 1024, requests: 8_192 });
@@ -21,33 +21,9 @@ export interface ExternalDeclarations {
 
 type Entry = { file: string; packageRoot: string; locator: string };
 
-function readableDeclarationSize(metadata: { isFile(): boolean; size: number }, maxBytes: number): boolean {
-  return metadata.isFile() && metadata.size <= maxBytes;
-}
-
-async function readDeclarationBytes(file: string, handle: FileHandle, maxBytes: number): Promise<string | null> {
-  const before = await handle.stat();
-  if (!readableDeclarationSize(before, maxBytes)) return null;
-  const buffer = Buffer.alloc(before.size + 1);
-  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-  const after = await handle.stat();
-  if (!consistentDeclarationRead(bytesRead, before, after)) { noteFailure(new Error("declaration changed while read")); return null; }
-  recordRead(file, buffer.subarray(0, bytesRead));
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead)); }
-  catch { return null; }
-}
-
-function consistentDeclarationRead(bytesRead: number, before: { size: number; mtimeMs: number }, after: { size: number; mtimeMs: number }): boolean {
-  return bytesRead === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs;
-}
-
 async function readDeclaration(root: string, file: string, maxBytes: number): Promise<string | null> {
   const canonical = await resolveWithinRoot(root, file);
-  if (canonical !== file) return null;
-  const handle = await open(file, "r").catch((error: unknown) => { noteFailure(error); return null; });
-  if (handle === null) return null;
-  try { return await readDeclarationBytes(file, handle, maxBytes); }
-  finally { await handle.close(); }
+  return canonical === file ? await readResolvedUtf8Within(file, maxBytes) : null;
 }
 
 function referenceTargetFromMatch(match: RegExpMatchArray): string {
@@ -87,9 +63,7 @@ export function compilerModuleRequests(
   sources: ReadonlyMap<string, string>,
   preextractedByPath?: ReadonlyMap<string, { dependencies: readonly RawDependency[] }>,
 ): TypeScriptPathRequest[] {
-  return requestsWithComments(root, sources, preextractedByPath, (relative, text) => (
-    /\.[cm]?jsx?$/iu.test(relative) ? jsdocModules(relative, text) : []
-  ));
+  return requestsWithComments(root, sources, preextractedByPath, jsdocModules);
 }
 
 function requestsWithComments(
@@ -108,9 +82,10 @@ function requestsWithComments(
   });
 }
 
-function commentModuleRequests(text: string): string[] {
+/** The modules that JSDoc names with `import("…")` or `@import`, which can span lines. */
+export function commentModuleRequests(text: string): string[] {
   const inline = [...text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/gu)].map((match) => match[1]!);
-  const tags = [...text.matchAll(/@import[^\r\n]*?\bfrom\s*["']([^"']+)["']/gu)].map((match) => match[1]!);
+  const tags = [...text.matchAll(/@import[^@]*?\bfrom\s*["']([^"']+)["']/gu)].map((match) => match[1]!);
   return [...inline, ...tags];
 }
 

@@ -283,4 +283,9 @@ test("the compiler reads the modules of JSDoc in JavaScript of any extension cas
 
   const unclosed = compilerModuleRequests("/repo", new Map([["a.js", `${text}export const text = "${"/** ".repeat(200_000)}";\n`]]));
   assert.deepEqual(unclosed.map(({ specifier }) => specifier), ["library"], "an unclosed comment is not JSDoc");
+
+  const prose = '/** The @import tag is not used here. */\nexport let run;\n/** Copied from "library". */\n';
+  assert.deepEqual(compilerModuleRequests("/repo", new Map([["a.js", prose]])), [], "a tag ends with its comment");
+  const tag = '/**\n * @import {\n *   run\n * } from "library"\n */\n';
+  assert.deepEqual(compilerModuleRequests("/repo", new Map([["a.js", tag]])).map(({ specifier }) => specifier), ["library"]);
 });

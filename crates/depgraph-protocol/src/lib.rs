@@ -66,10 +66,10 @@ pub use stable_id::{
 pub use validator::{
     GraphObjects, MAX_EVENT_LINE_BYTES, ProtocolError, ProtocolValidator, SourceSpan,
     ValidatedProtocol, ValidationPolicy, build_edge_stable_id, build_site_stable_id,
-    semantic_definition_relation_id, semantic_edge_id, semantic_identity_profile_id,
-    semantic_site_id, validate_build_contract, validate_build_ndjson, validate_ndjson,
-    validate_safe_ndjson, validate_safe_semantic_ndjson, validate_semantic_contract,
-    validate_semantic_graph, validate_semantic_graph_maps,
+    is_web_file_without_definitions, semantic_definition_relation_id, semantic_edge_id,
+    semantic_identity_profile_id, semantic_site_id, validate_build_contract, validate_build_ndjson,
+    validate_ndjson, validate_safe_ndjson, validate_safe_semantic_ndjson,
+    validate_semantic_contract, validate_semantic_graph, validate_semantic_graph_maps,
     validate_semantic_graph_maps_with_shared_site_evidence, validate_semantic_ndjson,
     validate_site_edge_invariants,
 };
