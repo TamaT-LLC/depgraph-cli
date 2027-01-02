@@ -31,7 +31,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { clientOnlyFiles, componentTags, fileComponents, jsxTagRoot, type FileComponent } from "./next-render-sources";
+import { componentTags, fileComponents, jsxTagRoot, type FileComponent } from "./next-render-sources";
 import { visit } from "./tanstack-ast";
 import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
@@ -628,6 +628,8 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   };
 
   const contexts: RouteContext[] = [];
+  /** The components of the routes by their definition, which another file than the entry can have. */
+  const entryComponents = new Map<string, GraphNode>();
   const repositoryRoutes = claimRoutes(input.repositoryEntries, input.owner);
   const unitEntries = new Set(input.entries);
   for (const routeFile of repositoryRoutes.filter((candidate) => unitEntries.has(candidate.entry))) {
@@ -646,6 +648,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
         if (component) {
           components.push(component);
+          entryComponents.set(key, component);
         }
       }
     }
@@ -881,28 +884,22 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const fileMetadata = metadataFor(relativePath);
     if (!fileMetadata) return [];
     return fileComponents(fileMetadata.sourceFile, definitionsByPath.get(relativePath) ?? [], exportedDefinitionKeys(relativePath, "default"))
-      .flatMap(({ key, ownsTag, ownsCall }) => {
-        const component = componentFor(key, "next-react-component", null);
-        return component ? [{ component, relativePath, routerKind: null, ownsTag, ownsCall }] : [];
+      .flatMap(({ key, tags, ownsCall }) => {
+        const component = entryComponents.get(key) ?? componentFor(key, "next-react-component", null);
+        return component ? [{ component, relativePath, routerKind: null, tags, ownsCall }] : [];
       });
   };
-  const entrySources = contexts.filter(({ components }) => components.length === 1).map(({ entry, routerKind, components }): RenderSource => ({
-    component: components[0]!, relativePath: entry.relativeFile, routerKind, ownsTag: () => true, ownsCall: () => true,
-  }));
+  const entrySources = contexts.filter(({ components }) => components.length === 1).flatMap(({ entry, routerKind, components, metadata }): RenderSource[] => (metadata ? [{
+    component: components[0]!, relativePath: entry.relativeFile, routerKind, tags: componentTags(metadata.sourceFile), ownsCall: () => true,
+  }] : []));
   const otherSources = input.componentFiles.filter((file) => !entryPaths.has(file)).flatMap((relativePath) => renderSources(relativePath));
-  const clientFiles = new Set([...input.sourceFiles.keys()].filter((file) => metadataFor(file)?.directives.some(({ value }) => value === "use client")));
-  const onlyOnClient = clientOnlyFiles({
-    sites: input.dependencies.sites,
-    pathOfDefinition: (key) => definitions.get(key)?.relativePath,
-    serverEntries: contexts.map(({ entry }) => entry.relativeFile),
-    clientFiles,
-  });
-  for (const { component: sourceComponent, relativePath, routerKind, ownsTag, ownsCall } of [...entrySources, ...otherSources]) {
+  const isFirst = firstTime();
+  for (const { component: sourceComponent, relativePath, routerKind, tags, ownsCall } of [...entrySources, ...otherSources]) {
     const source = input.sources.get(relativePath);
     const sourceMeta = metadataFor(relativePath);
     if (source === undefined || sourceMeta === null) continue;
     const jsxUses = new Map<string, Span[]>();
-    for (const tag of componentTags(sourceMeta.sourceFile).filter(ownsTag)) {
+    for (const tag of tags) {
       const name = jsxTagRoot(tag);
       if (name) appendGroupedItem(jsxUses, name, spanFor(source, tag.getStart(sourceMeta.sourceFile), tag.getEnd()));
     }
@@ -998,48 +995,40 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           // boundary. Without it, a `runtime_boundary` policy would miss the import.
           for (const target of uniqueTargets) {
             const targetPath = target.properties.source_path;
-            if (typeof targetPath !== "string") continue;
+            if (typeof targetPath !== "string" || !isFirst("boundary", sourceComponent.id, target.id)) continue;
+            // One anchor has one boundary of a component, so a second target of the file gets its tag as the anchor.
+            const anchorFor = (directive: Span): [string, Span] | null => {
+              if (isFirst("directive", sourceComponent.id, targetPath)) return [targetPath, directive];
+              return isFirst("tag", sourceComponent.id, JSON.stringify(useSpan)) ? [relativePath, useSpan] : null;
+            };
             const targetMeta = metadataFor(targetPath);
             const client = targetMeta?.directives.find((directive) => directive.value === "use client");
             const server = targetMeta?.directives.find((directive) => directive.value === "use server");
             const sourceEnvironment = sourceComponent.properties.environment as string;
-            if (client && sourceEnvironment !== preferredWebEnvironment("browser") && !onlyOnClient.has(relativePath)) {
-              addRelation(
-                sourceComponent,
-                [target],
-                "client_boundary",
-                importedModule,
-                targetPath,
-                client.span,
-                nextCondition(target.properties.environment as string, targetMeta, routerKind),
-                target.properties.environment as string,
-                "next_client_boundary_import",
-                "resolved",
-                null,
-                null,
-                { directive: client.value, typescript_site_key: raw?.key ?? "missing" },
-              );
-            } else if (server && sourceEnvironment === preferredWebEnvironment("browser")) {
-              addRelation(
-                sourceComponent,
-                [target],
-                "server_boundary",
-                importedModule,
-                targetPath,
-                server.span,
-                nextCondition(target.properties.environment as string, targetMeta, routerKind),
-                target.properties.environment as string,
-                "next_server_boundary_import",
-                "resolved",
-                null,
-                null,
-                { directive: server.value, typescript_site_key: raw?.key ?? "missing" },
-              );
-            }
+            const isIntoClient = client !== undefined && sourceEnvironment !== preferredWebEnvironment("browser");
+            const crossed = isIntoClient ? client : sourceEnvironment === preferredWebEnvironment("browser") ? server : undefined;
+            const anchor = crossed ? anchorFor(crossed.span) : null;
+            if (!crossed || !anchor) continue;
+            const boundaryKind = isIntoClient ? "client_boundary" : "server_boundary";
+            addRelation(
+              sourceComponent,
+              [target],
+              boundaryKind,
+              importedModule,
+              ...anchor,
+              nextCondition(target.properties.environment as string, targetMeta, routerKind),
+              target.properties.environment as string,
+              `next_${boundaryKind}_import`,
+              "resolved",
+              null,
+              null,
+              { directive: crossed.value, typescript_site_key: raw?.key ?? "missing" },
+            );
           }
         }
       }
     }
+    if (dynamicNames.size === 0) continue;
     visit(sourceMeta.sourceFile, (node) => {
       if (!isCallExpression(node) || !isIdentifier(node.expression) || !dynamicNames.has(node.expression.text) || !ownsCall(node)) return;
       const importCall = node.arguments[0] ? directDynamicImport(node.arguments[0]) : null;
@@ -1142,6 +1131,17 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
+}
+
+/** Tells whether some values come together for the first time. */
+function firstTime(): (...values: string[]) => boolean {
+  const seen = new Set<string>();
+  return (...values) => {
+    const key = values.join("\0");
+    const isFirst = !seen.has(key);
+    seen.add(key);
+    return isFirst;
+  };
 }
 
 function positionOffset(source: string, line: number, column: number): number {

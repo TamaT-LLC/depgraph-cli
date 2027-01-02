@@ -44,12 +44,24 @@ test("JSX in a helper belongs to the only component of the file", async (context
   }), ["client_boundary Header -> Menu", "renders Header -> Menu", "renders Page -> Header"]);
 });
 
-test("a component that only client files load is no side of a client boundary", async (context) => {
+test("two components of one client file each have a client boundary", async (context) => {
   assert.deepEqual(await componentEdges(context, {
-    "app/page.jsx": page("Shell"),
-    "components/shell.jsx": '"use client";\nimport Header from "./header";\nexport default function Shell() { return <Header />; }\n',
-    "components/header.jsx": 'import Menu from "./menu";\nexport default function Header() { return <Menu />; }\n',
-  }), ["client_boundary Page -> Shell", "renders Header -> Menu", "renders Page -> Shell", "renders Shell -> Header"]);
+    "app/page.jsx": page("Header"),
+    "components/menu.jsx": '"use client";\nexport default function Menu() { return <nav />; }\nexport function Item() { return <li />; }\n',
+    "components/header.jsx": 'import Menu, { Item } from "./menu";\nexport default function Header() { return <Menu><Item /><Item /></Menu>; }\n',
+  }), ["client_boundary Header -> Item", "client_boundary Header -> Menu", "renders Header -> Item", "renders Header -> Item", "renders Header -> Menu", "renders Page -> Header"]);
+});
+
+test("a component that a page exports again is the component of the route", async (context) => {
+  const model = await scanFiles(context, {
+    "package.json": manifest,
+    "components/menu.jsx": menu,
+    "app/page.jsx": 'export { default } from "../components/home";\n',
+    "components/home.jsx": 'import Menu from "./menu";\nexport default function Home() { return <Menu />; }\n',
+  });
+  const homes = model.nodes.filter(({ kind, display_name }) => kind === "component" && display_name === "Home");
+  assert.deepEqual(homes.map(({ properties }) => properties.component_kind), ["next-app-page"]);
+  assert.equal(model.edges.filter(({ kind, source, target }) => kind === "client_boundary" && source === homes[0]?.id && target !== source).length, 1);
 });
 
 test("a dynamic component belongs to the components that render it", async (context) => {
@@ -57,9 +69,10 @@ test("a dynamic component belongs to the components that render it", async (cont
     "app/page.jsx": page("Header"),
     "components/header.jsx": [
       'import dynamic from "next/dynamic";', 'const Menu = dynamic(() => import("./menu"));',
-      "export function Footer() { return <footer />; }", "export default function Header() { return <Menu />; }", "",
+      "export function Footer() { return <footer />; }", "export function FAQ() { return <Menu />; }",
+      "export default function Header({ open }) { const Body = open ? Menu : Footer; return <Body />; }", "",
     ].join("\n"),
-  }), ["renders Header -> Menu", "renders Page -> Header"]);
+  }), ["renders FAQ -> Menu", "renders Header -> Menu", "renders Page -> Header"]);
 });
 
 test("a tag in a component without a definition belongs to no other one", async (context) => {
