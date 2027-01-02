@@ -651,11 +651,11 @@ fn code_tokens<'a>(
             }
             b'/' if bytes.get(*at) == Some(&b'*') && start >= text_until => {
                 *at += 1;
-                let end = text[*at..].find("*/").map(|end| *at + end);
-                if has_jsx && end.is_none() {
-                    bail!("unclosed comment in code beside JSX");
-                }
-                let end = end.unwrap_or(bytes.len());
+                let end = match text[*at..].find("*/") {
+                    Some(length) => *at + length,
+                    None if has_jsx => bail!("unclosed comment in code beside JSX"),
+                    None => bytes.len(),
+                };
                 if bytes.get(*at) == Some(&b'*') {
                     let mut comment_tokens = Vec::new();
                     let comment = &text[*at..end];
@@ -721,10 +721,11 @@ fn code_tokens<'a>(
                 });
             }
             b'`' if has_jsx => bail!("unclosed template in code beside JSX"),
-            b'/' if has_jsx && is_ambiguous_slash(&text[*at..], tokens) => {
+            b'/' if has_jsx && !has_slash(&text[*at..]) => tokens.push(Token::Punct(byte)),
+            b'/' if has_jsx && !starts_only_regex(tokens) => {
                 bail!("a regex or a division in code beside JSX");
             }
-            b'/' if slash_starts_regex(&text[*at..], tokens, has_jsx) => {
+            b'/' if has_jsx || regex_can_start(tokens.last()) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -778,52 +779,46 @@ fn code_tokens<'a>(
 
 /// Whether the line goes on to another `/`, without which the last one starts no regex.
 fn has_slash(rest: &str) -> bool {
-    rest.lines().next().is_some_and(|line| line.contains('/'))
+    rest.find(['/', '\n'])
+        .is_some_and(|index| rest[index..].starts_with('/'))
 }
 
-fn slash_starts_regex(rest: &str, tokens: &[Token<'_>], has_jsx: bool) -> bool {
-    if !has_jsx {
-        return regex_can_start(tokens.last());
+/// Whether a `/` after these tokens cannot divide. Others, such as a `)`, a `!` or a
+/// word, can also come after a value.
+fn starts_only_regex(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [.., Token::Punct(b'='), Token::Punct(b'>')] => true,
+        [.., Token::Punct(byte)] => b"=([{,:;?&|*".contains(byte),
+        [] => true,
+        _ => false,
     }
-    has_slash(rest) && (follows_arrow(tokens) || regex_can_start(tokens.last()))
-}
-
-fn follows_arrow(tokens: &[Token<'_>]) -> bool {
-    matches!(tokens, [.., Token::Punct(b'='), Token::Punct(b'>')])
-}
-
-/// Whether the `/` before `rest` can both start a regex and divide. A `)` can end a
-/// condition or a value, and a `!` can come before or after one.
-fn is_ambiguous_slash(rest: &str, tokens: &[Token<'_>]) -> bool {
-    let can_be_both = matches!(
-        tokens.last(),
-        Some(Token::Punct(b')' | b'}' | b'>' | b'!' | b'+' | b'-'))
-    );
-    can_be_both && !follows_arrow(tokens) && has_slash(rest)
 }
 
 /// Whether the `<` before `rest` starts a JSX element. After a value, it compares or
 /// opens type arguments.
 fn opens_element(rest: &str, previous: Option<&Token<'_>>) -> bool {
-    let follows_value = match previous {
-        Some(Token::Word(word)) => !matches!(
+    let can_start = match previous {
+        Some(Token::Word(word)) => matches!(
             *word,
             "return" | "case" | "yield" | "default" | "else" | "do" | "in" | "of" | "await"
         ),
-        Some(Token::Literal(_)) => true,
-        Some(Token::Punct(byte)) => matches!(byte, b')' | b']' | b'`'),
-        None => false,
+        Some(Token::Literal(_)) => false,
+        Some(Token::Punct(byte)) => !matches!(byte, b')' | b']' | b'`'),
+        None => true,
     };
     let (name, after_name) = split_jsx_name(rest);
     let after_name = after_name.trim_start();
     // The type parameters of an arrow function, as in `<T,>() => {}`.
     let is_generic = after_name.starts_with(',') || after_name.starts_with("extends ");
-    !follows_value && !is_generic && (!name.is_empty() || rest.starts_with('>'))
+    can_start && !is_generic && (!name.is_empty() || rest.starts_with('>'))
 }
 
 fn split_jsx_name(text: &str) -> (&str, &str) {
-    let is_name = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | ':' | '-');
-    text.split_at(text.find(|ch| !is_name(ch)).unwrap_or(text.len()))
+    text.split_at(text.find(|ch| !in_jsx_name(ch)).unwrap_or(text.len()))
+}
+
+fn in_jsx_name(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | ':' | '-')
 }
 
 /// Reads the element whose `<` is before `at`, and keeps only the code in its braces.
@@ -840,16 +835,11 @@ fn jsx_element<'a>(
     let (name, attributes) = split_jsx_name(&text[*at..]);
     *at = text.len() - attributes.len();
     loop {
-        let rest = text[*at..].trim_start();
-        *at = text.len() - rest.len();
-        let (attribute, after) = split_jsx_name(rest);
-        if !attribute.is_empty() {
-            *at = text.len() - after.len();
-            continue;
-        }
-        *at += 1;
+        // The names of the attributes say nothing about the code.
+        let rest = text[*at..]
+            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '=' || in_jsx_name(ch));
+        *at = text.len() - rest.len() + 1;
         match rest.as_bytes().first() {
-            Some(b'=') => {}
             Some(b'{') => jsx_expression(text, at, depth, tokens, found)?,
             Some(quote @ (b'"' | b'\'')) => {
                 let Some(length) = text[*at..].find(char::from(*quote)) else {
@@ -1416,6 +1406,9 @@ mod tests {
             r#"const a = <p>ok</p>; if (b) /\/\//.test(c) ? require.resolve("lib") : d;"#,
             "const a = <p>ok</p>; if (b) /\\/*$/.test(c);\nrequire.resolve('lib');",
             r#"const a = <p>ok</p>; const b = c! / 2, d = require.resolve("lib") / 2;"#,
+            r#"const a = <p>ok</p>; if (b) c(); else /\/\//.test(d) ? require.resolve("lib") : e;"#,
+            r#"const a = <p>ok</p>; const b = `${/\/\//.test(c) ? require.resolve("lib") : d}`;"#,
+            r#"const a = <p>ok</p>; const b = c.yield / 100, d = require.resolve("lib"); // e"#,
         ] {
             assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
         }
