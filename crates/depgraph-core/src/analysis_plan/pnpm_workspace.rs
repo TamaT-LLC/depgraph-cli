@@ -1,16 +1,116 @@
-//! The `packages` list of pnpm-workspace.yaml. The Web worker applies the same
-//! rules in `pnpm-workspace.ts`, and both are tested with
-//! `fixtures/pnpm-workspace-packages-v1.json`.
+//! `packages` and `include` of pnpm-workspace.yaml. The Web worker applies the
+//! same rules in `pnpm-workspace.ts` and `pnpm-workspace-include.ts`, and both
+//! are tested with `fixtures/pnpm-workspace-packages-v1.json` and
+//! `fixtures/pnpm-workspace-include-v1.json`.
 
 use serde_json::Value;
+
+use super::{REPOSITORY_ROOT, is_within, join_relative, parent_directory};
+
+/// The `packages` of a workspace, or `None` when they could not all be read.
+pub(super) struct PnpmPackages {
+    pub(super) patterns: Option<Vec<String>>,
+    /// The files of the repository that `include` lets define them.
+    pub(super) included: Vec<String>,
+}
+
+/// `read` gives the text of a file of the repository.
+pub(super) fn pnpm_packages(
+    workspace_file: &str,
+    source: &str,
+    read: impl Fn(&str) -> Option<String>,
+) -> PnpmPackages {
+    let sources = pnpm_packages_sources(source);
+    let mut patterns = pnpm_workspace_packages(source).filter(|_| sources.is_some());
+    let mut included = Vec::new();
+    for source in sources.unwrap_or_default() {
+        let file = included_file(workspace_file, &source);
+        let text = file.as_deref().and_then(&read);
+        let found = text.as_deref().and_then(pnpm_workspace_packages);
+        if let (Some(patterns), Some(file), Some(found)) = (&mut patterns, &file, found) {
+            let workspace = parent_directory(workspace_file);
+            patterns.extend(
+                found
+                    .iter()
+                    .map(|pattern| pattern_of_workspace(workspace, file, pattern)),
+            );
+        } else {
+            patterns = None;
+        }
+        // One without a readable list stays an input.
+        included.extend(file.filter(|_| text.is_some()));
+    }
+    PnpmPackages { patterns, included }
+}
+
+/// The path of an included file in the repository.
+fn included_file(workspace_file: &str, source: &str) -> Option<String> {
+    let is_file = (source.starts_with("./") || source.starts_with("../"))
+        && (source.ends_with(".yaml") || source.ends_with(".yml"));
+    is_file
+        .then(|| join_relative(parent_directory(workspace_file), source))
+        .flatten()
+}
+
+/// A pattern of an included file, which is relative to that file, as one of the
+/// workspace.
+fn pattern_of_workspace(workspace: &str, file: &str, pattern: &str) -> String {
+    let (negation, mut rest) = pattern
+        .strip_prefix('!')
+        .map_or(("", pattern), |rest| ("!", rest));
+    let mut directory = Some(parent_directory(file).to_owned());
+    while let Some((step, after)) = first_step(rest) {
+        directory = directory.and_then(|directory| join_relative(&directory, step));
+        rest = after.trim_start_matches('/');
+    }
+    if rest.starts_with('/') {
+        return pattern.to_owned();
+    }
+    let base = match directory.as_deref() {
+        Some(directory) if directory == workspace => "",
+        Some(directory) if workspace == REPOSITORY_ROOT => directory,
+        Some(directory) if is_within(directory, workspace) => &directory[workspace.len() + 1..],
+        // `workspace_globs` applies no pattern that leaves the workspace.
+        _ => "..",
+    };
+    let path = [base, rest]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{negation}{}", if path.is_empty() { "." } else { &path })
+}
+
+/// A `.` or `..` at the start, and what follows it.
+fn first_step(path: &str) -> Option<(&str, &str)> {
+    let end = path.find('/').unwrap_or(path.len());
+    matches!(&path[..end], "." | "..").then(|| path.split_at(end))
+}
 
 /// The patterns of `packages`, or `None` when the file has a form that is not
 /// read. Aliases, tags, and scalars on several lines must not widen the
 /// workspace, so they are not read either.
 pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
-    // Settings alone declare no packages, whatever their form is.
+    read_setting(source, "packages", read_value, string_list)
+}
+
+/// The sources in `include` that can define `packages`, or `None` when
+/// `include` has a form that is not read.
+fn pnpm_packages_sources(source: &str) -> Option<Vec<String>> {
+    read_setting(source, "include", read_include, include_from_json)
+}
+
+/// Read one key at the top of the file. Both functions give `None` for a form
+/// that is not read.
+fn read_setting(
+    source: &str,
+    name: &str,
+    from_text: impl Fn(&str) -> Option<Vec<String>>,
+    from_json: impl Fn(&Value) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    // Other settings alone tell nothing about it, whatever their form is.
     let mut quotes = source.match_indices('"').map(|(index, _)| &source[index..]);
-    if !source.contains("packages") && !quotes.any(|text| after_double_quoted_key(text).is_some()) {
+    if !source.contains(name) && !quotes.any(|text| after_double_quoted_key(text, name).is_some()) {
         return Some(Vec::new());
     }
     let text = source.replace("\r\n", "\n").replace('\r', "\n");
@@ -23,32 +123,19 @@ pub(super) fn pnpm_workspace_packages(source: &str) -> Option<Vec<String>> {
         content = skip_gap(rest);
     }
     if content.starts_with('{') {
-        return read_json(content);
+        let file = serde_json::from_str::<Value>(content).ok()?;
+        return match file.get(name) {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(value) => from_json(value),
+        };
     }
     let start = &text[..text.len() - content.len()];
     if !content.is_empty() && start.ends_with([' ', '\t']) {
         return None;
     }
-    read_block_mapping(content)
-}
-
-fn read_json(content: &str) -> Option<Vec<String>> {
-    let value = serde_json::from_str::<Value>(content).ok()?;
-    let packages = value.get("packages").unwrap_or(&Value::Null);
-    if packages.is_null() {
-        return Some(Vec::new());
-    }
-    packages
-        .as_array()?
-        .iter()
-        .map(|pattern| valid_pattern(pattern.as_str()?))
-        .collect()
-}
-
-fn read_block_mapping(content: &str) -> Option<Vec<String>> {
     let mut values = std::iter::once(content)
         .chain(line_starts(content))
-        .filter_map(after_packages_key);
+        .filter_map(|line| after_key(line, name));
     let Some(value) = values.next() else {
         return (!content.lines().any(starts_unread_key)).then(Vec::new);
     };
@@ -56,7 +143,87 @@ fn read_block_mapping(content: &str) -> Option<Vec<String>> {
         return None;
     }
     let next_key = line_starts(value).find(|text| is_next_key(text));
-    read_value(&value[..value.len() - next_key.map_or(0, str::len)])
+    from_text(&value[..value.len() - next_key.map_or(0, str::len)])
+}
+
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| valid_pattern(item.as_str()?))
+        .collect()
+}
+
+fn include_from_json(value: &Value) -> Option<Vec<String>> {
+    let mut sources = Vec::new();
+    for (source, settings) in value.as_object()? {
+        if settings == "*" || string_list(settings)?.iter().any(|name| name == "packages") {
+            sources.push(source.clone());
+        }
+    }
+    Some(sources)
+}
+
+fn read_include(value: &str) -> Option<Vec<String>> {
+    let entries = skip_value_start(value);
+    let braces = entries.strip_prefix('{').map(skip_gap);
+    let is_empty = braces.and_then(|rest| rest.strip_prefix('}')).map(skip_gap) == Some("");
+    if is_empty || entries.is_empty() || is_null(entries) {
+        return Some(Vec::new());
+    }
+    let start = &value[..value.len() - entries.len()];
+    let indent = &start[start.rfind('\n')? + 1..];
+    if !indent.chars().all(is_yaml_space) {
+        return None;
+    }
+    let starts = line_starts(entries)
+        .filter(|line| {
+            line.strip_prefix(indent).is_some_and(|key| {
+                !key.is_empty() && !is_item(key) && !key.starts_with([' ', '\t', '\n', '#'])
+            })
+        })
+        .map(|line| entries.len() - line.len())
+        .collect::<Vec<_>>();
+    let ends = starts.iter().copied().chain([entries.len()]);
+    let mut sources = Vec::new();
+    for (start, end) in std::iter::once(0).chain(starts.iter().copied()).zip(ends) {
+        let entry = entries[start..end].trim_start_matches([' ', '\t']);
+        let (source, settings) = read_include_key(entry)?;
+        if is_every_setting(settings) || read_value(settings)?.iter().any(|name| name == "packages")
+        {
+            sources.push(source);
+        }
+    }
+    Some(sources)
+}
+
+fn read_include_key(entry: &str) -> Option<(String, &str)> {
+    let entry = skip_anchor(entry).map_or(entry, |rest| rest.trim_start_matches([' ', '\t']));
+    let end = if entry.starts_with(['"', '\'']) {
+        entry.len() - read_scalar(entry, false)?.1.len()
+    } else {
+        let mut colons = entry.match_indices(':').map(|(index, _)| index);
+        let colon =
+            colons.find(|index| entry[index + 1..].chars().next().is_none_or(is_yaml_space))?;
+        entry[..colon].trim_end_matches([' ', '\t']).len()
+    };
+    let (source, rest) = read_scalar(&entry[..end], false)?;
+    let settings = entry[end..]
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(':')?;
+    let is_key = rest.is_empty() && (settings.is_empty() || settings.starts_with(is_yaml_space));
+    is_key.then_some((source, settings))
+}
+
+/// Whether a source is delegated `'*'`.
+fn is_every_setting(settings: &str) -> bool {
+    let settings = skip_gap(settings);
+    ["'*'", "\"*\""]
+        .iter()
+        .filter_map(|all| settings.strip_prefix(all))
+        .any(|rest| {
+            (rest.is_empty() || rest.starts_with(is_yaml_space)) && skip_gap(rest).is_empty()
+        })
 }
 
 /// Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, and those after
@@ -65,10 +232,9 @@ fn starts_unread_key(line: &str) -> bool {
     line.starts_with(['?', '!', '&', '%', '*']) || line.starts_with("<<")
 }
 
-/// The text after `"packages"`, where each letter can be an escape.
-fn after_double_quoted_key(text: &str) -> Option<&str> {
-    "packages"
-        .chars()
+/// The text after the name in double quotes, where each letter can be an escape.
+fn after_double_quoted_key<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    name.chars()
         .try_fold(text.strip_prefix('"')?, after_letter)?
         .strip_prefix('"')
 }
@@ -94,33 +260,46 @@ fn line_starts(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The text after the key, when a line starts with it.
-fn after_packages_key(line: &str) -> Option<&str> {
-    let rest = ["packages", "'packages'"]
-        .iter()
-        .find_map(|key| line.strip_prefix(key))
-        .or_else(|| after_double_quoted_key(line))?;
+fn after_key<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let single_quoted = || {
+        line.strip_prefix('\'')?
+            .strip_prefix(name)?
+            .strip_prefix('\'')
+    };
+    let rest = line
+        .strip_prefix(name)
+        .or_else(single_quoted)
+        .or_else(|| after_double_quoted_key(line, name))?;
     let rest = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
     (rest.is_empty() || rest.starts_with(is_yaml_space)).then_some(rest)
 }
 
 /// Whether a line is no part of the value: a key or a document marker.
 fn is_next_key(line: &str) -> bool {
-    let is_item = line
-        .strip_prefix('-')
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_yaml_space));
-    !is_item && !line.starts_with(|ch: char| is_yaml_space(ch) || matches!(ch, '#' | ']'))
+    !is_item(line) && !line.starts_with(|ch: char| is_yaml_space(ch) || matches!(ch, '#' | ']'))
+}
+
+fn is_item(line: &str) -> bool {
+    line.strip_prefix('-')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_yaml_space))
+}
+
+/// The value without the space and the anchor before it.
+fn skip_value_start(value: &str) -> &str {
+    let value = skip_gap(value);
+    skip_anchor(value).map_or(value, skip_gap)
+}
+
+fn is_null(value: &str) -> bool {
+    ["null", "~"]
+        .iter()
+        .filter_map(|null| value.strip_prefix(null))
+        .any(|rest| skip_gap(rest).is_empty())
 }
 
 fn read_value(value: &str) -> Option<Vec<String>> {
-    let mut list = skip_gap(value);
-    if let Some(rest) = skip_anchor(list) {
-        list = skip_gap(rest);
-    }
-    let is_null = ["null", "~"]
-        .iter()
-        .filter_map(|null| list.strip_prefix(null))
-        .any(|rest| skip_gap(rest).is_empty());
-    if is_null {
+    let list = skip_value_start(value);
+    if is_null(list) {
         return Some(Vec::new());
     }
     match list.strip_prefix('[') {
@@ -371,19 +550,59 @@ fn plain_end(text: &str, is_flow: bool) -> Option<usize> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::pnpm_workspace_packages;
+    use super::{pattern_of_workspace, pnpm_packages_sources, pnpm_workspace_packages};
 
-    #[test]
-    fn workspace_files_read_as_the_shared_table() -> serde_json::Result<()> {
-        let table: Vec<BTreeMap<String, serde_json::Value>> = serde_json::from_str(include_str!(
-            "../../../../fixtures/pnpm-workspace-packages-v1.json"
-        ))?;
+    fn assert_table(
+        table: &str,
+        field: &str,
+        read: impl Fn(&str) -> Option<Vec<String>>,
+    ) -> serde_json::Result<()> {
+        let table: Vec<BTreeMap<String, serde_json::Value>> = serde_json::from_str(table)?;
         assert!(!table.is_empty());
         for case in &table {
             let source = case["source"].as_str().unwrap_or_default();
-            let expected = serde_json::from_value::<Option<Vec<String>>>(case["packages"].clone())?;
-            assert_eq!(pnpm_workspace_packages(source), expected, "{source:?}");
+            let expected = serde_json::from_value::<Option<Vec<String>>>(case[field].clone())?;
+            assert_eq!(read(source), expected, "{source:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn workspace_files_read_as_the_shared_table() -> serde_json::Result<()> {
+        assert_table(
+            include_str!("../../../../fixtures/pnpm-workspace-packages-v1.json"),
+            "packages",
+            pnpm_workspace_packages,
+        )
+    }
+
+    #[test]
+    fn includes_read_as_the_shared_table() -> serde_json::Result<()> {
+        assert_table(
+            include_str!("../../../../fixtures/pnpm-workspace-include-v1.json"),
+            "sources",
+            pnpm_packages_sources,
+        )
+    }
+
+    #[test]
+    fn a_pattern_is_relative_to_the_file_that_has_it() {
+        for (workspace, file, pattern, expected) in [
+            (".", "config/ws.yaml", "../packages/*", "packages/*"),
+            (".", "config/ws.yaml", "!../packages/a", "!packages/a"),
+            (".", "config/ws.yaml", "./tools/*", "config/tools/*"),
+            (".", "config/ws.yaml", "..", "."),
+            (".", "config/ws.yaml", "../../x", "../x"),
+            (".", "ws.yaml", "packages/*", "packages/*"),
+            ("web", "web/config/ws.yaml", "../apps/*", "apps/*"),
+            ("web", "config/ws.yaml", "../web/apps/*", "../web/apps/*"),
+            ("web", "config/ws.yaml", "../other/*", "../other/*"),
+        ] {
+            assert_eq!(
+                pattern_of_workspace(workspace, file, pattern),
+                expected,
+                "{pattern}"
+            );
+        }
     }
 }

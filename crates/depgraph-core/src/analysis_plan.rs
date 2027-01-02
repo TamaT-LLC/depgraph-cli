@@ -29,7 +29,7 @@ mod web_project_files;
 mod web_resolution;
 mod workspace_globs;
 
-use pnpm_workspace::pnpm_workspace_packages;
+use pnpm_workspace::{PnpmPackages, pnpm_packages};
 use workspace_globs::{
     UNREAD_WORKSPACE, workspace_globs, workspace_includes, workspace_may_include,
 };
@@ -651,19 +651,20 @@ fn discover_analysis_plan_with_exclusions(
     }
     let mut digests = BTreeMap::new();
     let mut read_buffer = Vec::new();
-    for path in files.keys() {
-        let digest = if let Some(witness) = preflight
+    let mut digest_file = |path: &str| -> Result<String> {
+        if let Some(witness) = preflight
             .and_then(|snapshot| snapshot.files.get(path))
             .filter(|witness| !witness.is_symlink)
         {
-            format!("sha256:{}", hex::encode(witness.sha256))
-        } else {
-            if read_buffer.is_empty() {
-                read_buffer.resize(64 * 1024, 0);
-            }
-            hash_repository_file(&canonical_root, path, &mut read_buffer)?
-        };
-        digests.insert(path.clone(), digest);
+            return Ok(format!("sha256:{}", hex::encode(witness.sha256)));
+        }
+        if read_buffer.is_empty() {
+            read_buffer.resize(64 * 1024, 0);
+        }
+        hash_repository_file(&canonical_root, path, &mut read_buffer)
+    };
+    for path in files.keys() {
+        digests.insert(path.clone(), digest_file(path)?);
     }
 
     let manifest_paths = files
@@ -671,7 +672,16 @@ fn discover_analysis_plan_with_exclusions(
         .filter(|(_, kind)| kind.is_manifest())
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
-    let parsed = parse_manifests(&canonical_root, &manifest_paths)?;
+    let parsed = parse_manifests(&canonical_root, &manifest_paths, |file| {
+        !excluded_paths.contains(file) && inventory_paths.iter().any(|path| path == file)
+    })?;
+    // Their names tell nothing, so only the manifest that includes them makes them inputs.
+    for path in parsed.iter().flat_map(|manifest| &manifest.included_paths) {
+        if !files.contains_key(path) {
+            digests.insert(path.clone(), digest_file(path)?);
+            files.insert(path.clone(), FileKind::Config);
+        }
+    }
     let mut units = build_drafts(&files, &parsed)
         .into_iter()
         .map(UnitDraft::into_unit)
@@ -1159,6 +1169,8 @@ struct ParsedManifest {
     dependencies: Vec<RawDependency>,
     go_replacements: Vec<GoReplacement>,
     workspace_members: Vec<String>,
+    /// The files besides `path` that `workspace_members` comes from.
+    included_paths: Vec<String>,
     workspace: bool,
 }
 
@@ -1530,7 +1542,11 @@ fn workspace_has_direct_web_sources(
     })
 }
 
-fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>> {
+fn parse_manifests(
+    root: &Path,
+    paths: &[String],
+    is_in_inventory: impl Fn(&str) -> bool,
+) -> Result<Vec<ParsedManifest>> {
     let mut parsed = Vec::new();
     for path in paths {
         let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
@@ -1541,16 +1557,25 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
             FileKind::GoManifest => parse_go_mod_manifest(path, &text)?,
             FileKind::GoWorkspace => parse_go_work_manifest(path, &text)?,
             FileKind::WebManifest => parse_web_manifest(path, &text)?,
-            FileKind::WebWorkspace => ParsedManifest {
-                path: path.clone(),
-                adapter: AnalysisAdapter::Web,
-                locator: path.clone(),
-                dependencies: Vec::new(),
-                go_replacements: Vec::new(),
-                workspace_members: pnpm_workspace_packages(&text)
-                    .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
-                workspace: true,
-            },
+            FileKind::WebWorkspace => {
+                let PnpmPackages { patterns, included } = pnpm_packages(path, &text, |file| {
+                    if !is_in_inventory(file) {
+                        return None;
+                    }
+                    String::from_utf8(read_bounded(root, file, MAX_MANIFEST_BYTES).ok()?).ok()
+                });
+                ParsedManifest {
+                    path: path.clone(),
+                    adapter: AnalysisAdapter::Web,
+                    locator: path.clone(),
+                    dependencies: Vec::new(),
+                    go_replacements: Vec::new(),
+                    workspace_members: patterns
+                        .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
+                    included_paths: included,
+                    workspace: true,
+                }
+            }
             _ => continue,
         };
         parsed.push(manifest);
@@ -1633,6 +1658,7 @@ fn parse_cargo_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         dependencies,
         go_replacements: Vec::new(),
         workspace_members,
+        included_paths: Vec::new(),
         workspace,
     })
 }
@@ -1700,6 +1726,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         go_replacements,
         workspace_members: Vec::new(),
         workspace: false,
+        included_paths: Vec::new(),
     })
 }
 
@@ -1792,6 +1819,7 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         go_replacements,
         workspace_members: members,
         workspace: true,
+        included_paths: Vec::new(),
     })
 }
 
@@ -1834,7 +1862,8 @@ fn attach_web_workspace_manifests(
     let workspaces = workspaces
         .into_iter()
         .map(|(root, (manifest, paths))| {
-            (root, (workspace_globs(&manifest.workspace_members), paths))
+            let globs = workspace_globs(&manifest.workspace_members);
+            (root, (globs, paths, &manifest.included_paths))
         })
         .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeMap::new();
@@ -1846,7 +1875,7 @@ fn attach_web_workspace_manifests(
             .iter()
             .filter(|(root, _)| is_within(&unit.unit_root, root))
             .max_by_key(|(root, _)| root.len());
-        let Some((root, (globs, paths))) = owner else {
+        let Some((root, (globs, paths, included))) = owner else {
             scopes.insert(unit.id.clone(), unit.unit_root.clone());
             continue;
         };
@@ -1866,6 +1895,7 @@ fn attach_web_workspace_manifests(
         // result depends on the declaration too.
         if is_member || workspace_may_include(globs, relative) {
             unit.manifest_paths.extend(paths.iter().cloned());
+            unit.config_paths.extend(included.iter().cloned());
             unit.manifest_paths.sort();
             unit.manifest_paths.dedup();
         }
@@ -2009,6 +2039,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         dependencies,
         go_replacements: Vec::new(),
         workspace_members,
+        included_paths: Vec::new(),
         workspace,
     })
 }
@@ -4519,8 +4550,55 @@ mod tests {
     }
 
     #[test]
+    fn an_included_file_is_an_input_of_the_packages_that_it_can_select() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write = |path: &str, text: &str| -> Result<()> {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().context("no parent")?)?;
+            Ok(fs::write(path, text)?)
+        };
+        write("package.json", r#"{"name":"root"}"#)?;
+        write(
+            "pnpm-workspace.yaml",
+            "include:\n  ./config/ws.yaml: [packages]\n",
+        )?;
+        write("config/ws.yaml", "packages:\n  - ../packages/*\n")?;
+        write(
+            "packages/app/package.json",
+            r#"{"name":"app","dependencies":{"lib":"workspace:*"}}"#,
+        )?;
+        write("packages/app/index.ts", "import \"lib\";\n")?;
+        write("packages/lib/package.json", r#"{"name":"lib"}"#)?;
+        write("packages/lib/index.ts", "export {};\n")?;
+        let project = |unit_root: &str| -> Result<AnalysisUnit> {
+            discover_analysis_plan(root.path(), &Config::default(), &input())?
+                .units
+                .into_iter()
+                .find(|unit| {
+                    unit.kind == AnalysisUnitKind::WebProject && unit.unit_root == unit_root
+                })
+                .context("no unit")
+        };
+        let before = project("packages/app")?;
+        assert!(before.config_paths.contains(&"config/ws.yaml".to_owned()));
+        assert!(before.dependency_ids.contains(&project("packages/lib")?.id));
+        write(
+            "config/ws.yaml",
+            "packages:\n  - ../packages/*\n  - ../tools/*\n",
+        )?;
+        assert_ne!(
+            before.input_fingerprint,
+            project("packages/app")?.input_fingerprint
+        );
+        // Without the file the packages are not known, so each keeps its own scope.
+        fs::remove_file(root.path().join("config/ws.yaml"))?;
+        assert!(project("packages/app")?.dependency_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn workspace_static_patterns_are_anchored_and_support_flow_lists() -> Result<()> {
-        let patterns = pnpm_workspace_packages(
+        let patterns = pnpm_workspace::pnpm_workspace_packages(
             r#"packages: ["packages/*", "packages/with\"quote/*", 'packages/with,comma/*', "!packages/excluded"] # static [comment]
 catalog: {}
 "#,

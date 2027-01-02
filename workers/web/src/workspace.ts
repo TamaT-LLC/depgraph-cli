@@ -12,7 +12,8 @@ import { unquoteLockScalar } from "./lock-scalar";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 import { parsePnpmPattern } from "./pnpm-scalar";
-import { pnpmWorkspaceFlag, pnpmWorkspacePackages } from "./pnpm-workspace";
+import { pnpmWorkspaceFlag } from "./pnpm-workspace";
+import { pnpmPackages } from "./pnpm-workspace-include";
 
 export interface PackageRecord {
   absolutePath: string;
@@ -836,16 +837,10 @@ async function loadManifest(root: string, file: string): Promise<{ manifest: Rec
   }
 }
 
-function workspacePatterns(manifest: Record<string, unknown> | null, pnpmSource: string | null): string[] | null {
-  // pnpm treats pnpm-workspace.yaml as the workspace declaration for that
-  // root. Do not merge package.json workspaces into it: doing so can make a
-  // package selected by one declaration appear in the other manager's scope.
-  if (pnpmSource !== null) return pnpmWorkspacePackages(pnpmSource);
+function manifestPatterns(manifest: Record<string, unknown> | null): string[] {
   const workspaces = manifest?.workspaces;
-  const patterns = Array.isArray(workspaces)
-    ? workspaces
-    : (workspaces as Record<string, unknown> | null | undefined)?.packages;
-  return Array.isArray(patterns) ? patterns.filter((item): item is string => typeof item === "string") : [];
+  const patterns = [workspaces, (workspaces as Record<string, unknown> | null | undefined)?.packages].find(Array.isArray) ?? [];
+  return patterns.filter((item): item is string => typeof item === "string");
 }
 
 function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>): string | null {
@@ -2071,16 +2066,15 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const yaml = workspaceRoot === "." ? pnpmSource : yamlPath === null
       ? null
       : await readUtf8(root, path.join(root, ...yamlPath.split("/")));
-    const patterns = workspacePatterns(manifest, yaml);
-    if (patterns === null) {
-      issues.push({
-        code: "web.pnpm_workspace_unsupported",
-        path: yamlPath!,
-        reason: "`packages` could not be read; write it as a list of plain or quoted strings, without aliases, tags, or values on several lines",
-      });
-    }
-    const globs = workspaceGlobs(patterns ?? []);
-    workspaceRules.push({ root: workspaceRoot, globs, isUnread: patterns === null });
+    // pnpm treats pnpm-workspace.yaml as the workspace declaration for that
+    // root. Do not merge package.json workspaces into it: doing so can make a
+    // package selected by one declaration appear in the other manager's scope.
+    const { patterns, unread } = yaml === null
+      ? { patterns: manifestPatterns(manifest), unread: [] }
+      : await pnpmPackages(yamlPath!, yaml, { root, files: relativeFiles });
+    issues.push(...unread.map((reason): WorkspaceIssue => ({ code: "web.pnpm_workspace_unsupported", path: yamlPath!, reason })));
+    const globs = workspaceGlobs(patterns);
+    workspaceRules.push({ root: workspaceRoot, globs, isUnread: unread.length > 0 });
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),

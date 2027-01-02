@@ -1,9 +1,11 @@
 /**
- * The `packages` list of pnpm-workspace.yaml. The analysis plan applies the
+ * `packages` and `include` of pnpm-workspace.yaml. The analysis plan applies the
  * same rules in `pnpm_workspace.rs`, and both are tested with
- * `fixtures/pnpm-workspace-packages-v1.json`.
+ * `fixtures/pnpm-workspace-packages-v1.json` and
+ * `fixtures/pnpm-workspace-include-v1.json`.
  */
 import { isPnpmPatternText, parsePnpmScalar } from "./pnpm-scalar";
+import { isJsonObject } from "./static-jsonc";
 
 /**
  * Spaces, line ends, and comments. Wide spaces are ordinary characters in YAML,
@@ -32,16 +34,14 @@ const FLOW_START = new RegExp(String.raw`^\[${GAP}`, "u");
 const FLOW_END = new RegExp(String.raw`^\]${GAP}$`, "u");
 
 const DOCUMENT_START = new RegExp(String.raw`^${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
-/** Each letter can be an escape. */
-const DOUBLE_QUOTED_KEY = `"${Array.from("packages", (letter) => {
-  const code = letter.charCodeAt(0).toString(16).replace("b", "[bB]");
-  return String.raw`(?:${letter}|\\x${code}|\\u00${code}|\\U000000${code})`;
-}).join("")}"`;
-const PACKAGES_KEY = new RegExp(String.raw`(?<![^\n])(?:packages|${DOUBLE_QUOTED_KEY}|'packages')[ \t]*:(?=[ \t\n]|$)`, "gu");
-const PACKAGES_NAME = new RegExp(`packages|${DOUBLE_QUOTED_KEY}`, "u");
 /** The first line that is no part of the value: a key or a document marker. */
 const NEXT_KEY = /(?<=\n)(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)/u;
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=[ \t\n])${GAP})?`, "u");
+
+/** The source of an included setting, and what follows it. */
+const INCLUDE_ENTRY = new RegExp(String.raw`^${item("")}[ \t]*:(?=[ \t\n]|$)`, "u");
+const ALL_SETTINGS = new RegExp(String.raw`^${GAP}(?:'\*'|"\*")${LINE_END}${GAP}$`, "u");
+const EMPTY_MAPPING = new RegExp(String.raw`^\{${GAP}\}${GAP}$`, "u");
 
 const NULL_VALUE = new RegExp(String.raw`^(?:null|~)${GAP}$`, "u");
 
@@ -96,29 +96,88 @@ function isPatternList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((pattern) => typeof pattern === "string" && isPnpmPatternText(pattern));
 }
 
-function readJson(source: string): string[] | null {
-  try {
-    const { packages } = JSON.parse(source) as { packages?: unknown };
-    const patterns = packages ?? [];
-    return isPatternList(patterns) ? patterns : null;
-  } catch {
-    return null;
-  }
+/** Whether what `include` delegates to a source can hold `packages`, or `null` when it is not known. */
+function delegatesPackages(settings: string): boolean | null {
+  return ALL_SETTINGS.test(settings) || (readValue(settings)?.includes("packages") ?? null);
 }
 
-function readBlockMapping(content: string): string[] | null {
-  const [key, duplicate] = [...content.matchAll(PACKAGES_KEY)];
-  if (duplicate !== undefined) return null;
-  // Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, and
-  // those after a `%YAML` line are not read.
-  if (key === undefined) return /(?<![^\n])(?:[?!&%*]|<<)/u.test(content) ? null : [];
-  return readValue(content.slice(key.index + key[0].length).split(NEXT_KEY, 1)[0]!);
+function readIncludeEntry(entry: string): { source: string; hasPackages: boolean } | null {
+  const key = entry.match(INCLUDE_ENTRY);
+  if (key === null) return null;
+  const source = decodeScalar(key.groups!.scalar!);
+  const hasPackages = delegatesPackages(entry.slice(key[0].length));
+  return source === null || hasPackages === null ? null : { source, hasPackages };
 }
 
-function readDocument(start: string, content: string): string[] | null {
-  if (content.startsWith("{")) return readJson(content);
-  const isIndented = content !== "" && /[ \t]$/u.test(start);
-  return isIndented ? null : readBlockMapping(content);
+function packagesSources(entries: readonly ReturnType<typeof readIncludeEntry>[]): string[] | null {
+  return entries.every((entry) => entry !== null)
+    ? entries.filter(({ hasPackages }) => hasPackages).map(({ source }) => source)
+    : null;
+}
+
+function readInclude(value: string): string[] | null {
+  const entries = value.replace(VALUE_START, "").replace(NULL_VALUE, "").replace(EMPTY_MAPPING, "");
+  if (entries === "") return [];
+  const indent = value.slice(0, value.length - entries.length).match(/\n([ \t]*)$/u)?.[1];
+  if (indent === undefined) return null;
+  // As `NEXT_KEY`, for the keys of this mapping.
+  const nextEntry = new RegExp(String.raw`(?<=\n)${indent}(?![ \t\n#]|-(?:[ \t\n]|$)|$)`, "u");
+  return packagesSources(entries.split(nextEntry).map(readIncludeEntry));
+}
+
+function isDelegation(value: unknown): value is string | string[] {
+  return value === "*" || isPatternList(value);
+}
+
+function includeFromJson(value: unknown): string[] | null {
+  if (!isJsonObject(value)) return null;
+  return packagesSources(Object.entries(value).map(([source, settings]) => (
+    isDelegation(settings) ? { source, hasPackages: settings === "*" || settings.includes("packages") } : null
+  )));
+}
+
+/** Reads one key at the top of the file. Both functions give `null` for a form that is not read. */
+function settingReader(
+  name: string,
+  fromText: (value: string) => string[] | null,
+  fromJson: (value: unknown) => string[] | null,
+): (source: string) => string[] | null {
+  /** Each letter can be an escape. */
+  const doubleQuoted = `"${Array.from(name, (letter) => {
+    const code = letter.charCodeAt(0).toString(16).replaceAll(/[a-f]/gu, (digit) => `[${digit}${digit.toUpperCase()}]`);
+    return String.raw`(?:${letter}|\\x${code}|\\u00${code}|\\U000000${code})`;
+  }).join("")}"`;
+  const mention = new RegExp(`${name}|${doubleQuoted}`, "u");
+  const keys = new RegExp(String.raw`(?<![^\n])(?:${name}|${doubleQuoted}|'${name}')[ \t]*:(?=[ \t\n]|$)`, "gu");
+
+  const readJson = (source: string): string[] | null => {
+    try {
+      const value = (JSON.parse(source) as Record<string, unknown>)[name];
+      return value === undefined || value === null ? [] : fromJson(value);
+    } catch {
+      return null;
+    }
+  };
+  const readBlockMapping = (content: string): string[] | null => {
+    const [key, duplicate] = [...content.matchAll(keys)];
+    if (duplicate !== undefined) return null;
+    // Keys such as `? packages`, `!!str packages`, `*alias`, `<<`, and
+    // those after a `%YAML` line are not read.
+    if (key === undefined) return /(?<![^\n])(?:[?!&%*]|<<)/u.test(content) ? null : [];
+    return fromText(content.slice(key.index + key[0].length).split(NEXT_KEY, 1)[0]!);
+  };
+  const readDocument = (start: string, content: string): string[] | null => {
+    if (content.startsWith("{")) return readJson(content);
+    const isIndented = content !== "" && /[ \t]$/u.test(start);
+    return isIndented ? null : readBlockMapping(content);
+  };
+  return (source) => {
+    // Other settings alone tell nothing about it, whatever their form is.
+    if (!mention.test(source)) return [];
+    const text = source.replace(/^\uFEFF/u, "").replaceAll(/\r\n?/gu, "\n");
+    const [start] = text.match(DOCUMENT_START)!;
+    return readDocument(start, text.slice(start.length));
+  };
 }
 
 /**
@@ -126,13 +185,10 @@ function readDocument(start: string, content: string): string[] | null {
  * read. Aliases, tags, and scalars on several lines must not widen the
  * workspace, so they are not read either.
  */
-export function pnpmWorkspacePackages(source: string): string[] | null {
-  // Settings alone declare no packages, whatever their form is.
-  if (!PACKAGES_NAME.test(source)) return [];
-  const text = source.replace(/^\uFEFF/u, "").replaceAll(/\r\n?/gu, "\n");
-  const [start] = text.match(DOCUMENT_START)!;
-  return readDocument(start, text.slice(start.length));
-}
+export const pnpmWorkspacePackages = settingReader("packages", readValue, (value) => (isPatternList(value) ? value : null));
+
+/** The sources in `include` that can define `packages`, or `null` when `include` has a form that is not read. */
+export const pnpmPackagesSources = settingReader("include", readInclude, includeFromJson);
 
 /** A setting at the top of `pnpm-workspace.yaml` that is `true` or `false`, or `null` without one. */
 export function pnpmWorkspaceFlag(source: string, name: string): boolean | null {

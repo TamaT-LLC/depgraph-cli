@@ -1,12 +1,64 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
-import { pnpmWorkspacePackages } from "../src/pnpm-workspace";
+import { test, type TestContext } from "node:test";
+import { pnpmPackagesSources, pnpmWorkspacePackages } from "../src/pnpm-workspace";
+import { discoverRepository } from "./support/repository";
+
+async function sharedTable<T>(name: string): Promise<(T & { source: string })[]> {
+  const table = JSON.parse(await readFile(new URL(`../../../fixtures/${name}`, import.meta.url), "utf8"));
+  assert.ok(table.length > 0);
+  return table;
+}
 
 test("pnpm-workspace.yaml is read as the shared table says", async () => {
-  const table: { source: string; packages: string[] | null }[] = JSON.parse(
-    await readFile(new URL("../../../fixtures/pnpm-workspace-packages-v1.json", import.meta.url), "utf8"),
-  );
-  assert.ok(table.length > 0);
+  const table = await sharedTable<{ packages: string[] | null }>("pnpm-workspace-packages-v1.json");
   for (const { source, packages } of table) assert.deepEqual(pnpmWorkspacePackages(source), packages, JSON.stringify(source));
+});
+
+test("include of pnpm-workspace.yaml is read as the shared table says", async () => {
+  const table = await sharedTable<{ sources: string[] | null }>("pnpm-workspace-include-v1.json");
+  for (const { source, sources } of table) assert.deepEqual(pnpmPackagesSources(source), sources, JSON.stringify(source));
+});
+
+const INCLUDING = {
+  "package.json": JSON.stringify({ name: "root", private: true }),
+  "pnpm-workspace.yaml": "include:\n  ./config/ws.yaml: [packages]\n",
+  "config/ws.yaml": "packages:\n  - ../packages/*\n  - '!../packages/skipped'\n  - ./tools/*\n  - local\n",
+  "packages/app/package.json": JSON.stringify({ name: "app" }),
+  "packages/skipped/package.json": JSON.stringify({ name: "skipped" }),
+  "config/tools/tool/package.json": JSON.stringify({ name: "tool" }),
+  "config/local/package.json": JSON.stringify({ name: "local" }),
+  "other/package.json": JSON.stringify({ name: "other" }),
+};
+
+async function members(context: TestContext, changes: Readonly<Record<string, string>>) {
+  const workspace = await discoverRepository(context, { ...INCLUDING, ...changes });
+  return {
+    members: workspace.packages.filter(({ relativePath, workspaceRoot }) => workspaceRoot === "." && relativePath !== ".").map(({ name }) => name).sort(),
+    unread: workspace.issues.map(({ code, path }) => `${code} ${path}`),
+  };
+}
+
+test("packages in an included file are relative to that file", async (context) => {
+  const expected = { members: ["app", "local", "tool"], unread: [] };
+  assert.deepEqual(await members(context, {}), expected);
+  assert.deepEqual(await members(context, { "pnpm-workspace.yaml": "include:\n  ./config/ws.yaml: '*'\n" }), expected);
+  assert.deepEqual(
+    await members(context, { "pnpm-workspace.yaml": "packages: [other]\ninclude:\n  ./config/ws.yaml: [catalog]\n  '@acme/policy': [trustPolicy]\n" }),
+    { members: ["other"], unread: [] },
+  );
+});
+
+test("a source of packages that is not read is reported", async (context) => {
+  for (const source of ["./missing.yaml", "../outside.yaml", "./config/ws.json", "'@acme/policy'"]) {
+    assert.deepEqual(
+      await members(context, { "pnpm-workspace.yaml": `include:\n  ${source}: [packages]\n` }),
+      { members: [], unread: ["web.pnpm_workspace_unsupported pnpm-workspace.yaml"] },
+      source,
+    );
+  }
+  assert.deepEqual(
+    await members(context, { "config/ws.yaml": "packages: *list\n" }),
+    { members: [], unread: ["web.pnpm_workspace_unsupported pnpm-workspace.yaml"] },
+  );
 });

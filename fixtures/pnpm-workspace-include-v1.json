@@ -1,0 +1,22 @@
+[
+  {"source": "foo: 1\n", "sources": []},
+  {"source": "include:\n", "sources": []},
+  {"source": "include: {}\n", "sources": []},
+  {"source": "include:\n  ./config/ws.yaml: [packages]\n", "sources": ["./config/ws.yaml"]},
+  {"source": "include:\n  ./config/security.yaml: '*' # c\n  ./config/catalog.yaml: [catalog]\n  '@acme/policy': [trustPolicy]\n  # c\n  \"./config/ws.yaml\": [catalogs.a, packages]\n", "sources": ["./config/security.yaml", "./config/ws.yaml"]},
+  {"source": "include:\n  ./a.yaml:\n    - catalog\n    - packages\n  ./b.yaml:\n  - packages\npackages: []\n", "sources": ["./a.yaml", "./b.yaml"]},
+  {"source": "include:\n  ./a.yaml:\n    \"*\"\n", "sources": ["./a.yaml"]},
+  {"source": "\"inc\\u006Cude\":\n  ./a.yaml: [packages]\n", "sources": ["./a.yaml"]},
+  {"source": "{\"include\": {\"./a.yaml\": \"*\", \"./b.yaml\": [\"catalog\"], \"./c.yaml\": [\"packages\"]}}\n", "sources": ["./a.yaml", "./c.yaml"]},
+  {"source": "{\"include\": []}\n", "sources": null},
+  {"source": "x:\n  include:\n    ./a.yaml: '*'\n", "sources": []},
+  {"source": "include:\n  ./a.yaml: '*'\ninclude:\n  ./b.yaml: '*'\n", "sources": null},
+  {"source": "include: {./a.yaml: [packages]}\n", "sources": null},
+  {"source": "include:\n  ./a.yaml: *all\n", "sources": null},
+  {"source": "include:\n  ./a.yaml: packages\n", "sources": null},
+  {"source": "include:\n  ./a.yaml\n", "sources": null},
+  {"source": "include:\n  ./a.yaml: '*'x\n", "sources": null},
+  {"source": "include:\n  - ./a.yaml\n", "sources": null},
+  {"source": "include:\n  <<: *a\n  ./a.yaml: [packages]\n", "sources": null},
+  {"source": "include:\n  ./a b.yaml : [packages]\n", "sources": ["./a b.yaml"]}
+]
