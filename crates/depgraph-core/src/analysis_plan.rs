@@ -2612,9 +2612,10 @@ fn add_static_source_imports(
                     .get(&(scope.clone(), package.to_owned()))
                     .map(Vec::as_slice)
             };
+            let package = web_import_package_name(web_imports::without_query(&specifier));
             let alias = (!specifier.starts_with(['.', '/']))
                 .then(|| {
-                    let named = || match units_named(web_import_package_name(&specifier)) {
+                    let named = || match units_named(package) {
                         Some([id]) => Some(id.clone()),
                         _ => None,
                     };
@@ -2639,7 +2640,6 @@ fn add_static_source_imports(
             {
                 (None, AnalysisDependencyResolution::External)
             } else if adapter == AnalysisAdapter::Web && !specifier.starts_with(['.', '/']) {
-                let package = web_import_package_name(&specifier);
                 match units_named(package) {
                     Some([id]) => (Some(id.clone()), AnalysisDependencyResolution::Resolved),
                     Some(_) => (None, AnalysisDependencyResolution::Unknown),
@@ -2664,7 +2664,7 @@ fn add_static_source_imports(
                                 });
                         (
                             None,
-                            if specifier.contains("://")
+                            if web_imports::address(&specifier)
                                 || web_inputs.external(&owner.unit_root, package)
                                 || declared.is_some_and(|reference| {
                                     reference.resolution == AnalysisDependencyResolution::External
