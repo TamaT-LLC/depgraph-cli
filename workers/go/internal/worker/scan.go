@@ -2142,7 +2142,7 @@ func (s *scannerState) addModuleRequirements(modules []Module, work WorkFile, mo
 }
 
 // addModuleTools records the packages that go.mod names in tool directives. They
-// replace blank imports in a tools.go file, so they get the same kind of edge.
+// replace blank imports in a tools.go file and are recorded like them.
 func (s *scannerState) addModuleTools(modules []Module, moduleNodes map[string]Node, groups map[string][]*packageGroup) {
 	for _, module := range modules {
 		manifest := relativePath(s.root, module.ManifestPath)
@@ -2151,8 +2151,8 @@ func (s *scannerState) addModuleTools(modules []Module, moduleNodes map[string]N
 		}
 		for _, tool := range module.Tools {
 			site := Site{
-				ID:     s.scopedID("site", manifest, strconv.Itoa(tool.Line), "module_tool", tool.PackagePath),
-				Source: moduleNodes[module.Dir].ID, Kind: "module_tool", Specifier: tool.PackagePath,
+				ID:     s.scopedID("site", manifest, strconv.Itoa(tool.Line), "tool", tool.PackagePath),
+				Source: moduleNodes[module.Dir].ID, Kind: "side_effect_import", Specifier: tool.PackagePath,
 				ResolutionStatus: "resolved", ProfileID: s.profile.ID,
 				Condition: AlwaysCondition(), Precision: "exact", Evidence: sourceEvidence(manifest, tool.Line, 1, tool.Line, 1, "tool "+tool.PackagePath),
 			}

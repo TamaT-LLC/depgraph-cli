@@ -543,8 +543,8 @@ func TestGoModDirectivesKeepTheScanComplete(t *testing.T) {
 
 func TestGoModToolsAreModuleDependencies(t *testing.T) {
 	root := t.TempDir()
-	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\nignore ./web\n\ntool (\n\texample.test/tools/stringer\n\tmyapp/cmd/gen\n\tmyapp/cmd/missing\n)\n\nrequire example.test/tools v1.0.0 // indirect\n")
-	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport _ \"example.test/tools/stringer\"\n\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\nignore ./web\n\ntool ()\n\ntool (\n\texample.test/tools/stringer\n\tmyapp/cmd/gen\n\tmyapp/cmd/missing\n)\n\nrequire example.test/tools v1.0.0 // indirect\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport \"example.test/tools/stringer\"\n\nfunc main() { stringer.Run() }\n")
 	writeTestFile(t, filepath.Join(root, "cmd", "gen", "main.go"), "package main\n\nfunc main() {}\n")
 	result, err := Scan(root)
 	if err != nil {
@@ -562,7 +562,7 @@ func TestGoModToolsAreModuleDependencies(t *testing.T) {
 		"myapp/cmd/gen":               {"resolved", "go-package:myapp/cmd/gen"},
 		"myapp/cmd/missing":           {"unresolved", "unknown:go-import:myapp/cmd/missing"},
 	} {
-		site := findSite(result.Sites, "module_tool", specifier)
+		site := findSite(result.Sites, "side_effect_import", specifier)
 		if site == nil || site.ResolutionStatus != want.status || len(site.TargetIDs) != 1 || nodes[site.TargetIDs[0]].Locator != want.locator {
 			t.Fatalf("site of %s = %+v, want %+v", specifier, site, want)
 		}

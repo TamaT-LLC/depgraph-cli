@@ -152,6 +152,9 @@ func parseGoMod(path, root string) (Module, []Diagnostic) {
 			sectionEntries = 0
 			continue
 		}
+		if name, empty := strings.CutSuffix(syntax, "()"); empty && section == "" && isSupportedGoModBlock(strings.TrimSpace(name)) {
+			continue
+		}
 		if strings.HasSuffix(syntax, "(") {
 			if section != "" {
 				module.ParseIssues++
@@ -301,6 +304,9 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 			section = ""
 			sectionStartLine = 0
 			sectionEntries = 0
+			continue
+		}
+		if name, empty := strings.CutSuffix(syntax, "()"); empty && section == "" && isSupportedGoWorkBlock(strings.TrimSpace(name)) {
 			continue
 		}
 		if strings.HasSuffix(syntax, "(") {

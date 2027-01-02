@@ -2529,7 +2529,7 @@ fn add_static_source_imports(
         }
     }
     for (path, kind) in files {
-        if !kind.is_source() {
+        if !kind.is_source() && *kind != FileKind::GoManifest {
             continue;
         }
         let Some(adapter) = kind.adapter() else {
@@ -2546,6 +2546,7 @@ fn add_static_source_imports(
                 .extend(web_inputs.source_config(path));
         }
         let imports = match adapter {
+            AnalysisAdapter::Go if *kind == FileKind::GoManifest => extract_go_tools(root, path)?,
             AnalysisAdapter::Go => extract_go_imports(root, path)?,
             AnalysisAdapter::Web => extract_web_imports(root, path)?,
             AnalysisAdapter::Rust => Vec::new(),
@@ -2891,6 +2892,36 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     imports.sort();
     imports.dedup();
     Ok(imports)
+}
+
+/// The packages in the `tool` directives of a go.mod. A workspace member can name
+/// a tool of another member without a `require`.
+fn extract_go_tools(root: &Path, path: &str) -> Result<Vec<String>> {
+    let text = String::from_utf8_lossy(&read_bounded(root, path, MAX_MANIFEST_BYTES)?).into_owned();
+    let mut tools = BTreeSet::new();
+    let mut block = String::new();
+    for line in text.lines() {
+        let line = line.split_once("//").map_or(line, |(line, _)| line).trim();
+        if let Some(name) = line.strip_suffix('(') {
+            name.trim().clone_into(&mut block);
+        } else if line == ")" {
+            block.clear();
+        } else {
+            let mut fields = line.split_whitespace();
+            let directive = if block.is_empty() {
+                fields.next().unwrap_or_default()
+            } else {
+                &block
+            };
+            if directive == "tool"
+                && let Some(package) = fields.next().filter(|package| *package != "()")
+                && tools.len() < MAX_IMPORTS_PER_FILE
+            {
+                tools.insert(package.trim_matches(['"', '`']).to_owned());
+            }
+        }
+    }
+    Ok(tools.into_iter().collect())
 }
 
 fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {
@@ -4748,6 +4779,51 @@ catalog: {}
                 && group.unit_ids.contains(&app.id)
                 && group.unit_ids.contains(&workspace_target.id)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn go_mod_tools_reference_workspace_members_without_a_requirement() -> Result<()> {
+        for tool in [
+            "tool example.com/tools/gen",
+            "tool (\n\t\"example.com/tools/gen\" // generator\n)",
+        ] {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join("app"))?;
+            fs::create_dir_all(root.path().join("tools/gen"))?;
+            fs::write(
+                root.path().join("go.work"),
+                "go 1.26\n\nuse (\n\t./app\n\t./tools\n)\n",
+            )?;
+            fs::write(
+                root.path().join("app/go.mod"),
+                format!("module example.com/app\n\ngo 1.26\n\n{tool}\n"),
+            )?;
+            fs::write(root.path().join("app/app.go"), "package app\n")?;
+            fs::write(
+                root.path().join("tools/go.mod"),
+                "module example.com/tools\n\ngo 1.26\n",
+            )?;
+            fs::write(root.path().join("tools/gen/main.go"), "package main\n")?;
+
+            let plan = discover_analysis_plan(root.path(), &Config::default(), &input())?;
+            let app = plan
+                .units
+                .iter()
+                .find(|unit| unit.locator == "example.com/app")
+                .expect("app module");
+            let references = app
+                .dependency_references
+                .iter()
+                .filter(|reference| reference.specifier == "example.com/tools/gen")
+                .collect::<Vec<_>>();
+            assert_eq!(references.len(), 1, "{tool}");
+            assert_eq!(
+                references[0].resolution,
+                AnalysisDependencyResolution::Resolved
+            );
+            assert_eq!(references[0].evidence_path.as_deref(), Some("app/go.mod"));
+        }
         Ok(())
     }
 
