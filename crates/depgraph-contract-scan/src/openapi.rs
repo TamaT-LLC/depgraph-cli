@@ -211,7 +211,7 @@ enum OpenApiFeatureSet {
 fn openapi_feature_set(version: &str) -> Option<OpenApiFeatureSet> {
     let (major_minor, patch) = version.rsplit_once('.')?;
     let patch_is_number =
-        patch.bytes().all(|byte| byte.is_ascii_digit()) && patch.parse::<u32>().is_ok();
+        matches!(patch.len(), 1..=9) && patch.bytes().all(|byte| byte.is_ascii_digit());
     match major_minor {
         "3.0" if patch_is_number => Some(OpenApiFeatureSet::V3_0),
         "3.1" if patch_is_number => Some(OpenApiFeatureSet::V3_1),
@@ -436,7 +436,7 @@ fn parse_openapi_document(
         .as_object()
         .ok_or_else(|| "openapi-root-is-not-an-object".to_owned())?;
     let Some(version) = object.get("openapi").and_then(Value::as_str) else {
-        let reason = if object.contains_key("swagger") {
+        let reason = if object.get("swagger").is_some_and(is_version_scalar) {
             UNSUPPORTED_SWAGGER_VERSION
         } else {
             "openapi-version-is-missing"
@@ -469,6 +469,14 @@ fn parse_openapi_document(
         end_line,
         end_column,
     })
+}
+
+/// YAML reads an unquoted `2.0` as a number.
+fn is_version_scalar(value: &Value) -> bool {
+    value.is_number()
+        || value
+            .as_str()
+            .is_some_and(|text| text.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 fn source_end_position(source: &str) -> std::result::Result<(u32, u32), String> {
@@ -3075,7 +3083,7 @@ components:
     #[test]
     fn unknown_feature_sets_and_malformed_versions_stay_unsupported() {
         for version in [
-            "3.1.99999999999",
+            "3.1.0000000000",
             "3.3.0",
             "4.0.0",
             "3.1",
@@ -3121,8 +3129,16 @@ components:
                 "{source}"
             );
         }
-        let compose = "services:\n  swagger: 8080\n  web: !custom {}\n";
-        assert!(scan_single_file("compose.yaml", compose).is_none());
+        for source in [
+            "services:\n  swagger: 8080\n  web: !custom {}\n",
+            "swagger:\n  enabled: true\n",
+            "swagger: true\n",
+        ] {
+            assert!(
+                scan_single_file("settings.yaml", source).is_none(),
+                "{source}"
+            );
+        }
     }
 
     #[test]
