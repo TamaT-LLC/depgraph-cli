@@ -7,8 +7,8 @@ use serde::Deserialize as _;
 
 use super::{
     BlockerKind, FindingBlocker, FindingEvidenceRef, FindingIdentity, FindingKind, HealthFinding,
-    Remediation, SourceLocation, SurfaceRole, classify_surface, finish_finding,
-    surface::test_code_reason,
+    Remediation, SourceLocation, SurfaceRole, audit::file_location, classify_surface,
+    finish_finding, surface::test_code_reason,
 };
 use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
 
@@ -2220,16 +2220,12 @@ pub(super) fn subject_location(node: &NodeRecord) -> Option<SourceLocation> {
                 .get("source_path")
                 .and_then(|value| value.as_str())
         })?;
-    let path = crate::service::RepositoryRelativePath::parse(path)
-        .ok()?
-        .as_str()
-        .to_owned();
     Some(SourceLocation {
-        path,
         start_line: span_position(node, "start_line"),
         start_column: span_position(node, "start_column"),
         end_line: span_position(node, "end_line"),
         end_column: span_position(node, "end_column"),
+        ..file_location(path)?
     })
 }
 

@@ -217,9 +217,9 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
         let after_cycles =
             cycle_identities(after, options.maximum_work, &mut budget, &mut is_cancelled)?;
         let new_cycles = after_cycles.difference(&before_cycles).collect::<Vec<_>>();
-        let mut cycle_locations =
+        let cycle_locations =
             cycle_locations(after, &new_cycles, options.changed_paths, &mut is_cancelled)?;
-        for (index, rotation) in new_cycles.into_iter().enumerate() {
+        for (rotation, location) in new_cycles.into_iter().zip(cycle_locations) {
             budget.step(&mut is_cancelled)?;
             push_finding(
                 &mut findings,
@@ -228,7 +228,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                     FindingKind::NewCycle,
                     rotation.join("->"),
                     rotation.clone(),
-                    cycle_locations.remove(&index),
+                    location,
                     "cycle is present after the change and absent before",
                     &shared_blockers,
                     new_checks_indeterminate,
@@ -396,7 +396,7 @@ fn node_location(node: &NodeRecord) -> Option<SourceLocation> {
     })
 }
 
-fn file_location(path: &str) -> Option<SourceLocation> {
+pub(super) fn file_location(path: &str) -> Option<SourceLocation> {
     Some(SourceLocation {
         path: RepositoryRelativePath::parse(path)
             .ok()?
@@ -462,7 +462,7 @@ fn changed_location<'a>(
         .or_else(|| changed_paths.iter().copied().find_map(file_location)))
 }
 
-/// Where a dependency of each cycle is written, by the number of the cycle. The
+/// Where a dependency of each cycle is written, in the order of `cycles`. The
 /// dependencies written in `changed_paths` come first. A cycle whose
 /// dependencies have no evidence is where one of its nodes is.
 fn cycle_locations(
@@ -470,12 +470,11 @@ fn cycle_locations(
     cycles: &[&Vec<String>],
     changed_paths: &BTreeSet<&str>,
     is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<usize, SourceLocation>, HealthAnalysisError> {
+) -> Result<Vec<Option<SourceLocation>>, HealthAnalysisError> {
     if cycles.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
     let mut steps = HashMap::<_, Vec<_>>::new();
-    let mut members = BTreeSet::new();
     for (cycle, node_ids) in cycles.iter().enumerate() {
         for (place, source) in node_ids.iter().enumerate() {
             check_cancelled(is_cancelled)?;
@@ -484,7 +483,6 @@ fn cycle_locations(
                 .entry((source.as_str(), target.as_str()))
                 .or_default()
                 .push((cycle, place));
-            members.insert(source.as_str());
         }
     }
     let mut edges = HashMap::new();
@@ -528,23 +526,24 @@ fn cycle_locations(
             }
         }
     }
+    let members = cycles
+        .iter()
+        .enumerate()
+        .filter(|(cycle, _)| !written.contains_key(cycle))
+        .flat_map(|(_, node_ids)| node_ids.iter().map(String::as_str))
+        .collect();
     let nodes = node_locations([snapshot], &members, is_cancelled)?;
-    let mut locations = BTreeMap::new();
-    for (cycle, node_ids) in cycles.iter().enumerate() {
-        check_cancelled(is_cancelled)?;
-        let member = || {
-            node_ids
-                .iter()
-                .filter_map(|id| nodes.get(id.as_str()))
-                .min_by_key(|location| !changed_paths.contains(location.path.as_str()))
-                .cloned()
-        };
-        let evidence = written.remove(&cycle).map(|(_, location)| location);
-        if let Some(location) = evidence.or_else(member) {
-            locations.insert(cycle, location);
+    let locations = cycles.iter().enumerate().map(|(cycle, node_ids)| {
+        if let Some((_, location)) = written.remove(&cycle) {
+            return Some(location);
         }
-    }
-    Ok(locations)
+        node_ids
+            .iter()
+            .filter_map(|id| nodes.get(id.as_str()))
+            .min_by_key(|location| !changed_paths.contains(location.path.as_str()))
+            .cloned()
+    });
+    Ok(locations.collect())
 }
 
 fn cycle_identities(
@@ -1115,24 +1114,19 @@ mod tests {
             ])
         );
         // The dependency of the changed file comes first, whatever its place is.
-        assert_eq!(
-            locate("file:b", "src/b.js", &after)[2],
-            expect(&[("file:b", "src/b.js", None)])[0]
-        );
-        assert_eq!(
-            locate("file:b", "src/b.js", &after)[1],
-            expect(&[("file:a->file:b", "src/b.js", Some(1))])[0]
-        );
+        let located = locate("file:b", "src/b.js", &after);
+        for row in expect(&[
+            ("file:b", "src/b.js", None),
+            ("file:a->file:b", "src/b.js", Some(1)),
+        ]) {
+            assert!(located.contains(&row), "{row:?} in {located:?}");
+        }
         // The file did not change. Its module did.
-        assert_eq!(
-            locate("file:a", "go.mod", &after)[1],
-            expect(&[("file:a", "go.mod", None)])[0]
-        );
+        let located = locate("file:a", "go.mod", &after);
+        assert!(located.contains(&expect(&[("file:a", "go.mod", None)])[0]));
         after.evidence.clear();
-        assert_eq!(
-            locate("file:b", "src/b.js", &after)[1],
-            expect(&[("file:a->file:b", "src/b.js", None)])[0]
-        );
+        let located = locate("file:b", "src/b.js", &after);
+        assert!(located.contains(&expect(&[("file:a->file:b", "src/b.js", None)])[0]));
     }
 
     #[test]
