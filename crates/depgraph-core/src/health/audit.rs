@@ -4,6 +4,7 @@ use depgraph_store::{GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use crate::{
+    impact::node_paths,
     query::{CycleLevel, cycles},
     service::{DepgraphServiceError, RepositoryRelativePath},
     service_graph::{CyclesRequest, cycles_bounded_with_cancellation},
@@ -13,7 +14,10 @@ use super::{
     BlockerKind, FindingBlocker, FindingIdentity, FindingKind, HealthFinding, Remediation,
     SourceLocation, SurfaceRole, classify_surface, finish_finding, unused::subject_location,
 };
-use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
+use super::{
+    HealthAnalysisError,
+    budget::{HealthAnalysisBudget, check_cancelled},
+};
 
 /// Minimum number of impacted nodes outside the changed subjects that makes a
 /// reverse-impact result a wide-blast finding in the v1 audit contract.
@@ -34,6 +38,8 @@ pub(crate) fn is_degraded_comparison(finding: &HealthFinding) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub struct AuditAnalysisOptions<'a> {
+    /// The paths of the changed files. Findings point at these files first.
+    pub changed_paths: &'a BTreeSet<&'a str>,
     pub new_boundary_violations: &'a NewBoundaryViolations,
     pub maximum_findings: usize,
     pub maximum_work: usize,
@@ -174,6 +180,7 @@ pub fn analyze_changed_code_cancellable(
         changed_node_ids,
         comparability,
         AuditAnalysisOptions {
+            changed_paths: &BTreeSet::new(),
             new_boundary_violations: &new_boundary_violations,
             maximum_findings,
             maximum_work,
@@ -211,7 +218,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
             cycle_identities(after, options.maximum_work, &mut budget, &mut is_cancelled)?;
         let new_cycles = after_cycles.difference(&before_cycles).collect::<Vec<_>>();
         let mut cycle_locations =
-            cycle_locations(after, &new_cycles, &changed, &mut budget, &mut is_cancelled)?;
+            cycle_locations(after, &new_cycles, options.changed_paths, &mut is_cancelled)?;
         for (index, rotation) in new_cycles.into_iter().enumerate() {
             budget.step(&mut is_cancelled)?;
             push_finding(
@@ -246,8 +253,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
         }
         let api_changes = public_api_changes(before, after, &mut budget, &mut is_cancelled)?;
         let subjects = api_changes.iter().map(|(id, _)| id.as_str()).collect();
-        let mut locations =
-            node_locations([after, before], &subjects, &mut budget, &mut is_cancelled)?;
+        let mut locations = node_locations([after, before], &subjects, &mut is_cancelled)?;
         for change in api_changes {
             budget.step(&mut is_cancelled)?;
             push_finding(
@@ -307,15 +313,12 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
         let subject = changed
             .first()
             .map_or_else(|| "changed-set".to_owned(), |&id| id.to_owned());
-        // The IDs sort as in the subject, so its own location comes first.
-        let location = node_locations(
+        let location = changed_location(
             std::iter::once(after).chain(before),
             &changed,
-            &mut budget,
+            options.changed_paths,
             &mut is_cancelled,
-        )?
-        .into_values()
-        .next();
+        )?;
         let blast_blockers = shared_blockers
             .iter()
             .filter(|blocker| {
@@ -353,16 +356,21 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
 
 /// Where the nodes with the IDs `wanted` are, by ID. The first of `snapshots`
 /// that has a node decides.
+///
+/// Like the other lookups of locations, this only filters loaded records. It is
+/// not charged, so that an audit does not fail for the sake of its locations.
 fn node_locations<'a>(
     snapshots: impl IntoIterator<Item = &'a GraphSnapshot>,
     wanted: &BTreeSet<&str>,
-    budget: &mut HealthAnalysisBudget,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<&'a str, SourceLocation>, HealthAnalysisError> {
     let mut locations = BTreeMap::new();
+    if wanted.is_empty() {
+        return Ok(locations);
+    }
     for snapshot in snapshots {
         for node in &snapshot.nodes {
-            budget.step(is_cancelled)?;
+            check_cancelled(is_cancelled)?;
             if wanted.contains(node.id.as_str())
                 && !locations.contains_key(node.id.as_str())
                 && let Some(location) = node_location(node)
@@ -376,10 +384,16 @@ fn node_locations<'a>(
 
 /// The path of a package can name its directory, so only its manifest counts.
 fn node_location(node: &NodeRecord) -> Option<SourceLocation> {
-    if !matches!(node.kind.as_str(), "package" | "package_instance") {
-        return subject_location(node);
+    let property = |key: &str| node.properties.get(key)?.as_str();
+    if matches!(node.kind.as_str(), "package" | "package_instance") {
+        return file_location(property("manifest_path")?);
     }
-    file_location(node.properties.get("manifest_path")?.as_str()?)
+    // A Cargo target names its file in `src_path`.
+    subject_location(node).or_else(|| {
+        ["src_path", "relative_path"]
+            .into_iter()
+            .find_map(|key| file_location(property(key)?))
+    })
 }
 
 fn file_location(path: &str) -> Option<SourceLocation> {
@@ -395,84 +409,138 @@ fn file_location(path: &str) -> Option<SourceLocation> {
     })
 }
 
+/// The place that a record of evidence names, from its start and end as lines
+/// and columns. Evidence of a run or a build can have no path in the repository.
+pub(crate) fn evidence_location(
+    path: &str,
+    (start_line, start_column): (u64, u64),
+    (end_line, end_column): (u64, u64),
+) -> Option<SourceLocation> {
+    Some(SourceLocation {
+        start_line: Some(start_line),
+        start_column: Some(start_column),
+        end_line: Some(end_line),
+        end_column: Some(end_column),
+        ..file_location(path)?
+    })
+}
+
+/// Where a changed node is. A node can count as changed because of a file that
+/// only describes it, such as the manifest of its module. Then that file is the
+/// location, not the file of the node.
+fn changed_location<'a>(
+    snapshots: impl IntoIterator<Item = &'a GraphSnapshot>,
+    changed: &BTreeSet<&str>,
+    changed_paths: &BTreeSet<&str>,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Option<SourceLocation>, HealthAnalysisError> {
+    let mut first = None;
+    for snapshot in snapshots {
+        for node in &snapshot.nodes {
+            check_cancelled(is_cancelled)?;
+            if !changed.contains(node.id.as_str()) {
+                continue;
+            }
+            let own = node_location(node)
+                .filter(|location| changed_paths.contains(location.path.as_str()));
+            let is_description = own.is_none();
+            let Some(location) = own.or_else(|| {
+                node_paths(&node.properties)
+                    .filter(|path| changed_paths.contains(path))
+                    .find_map(file_location)
+            }) else {
+                continue;
+            };
+            let order = (is_description, node.id.as_str());
+            if first.as_ref().is_none_or(|(known, _)| order < *known) {
+                first = Some((order, location));
+            }
+        }
+    }
+    Ok(first
+        .map(|(_, location)| location)
+        .or_else(|| changed_paths.iter().copied().find_map(file_location)))
+}
+
 /// Where a dependency of each cycle is written, by the number of the cycle. The
-/// dependencies of `changed` nodes come first. A cycle whose dependencies have
-/// no evidence is where one of its nodes is.
+/// dependencies written in `changed_paths` come first. A cycle whose
+/// dependencies have no evidence is where one of its nodes is.
 fn cycle_locations(
     snapshot: &GraphSnapshot,
     cycles: &[&Vec<String>],
-    changed: &BTreeSet<&str>,
-    budget: &mut HealthAnalysisBudget,
+    changed_paths: &BTreeSet<&str>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<BTreeMap<usize, SourceLocation>, HealthAnalysisError> {
     if cycles.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // A rank tells the unchanged nodes from the changed ones, then the place in
-    // the cycle.
     let mut steps = HashMap::<_, Vec<_>>::new();
     let mut members = BTreeSet::new();
     for (cycle, node_ids) in cycles.iter().enumerate() {
         for (place, source) in node_ids.iter().enumerate() {
-            budget.step(is_cancelled)?;
+            check_cancelled(is_cancelled)?;
             let target = &node_ids[(place + 1) % node_ids.len()];
-            let rank = (!changed.contains(source.as_str()), place);
             steps
                 .entry((source.as_str(), target.as_str()))
                 .or_default()
-                .push((cycle, rank));
+                .push((cycle, place));
             members.insert(source.as_str());
         }
     }
     let mut edges = HashMap::new();
     for edge in &snapshot.edges {
-        budget.step(is_cancelled)?;
+        check_cancelled(is_cancelled)?;
         if let Some(steps) = steps.get(&(edge.source.as_str(), edge.target.as_str())) {
             edges.insert(edge.id.as_str(), steps);
         }
     }
     let mut written = BTreeMap::new();
     for evidence in &snapshot.evidence {
-        budget.step(is_cancelled)?;
+        check_cancelled(is_cancelled)?;
         let Some(steps) = edges
             .get(evidence.owner_id.as_str())
             .filter(|_| evidence.owner_type == "edge")
         else {
             continue;
         };
-        for &(cycle, rank) in *steps {
-            budget.step(is_cancelled)?;
+        let Some(location) = evidence_location(
+            &evidence.path,
+            (evidence.start_line, evidence.start_column),
+            (evidence.end_line, evidence.end_column),
+        ) else {
+            continue;
+        };
+        for &(cycle, place) in *steps {
+            // A build can name the file that it generated.
             let order = (
-                rank,
+                evidence.kind != "source",
+                !changed_paths.contains(location.path.as_str()),
+                place,
                 evidence.path.as_str(),
                 evidence.start_line,
                 evidence.start_column,
             );
-            let first = written.entry(cycle).or_insert((order, evidence));
+            let first = written
+                .entry(cycle)
+                .or_insert_with(|| (order, location.clone()));
             if order < first.0 {
-                *first = (order, evidence);
+                *first = (order, location.clone());
             }
         }
     }
-    let nodes = node_locations([snapshot], &members, budget, is_cancelled)?;
+    let nodes = node_locations([snapshot], &members, is_cancelled)?;
     let mut locations = BTreeMap::new();
     for (cycle, node_ids) in cycles.iter().enumerate() {
-        budget.step(is_cancelled)?;
-        let location = written.get(&cycle).and_then(|(_, evidence)| {
-            Some(SourceLocation {
-                start_line: Some(evidence.start_line),
-                start_column: Some(evidence.start_column),
-                end_line: Some(evidence.end_line),
-                end_column: Some(evidence.end_column),
-                ..file_location(&evidence.path)?
-            })
-        });
+        check_cancelled(is_cancelled)?;
         let member = || {
-            let located = node_ids.iter().filter(|id| nodes.contains_key(id.as_str()));
-            let nearest = located.min_by_key(|id| !changed.contains(id.as_str()))?;
-            nodes.get(nearest.as_str()).cloned()
+            node_ids
+                .iter()
+                .filter_map(|id| nodes.get(id.as_str()))
+                .min_by_key(|location| !changed_paths.contains(location.path.as_str()))
+                .cloned()
         };
-        if let Some(location) = location.or_else(member) {
+        let evidence = written.remove(&cycle).map(|(_, location)| location);
+        if let Some(location) = evidence.or_else(member) {
             locations.insert(cycle, location);
         }
     }
@@ -951,7 +1019,11 @@ mod tests {
         };
         let mut before = empty_snapshot();
         before.nodes = vec![
-            node("file:a", "file", json!({"path": "src/a.js"})),
+            node(
+                "file:a",
+                "file",
+                json!({"path": "src/a.js", "manifest_path": "go.mod"}),
+            ),
             node("file:b", "file", json!({"path": "src/b.js"})),
             node("file:c", "file", json!({"path": "src/c.js"})),
             node(
@@ -980,6 +1052,11 @@ mod tests {
                 "source_span": {"start_line": 4, "start_column": 2}
             }),
         ));
+        after.nodes.push(node(
+            "build_unit:added",
+            "build_unit",
+            json!({"target_kind": "bin", "src_path": "src/bin/tool.rs"}),
+        ));
         after.edges.extend([
             edge("file:a", "file:b"),
             edge("package_instance:p", "package_instance:q"),
@@ -989,10 +1066,27 @@ mod tests {
             evidence("file:a", "file:b", "src/a.js", 3),
             evidence("file:b", "file:a", "src/b.js", 1),
         ];
-        let locate = |changed: &str, after: &GraphSnapshot| {
-            let changed = [changed.to_owned()];
-            let comparability = AuditComparability::default();
-            let findings = analyze_changed_code(after, Some(&before), &changed, &comparability);
+        // A run has no place in the repository, and a build names its output.
+        for (kind, path) in [("runtime", ""), ("build", "dist/a.js")] {
+            let mut observed = evidence("file:a", "file:b", path, 1);
+            observed.kind = kind.to_owned();
+            after.evidence.push(observed);
+        }
+        let locate = |changed: &str, path: &str, after: &GraphSnapshot| {
+            let findings = analyze_changed_code_with_boundary_ids_cancellable(
+                after,
+                Some(&before),
+                &[changed.to_owned()],
+                &AuditComparability::default(),
+                AuditAnalysisOptions {
+                    changed_paths: &BTreeSet::from([path]),
+                    new_boundary_violations: &NewBoundaryViolations::new(),
+                    maximum_findings: usize::MAX,
+                    maximum_work: usize::MAX,
+                },
+                || false,
+            )
+            .expect("unbounded analysis succeeds");
             let mut located = findings
                 .into_iter()
                 .map(|finding| {
@@ -1010,8 +1104,9 @@ mod tests {
         };
         let packages = "package_instance:p->package_instance:q";
         assert_eq!(
-            locate("file:a", &after),
+            locate("file:a", "src/a.js", &after),
             expect(&[
+                ("build_unit:added", "src/bin/tool.rs", None),
                 ("file:a", "src/a.js", None),
                 ("file:a->file:b", "src/a.js", Some(3)),
                 (packages, "pkg/p/package.json", None),
@@ -1021,16 +1116,21 @@ mod tests {
         );
         // The dependency of the changed file comes first, whatever its place is.
         assert_eq!(
-            locate("file:b", &after)[1],
+            locate("file:b", "src/b.js", &after)[2],
             expect(&[("file:b", "src/b.js", None)])[0]
         );
         assert_eq!(
-            locate("file:b", &after)[0],
+            locate("file:b", "src/b.js", &after)[1],
             expect(&[("file:a->file:b", "src/b.js", Some(1))])[0]
+        );
+        // The file did not change. Its module did.
+        assert_eq!(
+            locate("file:a", "go.mod", &after)[1],
+            expect(&[("file:a", "go.mod", None)])[0]
         );
         after.evidence.clear();
         assert_eq!(
-            locate("file:b", &after)[0],
+            locate("file:b", "src/b.js", &after)[1],
             expect(&[("file:a->file:b", "src/b.js", None)])[0]
         );
     }
@@ -1076,6 +1176,7 @@ mod tests {
             &changed,
             &AuditComparability::default(),
             AuditAnalysisOptions {
+                changed_paths: &BTreeSet::new(),
                 new_boundary_violations: &violations,
                 maximum_findings: usize::MAX,
                 maximum_work: usize::MAX,

@@ -306,7 +306,7 @@ pytest はテストに import がなくても `conftest.py` を読み込みま�
 | `new-cycle` | 循環を作る依存を書いた行。変更したファイルの依存を優先します。根拠の行がない依存だけの循環では、循環に入っているファイルか、パッケージのマニフェスト |
 | `new-boundary-violation` | 違反の最初の根拠の行 |
 | `public-api-change` | 公開面の宣言。削除したものは、比較元のスナップショットでの位置 |
-| `wide-blast-radius` | 変更したファイルかシンボルの 1 つ |
+| `wide-blast-radius` | 変更したファイルかシンボルの 1 つ。`go.mod` のように、ほかのファイルの所属を決めるファイルだけを変えたときは、そのファイル |
 
 比較元のスナップショットがなく、循環、境界、公開 API を比べられなかったという知らせは、SARIF では `results` ではなく `runs[].invocations[].toolExecutionNotifications` に入ります。JSON とテキストでは、これまでどおり指摘として表示します。
 

@@ -42,7 +42,7 @@ use crate::{
         },
     },
     impact::{
-        GitChangedSet, is_resource_exhausted, map_changed_set_cancellable,
+        GitChangedSet, indexed_paths, is_resource_exhausted, map_changed_set_cancellable,
         read_git_changed_set_cancellable, read_git_churn_cancellable,
     },
     partial_snapshot::load_hotspot_records,
@@ -984,6 +984,8 @@ impl DepgraphService {
             }
         }
         let changed_nodes = changed_nodes.into_iter().collect::<Vec<_>>();
+        let changed_paths = indexed_paths(&scope.changed_set, || Ok(()))
+            .map_err(DepgraphServiceError::graph_query)?;
         let findings = bound_findings(
             analyze_changed_code_with_boundary_ids_cancellable(
                 scope.after.snapshot(),
@@ -991,6 +993,7 @@ impl DepgraphService {
                 &changed_nodes,
                 &scope.comparability,
                 AuditAnalysisOptions {
+                    changed_paths: &changed_paths,
                     new_boundary_violations: &scope.new_boundary_violations,
                     maximum_findings: MAX_HEALTH_FINDINGS,
                     maximum_work: MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
