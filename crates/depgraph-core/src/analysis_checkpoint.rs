@@ -1850,7 +1850,7 @@ mod tests {
         std::thread::spawn(move || {
             let is_held = store.holds_payload(&key(), "digest").ok();
             let is_absent = store.read_raw(&key()).is_ok_and(|events| events.is_none());
-            sender.send((is_held, is_absent, store.read_completed_scan()))
+            let _ = sender.send((is_held, is_absent, store.read_completed_scan()));
         });
         let observed = finished.recv_timeout(std::time::Duration::from_secs(30))?;
         assert_eq!(observed, (Some(false), true, None));

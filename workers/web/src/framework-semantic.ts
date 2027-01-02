@@ -1,4 +1,4 @@
-import { canonicalJson, stableId } from "./ids";
+import { canonicalJson, compareById, stableId } from "./ids";
 import { appendGroupedItem, mergeConsistentRecord, objectValue, stringValue } from "./semantic-validation-utils";
 import {
   canonicalizeCondition,
@@ -10,6 +10,7 @@ import {
   type DependencySite,
   type Evidence,
   type GraphEdge,
+  type Diagnostic,
   type GraphNode,
   type FrameworkCompletenessEntry,
   type FrameworkSemanticSummary,
@@ -18,7 +19,9 @@ import {
   type ResolutionStatus,
 } from "./types";
 
-export function frameworkEnvironmentCondition(environment: "server" | "browser", properties: Record<string, string> = {}): Condition {
+export type ExecutionEnvironment = "browser" | "server";
+
+export function frameworkEnvironmentCondition(environment: ExecutionEnvironment, properties: Record<string, string> = {}): Condition {
   return canonicalizeCondition({
     op: "all",
     conditions: [
@@ -387,6 +390,23 @@ function nodeProfileId(options: FrameworkSemanticDeltaOptions): string {
   return options.nodeProfileId ?? options.profileId;
 }
 
+type FrameworkDiagnostic = Omit<Diagnostic, "id">;
+
+/** The records that a framework collector found, in a canonical order. */
+export function frameworkSemanticResult(
+  records: FrameworkSemanticRelationStore & { readonly nodes: ReadonlyMap<string, GraphNode> },
+  diagnostics: readonly FrameworkDiagnostic[],
+): { delta: FrameworkSemanticDelta; diagnostics: FrameworkDiagnostic[] } {
+  const sorted = <Item extends { id: string }>(items: ReadonlyMap<string, Item>): Item[] => (
+    [...items.values()].sort(compareById)
+  );
+  const orderOf = ({ path, code, message }: FrameworkDiagnostic): string => `${path ?? ""}\0${code}\0${message}`;
+  return {
+    delta: { nodes: sorted(records.nodes), sites: sorted(records.sites), edges: sorted(records.edges) },
+    diagnostics: [...diagnostics].sort((left, right) => compareUtf8(orderOf(left), orderOf(right))),
+  };
+}
+
 export interface FrameworkSemanticRelationStore {
   readonly sites: Map<string, DependencySite>;
   readonly edges: Map<string, GraphEdge>;
@@ -611,7 +631,8 @@ function validSourceKind(kind: string, source: GraphNode): boolean {
   if (["parent_route", "before_load"].includes(kind)) return source.kind === "route";
   if (["navigates_to", "masks_to", "rpc_call"].includes(kind)) return ["component", "route", "symbol"].includes(source.kind);
   if (kind === "client_stub_for") return source.kind === "symbol";
-  if (kind === "handled_by" || kind === "uses_middleware") return source.kind === "route" || source.kind === "server_function";
+  if (kind === "handled_by") return source.kind === "route" || source.kind === "server_function";
+  if (kind === "uses_middleware") return ["route", "server_function", "middleware"].includes(source.kind);
   if (isCodeLinkKind(kind)) return CODE_LINK_SOURCE_KINDS.has(source.kind);
   return false;
 }

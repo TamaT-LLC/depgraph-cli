@@ -421,12 +421,27 @@ func (e *goSemanticExtractor) packageNodeID(pkg goTypedPackage) string {
 		return exact[0]
 	}
 	if len(fallback) == 0 {
-		return e.state.workspaceNodeID
+		return e.unemittedPackageNodeID(pkg)
 	}
 	if len(fallback) > 1 {
 		sort.Strings(fallback)
 	}
 	return fallback[0]
+}
+
+// unemittedPackageNodeID identifies a package that this stream has no node for.
+// A unit declares the packages it imports from other modules, and the IDs of
+// their initializers and closures derive from the package node ID, so they must
+// name the node that the unit owning the package emits.
+func (e *goSemanticExtractor) unemittedPackageNodeID(pkg goTypedPackage) string {
+	if e.state.analysisUnit == nil {
+		return e.state.workspaceNodeID
+	}
+	importPath := pkg.PkgPath
+	if pkg.ForTest != "" {
+		importPath = pkg.ForTest
+	}
+	return e.state.packageNodeID(pkg.ModulePath, pkg.ModuleRelativeDir, importPath)
 }
 
 func goSemanticPackageLocator(pkg goTypedPackage) string {

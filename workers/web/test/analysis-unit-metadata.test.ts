@@ -83,6 +83,37 @@ test("an unreadable TypeScript config chain is reported and leaves the unit inco
   }
 });
 
+test("a pnpm workspace file that is not read is reported and leaves the scan incomplete", async (context) => {
+  const { root, files } = await writeProject(context, {
+    "package.json": MANIFEST,
+    "pnpm-workspace.yaml": "packages:\n  - *shared\n",
+    "packages/a/package.json": JSON.stringify({ name: "a" }),
+    "packages/a/main.ts": "export const x = 1;\n",
+  });
+  const model = await scan(root, files);
+  const reported = model.diagnostics.filter((diagnostic) => diagnostic.code === "web.pnpm_workspace_unsupported");
+  assert.deepEqual(reported.map((diagnostic) => [diagnostic.severity, diagnostic.path]), [["error", "pnpm-workspace.yaml"]]);
+  const standalone = model.diagnostics.find((diagnostic) => diagnostic.code === "web.package_manifest_standalone");
+  assert.match(standalone?.message ?? "", /not selected by the workspace patterns that were read/u);
+  assert.equal(model.coverage.completeness.includes("syntax-complete"), false);
+});
+
+test("a package that an ignored workspace pattern may select is incomplete", async (context) => {
+  const project = await writeProject(context, {
+    "pnpm-workspace.yaml": "packages:\n  - 'packages/@(a|b)'\n",
+    "packages/a/package.json": MANIFEST,
+    "packages/a/main.ts": "export const x = 1;\n",
+  });
+  const result = await scanUnit(project, {
+    unitRoot: "packages/a",
+    source: "packages/a/main.ts",
+    auxiliary: ["packages/a/package.json", "pnpm-workspace.yaml"],
+  });
+  assert.ok(result.diagnostics.some((line) => line.startsWith("web.workspace_pattern_unsupported pnpm-workspace.yaml:")));
+  assert.deepEqual(result.completeness, []);
+  assert.ok(result.reasons.includes("project_metadata_unresolved"));
+});
+
 test("shared metadata problems are reported by their owner and keep every reader incomplete", async (context) => {
   const project = await writeProject(context, {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
