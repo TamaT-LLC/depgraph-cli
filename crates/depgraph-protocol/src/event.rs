@@ -266,14 +266,15 @@ pub enum GraphObject<'a> {
 
 impl GraphObject<'_> {
     /// Appends the JSON text of the event that adds this object to `json`, as
-    /// serde_json writes the [`ProtocolEvent`] with the fields of `common`.
-    pub fn write_event_json(self, json: &mut Vec<u8>, common: &CommonFields) {
+    /// serde_json writes the [`ProtocolEvent`] with the fields of `common` and
+    /// with `seq`.
+    pub fn write_event_json(self, json: &mut Vec<u8>, common: &CommonFields, seq: u64) {
         match self {
-            Self::Node(node) => write_event(json, GraphEventKind::Node, common, node),
-            Self::Site(site) => write_event(json, GraphEventKind::Site, common, site),
-            Self::Edge(edge) => write_event(json, GraphEventKind::Edge, common, edge),
+            Self::Node(node) => write_event(json, GraphEventKind::Node, common, seq, node),
+            Self::Site(site) => write_event(json, GraphEventKind::Site, common, seq, site),
+            Self::Edge(edge) => write_event(json, GraphEventKind::Edge, common, seq, edge),
             Self::Diagnostic(diagnostic) => {
-                write_event(json, GraphEventKind::Diagnostic, common, diagnostic);
+                write_event(json, GraphEventKind::Diagnostic, common, seq, diagnostic);
             }
         }
     }
@@ -283,6 +284,7 @@ fn write_event(
     json: &mut Vec<u8>,
     kind: GraphEventKind,
     common: &CommonFields,
+    seq: u64,
     record: &impl Serialize,
 ) {
     let mut serializer = serde_json::Serializer::new(json);
@@ -292,7 +294,7 @@ fn write_event(
         fields.serialize_entry("scan_id", &common.scan_id)?;
         fields.serialize_entry("adapter", &common.adapter)?;
         fields.serialize_entry("adapter_version", &common.adapter_version)?;
-        fields.serialize_entry("seq", &common.seq)?;
+        fields.serialize_entry("seq", &seq)?;
         fields.serialize_entry(kind.record_key(), record)?;
         fields.end()
     });
@@ -387,7 +389,7 @@ mod tests {
             };
             graph_events.insert(event.event_name());
             let mut json = Vec::new();
-            object.write_event_json(&mut json, event.common());
+            object.write_event_json(&mut json, event.common(), event.common().seq);
             assert_eq!(json, serde_json::to_vec(&event).expect("typed event"));
         }
         assert_eq!(
