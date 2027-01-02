@@ -925,8 +925,15 @@ async function repositoryIdentity(
   return stableId("repository", { identity: "relative-package-manifests", manifests });
 }
 
-/** One diagnostic for each lockfile that leaves the package manager of a workspace open. */
-function ambiguousManagerIssues({ ambiguousLockfiles, conflict }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
+/** The lockfiles that leave the package manager of a workspace open, and the one that it does not read. */
+function managerIssues({ ambiguousLockfiles, conflict, unreadLockfile }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
+  if (unreadLockfile !== null) {
+    return [{
+      code: "web.lockfile_unsupported",
+      path: normalizeRelative(path.join(workspaceRoot, unreadLockfile)),
+      reason: `npm 12 and later do not read ${unreadLockfile}; rename it to package-lock.json for exact package versions`,
+    }];
+  }
   const where = workspaceRoot === "." ? "across lockfiles" : `in workspace ${workspaceRoot}`;
   const cause = conflict ?? `package manager is ambiguous ${where}: ${ambiguousLockfiles.join(", ")}`;
   return ambiguousLockfiles.map((file) => ({
@@ -2052,9 +2059,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   const scopeManifests = (scopeRoot: string): ScopeManifests => new Map((packagesByScope.get(scopeRoot) ?? [])
     .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
-  const rootDetection = detectManager(rootManifest, relativeFiles);
+  const rootDetection = await detectManager(root, rootManifest, relativeFiles);
   const { manager, lockfile } = rootDetection;
-  issues.push(...ambiguousManagerIssues(rootDetection, "."));
+  issues.push(...managerIssues(rootDetection, "."));
   if (lockfile === "bun.lockb") {
     issues.push({
       code: "web.lockfile_unsupported",
@@ -2117,9 +2124,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     }
     const scopeFiles = scopeLockFiles(relativeFiles, workspaceRoot);
     const scopeManifest = manifestLoads.get(workspaceRoot)?.manifest ?? null;
-    const detected = detectManager(scopeManifest, scopeFiles);
+    const detected = await detectManager(path.join(root, workspaceRoot), scopeManifest, scopeFiles);
     const scopeIssuesPath = (value: string): string => normalizeRelative(path.join(workspaceRoot, value));
-    issues.push(...ambiguousManagerIssues(detected, workspaceRoot));
+    issues.push(...managerIssues(detected, workspaceRoot));
     if (detected.lockfile === "bun.lockb") {
       issues.push({
         code: "web.lockfile_unsupported",

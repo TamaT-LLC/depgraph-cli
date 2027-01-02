@@ -390,6 +390,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `devEngines.packageManager` が配列で、ツールの名前が複数あるときは、そのうち1つだけが lockfile を持つ場合に使います。示したツールの lockfile がないときは、これまでどおり、ある lockfile を使います。`packageManager` もあるときは、配列に含まれていれば `packageManager` のツールを使います。
 - `packageManager` と `devEngines.packageManager` のツールが食い違うときは、どちらか1つだけが lockfile を持つ場合に、そのツールを使います。名前の挙がったツールの2つ以上が lockfile を持つときは、どれも使わず、診断 `web.package_manager_ambiguous` にツールの名前を出します。これまでは `packageManager` のツールを使っていました。
 
+## npm 12 では `npm-shrinkwrap.json` を読まない
+
+- `packageManager` か `devEngines.packageManager` が npm 12 以上を示すとき、`npm-shrinkwrap.json` ではなく `package-lock.json` から依存の版を決めます（#734）。これまでは npm の版を見ずに `npm-shrinkwrap.json` を優先し、npm 12 が入れない版を `exact` として記録していました。npm 11 以前を示すときの動きは変わりません。
+- npm の版がわからず、2つのファイルの中身が違うときは、どちらも使わず、診断 `web.package_manager_ambiguous` を2つのファイルに出します。依存の版は、宣言した範囲から仮に決めたものになります。
+- npm 12 以上で `npm-shrinkwrap.json` しかないときは、lockfile がないものとして扱い、診断 `web.lockfile_unsupported` で知らせます。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。
