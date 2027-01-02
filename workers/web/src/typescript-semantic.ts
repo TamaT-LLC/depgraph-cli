@@ -481,6 +481,11 @@ function memberName(node: PropertyName): string | null {
   return isComputedPropertyName(node) ? bracketedName(node) : propertyName(node);
 }
 
+/** Whether a member has no body, as an overload or an abstract method. Such a member is nothing without its name. */
+function isSignature(node: MethodDeclaration | MethodSignatureDeclaration): boolean {
+  return !("body" in node) || node.body === undefined;
+}
+
 function moduleName(node: ModuleDeclaration): string | null {
   return propertyName(node.name);
 }
@@ -648,6 +653,7 @@ function declarationCandidate(
       const declaration = node as MethodDeclaration;
       const name = memberName(declaration.name);
       if (name === null) skip(COMPUTED_MEMBER_SKIPPED, COMPUTED_NAME);
+      if (name === null && isSignature(declaration)) return null;
       return {
         ...common,
         graphKind: "symbol",
@@ -1079,8 +1085,7 @@ async function applyShadowedSymbols(
     addIssue(issues, issue(COMPUTED_MEMBER_SKIPPED, COMPUTED_NAME, candidate.source.relativePath));
     candidate.displayName = ANONYMOUS_FUNCTION;
     candidate.hasComputedName = true;
-    // A signature has no body, so it is nothing without its name.
-    if (candidate.node.kind === SyntaxKind.MethodSignature) candidate.type = null;
+    if (isSignature(candidate.node as MethodDeclaration | MethodSignatureDeclaration)) candidate.type = null;
   }
 }
 

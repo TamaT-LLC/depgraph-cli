@@ -4538,7 +4538,7 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
 });
 
 /** The calls of `close` by the kind and the name of their caller, and the issues about definitions. */
-async function closeCalls(context: TestContext, source: string): Promise<{ callers: string[]; issues: string[] }> {
+async function closeCalls(context: TestContext, source: string): Promise<{ callers: string[]; issues: string[]; anonymous: number }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-member-names-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));
   const files = [path.join(root, "package.json"), path.join(root, "main.ts")];
@@ -4551,6 +4551,7 @@ async function closeCalls(context: TestContext, source: string): Promise<{ calle
   };
   return {
     callers: model.sites.filter(({ kind, specifier }) => kind === "call" && specifier === "close").map((site) => `${callerOf(site.source)}: ${site.reason ?? "resolved"}`).sort(),
+    anonymous: model.nodes.filter(({ properties }) => properties.symbol_kind === "anonymous_function").length,
     issues: model.diagnostics.filter(({ code }) => code.startsWith("web.typescript_semantic_") && code.endsWith("_skipped")).map(({ code }) => code),
   };
 }
@@ -4569,6 +4570,7 @@ export interface Merged { [Symbol.iterator](): void } export class Merged { [Sym
 `), {
     callers: ["lit", "template", "1", "[Symbol.dispose]", "[Symbol.hasInstance]", "[Symbol.iterator]"].map((name) => `method ${name}: resolved`).sort(),
     issues: [],
+    anonymous: 0,
   });
 });
 
@@ -4577,16 +4579,20 @@ test("the calls in a method whose name only running the code can tell are its ow
   assert.deepEqual(await closeCalls(context, `
 const key = "a" + close();
 export class Resource { [key]() { close() } [Symbol.other]() { close() } }
-`), { callers: ["anonymous_function anonymous function: resolved", "anonymous_function anonymous function: resolved", "generated_module_initializer main.ts module initializer: resolved"], issues: [computed] });
+`), { callers: ["anonymous_function anonymous function: resolved", "anonymous_function anonymous function: resolved", "generated_module_initializer main.ts module initializer: resolved"], issues: [computed], anonymous: 2 });
+  const signatures = await closeCalls(context, `
+const key = "run"; export abstract class Signatures { [key](a: string): void; [key](a: number): void; [key](a: unknown) { close() } abstract ["x" + key](): void }
+`);
+  assert.deepEqual(signatures, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed], anonymous: 1 });
   const shadowed = await closeCalls(context, `
 export function shadow() { const Symbol = { dispose: "x" as const }; return class Inner { [Symbol.dispose]() { close() } } }
 `);
-  assert.deepEqual(shadowed, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed] });
+  assert.deepEqual(shadowed, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed], anonymous: 1 });
   // The TypeChecker knows that both are one member.
   const merged = await closeCalls(context, `
 const key = "run"; export interface Merged { run(): void } export class Merged { [key]() { close() } }
 `);
-  assert.deepEqual(merged, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed] });
+  assert.deepEqual(merged, { callers: ["anonymous_function anonymous function: resolved"], issues: [computed], anonymous: 1 });
 });
 
 test("two members that look alike do not discard the other definitions", async (context) => {
