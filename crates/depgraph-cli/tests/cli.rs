@@ -3684,6 +3684,44 @@ fn write_buildable_crate(directory: &Path) {
     fs::write(directory.join("src/lib.rs"), "").unwrap();
 }
 
+fn write_generating_build_script(directory: &Path) {
+    fs::write(
+        directory.join("build.rs"),
+        r#"fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/generated.rs"), "").unwrap();
+}
+"#,
+    )
+    .unwrap();
+}
+
+/// ビルドスクリプトを実行したパッケージ。ビルドするたびに 1 つ増える。
+fn build_script_sources(store_path: &Path) -> Vec<String> {
+    let store = depgraph_store::Store::open_read_only(store_path).unwrap();
+    let current = store.current_snapshot_id().unwrap().unwrap();
+    let snapshot = store.load_completed_snapshot(&current).unwrap();
+    let mut sources = snapshot
+        .edges
+        .into_iter()
+        .filter(|edge| edge.kind == "executes_build_script")
+        .map(|edge| edge.source)
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    sources
+}
+
+fn resolve_build(store_path: &Path, root: &Path) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(store_path)
+        .args(["resolve", "--build"])
+        .arg(root)
+        .args(["--allow-project-code", "--json"])
+        .assert()
+}
+
 #[test]
 fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     let temporary = tempfile::tempdir().unwrap();
@@ -3694,24 +3732,13 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
     for directory in [&monorepo, &package, &sibling] {
         write_buildable_crate(directory);
     }
-    let resolve = |store_path: &Path, root: &Path| {
-        Command::cargo_bin("depgraph")
-            .unwrap()
-            .arg("--store")
-            .arg(store_path)
-            .args(["resolve", "--build"])
-            .arg(root)
-            .args(["--allow-project-code", "--json"])
-            .assert()
-    };
-
     let store_path = temporary.path().join("monorepo.sqlite");
     seed_safe_rust_scan(
         &store_path,
         &monorepo.canonicalize().unwrap(),
         "apps/app/Cargo.toml",
     );
-    let inside = resolve(&store_path, &package).code(0);
+    let inside = resolve_build(&store_path, &package).code(0);
     let report: serde_json::Value = serde_json::from_slice(&inside.get_output().stdout).unwrap();
     assert_eq!(report["data"]["status"], "completed", "{report}");
     assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
@@ -3735,12 +3762,84 @@ fn build_accepts_a_package_inside_the_scanned_root_and_rejects_other_roots() {
         let current = |store: &depgraph_store::Store| store.current_snapshot_id().unwrap();
         let before = current(&depgraph_store::Store::open_read_only(&store_path).unwrap());
         assert!(before.is_some());
-        resolve(&store_path, target)
+        resolve_build(&store_path, target)
             .code(2)
             .stderr(predicate::str::contains("not found"));
         let store = depgraph_store::Store::open_read_only(&store_path).unwrap();
         assert_eq!(current(&store), before, "{name}");
         assert!(store.latest_build_audit().unwrap().is_none(), "{name}");
+    }
+}
+
+#[test]
+fn build_below_the_scanned_root_is_linked_to_the_built_package() {
+    let temporary = tempfile::tempdir().unwrap();
+    let monorepo = temporary.path().join("monorepo");
+    let store_path = temporary.path().join("monorepo.sqlite");
+    // 中身がまったく同じパッケージでも、互いの結果を使い回さない。
+    for directory in ["apps/app", "macro"] {
+        let directory = monorepo.join(directory);
+        write_buildable_crate(&directory);
+        write_generating_build_script(&directory);
+    }
+    seed_safe_rust_scan(
+        &store_path,
+        &monorepo.canonicalize().unwrap(),
+        "apps/app/Cargo.toml",
+    );
+    // 最初のパッケージに戻っても、スキャンし直さずにビルドできる。ビルドの結果は
+    // 置き換わらず、重なっていく。
+    for (directory, expected) in [
+        ("apps/app", ["package:app"].as_slice()),
+        ("macro", &["package:app", "package:macro"]),
+        ("apps/app", &["package:app", "package:app", "package:macro"]),
+    ] {
+        resolve_build(&store_path, &monorepo.join(directory)).code(0);
+        assert_eq!(build_script_sources(&store_path), expected, "{directory}");
+    }
+}
+
+#[test]
+fn a_workspace_and_its_member_can_be_built_from_one_scan() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let store_path = temporary.path().join("workspace.sqlite");
+    let member = workspace.join("member");
+    write_buildable_crate(&workspace);
+    write_buildable_crate(&member);
+    write_generating_build_script(&member);
+    // 名前をディレクトリと変えると、Cargo はどちらのビルドでも同じ名前を報告する。
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='app-core'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\n\n[package]\nname='supervisor-fixture'\nversion='0.1.0'\nedition='2024'\n\n[dependencies]\napp-core={path='member'}\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app-core\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"supervisor-fixture\"\nversion = \"0.1.0\"\ndependencies = [\n \"app-core\",\n]\n",
+    )
+    .unwrap();
+    seed_safe_rust_scan(
+        &store_path,
+        &workspace.canonicalize().unwrap(),
+        "member/Cargo.toml",
+    );
+    for (index, root) in [&workspace, &member, &workspace].into_iter().enumerate() {
+        resolve_build(&store_path, root).code(0);
+        assert_eq!(
+            build_script_sources(&store_path),
+            vec!["package:app"; index + 1]
+        );
     }
 }
 
@@ -4074,6 +4173,73 @@ fn consented_build_mode_runs_project_code_only_in_the_supervised_staging_area() 
         .assert()
         .code(2)
         .stderr(predicate::str::contains("does not exist"));
+}
+
+#[test]
+fn build_layers_over_a_scan_that_kept_the_stored_snapshot() {
+    use std::collections::BTreeMap;
+
+    use depgraph_store::{CacheKey, CacheLayer, Store};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("project");
+    write_buildable_crate(&root);
+    let root = root.canonicalize().unwrap();
+    let store_path = temporary.path().join("graph.sqlite");
+    seed_safe_rust_scan(&store_path, &root, "Cargo.toml");
+    let mut store = Store::open(&store_path).unwrap();
+    let snapshot = store.current_snapshot_id().unwrap().unwrap();
+    let dimension = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
+    let syntax = CacheKey::new(CacheLayer::Syntax, dimension("file_content", "unchanged"));
+    let semantic = CacheKey::new(CacheLayer::Semantic, dimension("syntax_key", &syntax.key));
+    for key in [&syntax, &semantic] {
+        store
+            .store_snapshot_cache(key, &snapshot, Some("safe-rust-scan"), None)
+            .unwrap();
+    }
+    store.start_scan("again", &root, false).unwrap();
+    let hit = store
+        .lookup_scan_cache(&syntax, &semantic, "again")
+        .unwrap()
+        .unwrap();
+    store
+        .promote_validated_scan_cache_hit("again", &hit)
+        .unwrap();
+    assert_eq!(
+        store.latest_successful_id().unwrap().as_deref(),
+        Some("again")
+    );
+    assert_eq!(store.current_snapshot_id().unwrap(), Some(snapshot.clone()));
+    drop(store);
+
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(&store_path)
+        .args(["resolve", "--build"])
+        .arg(&root)
+        .args(["--allow-project-code", "--json"])
+        .assert()
+        .code(0);
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["data"]["build_evidence"], "promoted", "{report}");
+    let mut store = Store::open(&store_path).unwrap();
+    let build = store.current_snapshot_id().unwrap().unwrap();
+    let record = store.completed_snapshot(&build).unwrap().unwrap();
+    assert_eq!(record.source_kind, "build");
+    assert_eq!(record.parent_snapshot_id, Some(snapshot));
+
+    // The build is kept as the latest one of the scan that it is based on.
+    store
+        .prune_anonymous_snapshots(depgraph_store::SnapshotRetentionOptions {
+            keep_recent_anonymous: 0,
+            prune_unreferenced_attempts: true,
+            include_runtime_sessions: false,
+            dry_run: false,
+            vacuum: depgraph_store::RetentionVacuumMode::None,
+        })
+        .unwrap();
+    assert_eq!(store.current_snapshot_id().unwrap(), Some(build));
 }
 
 #[test]
@@ -7590,6 +7756,43 @@ fn issue_423_health_repo() -> (
 }
 
 #[test]
+fn health_finding_pages_follow_their_cursor_to_the_last_finding() {
+    let (root, _cache, store_path, _revision) = issue_423_health_repo();
+    let run = |command: &[&str], options: &[&str]| -> serde_json::Value {
+        let assert = Command::cargo_bin("depgraph")
+            .unwrap()
+            .current_dir(root.path())
+            .arg("--store")
+            .arg(&store_path)
+            .args(command)
+            .args(["--kind", "unused-file", "--json"])
+            .args(options)
+            .assert()
+            .code(0);
+        serde_json::from_slice(&assert.get_output().stdout).unwrap()
+    };
+    for command in [&["health", "list"][..], &["cleanup"][..]] {
+        let full = run(command, &["--all"]);
+        let expected = full["data"]["findings"].as_array().unwrap();
+        assert!(expected.len() >= 2, "{command:?}: {expected:?}");
+
+        let mut paged = Vec::new();
+        let mut cursor = None::<String>;
+        for _ in 0..expected.len() {
+            let mut options = vec!["--max-items", "1"];
+            if let Some(cursor) = &cursor {
+                options.extend(["--cursor", cursor]);
+            }
+            let page = run(command, &options);
+            paged.extend(page["items"].as_array().unwrap().iter().cloned());
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(cursor, None, "{command:?}");
+        assert_eq!(&paged, expected, "{command:?}");
+    }
+}
+
+#[test]
 fn issue_423_health_cli_help_json_paging_and_baseline_transitions() {
     Command::cargo_bin("depgraph")
         .unwrap()
@@ -11018,6 +11221,136 @@ fn scan_text_reports_unit_reasons_and_examples() {
     assert!(!rescanned.contains("re-run "), "{rescanned}");
 }
 
+/// Only the batch that holds the routes detects the framework, and only one
+/// batch owns a config that can declare virtual routes.
+#[test]
+fn a_framework_package_split_into_source_batches_joins_into_one_profile() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    for (dependency, route, route_source, config, config_source, routes, reusable) in [
+        (
+            "next",
+            "app/page.tsx",
+            "export default function Page() { return null; }\n",
+            "next.config.ts",
+            "export default {};\n",
+            2,
+            2,
+        ),
+        (
+            "astro",
+            "src/pages/index.astro",
+            "<p>home</p>\n",
+            "astro.config.ts",
+            "export default {};\n",
+            2,
+            2,
+        ),
+        (
+            "@tanstack/react-router",
+            "src/routes/index.tsx",
+            "import { createFileRoute } from \"@tanstack/react-router\";\nexport const Route = createFileRoute(\"/\")({});\n",
+            "vite.config.ts",
+            "export default { virtualRouteConfig: { type: \"root\", children: [{ type: \"route\", path: \"virtual\", file: \"./src/lib/label.ts\" }] } };\n",
+            4,
+            0,
+        ),
+        (
+            "@tanstack/react-router",
+            "src/router.ts",
+            "import { createRootRoute } from \"@tanstack/react-router\";\nexport const root = createRootRoute();\nroot.addChildren([]);\n",
+            "vite.config.ts",
+            "export default {};\n",
+            1,
+            1,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let manifest = format!(
+            r#"{{"name":"site","private":true,"dependencies":{{"{dependency}":"1.0.0"}}}}"#
+        );
+        for (path, contents) in [
+            ("package.json", manifest.as_str()),
+            (config, config_source),
+            (route, route_source),
+            ("src/lib/label.ts", "export const label = \"a\";\n"),
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        // Returns the semantic batches, whether the framework is complete, and the graph.
+        let scan = |max_unit_source_files: u32| {
+            fs::write(
+                root.path().join(".depgraph.toml"),
+                format!(
+                    "schema_version = 1\n[scan]\nmax_unit_source_files = {max_unit_source_files}\n"
+                ),
+            )
+            .unwrap();
+            let store = cache.path().join(format!("{max_unit_source_files}.sqlite"));
+            let scan = workers_scan(&worker, root.path(), &store, &["--no-cache"], 0);
+            let batches = scan.report["analysis"]["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|unit| unit["stage"] == "semantic")
+                .count();
+            let graph = scan.graph.unwrap();
+            let ids = ["nodes", "edges"].map(|records| {
+                graph[records]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|record| record["id"].as_str().unwrap().to_owned())
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            let framework_complete = !scan.report["coverage"]["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("framework_semantic_incomplete"));
+            let route_nodes = graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["kind"] == "route")
+                .count();
+            assert_eq!(route_nodes, routes, "{dependency}");
+            (batches, framework_complete, ids)
+        };
+        let (whole_batches, whole_complete, whole_graph) = scan(100);
+        let (split_batches, split_complete, split_graph) = scan(1);
+        assert_eq!((whole_batches, split_batches), (1, 2), "{dependency}");
+        // The Router package is not installed, so its scan is never complete.
+        assert_eq!(whole_complete, dependency != "@tanstack/react-router");
+        assert!(!split_complete, "{dependency}");
+        assert_eq!(split_graph, whole_graph, "{dependency}");
+
+        // The gap that the split itself causes does not re-run a batch, but the
+        // missing Router package re-runs the batches that use it.
+        let rescan = || {
+            workers_scan(
+                &worker,
+                root.path(),
+                &cache.path().join("rescan.sqlite"),
+                &[],
+                0,
+            )
+            .report
+        };
+        rescan();
+        let reused = rescan()["analysis"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|unit| unit["stage"] == "semantic" && unit["reused"] == true)
+            .count();
+        assert_eq!(reused, reusable, "{dependency}");
+    }
+}
+
 /// A file system error other than absence can hide a package that exists, so
 /// the semantic result of that run is not stored even when its incompleteness
 /// would otherwise be reusable.
@@ -11067,5 +11400,137 @@ fn a_semantic_run_with_a_file_system_error_is_not_stored() {
         [("semantic".to_owned(), false), ("syntax".to_owned(), true)],
         "{:#}",
         second.report["analysis"]
+    );
+}
+
+/// `(kind, reason)` of every dependency finding in the current snapshot.
+fn dependency_findings(store: &Path) -> std::collections::BTreeSet<(String, String)> {
+    let output = Command::cargo_bin("depgraph")
+        .unwrap()
+        .arg("--store")
+        .arg(store)
+        .args(["cleanup", "--json"])
+        .args(["--kind", "unused-dependency"])
+        .args(["--kind", "test-only-dependency"])
+        .args(["--kind", "manifest-mismatch"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let listed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    listed["items"]
+        .as_array()
+        .expect("health items")
+        .iter()
+        .map(|item| {
+            let text = |key: &str| item[key].as_str().unwrap().to_owned();
+            (text("kind"), text("reason"))
+        })
+        .collect()
+}
+
+/// The Web worker records no site for `devDependencies`, so their absence from
+/// the graph is not a finding.
+#[test]
+fn web_dev_dependencies_are_not_dependency_findings() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("package.json");
+    fs::write(
+        &manifest,
+        r#"{"name":"app","version":"1.0.0","dependencies":{"idle":"1.0.0"},"devDependencies":{"used-tool":"1.0.0","idle-tool":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.path().join("index.test.ts"), "import \"used-tool\";\n").unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    let finding = |kind: &str, reason: &str| (kind.to_owned(), reason.to_owned());
+    let unused_idle = finding(
+        "unused-dependency",
+        "declared dependency has no graph usage edges: idle",
+    );
+    assert_eq!(
+        dependency_findings(&store),
+        [unused_idle.clone()].into_iter().collect()
+    );
+
+    // The snapshot still holds `idle` as a production dependency, and never held
+    // `added`.
+    fs::write(
+        &manifest,
+        r#"{"name":"app","version":"1.0.0","dependencies":{"added":"1.0.0"},"devDependencies":{"idle":"1.0.0"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        dependency_findings(&store),
+        [
+            unused_idle,
+            finding(
+                "manifest-mismatch",
+                "graph dependency site is absent from the request-fixed manifest: idle",
+            ),
+            finding(
+                "manifest-mismatch",
+                "manifest package.json declares added but the snapshot has no matching site",
+            ),
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
+/// The import of a workspace dependency resolves to a file of the package, or to
+/// nothing before the package is built. A computed import names no package.
+#[test]
+fn web_workspace_dependencies_are_used_by_the_imports_that_name_them() {
+    let Some(worker) = web_worker_for_e2e() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("package.json", r#"{"name":"root","private":true}"#),
+        ("pnpm-workspace.yaml", "packages:\n  - '*'\n"),
+        (
+            "app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"@demo/shared":"workspace:*","unbuilt":"workspace:*","idle":"workspace:*"}}"#,
+        ),
+        (
+            "app/index.ts",
+            "import { value } from \"@demo/shared\";\nimport \"unbuilt\";\nexport const load = (idle: string) => [value, import(idle)];\n",
+        ),
+        (
+            "shared/package.json",
+            r#"{"name":"@demo/shared","version":"1.0.0","main":"index.ts"}"#,
+        ),
+        ("shared/index.ts", "export const value = 1;\n"),
+        (
+            "unbuilt/package.json",
+            r#"{"name":"unbuilt","version":"1.0.0","main":"dist/index.js"}"#,
+        ),
+        (
+            "idle/package.json",
+            r#"{"name":"idle","version":"1.0.0","main":"index.ts"}"#,
+        ),
+        ("idle/index.ts", "export const idle = 1;\n"),
+    ] {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let store = cache.path().join("graph.sqlite");
+    workers_scan(&worker, root.path(), &store, &[], 0);
+    assert_eq!(
+        dependency_findings(&store),
+        [(
+            "unused-dependency".to_owned(),
+            "declared dependency has no graph usage edges: idle".to_owned(),
+        )]
+        .into_iter()
+        .collect()
     );
 }

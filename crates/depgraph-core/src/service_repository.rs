@@ -3758,10 +3758,7 @@ fn identity_from_metadata(metadata: &fs::Metadata) -> RepositoryFileIdentity {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{Read as _, Seek as _},
-        path::Path,
-    };
+    use std::path::Path;
 
     #[cfg(unix)]
     use std::{cell::RefCell, path::PathBuf};

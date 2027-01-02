@@ -1,6 +1,9 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { inventoryFiles, inventoryFilesFromManifest, readUtf8 } from "./fs";
+import { createInterface } from "node:readline";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { inventoryFiles, inventoryFilesFromManifest, readUtf8, startReadRecords } from "./fs";
 import { stableId } from "./ids";
 import {
   analysisUnitLogicalProfileId,
@@ -24,11 +27,13 @@ import {
 } from "./framework-semantic";
 import { StderrProgressReporter } from "./progress";
 import { exitWorkerAfterFlushing, writeNdjsonEvents } from "./worker-exit";
+import { openScanCache } from "./scan-cache";
 import { scan } from "./scanner";
 import {
   TYPESCRIPT_COMPILER_PROFILE_PROPERTIES,
   TYPESCRIPT_COMPILER_VERSION,
   TypeScriptProjectError,
+  type KeptCompiler,
 } from "./typescript-compiler";
 import {
   ADAPTER,
@@ -345,10 +350,11 @@ async function writeEvents(events: Iterable<unknown>): Promise<void> {
   await writeNdjsonEvents(events);
 }
 
-async function main(): Promise<void> {
+async function main(args: string[], keptCompiler?: KeptCompiler): Promise<void> {
+  startReadRecords();
   let options: Options | VersionOptions;
   try {
-    options = parseArgs(process.argv.slice(2));
+    options = parseArgs(args);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 2;
@@ -405,7 +411,10 @@ async function main(): Promise<void> {
       inventory_issues: inventory.issues.length,
     });
     if (analysisUnit !== null) await validateAnalysisUnitForRoot(root, inventory.files, analysisUnit);
-    const model = await scan(root, inventory.files, inventory.issues, progress, analysisUnit);
+    const model = await scan(
+      root, inventory.files, inventory.issues, progress, analysisUnit,
+      openScanCache(process.env.DEPGRAPH_WEB_SCAN_CACHE), keptCompiler,
+    );
     await writeEvents(deltaRequest === null
       ? eventsFor(model, root, options.scanId, analysisUnit)
       : deltaEventsFor(model, deltaRequest));
@@ -427,4 +436,50 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+/** Core sets it to `stdin` when it may ask the worker for more units after the first. */
+const UNIT_REQUESTS_ENV = "DEPGRAPH_ANALYSIS_UNIT_REQUESTS";
+/** Ends the output of a unit, on both stdout and stderr, when the worker waits for the next one. */
+const UNIT_FINISHED_LINE = "{\"analysis_unit_finished\":true}\n";
+
+function unitArguments(request: string): string[] {
+  const { analysis_unit: unit, inventory_file: inventory } = JSON.parse(request) as Record<string, unknown>;
+  if (typeof unit !== "string" || typeof inventory !== "string") {
+    throw new UsageError("an analysis unit request names its unit and its inventory");
+  }
+  return ["--analysis-unit", unit, "--inventory-file", inventory];
+}
+
+/** V8 only offers its collector to a context that is made after this flag. */
+function garbageCollector(): () => void {
+  setFlagsFromString("--expose-gc");
+  return runInNewContext("gc") as () => void;
+}
+
+/**
+ * Runs one unit after another, so the units share a compiler that already
+ * knows most of their files. It ends with the first unit that fails, like a
+ * worker for a single unit.
+ */
+async function runUnits(firstArgs: string[]): Promise<void> {
+  const keptCompiler: KeptCompiler = { open: null };
+  const collectGarbage = garbageCollector();
+  const runUnit = async (unitArgs: string[]): Promise<void> => {
+    await main(unitArgs, keptCompiler);
+    if (process.exitCode !== undefined) await exitWorkerAfterFlushing(Number(process.exitCode));
+    process.stdout.write(UNIT_FINISHED_LINE);
+    process.stderr.write(UNIT_FINISHED_LINE);
+    // V8 would let the heap grow by what the unit leaves behind, unit after
+    // unit. Core reads the output in the meantime.
+    collectGarbage();
+  };
+  await runUnit(firstArgs);
+  for await (const request of createInterface({ input: process.stdin })) {
+    // The later value of an argument counts.
+    await runUnit([...firstArgs, ...unitArguments(request)]);
+  }
+  await exitWorkerAfterFlushing(0);
+}
+
+const args = process.argv.slice(2);
+if (process.env[UNIT_REQUESTS_ENV] === "stdin" && args.includes("--analysis-unit")) await runUnits(args);
+else await main(args);

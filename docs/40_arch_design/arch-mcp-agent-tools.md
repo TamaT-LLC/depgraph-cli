@@ -1070,7 +1070,7 @@ RustのHIRがメモリ予算を超えてsyntax-onlyに落ちても、依存一�
 
 | Area | Evidence |
 | --- | --- |
-| Source | core `snapshot_analysis_degradations`がsnapshotのprofileを見る。`rust_hir_mode=syntax-only`のprofileを劣化とし、reasonsはprofile coverageの`rust-hir-*`（workerの`rust-hir-memory-budget`）と、coreが再実行時に書く`rust_hir_mode_reason`に対応する`rust-hir-syntax-only-fallback`（scan診断と同じcode）。profile ID順、最大256 profile、1 profileあたり最大16 reason |
+| Source | core `snapshot_analysis_degradations`がsnapshotのprofileを見る。`rust_hir_mode=syntax-only`のprofileを劣化とし、reasonsはprofile coverageの`rust-hir-*`（workerの`rust-hir-memory-budget`、`rust-hir-worker-exit`）と、coreが再実行時に書く`rust_hir_mode_reason`に対応する`rust-hir-syntax-only-fallback`（scan診断と同じcode）。profile ID順、最大256 profile、1 profileあたり最大16 reason |
 | Scope | 結果のedgeに関わるprofileだけではなく、snapshot全体で判定する。syntax-onlyで失われたedgeは結果に現れないため、結果のedgeから判定すると劣化を見落とす |
 | MCP | `AgentDependenciesResponse` / `AgentDependenciesSummaryResponse` / `AgentDependencyPathsResponse`に任意field `analysis_degradations`（`AgentAnalysisDegradation`の配列）を足す。空なら出力しないので、劣化のないsnapshotの応答とcursorは従来とbyte単位で同じ。fieldはbyte予算の固定部分に含めてpagingする。契約外のprofile ID / language / modeのentryと、契約外のreasonは省く |
 | CLI | `deps` / `dependents`の`--json`（paged / `--all`）はtop-levelに`analysis_degradations`を足し、テキスト出力は先頭に`degraded analysis:`の行を出す |

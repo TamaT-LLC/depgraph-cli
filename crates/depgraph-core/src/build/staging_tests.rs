@@ -406,6 +406,7 @@ fn cache_input(root: &Path) -> Result<BuildCacheInput> {
         fingerprint_build_source(root)?;
     Ok(BuildCacheInput {
         base_snapshot_id: "fixture-snapshot".to_owned(),
+        root_in_scan: String::new(),
         adapter: "fixture-adapter".to_owned(),
         adapter_version: "1".to_owned(),
         adapter_artifact_digest: "fixture-artifact".to_owned(),

@@ -5,7 +5,7 @@ import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { API, type Diagnostic as CompilerDiagnostic } from "typescript/unstable/async";
+import { API, type Diagnostic as CompilerDiagnostic, type Program, type Snapshot } from "typescript/unstable/async";
 import {
   isJSDocImportTag,
   isStringLiteral,
@@ -18,8 +18,10 @@ import {
   type SourceFile,
 } from "typescript/unstable/ast";
 import type { FileSystem, FileSystemEntries } from "typescript/unstable/fs";
+import { perSourceFile } from "./memoize";
 import { compareUtf8, type TypeScriptProjectSummary } from "./types";
 import { NOOP_PROGRESS, type ProgressReporter } from "./progress";
+import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
 import {
   extractTypeScriptRawDefinitionDelta,
   TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES,
@@ -115,8 +117,8 @@ export interface TypeScriptAnalysisOptions {
   externalDeclarations?: ReadonlyMap<string, ExternalDeclarationFile>;
   /** Contents of imported JSON files by path; they give types, and are never sources or roots. */
   jsonModules?: ReadonlyMap<string, string>;
-  /** Assigned static framework configs; retained for framework collectors only. */
-  frameworkConfigPaths?: ReadonlySet<string>;
+  /** Files that framework collectors read beside the owned sources: assigned static configs and parent routes. */
+  frameworkContextPaths?: ReadonlySet<string>;
   /** Bounded export names needed by framework entrypoints without import sites. */
   moduleExportPaths?: readonly (readonly string[])[];
   /** Source files whose AST/semantic DTOs may be returned to the scanner. */
@@ -134,9 +136,37 @@ export interface TypeScriptAnalysisOptions {
   astSelectionTruncated?: boolean;
   /** Syntax units defer semantic graph extraction to their semantic stage. */
   stage?: "syntax" | "semantic";
+  /** Shares project-wide diagnostics between units with the same compiler context. */
+  scanCache?: ScanCache;
+  /** Leaves the compiler open for the next analysis. Without it the compiler ends with this one. */
+  keptCompiler?: KeptCompiler | undefined;
   /** Caller validates the refined dependency delta once after module refinement. */
   deferDependencyValidation?: boolean;
 }
+
+/** A compiler process and everything that it can read. */
+interface OpenCompiler {
+  readonly api: API;
+  /** Whether it stays open for the next analysis. */
+  readonly stays: boolean;
+  files: ReadonlyMap<string, string>;
+  index: FileIndex;
+  /** The project that is open, built from exactly the current files. */
+  snapshot: Snapshot | null;
+}
+
+/** Holds the compiler that one analysis left open for the next one. */
+export interface KeptCompiler {
+  open: OpenCompiler | null;
+  /** Read once: it is a part of the worker, not of the repository. */
+  standardLibrary?: BundledStandardLibrary;
+}
+
+/**
+ * A compiler that stays keeps the garbage of earlier projects until its heap
+ * has doubled. It collects sooner, because it holds the memory for longer.
+ */
+const STAYING_COMPILER_ENVIRONMENT = { GOGC: "40" };
 
 /**
  * A parser-confirmed source range whose dependency is erased from runtime
@@ -171,7 +201,7 @@ export function missingModuleSpecifier(code: number, message: string): string | 
 
 export class TypeScriptProjectAnalysis extends Map<string, TypeScriptSyntaxDiagnostic[]> {
   readonly semanticSourceFiles = new Map<string, SourceFile>();
-  readonly frameworkConfigSourceFiles = new Map<string, SourceFile>();
+  readonly frameworkContextSourceFiles = new Map<string, SourceFile>();
   readonly typeOnlyDependencyRanges = new Map<string, TypeOnlyDependencyRange[]>();
   readonly commentDependencies = new Map<string, CommentDependency[]>();
   readonly importTypeModuleSpans = new Map<string, Array<{ startOffset: number; endOffset: number }>>();
@@ -403,7 +433,22 @@ function addDirectory(
   }
 }
 
-function virtualFileSystem(files: ReadonlyMap<string, string>): FileSystem {
+async function standardLibraryFor(
+  kept: KeptCompiler | undefined,
+  load: () => Promise<BundledStandardLibrary>,
+): Promise<BundledStandardLibrary> {
+  const library = kept?.standardLibrary ?? await load();
+  if (kept !== undefined) kept.standardLibrary = library;
+  return library;
+}
+
+/** The files that the compiler can read, by path key. */
+interface FileIndex {
+  readonly content: ReadonlyMap<string, string>;
+  readonly directories: ReadonlyMap<string, FileSystemEntries>;
+}
+
+function indexFiles(files: ReadonlyMap<string, string>): FileIndex {
   const content = new Map<string, string>();
   const directories = new Map<string, { path: string; files: Set<string>; directories: Set<string> }>();
   for (const [file, source] of files) {
@@ -420,12 +465,17 @@ function virtualFileSystem(files: ReadonlyMap<string, string>): FileSystem {
       directories: [...entry.directories].sort(),
     });
   }
+  return { content, directories: sortedEntries };
+}
+
+/** The client takes each function once, so they look up the current files. */
+function virtualFileSystem(current: () => FileIndex): FileSystem {
   const emptyEntries: FileSystemEntries = { files: [], directories: [] };
   return {
-    readFile: (fileName): string | null => content.get(pathKey(fileName)) ?? null,
-    fileExists: (fileName): boolean => content.has(pathKey(fileName)),
-    directoryExists: (directoryName): boolean => directories.has(pathKey(directoryName)),
-    getAccessibleEntries: (directoryName): FileSystemEntries => sortedEntries.get(pathKey(directoryName)) ?? emptyEntries,
+    readFile: (fileName): string | null => current().content.get(pathKey(fileName)) ?? null,
+    fileExists: (fileName): boolean => current().content.has(pathKey(fileName)),
+    directoryExists: (directoryName): boolean => current().directories.has(pathKey(directoryName)),
+    getAccessibleEntries: (directoryName): FileSystemEntries => current().directories.get(pathKey(directoryName)) ?? emptyEntries,
     // Returning a value for every request prevents fallback to the native
     // filesystem while retaining the compiler's normal lexical path rules.
     realpath: (fileName): string => path.normalize(path.resolve(fileName)),
@@ -462,9 +512,12 @@ function replaceProcessEnvironment(environment: NodeJS.ProcessEnv): void {
   }
 }
 
-async function withNeutralEnvironment<T>(operation: () => Promise<T>): Promise<T> {
+async function withNeutralEnvironment<T>(
+  additions: Readonly<Record<string, string>>,
+  operation: () => Promise<T>,
+): Promise<T> {
   const original = { ...process.env };
-  replaceProcessEnvironment(neutralEnvironment(original));
+  replaceProcessEnvironment({ ...neutralEnvironment(original), ...additions });
   try {
     return await operation();
   } finally {
@@ -520,7 +573,7 @@ interface SyntaxTypeDependencies {
   jsDocImports: CommentDependency[];
 }
 
-function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
+function findTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies {
   const ranges: TypeOnlyDependencyRange[] = [];
   const jsDocImports: CommentDependency[] = [];
   const visited = new WeakSet<object>();
@@ -556,6 +609,8 @@ function collectTypeDependencies(sourceFile: SourceFile): SyntaxTypeDependencies
   visit(sourceFile);
   return { ranges: deduplicateTypeOnlyRanges(ranges), jsDocImports: effectiveJSDocImports(sourceFile, jsDocImports) };
 }
+
+const collectTypeDependencies = perSourceFile(findTypeDependencies);
 
 /** A referenced path is relative to its file also when it does not start with a dot. */
 function referencedPathSpecifier(fileName: string): string {
@@ -752,12 +807,18 @@ function withTimeout<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
-async function runCompilerOperation<T>(api: API, operation: Promise<T>, timeoutMs: number): Promise<T> {
+async function runCompilerOperation<T>(
+  api: API,
+  operation: Promise<T>,
+  timeoutMs: number,
+  keepOpen = false,
+): Promise<T> {
   const lifecycle = monitorCompilerLifecycle(api);
   let retainedChild: ChildProcess | undefined;
   try {
     const result = await withTimeout(Promise.race([operation, lifecycle.failure]), timeoutMs);
     lifecycle.stop();
+    if (keepOpen) return result;
     retainedChild = compilerProcess(api);
     await closeCompiler(api, false, retainedChild);
     return result;
@@ -856,6 +917,87 @@ function addExternalDeclarations(
   return externalDeclarationTargets;
 }
 
+function startCompiler(compiler: string, stays: boolean): OpenCompiler {
+  const open: OpenCompiler = {
+    api: new API({
+      cwd: NEUTRAL_CWD,
+      fs: virtualFileSystem(() => open.index),
+      tsserverPath: compiler,
+    }),
+    stays,
+    files: new Map(),
+    index: indexFiles(new Map()),
+    snapshot: null,
+  };
+  return open;
+}
+
+/** The first request starts the compiler, which inherits the environment. */
+async function firstSnapshot(compiler: OpenCompiler): Promise<Snapshot> {
+  return await withNeutralEnvironment(
+    compiler.stays ? STAYING_COMPILER_ENVIRONMENT : {},
+    () => compiler.api.updateSnapshot({ openProjects: [VIRTUAL_CONFIG] }),
+  );
+}
+
+async function nextSnapshot(compiler: OpenCompiler, previous: Snapshot, fileChanges: FileChanges): Promise<Snapshot> {
+  const next = await compiler.api.updateSnapshot({ openProjects: [VIRTUAL_CONFIG], fileChanges });
+  await previous.dispose();
+  return next;
+}
+
+/**
+ * Opens the project that `files` describe. A compiler that is still open keeps
+ * what it knows of unchanged files, and the whole project when no file changed.
+ */
+async function openProject(compiler: OpenCompiler, files: ReadonlyMap<string, string>): Promise<Snapshot> {
+  const previous = compiler.snapshot;
+  const fileChanges = changedFiles(compiler.files, files);
+  if (previous !== null && isUnchanged(fileChanges)) return previous;
+  compiler.files = files;
+  compiler.index = indexFiles(files);
+  compiler.snapshot = await (previous === null
+    ? firstSnapshot(compiler)
+    : nextSnapshot(compiler, previous, fileChanges));
+  return compiler.snapshot;
+}
+
+/**
+ * Runs an analysis in the compiler that the one before left open, or in a new
+ * one. Afterwards the compiler stays open if there is a place to keep it. One
+ * that fails is closed.
+ */
+async function withCompiler(
+  compiler: string,
+  kept: KeptCompiler | undefined,
+  timeoutMs: number,
+  analyze: (open: OpenCompiler) => Promise<void>,
+): Promise<void> {
+  const place = kept ?? { open: null };
+  const open = place.open ?? startCompiler(compiler, kept !== undefined);
+  place.open = null;
+  await runCompilerOperation(open.api, analyze(open), timeoutMs, open.stays);
+  place.open = open;
+}
+
+type FileChanges = Record<"created" | "changed" | "deleted", string[]>;
+
+function isUnchanged(changes: FileChanges): boolean {
+  return Object.values(changes).every((files) => files.length === 0);
+}
+
+function changedFiles(
+  previous: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+): FileChanges {
+  const files = [...current.keys()];
+  return {
+    created: files.filter((file) => !previous.has(file)),
+    changed: files.filter((file) => previous.has(file) && previous.get(file) !== current.get(file)),
+    deleted: [...previous.keys()].filter((file) => !current.has(file)),
+  };
+}
+
 /** Run one trusted native TypeScript Program and TypeChecker for one scan. */
 async function analyzeTypeScriptProjectInner(
   sources: ReadonlyMap<string, string>,
@@ -871,9 +1013,9 @@ async function analyzeTypeScriptProjectInner(
   const compiler = testRuntime?.compiler ?? await resolveTypeScriptCompiler();
   let standardLibrary: BundledStandardLibrary;
   try {
-    standardLibrary = await loadBundledStandardLibrary(
-      compiler,
-      testRuntime?.standardLibraryRoot,
+    standardLibrary = await standardLibraryFor(
+      options.keptCompiler,
+      () => loadBundledStandardLibrary(compiler, testRuntime?.standardLibraryRoot),
     );
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -938,20 +1080,45 @@ async function analyzeTypeScriptProjectInner(
     files: configFiles,
   })}\n`);
 
-  const api = new API({
-    cwd: NEUTRAL_CWD,
-    fs: virtualFileSystem(virtualFiles),
-    tsserverPath: compiler,
-  });
+  const standardLibraryKeys = new Set([...standardLibrary.files.keys()].map(pathKey));
+  const internalRootKey = pathKey(internalRoot);
+  const workerOwnedKeys = new Set([internalRootKey, pathKey(VIRTUAL_CONFIG)]);
+  const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys(), ...jsonModuleKeys]);
+  const checkTypes = async (program: Program): Promise<TypeScriptSemanticDiagnostic[]> => {
+    if (options.stage === "syntax") return [];
+    // These files, the compiler config among them, are all that the compiler reads.
+    const shared = (options.scanCache ?? NO_SCAN_CACHE)<TypeScriptSemanticDiagnostic[]>("diagnostics", [...virtualFiles].flat());
+    const cached = shared.read();
+    if (cached !== undefined) return cached;
+    const diagnostics = (await Promise.all([
+      program.getProgramDiagnostics(),
+      program.getGlobalDiagnostics(),
+      program.getSemanticDiagnostics(),
+    ])).flat().map((diagnostic) => semanticDiagnostic(
+      diagnostic,
+      sources,
+      virtualToRelative,
+      allowedCompilerFiles,
+      standardLibrary.root,
+    ));
+    shared.write(diagnostics);
+    return diagnostics;
+  };
   progress.complete("typescript_compiler_setup", { source_files: sources.size });
-  const operation = (async (): Promise<void> => {
+  const operation = async (openCompiler: OpenCompiler): Promise<void> => {
     progress.start("typescript_project_open", { source_files: sources.size });
-    const snapshot = await withNeutralEnvironment(() => api.updateSnapshot({ openProjects: [VIRTUAL_CONFIG] }));
+    const snapshot = await openProject(openCompiler, virtualFiles);
     try {
       const projects = snapshot.getProjects();
       if (projects.length !== 1) throw new Error(`TypeScript native project analysis opened ${projects.length} projects instead of one neutral project`);
       const project = projects[0]!;
       progress.complete("typescript_project_open", { source_files: sources.size });
+      // The diagnostics take about as long as the graph extraction below, and
+      // its TypeChecker queries do not change them, not even which declaration
+      // of a cycle is reported, so the compiler works on both at the same time.
+      const pendingDiagnostics = checkTypes(project.program);
+      // An earlier failure of the extraction is reported instead.
+      pendingDiagnostics.catch(() => undefined);
       // The async compiler API does not expose the serialized AST payload
       // size. Report the exact UTF-8 source payload corresponding to the ASTs
       // admitted to the transfer boundary. The complete source map remains in
@@ -1026,7 +1193,7 @@ async function analyzeTypeScriptProjectInner(
             throw new Error(`TypeScript native project analysis returned an AST that disagrees with the confined inventory (${sourceMismatches.join(",")}) for ${relativePath}`);
           }
           sourceFiles.set(relativePath, sourceFile);
-          if (options.frameworkConfigPaths?.has(relativePath)) result.frameworkConfigSourceFiles.set(relativePath, sourceFile);
+          if (options.frameworkContextPaths?.has(relativePath)) result.frameworkContextSourceFiles.set(relativePath, sourceFile);
           if (options.sourcePaths === undefined || options.sourcePaths.has(relativePath)) {
             result.semanticSourceFiles.set(relativePath, sourceFile);
           }
@@ -1047,13 +1214,9 @@ async function analyzeTypeScriptProjectInner(
           }
         }
       }
-      const internalRootKey = pathKey(internalRoot);
       if (sources.size === 0 && !actualRoots.has(internalRootKey)) {
         throw new Error("TypeScript native project analysis omitted its worker-owned empty root");
       }
-      const standardLibraryKeys = new Set([...standardLibrary.files.keys()].map(pathKey));
-      const workerOwnedKeys = new Set([internalRootKey, pathKey(VIRTUAL_CONFIG)]);
-      const allowedCompilerFiles = new Set([...standardLibraryKeys, ...workerOwnedKeys, ...externalDeclarationTargets.keys(), ...jsonModuleKeys]);
       const programFiles = await project.program.getSourceFileNames();
       for (const file of programFiles) {
         const key = pathKey(file);
@@ -1182,7 +1345,8 @@ async function analyzeTypeScriptProjectInner(
         }
         // Context-only SourceFile objects are no longer needed once both raw
         // semantic DTOs have been extracted. Owned ASTs remain reachable only
-        // through semanticSourceFiles for framework collectors.
+        // through semanticSourceFiles for framework collectors. A compiler that
+        // stays keeps the others for the next analysis.
         semanticSources.length = 0;
         sourceFiles.clear();
       } else {
@@ -1194,20 +1358,7 @@ async function analyzeTypeScriptProjectInner(
         + result.dependencyGraph.typeCheckerQueries
         + dependencyValidationQueryBudget.value;
       progress.start("typescript_semantic_diagnostics", { source_files: sources.size });
-      const rawDiagnostics = options.stage === "syntax"
-        ? []
-        : (await Promise.all([
-          project.program.getProgramDiagnostics(),
-          project.program.getGlobalDiagnostics(),
-          project.program.getSemanticDiagnostics(),
-        ])).flat();
-      const diagnostics = rawDiagnostics.map((diagnostic) => semanticDiagnostic(
-        diagnostic,
-        sources,
-        virtualToRelative,
-        allowedCompilerFiles,
-        standardLibrary.root,
-      ));
+      const diagnostics = await pendingDiagnostics;
       progress.complete("typescript_semantic_diagnostics", {
         diagnostics: diagnostics.length,
         source_files: sources.size,
@@ -1243,10 +1394,10 @@ async function analyzeTypeScriptProjectInner(
         semanticIssues: options.stage === "syntax" ? 0 : result.definitionGraph.issues.length + result.dependencyGraph.issues.length,
       };
     } finally {
-      await snapshot.dispose();
+      if (!openCompiler.stays) await snapshot.dispose();
     }
-  })();
-  await runCompilerOperation(api, operation, testRuntime?.timeoutMs ?? COMPILER_TIMEOUT_MS);
+  };
+  await withCompiler(compiler, options.keptCompiler, testRuntime?.timeoutMs ?? COMPILER_TIMEOUT_MS, operation);
   for (const diagnostics of result.values()) {
     diagnostics.sort((left, right) => left.startOffset - right.startOffset || left.code - right.code || compareUtf8(left.message, right.message));
   }
