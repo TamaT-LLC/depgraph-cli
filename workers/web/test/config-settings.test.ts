@@ -46,6 +46,10 @@ const stated = {
   "defaults below the earlier config": 'let config = { basePath: "/docs" }; config = { basePath: "/no", ...config }; export default config;',
   "the default export of a compiled module": 'Object.defineProperty(exports, "__esModule", { value: true }); const config = { basePath: "/docs" }; exports.default = config;',
   "a fallback to an empty object": 'const config = { basePath: "/docs" }; module.exports = withPlugin(config || {});',
+  "a name that an inner function declares too": 'const config = { basePath: "/docs", webpack(c) { const config = { ...c }; return config; } }; module.exports = config;',
+  "a later variable of a declaration": 'const isProd = true, config = { basePath: "/docs" }; module.exports = config;',
+  "a wrapper that adds other settings": 'import path from "node:path"; const wrap = (c) => ({ ...c, root: path.join("a") }); export default wrap({ basePath: "/docs" });',
+  "a callback with a parameter of the same name": 'const config = { basePath: "/docs", webpack: (config) => config }; export default config;',
   "a list of plugins in a variable": 'const plugins = [withA]; export default withPlugins(plugins, { basePath: "/docs" });',
   "a method whose type has an object": 'export default async () => { const config = { basePath: "/docs", async headers(): Promise<{ source: string; }[]> { return []; } }; return config; };',
   "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
@@ -73,6 +77,11 @@ test("knows which settings only running the config can tell", () => {
     'const defaults = { basePath: "/docs" }; const withDefaults = (c) => ({ ...defaults, ...c }); export default withDefaults({ output: "export" });',
     'const config = { output: "standalone" }; export default withPlugin(config, { basePath: "/assets" });',
     'function withAdmin(config) { config.basePath = "/admin"; return config; } export default () => { const config = { basePath: "/docs" }; return config; };',
+    'const extra = { basePath: "/x" }; const wrap = (c) => ({ ...c, ...extra }); export default wrap({ basePath: "/docs" });',
+    'const inner = (c) => ({ ...c, basePath: "/x" }); const wrap = (c) => inner(c); export default wrap({ basePath: "/docs" });',
+    'const key = "basePath"; const wrap = (c) => ({ ...c, [key]: "/x" }); export default wrap({ basePath: "/docs" });',
+    'const basePath = "/outer"; export default (phase, { basePath }) => ({ basePath });',
+    'let basePath = "/a"; ({ basePath } = loadEnv()); export default { basePath };',
     'const withDocs = (options) => (config) => ({ ...config, basePath: "/docs" }); export default withDocs({})({ basePath: "/old" });',
     'const withDocs = (config) => ({ ...config, basePath: "/docs" }); export default withDocs({ output: "export" });',
     'if (process.env.CI) { module.exports = { basePath: "/ci" }; } else { module.exports = { basePath: "/docs" }; }',
@@ -102,6 +111,9 @@ test("tells constants and lists from strings", () => {
   ]);
   for (const source of [
     'const list = ["tsx"]; list.push("mdx"); export default { list };',
+    'const list = ["tsx"]; list!.push("mdx"); export default { list };',
+    'const list = ["tsx"]; list[0] = "mdx"; export default { list };',
+    'const list = ["tsx"]; list.length = 0; export default { list };',
     'const config = { list: ["tsx"] }; config.list.push("mdx"); export default config;',
   ]) assert.deepEqual(configReader(source)("list").setting, unread, source);
 });
@@ -111,6 +123,9 @@ test("says when a part of the config is in another file", () => {
     'import base from "./base"; export default base;',
     'import base from "./base"; export default { ...base, output: "export" };',
     "module.exports = createConfig();",
+    'const base = require("./base"); const wrap = (c) => ({ ...c, ...base }); module.exports = wrap({ output: "export" });',
+    'import base from "./base"; const wrap = (c) => Object.assign({}, c, base); export default wrap({ output: "export" });',
+    'const config = { basePath: "/outer" }; export default (config) => config;',
     'import { createConfig } from "./create"; export default createConfig(true);',
     'import base from "./base"; const withBase = (c) => ({ ...base, ...c }); export default withBase({ output: "export" });',
     'import base from "./base"; export default Object.assign({}, base);',

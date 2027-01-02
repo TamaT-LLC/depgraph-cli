@@ -238,12 +238,16 @@ function tokensAfterEquals(declaration: Tokens): Tokens {
   return kindAt(declaration, end) === SyntaxKind.EqualsToken ? argumentTokens(declaration, end) : [];
 }
 
+/** The value of a declaration, from the index of its name. Null when it has none. */
+export function valueAfterName(tokens: Tokens, declaration: number): Tokens | null {
+  const value = tokensAfterEquals(tokens.slice(declaration + 1));
+  return value.length === 0 ? null : value.slice(0, valueEnd(value));
+}
+
 /** The tokens of the value in `const name = value`. */
 function declaredValue(tokens: Tokens, name: string): Tokens | null {
   const declaration = declarationIndexOf(tokens, name);
-  if (declaration === null) return null;
-  const value = tokensAfterEquals(tokens.slice(declaration + 1));
-  return value.length === 0 ? null : value.slice(0, valueEnd(value));
+  return declaration === null ? null : valueAfterName(tokens, declaration);
 }
 
 export type ValueLookup = (name: string) => Tokens | null;
