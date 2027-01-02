@@ -28,7 +28,7 @@ use crate::{
         AuditAnalysisOptions, AuditComparability, CollectionIdentity, Confidence, FindingBlocker,
         FindingKind, HEALTH_ANALYZER_VERSION, HEALTH_FINDING_CONTRACT_VERSION, HealthAnalysisError,
         HealthFinding, HealthFindingDetail, HotspotAnalysisError, HotspotLayerAvailability,
-        HotspotWeights, ManifestIdentity, Severity,
+        HotspotWeights, ManifestIdentity, NewBoundaryViolations, Severity,
         analyze_changed_code_with_boundary_ids_cancellable, analyze_dependencies_cancellable,
         analyze_unused_cancellable, collection_digest,
         contract::collection_digest_with_policy,
@@ -68,7 +68,7 @@ use crate::{
 use crate::{
     policy::PolicyConfig,
     policy_engine::{
-        evaluate_boundary_violation_ids_cancellable, is_policy_evaluation_cancelled,
+        evaluate_new_boundary_violations_cancellable, is_policy_evaluation_cancelled,
         is_policy_evaluation_resource_exhausted,
     },
 };
@@ -403,7 +403,7 @@ pub struct HealthAuditReadScope {
     changed_set: GitChangedSet,
     changed_set_digest: String,
     comparability: AuditComparability,
-    boundary_violation_ids: BTreeSet<String>,
+    new_boundary_violations: NewBoundaryViolations,
     policy_config_digest: String,
 }
 
@@ -933,15 +933,15 @@ impl DepgraphService {
             id: after_id,
             snapshot: after,
         };
-        let boundary_violation_ids =
-            evaluate_audit_boundary_ids(&policy, before.as_ref(), &after, cancellation)?;
+        let new_boundary_violations =
+            evaluate_audit_boundary_violations(&policy, before.as_ref(), &after, cancellation)?;
         Ok(HealthAuditReadScope {
             after,
             before,
             changed_set,
             changed_set_digest,
             comparability,
-            boundary_violation_ids,
+            new_boundary_violations,
             policy_config_digest,
         })
     }
@@ -991,7 +991,7 @@ impl DepgraphService {
                 &changed_nodes,
                 &scope.comparability,
                 AuditAnalysisOptions {
-                    boundary_violation_ids: &scope.boundary_violation_ids,
+                    new_boundary_violations: &scope.new_boundary_violations,
                     maximum_findings: MAX_HEALTH_FINDINGS,
                     maximum_work: MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
                 },
@@ -1213,13 +1213,13 @@ fn compare_health_provenance(
     );
 }
 
-fn evaluate_audit_boundary_ids(
+fn evaluate_audit_boundary_violations(
     policy: &PolicyConfig,
     before: Option<&PinnedHealthSnapshot>,
     after: &PinnedHealthSnapshot,
     cancellation: &CancellationToken,
-) -> DepgraphServiceResult<BTreeSet<String>> {
-    evaluate_audit_boundary_ids_with_limit(
+) -> DepgraphServiceResult<NewBoundaryViolations> {
+    evaluate_audit_boundary_violations_with_limit(
         policy,
         before,
         after,
@@ -1228,13 +1228,13 @@ fn evaluate_audit_boundary_ids(
     )
 }
 
-fn evaluate_audit_boundary_ids_with_limit(
+fn evaluate_audit_boundary_violations_with_limit(
     policy: &PolicyConfig,
     before: Option<&PinnedHealthSnapshot>,
     after: &PinnedHealthSnapshot,
     cancellation: &CancellationToken,
     maximum_work: usize,
-) -> DepgraphServiceResult<BTreeSet<String>> {
+) -> DepgraphServiceResult<NewBoundaryViolations> {
     let boundary_rule_count = policy
         .rules
         .iter()
@@ -1248,10 +1248,10 @@ fn evaluate_audit_boundary_ids_with_limit(
         })
         .count();
     if boundary_rule_count == 0 {
-        return Ok(BTreeSet::new());
+        return Ok(NewBoundaryViolations::new());
     }
     let Some(before) = before else {
-        return Ok(BTreeSet::new());
+        return Ok(NewBoundaryViolations::new());
     };
     if cancellation.is_cancelled() {
         return Err(DepgraphServiceError::Cancelled);
@@ -1263,7 +1263,7 @@ fn evaluate_audit_boundary_ids_with_limit(
         maximum_work,
         cancellation,
     )?;
-    evaluate_boundary_violation_ids_cancellable(
+    evaluate_new_boundary_violations_cancellable(
         before.id().as_str(),
         before.snapshot(),
         after.id().as_str(),
@@ -2168,7 +2168,7 @@ mod tests {
         let after = pinned_snapshot('b');
         let live = CancellationToken::new();
         let exhausted =
-            evaluate_audit_boundary_ids_with_limit(&policy, Some(&before), &after, &live, 0);
+            evaluate_audit_boundary_violations_with_limit(&policy, Some(&before), &after, &live, 0);
         assert!(matches!(
             exhausted,
             Err(DepgraphServiceError::ResourceLimitExceeded {
@@ -2181,7 +2181,7 @@ mod tests {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(matches!(
-            evaluate_audit_boundary_ids_with_limit(
+            evaluate_audit_boundary_violations_with_limit(
                 &policy,
                 Some(&before),
                 &after,

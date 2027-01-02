@@ -299,6 +299,19 @@ pytest はテストに import がなくても `conftest.py` を読み込みま�
 | `audit --changed REF`、`health audit --changed REF` | `text`、`json`、`sarif` |
 
 監査の SARIF 2.1.0 は全件を出力し、ページ指定とは併用できません。
+監査の指摘には、次の位置を付けます。
+
+| 指摘 | 位置 |
+| --- | --- |
+| `new-cycle` | 循環を作る依存を書いた行。変更したファイルの依存を優先します。根拠の行がない依存だけの循環では、循環に入っているファイルか、パッケージのマニフェスト |
+| `new-boundary-violation` | 違反の最初の根拠の行 |
+| `public-api-change` | 公開面の宣言。削除したものは、比較元のスナップショットでの位置 |
+| `wide-blast-radius` | 変更したファイルかシンボルの 1 つ |
+
+比較元のスナップショットがなく、循環、境界、公開 API を比べられなかったという知らせは、SARIF では `results` ではなく `runs[].invocations[].toolExecutionNotifications` に入ります。JSON とテキストでは、これまでどおり指摘として表示します。
+
+GitHub の code scanning は、位置のない指摘が 1 件でもあるとファイル全体を拒みます。監査でも `policy` でも、ファイルや根拠がグラフにない指摘には `locations` が付かないので、そのファイルは GitHub に載せられません。
+
 `policy` の SARIF は抑制済みの違反を除外します。HTML と Markdown には抑制 ID が表示され、設定ファイルの抑制理由は含まれません。
 
 `policy` と `scan` の `--fail-on error` はエラーを、`warning` と `info` は警告以上を対象にします。抑制済みの違反は数えません。判定に通れば 0、違反があれば 1 です。解析自体の失敗は元の終了コードを保ちます。

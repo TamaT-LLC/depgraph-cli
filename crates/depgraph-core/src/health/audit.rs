@@ -1,17 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use depgraph_store::GraphSnapshot;
+use depgraph_store::{GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use crate::{
     query::{CycleLevel, cycles},
-    service::DepgraphServiceError,
+    service::{DepgraphServiceError, RepositoryRelativePath},
     service_graph::{CyclesRequest, cycles_bounded_with_cancellation},
 };
 
 use super::{
     BlockerKind, FindingBlocker, FindingIdentity, FindingKind, HealthFinding, Remediation,
-    SurfaceRole, classify_surface, finish_finding,
+    SourceLocation, SurfaceRole, classify_surface, finish_finding, unused::subject_location,
 };
 use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
 
@@ -19,9 +19,22 @@ use super::{HealthAnalysisError, budget::HealthAnalysisBudget};
 /// reverse-impact result a wide-blast finding in the v1 audit contract.
 pub const DEFAULT_WIDE_BLAST_RADIUS_MIN_ADDITIONAL_NODES: usize = 2;
 
+/// Subject prefix of the findings that only say that a comparison with the base
+/// was impossible.
+const DEGRADED_SUBJECT_PREFIX: &str = "degraded:";
+
+/// The IDs of the policy violations that the change adds, with their locations.
+pub type NewBoundaryViolations = BTreeMap<String, Option<SourceLocation>>;
+
+/// The finding reports no problem in the code. It says that the audit could not
+/// look for one because there is no comparable base snapshot.
+pub(crate) fn is_degraded_comparison(finding: &HealthFinding) -> bool {
+    finding.subject_id.starts_with(DEGRADED_SUBJECT_PREFIX)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AuditAnalysisOptions<'a> {
-    pub boundary_violation_ids: &'a BTreeSet<String>,
+    pub new_boundary_violations: &'a NewBoundaryViolations,
     pub maximum_findings: usize,
     pub maximum_work: usize,
 }
@@ -154,14 +167,14 @@ pub fn analyze_changed_code_cancellable(
     maximum_work: usize,
     is_cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HealthAnalysisError> {
-    let boundary_violation_ids = BTreeSet::new();
+    let new_boundary_violations = NewBoundaryViolations::new();
     analyze_changed_code_with_boundary_ids_cancellable(
         after,
         before,
         changed_node_ids,
         comparability,
         AuditAnalysisOptions {
-            boundary_violation_ids: &boundary_violation_ids,
+            new_boundary_violations: &new_boundary_violations,
             maximum_findings,
             maximum_work,
         },
@@ -172,7 +185,7 @@ pub fn analyze_changed_code_cancellable(
 /// Analyze changed code with the policy evaluator's pinned boundary IDs.
 ///
 /// Callers that have no policy evaluation (including the compatibility
-/// wrapper above) pass an empty set.  In particular, graph diagnostics are not
+/// wrapper above) pass an empty map.  In particular, graph diagnostics are not
 /// interpreted here: policy violation IDs are the sole boundary identity.
 pub fn analyze_changed_code_with_boundary_ids_cancellable(
     after: &GraphSnapshot,
@@ -186,12 +199,20 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
     let shared_blockers = comparability.blockers();
     let new_checks_indeterminate = comparability.new_checks_are_indeterminate();
     let mut findings = Vec::new();
+    let mut changed = BTreeSet::new();
+    for node_id in changed_node_ids {
+        budget.step(&mut is_cancelled)?;
+        changed.insert(node_id.as_str());
+    }
     if let Some(before) = before {
         let before_cycles =
             cycle_identities(before, options.maximum_work, &mut budget, &mut is_cancelled)?;
         let after_cycles =
             cycle_identities(after, options.maximum_work, &mut budget, &mut is_cancelled)?;
-        for rotation in after_cycles.difference(&before_cycles) {
+        let new_cycles = after_cycles.difference(&before_cycles).collect::<Vec<_>>();
+        let mut cycle_locations =
+            cycle_locations(after, &new_cycles, &changed, &mut budget, &mut is_cancelled)?;
+        for (index, rotation) in new_cycles.into_iter().enumerate() {
             budget.step(&mut is_cancelled)?;
             push_finding(
                 &mut findings,
@@ -200,13 +221,14 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                     FindingKind::NewCycle,
                     rotation.join("->"),
                     rotation.clone(),
+                    cycle_locations.remove(&index),
                     "cycle is present after the change and absent before",
                     &shared_blockers,
                     new_checks_indeterminate,
                 ),
             )?;
         }
-        for identity in options.boundary_violation_ids {
+        for (identity, location) in options.new_boundary_violations {
             budget.step(&mut is_cancelled)?;
             push_finding(
                 &mut findings,
@@ -215,13 +237,18 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                     FindingKind::NewBoundaryViolation,
                     identity.clone(),
                     vec![identity.clone()],
+                    location.clone(),
                     "boundary-violation semantic-path multiplicity increased; subject is a deterministic after-side policy-violation representative",
                     &shared_blockers,
                     new_checks_indeterminate,
                 ),
             )?;
         }
-        for change in public_api_changes(before, after, &mut budget, &mut is_cancelled)? {
+        let api_changes = public_api_changes(before, after, &mut budget, &mut is_cancelled)?;
+        let subjects = api_changes.iter().map(|(id, _)| id.as_str()).collect();
+        let mut locations =
+            node_locations([after, before], &subjects, &mut budget, &mut is_cancelled)?;
+        for change in api_changes {
             budget.step(&mut is_cancelled)?;
             push_finding(
                 &mut findings,
@@ -229,7 +256,8 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                 audit_finding(
                     FindingKind::PublicApiChange,
                     change.0.clone(),
-                    vec![change.0],
+                    vec![change.0.clone()],
+                    locations.remove(change.0.as_str()),
                     change.1,
                     &shared_blockers,
                     new_checks_indeterminate,
@@ -248,8 +276,9 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                 options.maximum_findings,
                 audit_finding(
                     kind,
-                    format!("degraded:{}", kind.as_str()),
+                    format!("{DEGRADED_SUBJECT_PREFIX}{}", kind.as_str()),
                     vec![kind.as_str().to_owned()],
+                    None,
                     "new-only comparison degraded because a comparable base snapshot is unavailable",
                     &shared_blockers,
                     true,
@@ -266,25 +295,27 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
             impacted.insert(node_id);
         }
     }
-    let mut changed = BTreeSet::new();
-    for node_id in changed_node_ids {
-        budget.step(&mut is_cancelled)?;
-        changed.insert(node_id.clone());
-    }
     let changed_count = changed.len();
     let mut additional_impacted = 0_usize;
-    for _ in impacted.difference(&changed) {
+    for node_id in &impacted {
         budget.step(&mut is_cancelled)?;
-        additional_impacted += 1;
+        additional_impacted += usize::from(!changed.contains(node_id.as_str()));
     }
     if changed_count > 0 && additional_impacted >= DEFAULT_WIDE_BLAST_RADIUS_MIN_ADDITIONAL_NODES {
         let impacted_count = impacted.len();
         let impacted = impacted.into_iter().collect::<Vec<_>>();
-        let subject = changed_node_ids
-            .iter()
-            .min()
-            .cloned()
-            .unwrap_or_else(|| "changed-set".to_owned());
+        let subject = changed
+            .first()
+            .map_or_else(|| "changed-set".to_owned(), |&id| id.to_owned());
+        // The IDs sort as in the subject, so its own location comes first.
+        let location = node_locations(
+            std::iter::once(after).chain(before),
+            &changed,
+            &mut budget,
+            &mut is_cancelled,
+        )?
+        .into_values()
+        .next();
         let blast_blockers = shared_blockers
             .iter()
             .filter(|blocker| {
@@ -305,6 +336,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                 FindingKind::WideBlastRadius,
                 subject,
                 impacted,
+                location,
                 format!(
                     "reverse impact reaches {} nodes from {changed_count} changed nodes",
                     impacted_count
@@ -317,6 +349,134 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
     budget.step(&mut is_cancelled)?;
     findings.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(findings)
+}
+
+/// Where the nodes with the IDs `wanted` are, by ID. The first of `snapshots`
+/// that has a node decides.
+fn node_locations<'a>(
+    snapshots: impl IntoIterator<Item = &'a GraphSnapshot>,
+    wanted: &BTreeSet<&str>,
+    budget: &mut HealthAnalysisBudget,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<&'a str, SourceLocation>, HealthAnalysisError> {
+    let mut locations = BTreeMap::new();
+    for snapshot in snapshots {
+        for node in &snapshot.nodes {
+            budget.step(is_cancelled)?;
+            if wanted.contains(node.id.as_str())
+                && !locations.contains_key(node.id.as_str())
+                && let Some(location) = node_location(node)
+            {
+                locations.insert(node.id.as_str(), location);
+            }
+        }
+    }
+    Ok(locations)
+}
+
+/// The path of a package can name its directory, so only its manifest counts.
+fn node_location(node: &NodeRecord) -> Option<SourceLocation> {
+    if !matches!(node.kind.as_str(), "package" | "package_instance") {
+        return subject_location(node);
+    }
+    file_location(node.properties.get("manifest_path")?.as_str()?)
+}
+
+fn file_location(path: &str) -> Option<SourceLocation> {
+    Some(SourceLocation {
+        path: RepositoryRelativePath::parse(path)
+            .ok()?
+            .as_str()
+            .to_owned(),
+        start_line: None,
+        start_column: None,
+        end_line: None,
+        end_column: None,
+    })
+}
+
+/// Where a dependency of each cycle is written, by the number of the cycle. The
+/// dependencies of `changed` nodes come first. A cycle whose dependencies have
+/// no evidence is where one of its nodes is.
+fn cycle_locations(
+    snapshot: &GraphSnapshot,
+    cycles: &[&Vec<String>],
+    changed: &BTreeSet<&str>,
+    budget: &mut HealthAnalysisBudget,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<usize, SourceLocation>, HealthAnalysisError> {
+    if cycles.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // A rank tells the unchanged nodes from the changed ones, then the place in
+    // the cycle.
+    let mut steps = HashMap::<_, Vec<_>>::new();
+    let mut members = BTreeSet::new();
+    for (cycle, node_ids) in cycles.iter().enumerate() {
+        for (place, source) in node_ids.iter().enumerate() {
+            budget.step(is_cancelled)?;
+            let target = &node_ids[(place + 1) % node_ids.len()];
+            let rank = (!changed.contains(source.as_str()), place);
+            steps
+                .entry((source.as_str(), target.as_str()))
+                .or_default()
+                .push((cycle, rank));
+            members.insert(source.as_str());
+        }
+    }
+    let mut edges = HashMap::new();
+    for edge in &snapshot.edges {
+        budget.step(is_cancelled)?;
+        if let Some(steps) = steps.get(&(edge.source.as_str(), edge.target.as_str())) {
+            edges.insert(edge.id.as_str(), steps);
+        }
+    }
+    let mut written = BTreeMap::new();
+    for evidence in &snapshot.evidence {
+        budget.step(is_cancelled)?;
+        let Some(steps) = edges
+            .get(evidence.owner_id.as_str())
+            .filter(|_| evidence.owner_type == "edge")
+        else {
+            continue;
+        };
+        for &(cycle, rank) in *steps {
+            budget.step(is_cancelled)?;
+            let order = (
+                rank,
+                evidence.path.as_str(),
+                evidence.start_line,
+                evidence.start_column,
+            );
+            let first = written.entry(cycle).or_insert((order, evidence));
+            if order < first.0 {
+                *first = (order, evidence);
+            }
+        }
+    }
+    let nodes = node_locations([snapshot], &members, budget, is_cancelled)?;
+    let mut locations = BTreeMap::new();
+    for (cycle, node_ids) in cycles.iter().enumerate() {
+        budget.step(is_cancelled)?;
+        let location = written.get(&cycle).and_then(|(_, evidence)| {
+            Some(SourceLocation {
+                start_line: Some(evidence.start_line),
+                start_column: Some(evidence.start_column),
+                end_line: Some(evidence.end_line),
+                end_column: Some(evidence.end_column),
+                ..file_location(&evidence.path)?
+            })
+        });
+        let member = || {
+            let located = node_ids.iter().filter(|id| nodes.contains_key(id.as_str()));
+            let nearest = located.min_by_key(|id| !changed.contains(id.as_str()))?;
+            nodes.get(nearest.as_str()).cloned()
+        };
+        if let Some(location) = location.or_else(member) {
+            locations.insert(cycle, location);
+        }
+    }
+    Ok(locations)
 }
 
 fn cycle_identities(
@@ -526,6 +686,7 @@ fn audit_finding(
     kind: FindingKind,
     subject_id: String,
     witness: Vec<String>,
+    location: Option<SourceLocation>,
     reason: impl Into<String>,
     shared_blockers: &[FindingBlocker],
     force_indeterminate: bool,
@@ -549,7 +710,7 @@ fn audit_finding(
             witness_key: json!({ "witness": witness }),
         },
         kind.as_str(),
-        None,
+        location,
         reason.into(),
         blockers,
         Vec::new(),
@@ -567,7 +728,8 @@ fn audit_finding(
 #[cfg(test)]
 mod tests {
     use depgraph_store::{
-        CoverageRecord, DiagnosticRecord, EdgeRecord, NodeRecord, ProfileMatrixRecord, ScanRecord,
+        CoverageRecord, DiagnosticRecord, EdgeRecord, EvidenceRecord, NodeRecord,
+        ProfileMatrixRecord, ScanRecord,
     };
     use serde_json::json;
 
@@ -750,6 +912,130 @@ mod tests {
     }
 
     #[test]
+    fn findings_are_located_in_the_changed_files() {
+        let node = |id: &str, kind: &str, properties| NodeRecord {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            locator: id.to_owned(),
+            display_name: id.to_owned(),
+            properties,
+        };
+        let edge = |source: &str, target: &str| EdgeRecord {
+            id: format!("{source}->{target}"),
+            site_id: None,
+            source: source.to_owned(),
+            target: target.to_owned(),
+            kind: "imports".to_owned(),
+            phase: "source".to_owned(),
+            environment: "host".to_owned(),
+            profile_id: "web".to_owned(),
+            resolution_status: "resolved".to_owned(),
+            precision: "exact".to_owned(),
+            condition: json!({}),
+            generated: false,
+        };
+        let evidence = |source: &str, target: &str, path: &str, line| EvidenceRecord {
+            owner_type: "edge".to_owned(),
+            owner_id: format!("{source}->{target}"),
+            ordinal: 0,
+            kind: "source".to_owned(),
+            extractor: "fixture".to_owned(),
+            extractor_version: "1".to_owned(),
+            path: path.to_owned(),
+            start_line: line,
+            start_column: 1,
+            end_line: line,
+            end_column: 9,
+            detail: None,
+            properties: json!({}),
+        };
+        let mut before = empty_snapshot();
+        before.nodes = vec![
+            node("file:a", "file", json!({"path": "src/a.js"})),
+            node("file:b", "file", json!({"path": "src/b.js"})),
+            node("file:c", "file", json!({"path": "src/c.js"})),
+            node(
+                "package_instance:p",
+                "package_instance",
+                json!({"path": "pkg/p", "manifest_path": "pkg/p/package.json"}),
+            ),
+            node(
+                "package_instance:q",
+                "package_instance",
+                json!({"path": "pkg/q"}),
+            ),
+        ];
+        before.edges = vec![edge("file:b", "file:a"), edge("file:c", "file:b")];
+        let mut after = before.clone();
+        before.nodes.push(node(
+            "symbol:removed",
+            "symbol",
+            json!({"exported": true, "source_path": "src/old.js"}),
+        ));
+        after.nodes.push(node(
+            "symbol:added",
+            "symbol",
+            json!({
+                "exported": true, "source_path": "src/a.js",
+                "source_span": {"start_line": 4, "start_column": 2}
+            }),
+        ));
+        after.edges.extend([
+            edge("file:a", "file:b"),
+            edge("package_instance:p", "package_instance:q"),
+            edge("package_instance:q", "package_instance:p"),
+        ]);
+        after.evidence = vec![
+            evidence("file:a", "file:b", "src/a.js", 3),
+            evidence("file:b", "file:a", "src/b.js", 1),
+        ];
+        let locate = |changed: &str, after: &GraphSnapshot| {
+            let changed = [changed.to_owned()];
+            let comparability = AuditComparability::default();
+            let findings = analyze_changed_code(after, Some(&before), &changed, &comparability);
+            let mut located = findings
+                .into_iter()
+                .map(|finding| {
+                    let location = finding.location.expect("every finding is located");
+                    (finding.subject_id, location.path, location.start_line)
+                })
+                .collect::<Vec<_>>();
+            located.sort();
+            located
+        };
+        let expect = |rows: &[(&str, &str, Option<u64>)]| {
+            rows.iter()
+                .map(|&(subject, path, line)| (subject.to_owned(), path.to_owned(), line))
+                .collect::<Vec<_>>()
+        };
+        let packages = "package_instance:p->package_instance:q";
+        assert_eq!(
+            locate("file:a", &after),
+            expect(&[
+                ("file:a", "src/a.js", None),
+                ("file:a->file:b", "src/a.js", Some(3)),
+                (packages, "pkg/p/package.json", None),
+                ("symbol:added", "src/a.js", Some(4)),
+                ("symbol:removed", "src/old.js", None),
+            ])
+        );
+        // The dependency of the changed file comes first, whatever its place is.
+        assert_eq!(
+            locate("file:b", &after)[1],
+            expect(&[("file:b", "src/b.js", None)])[0]
+        );
+        assert_eq!(
+            locate("file:b", &after)[0],
+            expect(&[("file:a->file:b", "src/b.js", Some(1))])[0]
+        );
+        after.evidence.clear();
+        assert_eq!(
+            locate("file:b", &after)[0],
+            expect(&[("file:a->file:b", "src/b.js", None)])[0]
+        );
+    }
+
+    #[test]
     fn issue_438_boundary_identity_uses_policy_ids_not_diagnostic_text() {
         let mut before = empty_snapshot();
         before.diagnostics.push(DiagnosticRecord {
@@ -782,14 +1068,15 @@ mod tests {
         );
 
         let policy_id = "policy-violation:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let policy_ids = BTreeSet::from([policy_id.to_owned()]);
+        let location = file_location("src/changed.rs");
+        let violations = NewBoundaryViolations::from([(policy_id.to_owned(), location.clone())]);
         let with_policy = analyze_changed_code_with_boundary_ids_cancellable(
             &after,
             Some(&before),
             &changed,
             &AuditComparability::default(),
             AuditAnalysisOptions {
-                boundary_violation_ids: &policy_ids,
+                new_boundary_violations: &violations,
                 maximum_findings: usize::MAX,
                 maximum_work: usize::MAX,
             },
@@ -801,6 +1088,7 @@ mod tests {
             .find(|finding| finding.kind == FindingKind::NewBoundaryViolation)
             .expect("pinned policy violation becomes an audit finding");
         assert_eq!(boundary.subject_id, policy_id);
+        assert_eq!(boundary.location, location);
         assert!(boundary.id.starts_with("finding:sha256:"));
     }
 
@@ -816,6 +1104,7 @@ mod tests {
                 kind,
                 format!("subject:{}", kind.as_str()),
                 vec![kind.as_str().to_owned()],
+                None,
                 "clean comparable audit finding",
                 &[],
                 false,

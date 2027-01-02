@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     ChangedSetImpactResult, HealthAuditResult, HealthFinding, ImpactDiagnostic, ImpactResult,
     PolicyResult, PolicySeverity, PolicyUnevaluatedReference, PolicyViolation, Severity,
-    UnmappedChange, query::PathStep,
+    UnmappedChange, health::audit::is_degraded_comparison, query::PathStep,
 };
 
 // ホスト OS にかかわらず Windows のドライブ名や UNC も拒否する。
@@ -79,7 +79,7 @@ struct Alert<'a> {
     location: Option<Value>,
 }
 
-fn sarif(mut alerts: Vec<Alert<'_>>) -> Value {
+fn sarif(mut alerts: Vec<Alert<'_>>, notifications: Vec<Value>) -> Value {
     alerts.sort_unstable_by_key(|a| (a.rule, a.id));
     let mut rules = Vec::new();
     let mut results = Vec::with_capacity(alerts.len());
@@ -99,13 +99,19 @@ fn sarif(mut alerts: Vec<Alert<'_>>) -> Value {
         }
         results.push(result);
     }
+    let mut run = json!({
+        "tool": {"driver": {"name": "depgraph", "version": env!("CARGO_PKG_VERSION"), "rules": rules}},
+        "results": results
+    });
+    if !notifications.is_empty() {
+        run["invocations"] = json!([{
+            "executionSuccessful": true, "toolExecutionNotifications": notifications
+        }]);
+    }
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{
-            "tool": {"driver": {"name": "depgraph", "version": env!("CARGO_PKG_VERSION"), "rules": rules}},
-            "results": results
-        }]
+        "runs": [run]
     })
 }
 
@@ -140,6 +146,7 @@ pub fn render_policy_sarif(result: &PolicyResult) -> Value {
                 }),
             })
             .collect(),
+        Vec::new(),
     )
 }
 
@@ -150,11 +157,15 @@ pub fn render_health_sarif(audit: &HealthAuditResult) -> Value {
 }
 
 /// 位置が不明なら根拠のファイルを使う。安全なパスがなければ位置を省く。
+/// 比較元がなく調べられなかったという知らせは、指摘ではなく実行の通知にする。
 #[must_use]
 pub fn render_health_findings_sarif(findings: &[HealthFinding]) -> Value {
+    let (degraded, findings): (Vec<_>, Vec<_>) = findings
+        .iter()
+        .partition(|finding| is_degraded_comparison(finding));
     sarif(
         findings
-            .iter()
+            .into_iter()
             .map(|f| Alert {
                 rule: f.kind.as_str(),
                 id: &f.id,
@@ -181,6 +192,15 @@ pub fn render_health_findings_sarif(findings: &[HealthFinding]) -> Value {
                             .iter()
                             .find_map(|e| location(&e.path, None, None, None, None))
                     }),
+            })
+            .collect(),
+        degraded
+            .into_iter()
+            .map(|f| {
+                json!({
+                    "descriptor": {"id": f.subject_id}, "level": "warning",
+                    "message": {"text": format!("{}: {}", f.kind.as_str(), f.reason)}
+                })
             })
             .collect(),
     )
@@ -865,6 +885,30 @@ mod tests {
         );
         assert_eq!(results[2]["level"], "warning");
         assert!(results[2].get("locations").is_none());
+    }
+
+    #[test]
+    fn missing_comparisons_are_sarif_notifications() {
+        let mut degraded = finding(FindingKind::NewCycle, Severity::Error);
+        degraded.subject_id = "degraded:new-cycle".into();
+        let blast = finding(FindingKind::WideBlastRadius, Severity::Warning);
+        let log = render_health_findings_sarif(&[degraded, blast]);
+        let run = &log["runs"][0];
+        let results = run["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ruleId"], "wide-blast-radius");
+        assert_eq!(
+            run["invocations"],
+            json!([{
+                "executionSuccessful": true,
+                "toolExecutionNotifications": [{
+                    "descriptor": {"id": "degraded:new-cycle"}, "level": "warning",
+                    "message": {"text": "new-cycle: 理由"}
+                }]
+            }])
+        );
+        let clean = render_health_findings_sarif(&[]);
+        assert!(clean["runs"][0].get("invocations").is_none());
     }
 
     fn node(kind: &str) -> NodeRecord {

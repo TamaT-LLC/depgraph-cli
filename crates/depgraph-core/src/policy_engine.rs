@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
+    health::{NewBoundaryViolations, SourceLocation},
     policy::{
         AppliedPolicySuppression, PolicyCondition, PolicyConfig, PolicyEntity,
         PolicyEvidenceRequirement, PolicyEvidenceSpan, PolicyMatchKind, PolicyPathStep,
@@ -730,7 +731,10 @@ pub(crate) fn evaluate_policy_diff_cancellable<'a>(
 /// work budget.  RuntimeBoundary evaluation is performed twice (once for each
 /// pinned snapshot), so giving each side an independent ceiling would double
 /// the service's intended bound.
-pub(crate) fn evaluate_boundary_violation_ids_cancellable(
+///
+/// Returns the IDs of the new violations, each with the first span of its
+/// evidence.
+pub(crate) fn evaluate_new_boundary_violations_cancellable(
     before_snapshot_id: &str,
     before: &GraphSnapshot,
     after_snapshot_id: &str,
@@ -738,11 +742,11 @@ pub(crate) fn evaluate_boundary_violation_ids_cancellable(
     config: &PolicyConfig,
     maximum_work: usize,
     mut is_cancelled: impl FnMut() -> bool,
-) -> Result<BTreeSet<String>> {
+) -> Result<NewBoundaryViolations> {
     let mut work = PolicyEvaluationWork::new(maximum_work);
     let boundary_config = boundary_policy_config_bounded(config, &mut work, &mut is_cancelled)?;
     if boundary_config.rules.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     let before_result = evaluate_policy_with_work(
         before_snapshot_id,
@@ -760,13 +764,28 @@ pub(crate) fn evaluate_boundary_violation_ids_cancellable(
         &mut work,
         &mut is_cancelled,
     )?;
-    new_boundary_violation_ids_bounded(
+    let new_ids = new_boundary_violation_ids_bounded(
         &before_result,
         &after_result,
         &boundary_config,
         &mut work,
         &mut is_cancelled,
-    )
+    )?;
+    let mut new_violations = BTreeMap::new();
+    for violation in &after_result.violations {
+        work.step(&mut is_cancelled)?;
+        if new_ids.contains(&violation.id) {
+            let location = violation.evidence.first().map(|span| SourceLocation {
+                path: span.path.clone(),
+                start_line: Some(span.start_line.into()),
+                start_column: Some(span.start_column.into()),
+                end_line: Some(span.end_line.into()),
+                end_column: Some(span.end_column.into()),
+            });
+            new_violations.insert(violation.id.clone(), location);
+        }
+    }
+    Ok(new_violations)
 }
 
 fn boundary_policy_config_bounded(
@@ -8990,7 +9009,7 @@ mod tests {
             single_snapshot_budget,
             || false,
         )?;
-        let exhausted = evaluate_boundary_violation_ids_cancellable(
+        let exhausted = evaluate_new_boundary_violations_cancellable(
             "snapshot:before",
             &before,
             "snapshot:after",
@@ -9086,7 +9105,7 @@ mod tests {
         assert_eq!(filtered.rules[0].kind, PolicyRuleKind::RuntimeBoundary);
         assert!(filtered.suppressions.is_empty());
 
-        let ids = evaluate_boundary_violation_ids_cancellable(
+        let ids = evaluate_new_boundary_violations_cancellable(
             "snapshot:before",
             &graph,
             "snapshot:after",

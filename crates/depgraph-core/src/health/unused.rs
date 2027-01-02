@@ -2210,7 +2210,7 @@ fn profile_has_syntax_coverage(profile: &depgraph_store::ProfileRecord) -> bool 
     })
 }
 
-fn subject_location(node: &NodeRecord) -> Option<SourceLocation> {
+pub(super) fn subject_location(node: &NodeRecord) -> Option<SourceLocation> {
     let path = node
         .properties
         .get("path")

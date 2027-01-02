@@ -490,3 +490,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## `audit` の指摘に位置を付ける
+
+- `audit` の `new-cycle`、`new-boundary-violation`、`public-api-change`、`wide-blast-radius` に、根拠のあるファイルと行を付けます（#842）。SARIF の `locations`、JSON の `location`、MCP の `health_audit_get` の応答に入ります。GitHub の code scanning は、位置のない指摘があるとファイル全体を拒むため、これまでは `audit --format sarif` の結果を載せられませんでした。根拠がグラフにない指摘には、今も位置が付きません。
+- 比較元のスナップショットがなくて比べられなかったという知らせは、SARIF では指摘ではなく `toolExecutionNotifications` に入れます。JSON と MCP の応答には、これまでどおり指摘として入ります。
+- finding ID は変わりません。位置が付いた指摘の fingerprint は変わります。
