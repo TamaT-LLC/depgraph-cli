@@ -4,8 +4,9 @@
 
 use depgraph_protocol::{
     COMPACT_EVIDENCE_ENCODING_V1, CompactEvidenceDecoder, EVIDENCE_ENCODING_PROPERTY,
-    EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, Evidence, EvidencePropertyDefaults, ProtocolError,
-    ProtocolEvent, ProtocolValidator,
+    EVIDENCE_PROPERTY_DEFAULTS_PROPERTY, Evidence, EvidencePropertyDefaults, ExpandedEvidence,
+    ProtocolError, ProtocolEvent, ProtocolValidator, ValidatedProtocol, evidence_site,
+    has_cross_language_claim,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -386,4 +387,138 @@ fn a_bounded_decoder_stops_before_the_restored_evidence_outgrows_its_limit() {
         decode_with_limit(SEMANTIC_GOLDEN.len()).unwrap(),
         validate_full(events(SEMANTIC_GOLDEN))
     );
+}
+
+/// Validates `events`, with edges that stand for the evidence of their site
+/// where they have the same evidence.
+fn validate_sharing(events: Vec<ProtocolEvent>) -> Result<(ValidatedProtocol, usize), String> {
+    let mut validator = ProtocolValidator::for_safe_scan();
+    let mut shared = 0;
+    for mut event in events {
+        let mut evidence = ExpandedEvidence::COMPLETE;
+        if let ProtocolEvent::EdgeUpsert(upsert) = &mut event
+            && let Ok(site) = evidence_site(&upsert.edge, |id| validator.dependency_site(id))
+            && site.evidence == upsert.edge.evidence
+        {
+            upsert.edge.evidence.clear();
+            evidence = ExpandedEvidence::OfSite;
+            shared += 1;
+        }
+        validator
+            .push_expanded(event, evidence, |_| {})
+            .map_err(|error| error.to_string())?;
+    }
+    let protocol = validator.finish().map_err(|error| error.to_string())?;
+    Ok((protocol, shared))
+}
+
+#[test]
+fn edges_that_stand_for_the_evidence_of_their_site_are_validated_like_whole_edges() {
+    let cross_language = include_str!("../fixtures/protocol-v1.cross-language.golden.ndjson");
+    for (fixture, links) in [
+        (SOURCE_GOLDEN, 0),
+        (SEMANTIC_GOLDEN, 4),
+        (RUST_SEMANTIC_GOLDEN, 0),
+        (cross_language, 2),
+    ] {
+        let events = events(fixture);
+        let mut whole = ProtocolValidator::for_safe_scan();
+        for event in events.clone() {
+            whole.push(event).expect("full stream is valid");
+        }
+        let whole = whole.finish().expect("full stream completes");
+        let (mut sharing, shared) = validate_sharing(events).expect("valid stream");
+        assert_eq!(shared, links);
+        // The checks of a cross-language contract need whole edges.
+        let without = sharing
+            .edges
+            .values()
+            .filter(|edge| edge.evidence.is_empty());
+        let restored = has_cross_language_claim(&whole);
+        assert_eq!(without.count(), if restored { 0 } else { shared });
+        for edge in sharing.edges.values_mut() {
+            if edge.evidence.is_empty() {
+                let site = &sharing.sites[edge.site_id.as_ref().expect("site of the edge")];
+                edge.evidence.clone_from(&site.evidence);
+            }
+        }
+        assert_eq!(sharing.nodes, whole.nodes);
+        assert_eq!(sharing.sites, whole.sites);
+        assert_eq!(sharing.edges, whole.edges);
+        assert_eq!(sharing.diagnostics, whole.diagnostics);
+    }
+}
+
+#[test]
+fn an_edge_may_be_repeated_with_or_without_the_evidence_of_its_site() {
+    let events = events(SEMANTIC_GOLDEN);
+    let edge_at = |event: &ProtocolEvent| matches!(event, ProtocolEvent::EdgeUpsert(event) if event.edge.site_id.is_some());
+    let first = events.iter().position(edge_at).expect("site-linked edge");
+    let push = |variants: [(bool, &str); 2]| {
+        let mut validator = ProtocolValidator::for_safe_scan();
+        for event in &events[..first] {
+            validator.push(event.clone()).expect("valid prefix");
+        }
+        for (place, (whole, detail)) in variants.into_iter().enumerate() {
+            let mut event = events[first].clone();
+            let ProtocolEvent::EdgeUpsert(upsert) = &mut event else {
+                unreachable!("the event is an edge");
+            };
+            upsert.common.seq += place as u64;
+            let mut evidence = ExpandedEvidence::COMPLETE;
+            if !whole {
+                upsert.edge.evidence.clear();
+                evidence = ExpandedEvidence::OfSite;
+            } else if !detail.is_empty() {
+                upsert.edge.evidence[0].detail = Some(detail.into());
+            }
+            validator
+                .push_expanded(event, evidence, |_| {})
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(())
+    };
+    for variants in [
+        [(true, ""), (false, "")],
+        [(false, ""), (true, "")],
+        [(false, ""), (false, "")],
+    ] {
+        assert_eq!(push(variants), Ok(()));
+    }
+    for variants in [
+        [(true, "other"), (false, "")],
+        [(false, ""), (true, "other")],
+        [(true, ""), (true, "other")],
+    ] {
+        let error = push(variants).expect_err("the edges differ");
+        assert!(error.contains("conflicting"), "{error}");
+    }
+}
+
+#[test]
+fn an_expansion_beyond_the_given_bytes_leaves_the_event_as_it_is() {
+    let (compact, ..) = encode(events(RUST_SEMANTIC_GOLDEN));
+    let mut decoder = CompactEvidenceDecoder::new();
+    let mut expanded = 0;
+    for mut event in compact {
+        if let ProtocolEvent::ProfileDeclared(declared) = &mut event {
+            decoder
+                .declare(&mut declared.profile)
+                .expect("valid profile");
+            continue;
+        }
+        let mut whole = event.clone();
+        let Some(ExpandedEvidence::Complete { added }) =
+            decoder.profiles().expand(&mut whole, usize::MAX)
+        else {
+            continue;
+        };
+        if added > 0 {
+            let compact = event.clone();
+            assert_eq!(decoder.profiles().expand(&mut event, added / 2), None);
+            assert_eq!(event, compact);
+            expanded += 1;
+        }
+    }
+    assert!(expanded > 0);
 }

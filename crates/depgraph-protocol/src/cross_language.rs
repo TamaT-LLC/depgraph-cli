@@ -317,12 +317,24 @@ pub fn build_cross_language_edge_id(edge: &GraphEdge) -> Result<String, Protocol
 
 #[must_use]
 pub fn has_cross_language_claim(protocol: &ValidatedProtocol) -> bool {
-    protocol
-        .profiles
-        .values()
-        .any(profile_claims_cross_language)
-        || protocol.nodes.values().any(is_cross_language_node)
-        || any_evidence_claims_cross_language(&protocol.sites, &protocol.edges)
+    claims_cross_language(
+        &protocol.profiles,
+        &protocol.nodes,
+        &protocol.sites,
+        &protocol.edges,
+    )
+}
+
+pub(crate) fn claims_cross_language(
+    profiles: &BTreeMap<String, Profile>,
+    nodes: &BTreeMap<String, GraphNode>,
+    sites: &BTreeMap<String, DependencySite>,
+    edges: &BTreeMap<String, GraphEdge>,
+) -> bool {
+    let is_claimed = |node: &&GraphNode| is_cross_language_node(node);
+    profiles.values().any(profile_claims_cross_language)
+        || parallel::any(&nodes.values().collect::<Vec<_>>(), is_claimed)
+        || any_evidence_claims_cross_language(sites, edges)
 }
 
 fn any_evidence_claims_cross_language(

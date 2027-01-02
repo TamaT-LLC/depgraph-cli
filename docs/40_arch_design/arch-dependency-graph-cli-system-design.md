@@ -282,7 +282,7 @@ core は各言語の詳細な AST / HIR 型を直接保持しない。
 
 ### 6.2 Language Worker
 
-worker は独立 process とし、versioned NDJSON を stdout へ返す。ログは stderr へ出す。
+worker は独立 process とし、versioned NDJSON を stdout へ返す。ログは stderr へ出す。core は worker が書いている間に stdout を読み進めて検証し、worker の終了と検証の両方が済んでから結果を使う。
 
 - `depgraph-rust-worker`
 - `depgraph-go-worker`
@@ -314,7 +314,7 @@ protocol `1.0` の full scan stream に対する opt-in の evidence の符号�
 - 宣言: 符号化を使う worker は、その profile の `properties.evidence_encoding` を `compact-evidence-v1` にする。値が 1 種類の evidence property は `properties.evidence_property_defaults` に `{extractor, extractor_version, properties}` の配列として書く。未知の符号化、宣言のない defaults、同じ extractor と version の重複、空の properties、同じ profile の再宣言で符号化が変わることは protocol error とする。
 - edge の evidence: site に結び付いた edge は、evidence が site の evidence と同一なら `"evidence": []` と書く。site はその edge より前に出力されていなければならない。core は同じ profile の site の evidence を写して戻す。site がない、まだ出力されていない、profile が異なる場合は protocol error とする。
 - property の既定値: 宣言した profile に属する site、edge、diagnostic の evidence のうち extractor と extractor version が一致するものに、持っていない key だけを補う。worker は、その extractor と version のすべての evidence が同じ値で持つ key だけを宣言できる。Rust worker は HIR evidence（`rust-analyzer-hir`）の `active_cfg_source`、`backend`、`rust_analyzer_revision`、`rust_analyzer_version` を宣言する。`macro_provenance` は宣言しない（`declarative-expansion-boundary` の値を取り得るうえ、relation edge の HIR evidence は持たないため）。
-- 復元: core は event を読んだ直後、他の検証より前に `CompactEvidenceDecoder` で戻し、profile から 2 つの property を取り除く。以降の検証、checkpoint、Store、CLI / MCP の出力は、符号化を使わない stream と同じ内容になる。復元で増える evidence の JSON バイト数は `max_protocol_bytes` までとし、超えた場合は出力上限の超過（`OutputLimit`）として扱う。不正な worker が短い edge に大きな site の evidence を写させて、読み込んだバイト数を超えて core のメモリを増やすことを防ぐ。Rust 以外の adapter の stream は戻さない。evidence が空の edge は従来の検証で拒否される。
+- 復元: core は event を読んだ直後、他の検証より前に `CompactEvidenceDecoder` と `CompactProfiles` で戻し、profile から 2 つの property を取り除く。site の evidence を使う edge は、検証の間は evidence を写さずに site のものを参照し、結果の JSON を作るときに書き加える。以降の検証、checkpoint、Store、CLI / MCP の出力は、符号化を使わない stream と同じ内容になる。復元で増える evidence の JSON バイト数は `max_protocol_bytes` までとし、超えた場合は出力上限の超過（`OutputLimit`）として扱う。不正な worker が短い edge に大きな site の evidence を写させて、読み込んだバイト数を超えて core のメモリを増やすことを防ぐ。Rust 以外の adapter の stream は戻さない。evidence が空の edge は従来の検証で拒否される。
 
 ### 6.4 Worker Incremental Delta Contract
 

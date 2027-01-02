@@ -1,5 +1,11 @@
-use crate::{Coverage, DependencySite, Diagnostic, GraphEdge, GraphNode, Profile};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use crate::{
+    Coverage, DependencySite, Diagnostic, GraphEdge, GraphNode, Profile, known_fields::KnownFields,
+};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error, MapAccess, Visitor},
+    ser::SerializeMap,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommonFields {
@@ -85,6 +91,23 @@ event_struct!(ScanCompleted {
 });
 
 impl ProtocolEvent {
+    /// Reads an event as `serde_json::from_slice` does.
+    ///
+    /// The derived reader first holds the whole event as a tree: once to find
+    /// its name, and again to find the common fields. A graph event with only
+    /// known fields needs no tree. The derived reader decides about every other
+    /// text.
+    pub fn from_json(json: &[u8]) -> serde_json::Result<Self> {
+        Self::graph_event_from_json(json).or_else(|_| serde_json::from_slice(json))
+    }
+
+    fn graph_event_from_json(json: &[u8]) -> serde_json::Result<Self> {
+        let mut deserializer = serde_json::Deserializer::from_slice(json);
+        let event = KnownFields(&mut deserializer).deserialize_map(GraphEventVisitor)?;
+        deserializer.end()?;
+        Ok(event)
+    }
+
     #[must_use]
     pub fn common(&self) -> &CommonFields {
         match self {
@@ -157,6 +180,80 @@ impl GraphEventKind {
     }
 }
 
+/// Reads a graph event whose fields are all known and appear once.
+struct GraphEventVisitor;
+
+impl<'de> Visitor<'de> for GraphEventVisitor {
+    type Value = ProtocolEvent;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a graph event")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<ProtocolEvent, A::Error> {
+        let mut name = None::<&str>;
+        let mut protocol_version = None;
+        let mut scan_id = None;
+        let mut adapter = None;
+        let mut adapter_version = None;
+        let mut seq = None;
+        let (mut node, mut site, mut edge, mut diagnostic) = (None, None, None, None);
+        while let Some(key) = fields.next_key::<&str>()? {
+            match key {
+                "event" => read_once(&mut name, &mut fields),
+                "protocol_version" => read_once(&mut protocol_version, &mut fields),
+                "scan_id" => read_once(&mut scan_id, &mut fields),
+                "adapter" => read_once(&mut adapter, &mut fields),
+                "adapter_version" => read_once(&mut adapter_version, &mut fields),
+                "seq" => read_once(&mut seq, &mut fields),
+                "node" => read_once(&mut node, &mut fields),
+                "site" => read_once(&mut site, &mut fields),
+                "edge" => read_once(&mut edge, &mut fields),
+                "diagnostic" => read_once(&mut diagnostic, &mut fields),
+                _ => Err(A::Error::custom("not a field of a graph event")),
+            }?;
+        }
+        let event = (|| {
+            let common = CommonFields {
+                protocol_version: protocol_version?,
+                scan_id: scan_id?,
+                adapter: adapter?,
+                adapter_version: adapter_version?,
+                seq: seq?,
+            };
+            Some(match (node, site, edge, diagnostic) {
+                (Some(node), None, None, None) => {
+                    ProtocolEvent::NodeUpsert(NodeUpsert { common, node })
+                }
+                (None, Some(site), None, None) => {
+                    ProtocolEvent::DependencySite(DependencySiteEvent { common, site })
+                }
+                (None, None, Some(edge), None) => {
+                    ProtocolEvent::EdgeUpsert(EdgeUpsert { common, edge })
+                }
+                (None, None, None, Some(diagnostic)) => {
+                    ProtocolEvent::Diagnostic(DiagnosticEvent { common, diagnostic })
+                }
+                _ => return None,
+            })
+        })();
+        event
+            .filter(|event| name == Some(event.event_name()))
+            .ok_or_else(|| A::Error::custom("not a graph event"))
+    }
+}
+
+/// Reads the value of a field that had none yet.
+fn read_once<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
+    field: &mut Option<T>,
+    fields: &mut A,
+) -> Result<(), A::Error> {
+    match field.replace(fields.next_value()?) {
+        None => Ok(()),
+        Some(_) => Err(A::Error::custom("a field appears twice")),
+    }
+}
+
 /// The object that an event adds to the graph.
 #[derive(Clone, Copy, Debug)]
 pub enum GraphObject<'a> {
@@ -168,15 +265,14 @@ pub enum GraphObject<'a> {
 
 impl GraphObject<'_> {
     /// Appends the JSON text of the event that adds this object to `json`, as
-    /// serde_json writes the [`ProtocolEvent`] with the fields of `common` and
-    /// with `seq`.
-    pub fn write_event_json(self, json: &mut Vec<u8>, common: &CommonFields, seq: u64) {
+    /// serde_json writes the [`ProtocolEvent`] with the fields of `common`.
+    pub fn write_event_json(self, json: &mut Vec<u8>, common: &CommonFields) {
         match self {
-            Self::Node(node) => write_event(json, GraphEventKind::Node, common, seq, node),
-            Self::Site(site) => write_event(json, GraphEventKind::Site, common, seq, site),
-            Self::Edge(edge) => write_event(json, GraphEventKind::Edge, common, seq, edge),
+            Self::Node(node) => write_event(json, GraphEventKind::Node, common, node),
+            Self::Site(site) => write_event(json, GraphEventKind::Site, common, site),
+            Self::Edge(edge) => write_event(json, GraphEventKind::Edge, common, edge),
             Self::Diagnostic(diagnostic) => {
-                write_event(json, GraphEventKind::Diagnostic, common, seq, diagnostic);
+                write_event(json, GraphEventKind::Diagnostic, common, diagnostic);
             }
         }
     }
@@ -186,7 +282,6 @@ fn write_event(
     json: &mut Vec<u8>,
     kind: GraphEventKind,
     common: &CommonFields,
-    seq: u64,
     record: &impl Serialize,
 ) {
     let mut serializer = serde_json::Serializer::new(json);
@@ -196,7 +291,7 @@ fn write_event(
         fields.serialize_entry("scan_id", &common.scan_id)?;
         fields.serialize_entry("adapter", &common.adapter)?;
         fields.serialize_entry("adapter_version", &common.adapter_version)?;
-        fields.serialize_entry("seq", &seq)?;
+        fields.serialize_entry("seq", &common.seq)?;
         fields.serialize_entry(kind.record_key(), record)?;
         fields.end()
     });
@@ -206,6 +301,72 @@ fn write_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_read_like_the_derived_reader_reads_them() {
+        let read_bytes = |json: &[u8]| {
+            let read = ProtocolEvent::from_json(json);
+            let derived = serde_json::from_slice::<ProtocolEvent>(json);
+            let json = String::from_utf8_lossy(json);
+            match (read, derived) {
+                (Ok(read), Ok(derived)) => assert_eq!(read, derived, "{json}"),
+                (Err(read), Err(derived)) => assert_eq!(read.to_string(), derived.to_string()),
+                (read, derived) => panic!("{json}: {read:?} instead of {derived:?}"),
+            }
+        };
+        let read = |json: &str| read_bytes(json.as_bytes());
+        let fixture = include_str!("../tests/fixtures/protocol-v1.golden.ndjson");
+        let mut kinds = 0;
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let event = serde_json::from_str::<ProtocolEvent>(line).expect("fixture event");
+            let written = serde_json::to_string(&event).expect("typed event");
+            // An object of serde_json keeps the order of its fields.
+            let mut fields = serde_json::to_value(&event).expect("typed event");
+            fields.as_object_mut().expect("event").sort_keys();
+            let sorted = fields.to_string();
+            read(line);
+            for json in [&written, &format!(" {written} "), &sorted] {
+                read(json);
+                assert_eq!(
+                    ProtocolEvent::graph_event_from_json(json.as_bytes()).is_ok(),
+                    GraphEventKind::of_event_name(event.event_name()).is_some()
+                );
+            }
+            for (from, to) in [
+                (r#""seq":"#, r#""later":[1],"seq":"#),
+                (r#""seq":"#, r#""seq":0,"seq":"#),
+                (r#""seq":"#, r#""seq":-"#),
+                (r#""event":""#, r#""event":"un"#),
+                (r#""event":""#, r#""event":"\u0065","event":""#),
+                (r#""adapter":"#, r#""adapted":"#),
+                (r#""evidence":["#, r#""evidence":[null,"#),
+                (
+                    r#""properties":{"#,
+                    r#""properties":{"twice":1.50,"twice":{"b":1,"a":2},"#,
+                ),
+                (r#""id":""#, r#""id":"\u00e9\n"#),
+                (r#""kind":"#, r#""later":{"a":[1.5,"b"]},"kind":"#),
+                (r#""kind":"#, r#""later":1e999,"kind":"#),
+                (r#""kind":"#, r#""later":"\ud800","kind":"#),
+                (
+                    r#""kind":"#,
+                    &format!(r#""later":{},"kind":"#, "[".repeat(200)),
+                ),
+                ("}", "} {}"),
+                ("}", ""),
+            ] {
+                read(&written.replacen(from, to, 1));
+                read(&written.replace(from, to));
+            }
+            if let Some((start, end)) = written.split_once(r#""kind":"#) {
+                kinds += 1;
+                let later = b"\"later\":\"\xff\",\"kind\":";
+                read_bytes(&[start.as_bytes(), later, end.as_bytes()].concat());
+            }
+        }
+        // Two nodes, a site and an edge.
+        assert_eq!(kinds, 4);
+    }
 
     #[test]
     fn a_graph_object_is_written_like_its_event() {
@@ -225,7 +386,7 @@ mod tests {
             };
             graph_events.insert(event.event_name());
             let mut json = Vec::new();
-            object.write_event_json(&mut json, event.common(), event.common().seq);
+            object.write_event_json(&mut json, event.common());
             assert_eq!(json, serde_json::to_vec(&event).expect("typed event"));
         }
         assert_eq!(

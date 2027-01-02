@@ -449,21 +449,25 @@ impl UnitCheckpointStore {
         if !complete_stream_encoded(encoded) {
             bail!("cannot checkpoint an incomplete analysis unit");
         }
-        let digest = payload_digest_encoded(encoded);
-        let prefix = compact_prefix(key, &digest)?;
+        // A digest always has the same length, so the events have their place in
+        // the file while theirs is computed.
+        let placeholder = compact_prefix(key, &payload_digest_encoded(&[]))?;
         let events_bytes = encoded
             .iter()
             .fold(encoded.len().saturating_sub(1), |total, event| {
                 total.saturating_add(event.as_json().len())
             });
-        let total_bytes = prefix.len().saturating_add(events_bytes).saturating_add(3);
+        let total_bytes = placeholder
+            .len()
+            .saturating_add(events_bytes)
+            .saturating_add(3);
         if total_bytes > self.max_bytes {
             return Ok(None);
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        {
+        let write_events = || -> Result<()> {
             let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file_mut());
-            writer.write_all(&prefix)?;
+            writer.write_all(&placeholder)?;
             writer.write_all(b"[")?;
             for (index, event) in encoded.iter().enumerate() {
                 if index > 0 {
@@ -473,7 +477,16 @@ impl UnitCheckpointStore {
             }
             writer.write_all(b"]}")?;
             writer.flush()?;
-        }
+            Ok(())
+        };
+        let (digest, written) = depgraph_protocol::parallel::both(
+            encoded.len(),
+            || payload_digest_encoded(encoded),
+            write_events,
+        );
+        written?;
+        file.rewind()?;
+        file.write_all(&compact_prefix(key, &digest)?)?;
         let target = self.checkpoint_path(key)?;
         Ok(Some(StagedUnitCheckpoint {
             stored: StoredEvents {

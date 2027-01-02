@@ -22,7 +22,7 @@
 //! A stream without the profile declaration passes through unchanged, which
 //! keeps workers that do not know the encoding compatible.
 
-use crate::{DependencySite, Evidence, ProtocolError, ProtocolEvent};
+use crate::{DependencySite, Evidence, GraphEdge, Profile, ProtocolError, ProtocolEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -105,12 +105,82 @@ fn json_len(value: &impl Serialize) -> usize {
     counter.0
 }
 
+/// The declared profiles of a stream: their evidence property defaults when
+/// they use `compact-evidence-v1`, or `None` when they do not.
+#[derive(Clone, Debug, Default)]
+pub struct CompactProfiles(BTreeMap<String, Option<ProfileDefaults>>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProfileDefaults {
+    entries: Vec<EvidencePropertyDefaults>,
+    /// The JSON bytes that restoring them can add to one evidence item.
+    most_added: usize,
+}
+
+/// The evidence of an event after [`CompactProfiles::expand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpandedEvidence {
+    /// The event has all of its evidence. Restoring it added about this many
+    /// JSON bytes.
+    Complete { added: usize },
+    /// The event is an edge without evidence, which stands for the evidence of
+    /// its dependency site.
+    OfSite,
+}
+
+impl CompactProfiles {
+    /// Restores in `event` what it takes from its profile, which needs no other
+    /// event. Returns `None` for an event of a profile that is not declared, and
+    /// for one that this could make larger by more than `most_added` JSON bytes.
+    pub fn expand(&self, event: &mut ProtocolEvent, most_added: usize) -> Option<ExpandedEvidence> {
+        let (profile_id, evidence, site_linked) = match event {
+            ProtocolEvent::DependencySite(event) => (
+                Some(&event.site.profile_id),
+                &mut event.site.evidence,
+                false,
+            ),
+            ProtocolEvent::EdgeUpsert(event) => {
+                (Some(&event.edge.profile_id), &mut event.edge.evidence, true)
+            }
+            ProtocolEvent::Diagnostic(event) => (
+                event.diagnostic.profile_id.as_ref(),
+                &mut event.diagnostic.evidence,
+                false,
+            ),
+            ProtocolEvent::ScanStarted(_)
+            | ProtocolEvent::ProfileDeclared(_)
+            | ProtocolEvent::NodeUpsert(_)
+            | ProtocolEvent::FileCompleted(_)
+            | ProtocolEvent::ProfileCompleted(_)
+            | ProtocolEvent::ScanCompleted(_) => return Some(ExpandedEvidence::COMPLETE),
+        };
+        let Some(profile_id) = profile_id else {
+            return Some(ExpandedEvidence::COMPLETE);
+        };
+        let Some(defaults) = self.0.get(profile_id)? else {
+            return Some(ExpandedEvidence::COMPLETE);
+        };
+        if site_linked && evidence.is_empty() {
+            return Some(ExpandedEvidence::OfSite);
+        }
+        if evidence.len().saturating_mul(defaults.most_added) > most_added {
+            return None;
+        }
+        Some(ExpandedEvidence::Complete {
+            added: apply_evidence_property_defaults(&defaults.entries, evidence),
+        })
+    }
+}
+
+impl ExpandedEvidence {
+    /// The evidence of an event that left nothing out.
+    pub const COMPLETE: Self = Self::Complete { added: 0 };
+}
+
 /// Expands `compact-evidence-v1` events into the ordinary protocol 1.0 form.
 #[derive(Debug, Default)]
 pub struct CompactEvidenceDecoder {
-    /// The declared profiles: their defaults when they use the encoding, or
-    /// `None` when they do not.
-    profiles: BTreeMap<String, Option<Vec<EvidencePropertyDefaults>>>,
+    profiles: CompactProfiles,
     /// The most JSON bytes decoding may add to the stream, if bounded.
     expansion_limit: Option<usize>,
     /// The JSON bytes decoding has added so far.
@@ -137,7 +207,14 @@ impl CompactEvidenceDecoder {
         }
     }
 
-    fn account(&mut self, added: usize) -> Result<(), ProtocolError> {
+    /// The profiles that [`Self::declare`] has seen.
+    #[must_use]
+    pub fn profiles(&self) -> &CompactProfiles {
+        &self.profiles
+    }
+
+    /// Counts JSON bytes that restoring evidence adds to the stream.
+    pub fn account(&mut self, added: usize) -> Result<(), ProtocolError> {
         self.expanded_bytes = self.expanded_bytes.saturating_add(added);
         match self.expansion_limit {
             Some(limit) if self.expanded_bytes > limit => {
@@ -157,104 +234,94 @@ impl CompactEvidenceDecoder {
         event: &mut ProtocolEvent,
         site: impl FnOnce(&str) -> Option<&'a DependencySite>,
     ) -> Result<(), ProtocolError> {
-        match event {
-            ProtocolEvent::ProfileDeclared(declared) => {
-                let profile = &mut declared.profile;
-                let encoding = profile.properties.remove(EVIDENCE_ENCODING_PROPERTY);
-                let defaults = profile
-                    .properties
-                    .remove(EVIDENCE_PROPERTY_DEFAULTS_PROPERTY);
-                let decoded = match encoding {
-                    None if defaults.is_none() => None,
-                    None => {
-                        return invariant(format!(
-                            "profile {} declares {EVIDENCE_PROPERTY_DEFAULTS_PROPERTY} without {EVIDENCE_ENCODING_PROPERTY}={COMPACT_EVIDENCE_ENCODING_V1}",
-                            profile.id
-                        ));
-                    }
-                    Some(Value::String(encoding)) if encoding == COMPACT_EVIDENCE_ENCODING_V1 => {
-                        Some(parse_defaults(&profile.id, defaults)?)
-                    }
-                    Some(other) => {
-                        return invariant(format!(
-                            "profile {} declares unsupported {EVIDENCE_ENCODING_PROPERTY} {other}",
-                            profile.id
-                        ));
-                    }
-                };
-                // A profile may be declared again with the same content; its
-                // encoding must not change between the declarations.
-                if let Some(previous) = self.profiles.get(&profile.id)
-                    && previous != &decoded
-                {
-                    return invariant(format!(
-                        "profile {} changed its evidence encoding",
-                        profile.id
-                    ));
-                }
-                self.profiles.insert(profile.id.clone(), decoded);
-            }
-            ProtocolEvent::DependencySite(event) => {
-                if let Some(defaults) = self.defaults(&event.site.profile_id) {
-                    let added =
-                        apply_evidence_property_defaults(defaults, &mut event.site.evidence);
-                    self.account(added)?;
-                }
-            }
-            ProtocolEvent::EdgeUpsert(event) => {
-                let edge = &mut event.edge;
-                let Some(defaults) = self.defaults(&edge.profile_id) else {
-                    return Ok(());
-                };
-                if !edge.evidence.is_empty() {
-                    let added = apply_evidence_property_defaults(defaults, &mut edge.evidence);
-                    return self.account(added);
-                }
-                let Some(site_id) = edge.site_id.as_deref() else {
-                    return invariant(format!(
-                        "edge {} omits its evidence but has no dependency site",
-                        edge.id
-                    ));
-                };
-                let Some(site) = site(site_id) else {
-                    return invariant(format!(
-                        "edge {} omits its evidence but its dependency site {site_id} was not declared before it",
-                        edge.id
-                    ));
-                };
-                if site.profile_id != edge.profile_id {
-                    return invariant(format!(
-                        "edge {} omits its evidence but its dependency site {site_id} belongs to profile {}",
-                        edge.id, site.profile_id
-                    ));
-                }
-                self.account(json_len(&site.evidence))?;
-                edge.evidence.clone_from(&site.evidence);
-            }
-            ProtocolEvent::Diagnostic(event) => {
-                if let Some(defaults) = event
-                    .diagnostic
-                    .profile_id
-                    .as_deref()
-                    .and_then(|profile_id| self.defaults(profile_id))
-                {
-                    let added =
-                        apply_evidence_property_defaults(defaults, &mut event.diagnostic.evidence);
-                    self.account(added)?;
-                }
-            }
-            ProtocolEvent::ScanStarted(_)
-            | ProtocolEvent::NodeUpsert(_)
-            | ProtocolEvent::FileCompleted(_)
-            | ProtocolEvent::ProfileCompleted(_)
-            | ProtocolEvent::ScanCompleted(_) => {}
+        if let ProtocolEvent::ProfileDeclared(declared) = event {
+            return self.declare(&mut declared.profile);
         }
-        Ok(())
+        match (self.profiles.expand(event, usize::MAX), event) {
+            (Some(ExpandedEvidence::Complete { added }), _) => self.account(added),
+            (Some(ExpandedEvidence::OfSite), ProtocolEvent::EdgeUpsert(event)) => {
+                let site = evidence_site(&event.edge, site)?;
+                self.account(json_len(&site.evidence))?;
+                event.edge.evidence.clone_from(&site.evidence);
+                Ok(())
+            }
+            // Validating the event refuses its profile.
+            _ => Ok(()),
+        }
     }
 
-    fn defaults(&self, profile_id: &str) -> Option<&[EvidencePropertyDefaults]> {
-        self.profiles.get(profile_id)?.as_deref()
+    /// Takes the encoding of its evidence out of a declared profile.
+    pub fn declare(&mut self, profile: &mut Profile) -> Result<(), ProtocolError> {
+        let encoding = profile.properties.remove(EVIDENCE_ENCODING_PROPERTY);
+        let defaults = profile
+            .properties
+            .remove(EVIDENCE_PROPERTY_DEFAULTS_PROPERTY);
+        let decoded = match encoding {
+            None if defaults.is_none() => None,
+            None => {
+                return invariant(format!(
+                    "profile {} declares {EVIDENCE_PROPERTY_DEFAULTS_PROPERTY} without {EVIDENCE_ENCODING_PROPERTY}={COMPACT_EVIDENCE_ENCODING_V1}",
+                    profile.id
+                ));
+            }
+            Some(Value::String(encoding)) if encoding == COMPACT_EVIDENCE_ENCODING_V1 => {
+                let entries = parse_defaults(&profile.id, defaults)?;
+                // At most one entry matches an item.
+                let lengths = entries.iter().map(|entry| json_len(&entry.properties));
+                let most_added = lengths.max().unwrap_or(0);
+                Some(ProfileDefaults {
+                    entries,
+                    most_added,
+                })
+            }
+            Some(other) => {
+                return invariant(format!(
+                    "profile {} declares unsupported {EVIDENCE_ENCODING_PROPERTY} {other}",
+                    profile.id
+                ));
+            }
+        };
+        // A profile may be declared again with the same content; its
+        // encoding must not change between the declarations.
+        let CompactProfiles(profiles) = &mut self.profiles;
+        if let Some(previous) = profiles.get(&profile.id)
+            && previous != &decoded
+        {
+            return invariant(format!(
+                "profile {} changed its evidence encoding",
+                profile.id
+            ));
+        }
+        profiles.insert(profile.id.clone(), decoded);
+        Ok(())
     }
+}
+
+/// The dependency site whose evidence `edge`, which has none, stands for.
+/// `site` returns an earlier dependency site by ID.
+pub fn evidence_site<'a>(
+    edge: &GraphEdge,
+    site: impl FnOnce(&str) -> Option<&'a DependencySite>,
+) -> Result<&'a DependencySite, ProtocolError> {
+    let Some(site_id) = edge.site_id.as_deref() else {
+        return invariant(format!(
+            "edge {} omits its evidence but has no dependency site",
+            edge.id
+        ));
+    };
+    let Some(site) = site(site_id) else {
+        return invariant(format!(
+            "edge {} omits its evidence but its dependency site {site_id} was not declared before it",
+            edge.id
+        ));
+    };
+    if site.profile_id != edge.profile_id {
+        return invariant(format!(
+            "edge {} omits its evidence but its dependency site {site_id} belongs to profile {}",
+            edge.id, site.profile_id
+        ));
+    }
+    Ok(site)
 }
 
 fn parse_defaults(

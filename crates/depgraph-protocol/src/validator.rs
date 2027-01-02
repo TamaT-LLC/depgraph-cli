@@ -1,7 +1,10 @@
 use crate::{
-    CompletenessLevel, Condition, DependencySite, Diagnostic, Evidence, EvidenceKind, GraphEdge,
-    GraphNode, PROTOCOL_VERSION, Phase, Precision, Profile, ProtocolEvent, ResolutionStatus,
-    cross_language::{is_cross_language_artifact_evidence, validate_cross_language_maps},
+    CompletenessLevel, Condition, DependencySite, Diagnostic, Evidence, EvidenceKind,
+    ExpandedEvidence, GraphEdge, GraphNode, PROTOCOL_VERSION, Phase, Precision, Profile,
+    ProtocolEvent, ResolutionStatus,
+    cross_language::{
+        claims_cross_language, is_cross_language_artifact_evidence, validate_cross_language_maps,
+    },
     parallel::{both, check_all, map_all},
     stable_id::{
         Sha256Writer, canonical_json_sha256, format_stable_id, matches_stable_id,
@@ -137,29 +140,6 @@ pub struct ProtocolValidator {
     diagnostics: BTreeMap<String, Diagnostic>,
 }
 
-/// The graph objects of a stream by ID. An ID belongs to one object, however
-/// often the stream repeats it.
-#[derive(Clone, Copy, Debug)]
-pub struct GraphObjects<'a> {
-    pub nodes: &'a BTreeMap<String, GraphNode>,
-    pub sites: &'a BTreeMap<String, DependencySite>,
-    pub edges: &'a BTreeMap<String, GraphEdge>,
-    pub diagnostics: &'a BTreeMap<String, Diagnostic>,
-}
-
-impl ValidatedProtocol {
-    /// The graph objects by ID.
-    #[must_use]
-    pub fn graph_objects(&self) -> GraphObjects<'_> {
-        GraphObjects {
-            nodes: &self.nodes,
-            sites: &self.sites,
-            edges: &self.edges,
-            diagnostics: &self.diagnostics,
-        }
-    }
-}
-
 impl Default for ProtocolValidator {
     fn default() -> Self {
         Self::new()
@@ -224,15 +204,10 @@ impl ProtocolValidator {
         &self.events
     }
 
-    /// The accepted graph objects by ID.
+    /// The events of [`Self::validated_events`], without copying them.
     #[must_use]
-    pub fn graph_objects(&self) -> GraphObjects<'_> {
-        GraphObjects {
-            nodes: &self.nodes,
-            sites: &self.sites,
-            edges: &self.edges,
-            diagnostics: &self.diagnostics,
-        }
+    pub fn into_validated_events(self) -> Vec<ProtocolEvent> {
+        self.events
     }
 
     /// Returns an accepted dependency site by ID.
@@ -266,9 +241,28 @@ impl ProtocolValidator {
     /// observed.
     pub fn push_observed(
         &mut self,
-        mut event: ProtocolEvent,
+        event: ProtocolEvent,
         observe: impl FnOnce(&ProtocolEvent),
     ) -> Result<(), ProtocolError> {
+        self.push_expanded(event, ExpandedEvidence::COMPLETE, observe)
+    }
+
+    /// Validates and records an event of [`crate::CompactProfiles::expand`]
+    /// like [`Self::push_observed`]. An edge that stands for the evidence of
+    /// its site is validated like the edge with that evidence, but observed and
+    /// recorded without: most edges of a large stream repeat what their site
+    /// says. [`crate::evidence_site`] must have accepted the site.
+    pub fn push_expanded(
+        &mut self,
+        mut event: ProtocolEvent,
+        evidence: ExpandedEvidence,
+        observe: impl FnOnce(&ProtocolEvent),
+    ) -> Result<(), ProtocolError> {
+        let edge_evidence = if evidence == ExpandedEvidence::OfSite {
+            EdgeEvidence::SharedWithSite
+        } else {
+            EdgeEvidence::Required
+        };
         normalize_conditions(&mut event);
         self.validate_common(&event)?;
 
@@ -338,10 +332,13 @@ impl ProtocolValidator {
                 check_upsert_conflict(&self.nodes, &upsert.node.id, &upsert.node, "node")?;
             }
             ProtocolEvent::EdgeUpsert(upsert) => {
-                validate_edge(&upsert.edge)?;
-                self.require_active_profile(&upsert.edge.profile_id, event.event_name())?;
-                self.validate_evidence_paths(&upsert.edge.evidence)?;
-                check_upsert_conflict(&self.edges, &upsert.edge.id, &upsert.edge, "edge")?;
+                let edge = &upsert.edge;
+                let evidence = self.evidence_of_edge(edge, edge_evidence);
+                validate_edge_with_evidence(edge, evidence)?;
+                self.require_active_profile(&edge.profile_id, event.event_name())?;
+                // The paths of a site were validated with the site.
+                self.validate_evidence_paths(&edge.evidence)?;
+                self.check_edge_conflict(edge)?;
             }
             ProtocolEvent::DependencySite(site) => {
                 validate_site(&site.site)?;
@@ -479,15 +476,18 @@ impl ProtocolValidator {
                     &self.nodes,
                     &self.edges,
                     &self.sites,
-                    EdgeEvidence::Required,
+                    EdgeEvidence::SharedWithSite,
                     EntityValidation::Prevalidated,
                 )?;
-                validate_cross_language_maps(
-                    &self.profiles,
-                    &self.nodes,
-                    &self.edges,
-                    &self.sites,
-                )?;
+                if claims_cross_language(&self.profiles, &self.nodes, &self.sites, &self.edges) {
+                    self.restore_edge_evidence();
+                    validate_cross_language_maps(
+                        &self.profiles,
+                        &self.nodes,
+                        &self.edges,
+                        &self.sites,
+                    )?;
+                }
                 self.state = StreamState::Completed;
             }
         }
@@ -548,7 +548,51 @@ impl ProtocolValidator {
         Ok(())
     }
 
+    fn evidence_of_edge<'a>(
+        &'a self,
+        edge: &'a GraphEdge,
+        edge_evidence: EdgeEvidence,
+    ) -> &'a [Evidence] {
+        let site = edge.site_id.as_ref().and_then(|id| self.sites.get(id));
+        effective_edge_evidence(edge, site, edge_evidence)
+    }
+
+    /// Refuses an edge that differs from an earlier one with its ID.
+    fn check_edge_conflict(&self, edge: &GraphEdge) -> Result<(), ProtocolError> {
+        let conflict = check_upsert_conflict(&self.edges, &edge.id, edge, "edge");
+        let Some(existing) = self.edges.get(&edge.id).filter(|_| conflict.is_err()) else {
+            return conflict;
+        };
+        // One of them may stand for the evidence that the other has.
+        let whole = |edge: &GraphEdge| GraphEdge {
+            evidence: self
+                .evidence_of_edge(edge, EdgeEvidence::SharedWithSite)
+                .to_vec(),
+            ..edge.clone()
+        };
+        if whole(existing) == whole(edge) {
+            return Ok(());
+        }
+        conflict
+    }
+
+    /// Gives every recorded edge its own copy of the evidence of its site.
+    fn restore_edge_evidence(&mut self) {
+        for edge in self
+            .edges
+            .values_mut()
+            .filter(|edge| edge.evidence.is_empty())
+        {
+            if let Some(site) = edge.site_id.as_ref().and_then(|id| self.sites.get(id)) {
+                edge.evidence.clone_from(&site.evidence);
+            }
+        }
+    }
+
     /// Finishes validation and returns the canonicalized protocol contents.
+    ///
+    /// An edge that stands for the evidence of its site has none, unless the
+    /// stream claims a cross-language contract.
     pub fn finish(self) -> Result<ValidatedProtocol, ProtocolError> {
         if self.state != StreamState::Completed {
             return Err(ProtocolError::IncompleteStream);
@@ -2457,10 +2501,6 @@ fn validate_node(node: &GraphNode) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn validate_edge(edge: &GraphEdge) -> Result<(), ProtocolError> {
-    validate_edge_with_evidence(edge, &edge.evidence)
-}
-
 fn validate_edge_with_evidence(
     edge: &GraphEdge,
     evidence: &[Evidence],
@@ -4133,7 +4173,9 @@ fn conditions_equivalent(left: &Condition, right: &Condition) -> bool {
     left == right || left.canonicalized() == right.canonicalized()
 }
 
-fn normalize_conditions(event: &mut ProtocolEvent) {
+/// Brings the conditions of an event into the form in which
+/// [`ProtocolValidator`] records them.
+pub fn normalize_conditions(event: &mut ProtocolEvent) {
     match event {
         ProtocolEvent::EdgeUpsert(event)
             if !is_trivially_canonical_condition(&event.edge.condition) =>

@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -17,9 +18,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use depgraph_protocol::{
     COMPACT_EVIDENCE_ENCODING_V1, COMPACT_EVIDENCE_REQUEST_ENV, CompactEvidenceDecoder,
-    CompletenessLevel, EvidenceKind, GraphObjects, MAX_EVENT_LINE_BYTES, Phase, Precision,
-    ProtocolError, ProtocolEvent, ProtocolValidator, ResolutionStatus, ValidatedDelta,
-    ValidatedProtocol, WorkerDeltaRequest, validate_delta_ndjson, validate_semantic_contract,
+    CompletenessLevel, EvidenceKind, MAX_EVENT_LINE_BYTES, Phase, Precision, ProtocolError,
+    ProtocolEvent, ProtocolValidator, ResolutionStatus, ValidatedDelta, ValidatedProtocol,
+    WorkerDeltaRequest, validate_delta_ndjson, validate_semantic_contract,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +34,9 @@ use walkdir::WalkDir;
 
 mod events;
 mod kept;
-use events::AcceptedEvents;
+mod stream;
 pub use events::WorkerEvents;
+use events::{AcceptedEvents, EventPreparation, PreparedEvent};
 pub(crate) use events::{EncodedEvent, encoded_event_name};
 pub(crate) use kept::{KeptWorker, KeptWorkers};
 use kept::{UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN, UnitOutput, WorkerProcess, send_request};
@@ -2589,9 +2591,23 @@ where
     let (stdout, stdout_back) = UnitOutput::new(process.stdout, more_units);
     let (stderr, stderr_back) = UnitOutput::new(process.stderr, more_units);
     let (child, process_guard) = (&mut process.child, &process.guard);
+    // Parsing and contract validation can process a large bounded stream.
+    // Keep that synchronous work off the async executor so another worker's
+    // pipe reader and deadline can still run while this output is validated.
+    // It goes on while the worker writes.
+    let validate = || protocol_validation(spec, root, scan_id, config, delta_request);
+    let (blocks, received_blocks) = mpsc::channel();
+    let validation = run_protocol_validation({
+        let validate = validate();
+        move || validate(received_blocks)
+    });
+    let stdout_task = tokio::spawn(stream::send_blocks(
+        stdout,
+        config.max_protocol_bytes,
+        blocks,
+    ));
     let request = std::mem::take(&mut process.next_request);
     let requests = process.requests.as_mut();
-    let stdout_task = tokio::spawn(read_capped(stdout, config.max_protocol_bytes));
     let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
     let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
     let stderr_task = if observe_progress {
@@ -2723,14 +2739,12 @@ where
     };
 
     let previous_error_count = errors.len();
-    let (stdout_bytes, stdout_truncated) =
-        finish_reader(stdout_task, "stdout", &mut errors).await?;
+    let ((), stdout_truncated) = finish_reader(stdout_task, "stdout", &mut errors).await?;
+    let stdout_abandoned = errors.len() > previous_error_count;
     failure_kinds.extend(std::iter::repeat_n(
         WorkerFailureKind::Other,
         errors.len() - previous_error_count,
     ));
-    // A stream that never ended counts as truncated, too.
-    let is_stdout_cut = stdout_truncated && stdout_bytes.len() >= config.max_protocol_bytes;
     let previous_error_count = errors.len();
     let (stderr_bytes, stderr_truncated) =
         finish_reader(stderr_task, "stderr", &mut errors).await?;
@@ -2739,57 +2753,18 @@ where
         errors.len() - previous_error_count,
     ));
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    // Parsing and contract validation can process a large bounded stream.
-    // Keep that synchronous work off the async executor so another worker's
-    // pipe reader and deadline can still run while this output is validated.
-    let validation_root = root.to_path_buf();
-    let validation_scan_id = scan_id.to_owned();
-    let delta_request = delta_request.cloned();
-    let max_line_bytes = config.max_protocol_line_bytes;
-    let max_protocol_bytes = config.max_protocol_bytes;
-    let expected_version = spec.expected_version.clone();
-    let release_attested = spec.release_attested;
-
-    let (events, delta, parsed_error, parsed_failure_kind, parsed_security_violation) =
-        run_protocol_validation(move || {
-            if let Some(request) = delta_request.as_ref() {
-                let parsed = parse_delta_events(
-                    &stdout_bytes,
-                    request,
-                    max_line_bytes,
-                    expected_version.as_deref(),
-                );
-                (
-                    WorkerEvents::default(),
-                    parsed.delta,
-                    parsed.error,
-                    parsed.failure_kind,
-                    parsed.security_violation,
-                )
-            } else {
-                // Restoring the compact evidence encoding may at most double
-                // the bytes read, so a worker cannot amplify its bounded
-                // output into unbounded core memory (#578).
-                let parsed = parse_events_with_expansion_limit(
-                    &stdout_bytes,
-                    &validation_scan_id,
-                    adapter.name(),
-                    &validation_root,
-                    max_line_bytes,
-                    expected_version.as_deref(),
-                    Some(release_attested),
-                    max_protocol_bytes,
-                );
-                (
-                    parsed.events,
-                    None,
-                    parsed.error,
-                    parsed.failure_kind,
-                    parsed.security_violation,
-                )
-            }
-        })
-        .await?;
+    let (parsed, delta) = if stdout_abandoned {
+        // What arrived of the output does not count then.
+        validate()(mpsc::channel().1)
+    } else {
+        validation.await?
+    };
+    let ParsedProtocol {
+        events,
+        error: parsed_error,
+        failure_kind: parsed_failure_kind,
+        security_violation: parsed_security_violation,
+    } = parsed;
     if stdout_truncated {
         errors.push(format!(
             "{} protocol output exceeded {} bytes",
@@ -2820,20 +2795,79 @@ where
         failure_kind,
         security_violation,
         peak_memory_bytes,
-        exceeded_output_limit: is_stdout_cut
+        // A stream that never ended counts as truncated, too.
+        exceeded_output_limit: (stdout_truncated && !stdout_abandoned)
             || parsed_failure_kind == Some(WorkerFailureKind::OutputLimit),
         kept_worker,
     })
 }
 
-async fn run_protocol_validation<F, T>(validation: F) -> Result<T>
+/// Starts `validation` on a thread that may block.
+fn run_protocol_validation<F, T>(validation: F) -> impl Future<Output = Result<T>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(validation)
-        .await
-        .context("worker protocol validation task failed")
+    let validation = tokio::task::spawn_blocking(validation);
+    async {
+        validation
+            .await
+            .context("worker protocol validation task failed")
+    }
+}
+
+/// Parses and validates the output of a worker from its blocks of lines.
+fn protocol_validation(
+    spec: &WorkerSpec<impl Copy + Into<RepositoryAdapter>>,
+    root: &Path,
+    scan_id: &str,
+    config: &ScanConfig,
+    delta_request: Option<&WorkerDeltaRequest>,
+) -> impl FnOnce(mpsc::Receiver<Vec<u8>>) -> (ParsedProtocol, Option<ValidatedDelta>) + Send + 'static
+{
+    let adapter = spec.adapter.into();
+    let root = root.to_path_buf();
+    let scan_id = scan_id.to_owned();
+    let delta_request = delta_request.cloned();
+    let max_line_bytes = config.max_protocol_line_bytes;
+    let max_protocol_bytes = config.max_protocol_bytes;
+    let expected_version = spec.expected_version.clone();
+    let release_attested = spec.release_attested;
+    move |blocks| {
+        if let Some(request) = delta_request.as_ref() {
+            let mut output = Vec::new();
+            for block in blocks {
+                output.extend_from_slice(&block);
+            }
+            let parsed = parse_delta_events(
+                &output,
+                request,
+                max_line_bytes,
+                expected_version.as_deref(),
+            );
+            let protocol = ParsedProtocol {
+                events: WorkerEvents::default(),
+                error: parsed.error,
+                failure_kind: parsed.failure_kind,
+                security_violation: parsed.security_violation,
+            };
+            return (protocol, parsed.delta);
+        }
+        // Restoring the compact evidence encoding may at most double
+        // the bytes read, so a worker cannot amplify its bounded
+        // output into unbounded core memory (#578).
+        let parsed = parse_received_events(
+            &blocks,
+            &scan_id,
+            adapter.name(),
+            &root,
+            max_line_bytes,
+            expected_version.as_deref(),
+            Some(release_attested),
+            max_protocol_bytes,
+        );
+        (parsed, None)
+    }
 }
 
 pub(crate) async fn read_capped(
@@ -2856,11 +2890,11 @@ pub(crate) async fn read_capped(
     Ok((stored, truncated))
 }
 
-pub(crate) async fn finish_reader(
-    mut task: tokio::task::JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
+pub(crate) async fn finish_reader<T: Default>(
+    mut task: tokio::task::JoinHandle<std::io::Result<(T, bool)>>,
     stream: &str,
     errors: &mut Vec<String>,
-) -> Result<(Vec<u8>, bool)> {
+) -> Result<(T, bool)> {
     match timeout(Duration::from_secs(2), &mut task).await {
         Ok(result) => result
             .context("worker output reader task failed")?
@@ -2871,7 +2905,7 @@ pub(crate) async fn finish_reader(
             errors.push(format!(
                 "worker {stream} remained open after process termination"
             ));
-            Ok((Vec::new(), true))
+            Ok((T::default(), true))
         }
     }
 }
@@ -3538,12 +3572,15 @@ pub(crate) fn replay_analysis_checkpoint_raw(
             let new_scan_id_len = json_string_byte_len(scan_id)?;
             let mut total_bytes = 0_usize;
             let mut budget_exceeded = false;
+            let preparation = event_preparation(spec.adapter.name(), Some(spec.release_attested));
             // The event as the worker would write it in this scan, and the
             // length of its line.
-            let rebind = |element: &Range<usize>| -> Result<(ProtocolEvent, usize), String> {
+            let rebind = |buffer: &mut Vec<u8>,
+                          element: &Range<usize>|
+             -> Result<(PreparedEvent, usize), String> {
                 let element = &bytes[element.clone()];
-                let mut event = serde_json::from_slice::<ProtocolEvent>(element)
-                    .map_err(|error| error.to_string())?;
+                let mut event =
+                    ProtocolEvent::from_json(element).map_err(|error| error.to_string())?;
                 let old_scan_id_len = json_string_byte_len(&event.common().scan_id)
                     .map_err(|error| error.to_string())?;
                 set_protocol_event_scan_id(&mut event, scan_id);
@@ -3551,14 +3588,14 @@ pub(crate) fn replay_analysis_checkpoint_raw(
                     .len()
                     .saturating_add(new_scan_id_len)
                     .saturating_sub(old_scan_id_len);
-                Ok((event, length))
+                Ok((preparation.prepare(buffer, event, element.len()), length))
             };
             // The checks depend on every earlier event, but decoding one does
             // not.
             let parsed = depgraph_protocol::parallel::map_ahead(
                 &events.elements,
-                || (),
-                |(), element| rebind(element),
+                Vec::new,
+                rebind,
                 |rebound| {
                     let decoded = rebound.enumerate().map_while(|(index, rebound)| {
                         let line_number = index + 1;
@@ -3580,6 +3617,7 @@ pub(crate) fn replay_analysis_checkpoint_raw(
                     });
                     validate_parsed_protocol_events(
                         decoded,
+                        &preparation,
                         scan_id,
                         spec.adapter.name(),
                         root,
@@ -3651,7 +3689,7 @@ pub(crate) fn set_protocol_event_scan_id(event: &mut ProtocolEvent, scan_id: &st
 
 #[allow(clippy::large_enum_variant)]
 enum DecodedProtocolLine {
-    Event(ProtocolEvent),
+    Event(PreparedEvent),
     LineTooLong,
     Malformed(String),
 }
@@ -3798,30 +3836,74 @@ fn parse_events_with_expansion_limit(
     release_attested: Option<bool>,
     expansion_limit: usize,
 ) -> ParsedProtocol {
+    let (sender, blocks) = mpsc::channel();
+    for block in stream::line_blocks(stdout) {
+        // The receiver is still there.
+        let _ = sender.send(block);
+    }
+    drop(sender);
+    parse_received_events(
+        &blocks,
+        expected_scan_id,
+        expected_adapter,
+        root,
+        configured_line_limit,
+        expected_adapter_version,
+        release_attested,
+        expansion_limit,
+    )
+}
+
+/// How the events of an adapter are prepared for
+/// [`validate_parsed_protocol_events`].
+fn event_preparation(adapter: &str, release_attested: Option<bool>) -> EventPreparation {
+    EventPreparation::new(
+        requests_compact_evidence(adapter),
+        !enforces_web_definition_graph(adapter, release_attested),
+    )
+}
+
+/// Whether the stricter checks of a Web scan apply. They rewrite the typed
+/// events after a rejection, so the events stay typed until the end.
+fn enforces_web_definition_graph(adapter: &str, release_attested: Option<bool>) -> bool {
+    release_attested.is_some() && adapter == "web"
+}
+
+/// Parses the stream whose blocks of whole lines arrive in `blocks`, while more
+/// of them arrive.
+#[allow(clippy::too_many_arguments)]
+fn parse_received_events<B: AsRef<[u8]> + Send>(
+    blocks: &mpsc::Receiver<B>,
+    expected_scan_id: &str,
+    expected_adapter: &str,
+    root: &Path,
+    configured_line_limit: usize,
+    expected_adapter_version: Option<&str>,
+    release_attested: Option<bool>,
+    expansion_limit: usize,
+) -> ParsedProtocol {
     let line_limit = configured_line_limit.min(MAX_EVENT_LINE_BYTES);
-    let lines = stdout
-        .split(|byte| *byte == b'\n')
-        .enumerate()
-        .map(|(line_index, line)| (line_index + 1, line.strip_suffix(b"\r").unwrap_or(line)))
-        .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
-        .collect::<Vec<_>>();
-    let decode = |line: &[u8]| {
+    let preparation = event_preparation(expected_adapter, release_attested);
+    let decode = |buffer: &mut Vec<u8>, line: &[u8]| {
         if line.len() > line_limit {
             return DecodedProtocolLine::LineTooLong;
         }
-        match serde_json::from_slice::<ProtocolEvent>(line) {
-            Ok(event) => DecodedProtocolLine::Event(event),
+        match ProtocolEvent::from_json(line) {
+            Ok(event) => DecodedProtocolLine::Event(preparation.prepare(buffer, event, line.len())),
             Err(error) => DecodedProtocolLine::Malformed(error.to_string()),
         }
     };
     // The checks depend on every earlier event, but decoding a line does not.
-    depgraph_protocol::parallel::map_ahead(
-        &lines,
-        || (),
-        |(), (line_number, line)| (*line_number, decode(line)),
-        |lines| {
+    depgraph_protocol::parallel::map_received_ahead(
+        blocks,
+        |block| block.as_ref().len(),
+        stream::MIN_PARALLEL_BYTES,
+        Vec::new,
+        |buffer, block| stream::decode_lines(block.as_ref(), |line| decode(buffer, line)),
+        |blocks| {
             validate_parsed_protocol_events(
-                lines,
+                stream::numbered_lines(blocks),
+                &preparation,
                 expected_scan_id,
                 expected_adapter,
                 root,
@@ -3837,6 +3919,7 @@ fn parse_events_with_expansion_limit(
 #[allow(clippy::too_many_arguments)]
 fn validate_parsed_protocol_events(
     lines: impl Iterator<Item = (usize, DecodedProtocolLine)>,
+    preparation: &EventPreparation,
     expected_scan_id: &str,
     expected_adapter: &str,
     root: &Path,
@@ -3850,7 +3933,8 @@ fn validate_parsed_protocol_events(
     let mut parse_error = None;
     let mut failure_kind = None;
     let mut security_violation = false;
-    let enforce_web_definition_graph = release_attested.is_some() && expected_adapter == "web";
+    let enforce_web_definition_graph =
+        enforces_web_definition_graph(expected_adapter, release_attested);
     // Retain each accepted event once, as compact JSON, instead of as a typed
     // event beside the validator's upsert maps and then as a JSON value
     // (#598). The Web semantic checks below rewrite the typed prefix after a
@@ -3862,6 +3946,7 @@ fn validate_parsed_protocol_events(
         ProtocolValidator::for_safe_scan().without_graph_event_retention()
     };
     let mut accepted = AcceptedEvents::default();
+    let mut buffer = Vec::new();
     let mut web_profiles = BTreeSet::new();
     let mut web_definition_profiles = BTreeSet::new();
     let mut web_import_type_profiles = BTreeSet::new();
@@ -3876,7 +3961,7 @@ fn validate_parsed_protocol_events(
     let mut saw_web_framework_semantic_delta = false;
     let mut web_framework_failure = false;
     for (line_number, decoded) in lines {
-        let mut event = match decoded {
+        let mut prepared = match decoded {
             DecodedProtocolLine::Event(event) => event,
             DecodedProtocolLine::LineTooLong => {
                 parse_error = Some(format!(
@@ -3895,22 +3980,26 @@ fn validate_parsed_protocol_events(
         // Expand the compact evidence encoding the core asked the Rust worker
         // for before any check reads the event, so every later check and the
         // store see the ordinary protocol 1.0 event (#578).
-        if let Some(decoder) = compact_evidence.as_mut()
-            && let Err(error) =
-                decoder.decode(&mut event, |site_id| validator.dependency_site(site_id))
-        {
-            failure_kind = Some(match error {
-                ProtocolError::ExpansionLimit { .. } => WorkerFailureKind::OutputLimit,
-                _ => WorkerFailureKind::MalformedProtocol,
-            });
-            parse_error = Some(format!(
-                "protocol validation failed at line {}: {error}",
-                line_index + 1
-            ));
-            break;
+        if let Some(decoder) = compact_evidence.as_mut() {
+            prepared =
+                match prepared.complete(&mut buffer, preparation, decoder, &validator, &accepted) {
+                    Ok(completed) => completed,
+                    Err(error) => {
+                        failure_kind = Some(match error {
+                            ProtocolError::ExpansionLimit { .. } => WorkerFailureKind::OutputLimit,
+                            _ => WorkerFailureKind::MalformedProtocol,
+                        });
+                        parse_error = Some(format!(
+                            "protocol validation failed at line {}: {error}",
+                            line_index + 1
+                        ));
+                        break;
+                    }
+                };
         }
+        let event = &prepared.event;
         let current_web_semantic_node_id = if enforce_web_definition_graph
-            && let ProtocolEvent::NodeUpsert(upsert) = &event
+            && let ProtocolEvent::NodeUpsert(upsert) = event
             && matches!(upsert.node.kind.as_str(), "symbol" | "type")
         {
             Some(upsert.node.id.clone())
@@ -3921,15 +4010,15 @@ fn validate_parsed_protocol_events(
             web_semantic_node_candidate_ids.insert(node_id.clone());
         }
         let current_web_framework_node_id = if enforce_web_definition_graph
-            && let ProtocolEvent::NodeUpsert(upsert) = &event
+            && let ProtocolEvent::NodeUpsert(upsert) = event
             && is_web_framework_semantic_node(&upsert.node)
         {
             Some(upsert.node.id.clone())
         } else {
             None
         };
-        if enforce_web_definition_graph && is_web_semantic_delta_event(&event) {
-            match &event {
+        if enforce_web_definition_graph && is_web_semantic_delta_event(event) {
+            match event {
                 ProtocolEvent::EdgeUpsert(upsert) => {
                     web_semantic_endpoint_ids.insert(upsert.edge.source.clone());
                     web_semantic_endpoint_ids.insert(upsert.edge.target.clone());
@@ -3942,7 +4031,7 @@ fn validate_parsed_protocol_events(
             }
         }
         let current_site_closure = if enforce_web_definition_graph {
-            match &event {
+            match event {
                 ProtocolEvent::EdgeUpsert(upsert) => upsert.edge.site_id.clone(),
                 ProtocolEvent::DependencySite(site) => Some(site.site.id.clone()),
                 _ => None,
@@ -3951,7 +4040,7 @@ fn validate_parsed_protocol_events(
             None
         };
         let current_web_semantic_complete = enforce_web_definition_graph
-            && match &event {
+            && match event {
                 ProtocolEvent::ProfileCompleted(completed) => completed
                     .coverage
                     .completeness
@@ -4017,7 +4106,7 @@ fn validate_parsed_protocol_events(
             security_violation = true;
             break;
         }
-        if let ProtocolEvent::ScanStarted(started) = &event {
+        if let ProtocolEvent::ScanStarted(started) = event {
             if !started.safe_mode || started.project_code_executed {
                 parse_error = Some(format!(
                     "security policy violation at line {}: normal scans require safe_mode=true and project_code_executed=false",
@@ -4041,7 +4130,7 @@ fn validate_parsed_protocol_events(
             }
         }
         if let (Some(release_attested), ProtocolEvent::ProfileDeclared(declared)) =
-            (release_attested, &event)
+            (release_attested, event)
         {
             let properties = &declared.profile.properties;
             let web_profile_language =
@@ -4260,7 +4349,7 @@ fn validate_parsed_protocol_events(
             }
         }
         if enforce_web_definition_graph {
-            let violation = match &event {
+            let violation = match event {
                 ProtocolEvent::NodeUpsert(upsert)
                     if matches!(upsert.node.kind.as_str(), "symbol" | "type") =>
                 {
@@ -4291,7 +4380,7 @@ fn validate_parsed_protocol_events(
                     }
                 }
                 ProtocolEvent::EdgeUpsert(upsert)
-                    if is_web_semantic_delta_event(&event)
+                    if is_web_semantic_delta_event(event)
                         || web_semantic_node_ids.contains(&upsert.edge.source)
                         || web_semantic_node_ids.contains(&upsert.edge.target) =>
                 {
@@ -4301,7 +4390,7 @@ fn validate_parsed_protocol_events(
                             "Web semantic relation {} must use phase=semantic",
                             edge.id
                         ))
-                    } else if is_web_framework_semantic_delta_event(&event) {
+                    } else if is_web_framework_semantic_delta_event(event) {
                         None
                     } else if is_web_definition_relation_kind(&edge.kind) {
                         if !web_definition_profiles.contains(&edge.profile_id) {
@@ -4353,7 +4442,7 @@ fn validate_parsed_protocol_events(
                     }
                 }
                 ProtocolEvent::DependencySite(site)
-                    if is_web_semantic_delta_event(&event)
+                    if is_web_semantic_delta_event(event)
                         || web_semantic_node_ids.contains(&site.site.source)
                         || site
                             .site
@@ -4365,7 +4454,7 @@ fn validate_parsed_protocol_events(
                             "call" | "type_use" | "rust_use" | "rust_reexport"
                         ) =>
                 {
-                    if is_web_framework_semantic_delta_event(&event) {
+                    if is_web_framework_semantic_delta_event(event) {
                         None
                     } else {
                         let authorized = if site.site.kind == "call" {
@@ -4397,7 +4486,7 @@ fn validate_parsed_protocol_events(
                 _ => None,
             };
             if let Some(violation) = violation {
-                record_web_rejected_site_closure(&event, &mut web_discarded_site_ids);
+                record_web_rejected_site_closure(event, &mut web_discarded_site_ids);
                 parse_error = Some(format!(
                     "security policy violation at line {}: {violation}",
                     line_index + 1
@@ -4408,7 +4497,7 @@ fn validate_parsed_protocol_events(
             }
         }
         if enforce_web_definition_graph {
-            let violation = match &event {
+            let violation = match event {
                 ProtocolEvent::NodeUpsert(upsert)
                     if is_web_framework_semantic_node(&upsert.node) =>
                 {
@@ -4430,7 +4519,7 @@ fn validate_parsed_protocol_events(
                     }
                 }
                 ProtocolEvent::DependencySite(site)
-                    if is_web_framework_semantic_delta_event(&event)
+                    if is_web_framework_semantic_delta_event(event)
                         || web_framework_node_ids.contains(&site.site.source)
                         || site
                             .site
@@ -4451,7 +4540,7 @@ fn validate_parsed_protocol_events(
                     }
                 }
                 ProtocolEvent::EdgeUpsert(upsert)
-                    if is_web_framework_semantic_delta_event(&event)
+                    if is_web_framework_semantic_delta_event(event)
                         || web_framework_node_ids.contains(&upsert.edge.source)
                         || web_framework_node_ids.contains(&upsert.edge.target) =>
                 {
@@ -4471,7 +4560,7 @@ fn validate_parsed_protocol_events(
                 _ => None,
             };
             if let Some(violation) = violation {
-                record_web_rejected_site_closure(&event, &mut web_discarded_site_ids);
+                record_web_rejected_site_closure(event, &mut web_discarded_site_ids);
                 parse_error = Some(format!(
                     "security policy violation at line {}: {violation}",
                     line_index + 1
@@ -4483,15 +4572,12 @@ fn validate_parsed_protocol_events(
             }
         }
         let current_web_semantic_delta =
-            enforce_web_definition_graph && is_web_semantic_delta_event(&event);
+            enforce_web_definition_graph && is_web_semantic_delta_event(event);
         let current_web_framework_semantic_delta =
-            enforce_web_definition_graph && is_web_framework_semantic_delta_event(&event);
+            enforce_web_definition_graph && is_web_framework_semantic_delta_event(event);
         saw_web_framework_semantic_delta |= current_web_framework_semantic_delta;
-        if let Err(error) = validator.push_observed(event, |event| {
-            if !retain_typed_prefix {
-                accepted.push(event);
-            }
-        }) {
+        let accepted = (!retain_typed_prefix).then_some(&mut accepted);
+        if let Err(error) = prepared.validate(&mut validator, accepted) {
             if let Some(site_id) = current_site_closure {
                 web_discarded_site_ids.insert(site_id);
             }
@@ -4514,18 +4600,14 @@ fn validate_parsed_protocol_events(
             web_framework_node_ids.insert(node_id);
         }
     }
-    // The validator keeps every graph object that `accepted` refers to.
-    let encode_accepted =
-        |objects: GraphObjects<'_>| (!retain_typed_prefix).then(|| accepted.encode(objects));
-    let mut prefix;
-    let encoded;
+    // The typed events of a Web stream.
+    let mut prefix = Vec::new();
     if parse_error.is_none() {
         if !matches!(
             validator.validated_events().last(),
             Some(ProtocolEvent::ScanCompleted(_))
         ) {
-            encoded = encode_accepted(validator.graph_objects());
-            prefix = validator.validated_events().to_vec();
+            prefix = validator.into_validated_events();
             parse_error = Some(format!(
                 "incomplete protocol stream: {}",
                 ProtocolError::IncompleteStream
@@ -4533,7 +4615,7 @@ fn validate_parsed_protocol_events(
             failure_kind = Some(WorkerFailureKind::IncompleteProtocol);
         } else {
             match validator.finish() {
-                Ok(protocol) if enforce_web_definition_graph => {
+                Ok(mut protocol) if enforce_web_definition_graph => {
                     if let Err(error) = validate_cross_language_worker_protocol(&protocol) {
                         parse_error = Some(format!(
                             "security policy violation: invalid cross-language worker closure: {error:#}"
@@ -4567,8 +4649,8 @@ fn validate_parsed_protocol_events(
                         failure_kind = Some(WorkerFailureKind::MalformedProtocol);
                         security_violation = true;
                     }
-                    encoded = None;
-                    prefix = into_events(protocol);
+                    prefix = std::mem::take(&mut protocol.events);
+                    free_graph(protocol);
                 }
                 Ok(protocol) => {
                     if let Err(error) = validate_cross_language_worker_protocol(&protocol) {
@@ -4578,8 +4660,7 @@ fn validate_parsed_protocol_events(
                         failure_kind = Some(WorkerFailureKind::MalformedProtocol);
                         security_violation = true;
                     }
-                    encoded = encode_accepted(protocol.graph_objects());
-                    prefix = into_events(protocol);
+                    free_graph(protocol);
                 }
                 Err(_) => {
                     unreachable!("scan_completed leaves the protocol validator completed")
@@ -4587,8 +4668,7 @@ fn validate_parsed_protocol_events(
             }
         }
     } else {
-        encoded = encode_accepted(validator.graph_objects());
-        prefix = validator.validated_events().to_vec();
+        prefix = validator.into_validated_events();
     }
     if enforce_web_definition_graph && parse_error.is_some() {
         if web_framework_failure {
@@ -4603,7 +4683,11 @@ fn validate_parsed_protocol_events(
             );
         }
     }
-    let events = encoded.unwrap_or_else(|| WorkerEvents::from_protocol(&prefix));
+    let events = if retain_typed_prefix {
+        WorkerEvents::from_protocol(&prefix)
+    } else {
+        accepted.finish()
+    };
     ParsedProtocol {
         events,
         error: parse_error,
@@ -4612,28 +4696,15 @@ fn validate_parsed_protocol_events(
     }
 }
 
-/// The objects of a stream that are worth freeing on several threads.
+/// The objects of a stream that are worth freeing on another thread.
 const LARGE_STREAM_OBJECTS: usize = 10_000;
 
-/// Takes the events out of `protocol` and frees its objects, on several threads
-/// after a large stream.
-fn into_events(protocol: ValidatedProtocol) -> Vec<ProtocolEvent> {
-    let ValidatedProtocol {
-        events,
-        nodes,
-        sites,
-        edges,
-        ..
-    } = protocol;
-    if nodes.len() + sites.len() + edges.len() < LARGE_STREAM_OBJECTS {
-        return events;
+/// Frees `protocol`. Nothing waits for that after a large stream.
+fn free_graph(protocol: ValidatedProtocol) {
+    if protocol.nodes.len() + protocol.sites.len() + protocol.edges.len() >= LARGE_STREAM_OBJECTS {
+        // Without a thread, it is freed here.
+        let _ = std::thread::Builder::new().spawn(move || drop(protocol));
     }
-    std::thread::scope(|scope| {
-        scope.spawn(move || drop(nodes));
-        scope.spawn(move || drop(sites));
-        drop(edges);
-    });
-    events
 }
 
 #[cfg(test)]
