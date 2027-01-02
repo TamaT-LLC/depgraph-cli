@@ -20,6 +20,9 @@ VERSION = "0.1.0"
 SOURCE = (".py", ".pyi")
 ARCHIVES = (".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz",
             ".tar.lz", ".tlz", ".tar.lzma", ".tar.zst")
+# 配布物に入らないのが普通の、プロジェクト直下のディレクトリとファイル。
+NOT_DISTRIBUTED = {"benchmarks", "conftest", "docs", "examples", "noxfile", "scripts", "setup",
+                   "test", "tests", "tools"}
 PROJECT_MANIFESTS = ("pyproject.toml", "setup.cfg")
 # repository_inventory::GENERATED_DIRECTORIES と Python 固有の生成物・仮想環境。
 EXCLUDED = {".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn",
@@ -171,6 +174,7 @@ def manifest(filename, text):
     name = None
     entries = []
     workspace = None
+    is_project = False
     sources = {}
     if filename == "pyproject.toml":
         data = tomllib.loads(text)
@@ -195,10 +199,12 @@ def manifest(filename, text):
         sources = {normalized(key): found for key, value in declared.items()
                    if any(found := list(local_sources(value)))}
         sources.update(uv_sources)
+        is_project = bool(project or poetry or workspace or "build-system" in data)
         entries = sorted(set(entry_paths(data)))
     elif filename == "setup.cfg":
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read_string(text)
+        is_project = cfg.has_section("metadata") or cfg.has_section("options")
         name = cfg.get("metadata", "name", fallback=None)
         requirements = cfg.get("options", "install_requires", fallback="").splitlines()
     else:
@@ -219,7 +225,7 @@ def manifest(filename, text):
     if name is not None and (not isinstance(name, str) or distribution_name(name) != name):
         raise ValueError
     return dict(name=name, dependencies=dependencies, entries=entries, unsupported=unsupported,
-                workspace=workspace, sources=sources)
+                workspace=workspace, is_project=is_project, sources=sources)
 
 
 def glob_patterns(value):
@@ -259,14 +265,6 @@ def repository_path(directory, relative):
         elif part not in ("", "."):
             parts.append(part)
     return PurePosixPath(*parts)
-
-
-def module_parts(path):
-    # 「..py」の拡張子を除いた「.」をパスとして解釈し直さない。
-    parts = (*path.parts[:-1], path.stem)
-    if parts[0] == "src" and len(parts) > 1:
-        parts = parts[1:]
-    return parts[:-1] if parts[-1] == "__init__" else parts
 
 
 def literal_argument(call, index, keyword):
@@ -394,6 +392,18 @@ class Stream:
         self.emit("scan_completed", coverage=coverage)
 
 
+def prefer_local(outside_sources, other):
+    """依存先の表に別の宣言を足す。一方でもリポジトリの中と決まっていれば、そちらを採る。"""
+    for project, outside in other.items():
+        known = outside_sources.get(project, outside)
+        outside_sources[project] = None if outside is None else known
+
+
+def source_roots(project):
+    """モジュール名の起点になるディレクトリを、パスの要素で返す。"""
+    return project.parts, (*project.parts, "src")
+
+
 def nearest(path, mapping, *default):
     return next((parent for parent in path.parents if parent in mapping), *default)
 
@@ -420,11 +430,22 @@ class Graph:
     def __init__(self, stream):
         self.stream = stream
         self.files = {}
-        self.modules = {}
         # 拡張子を除いたパスの要素から引く。パッケージはディレクトリからも引ける。
         self.locations = {}
+        # パッケージとモジュールの名前から、それを直下に持つディレクトリへの表。
+        # 初期化ファイルのない名前空間パッケージも含む。
+        self.package_roots = {}
+        self.projects = set()
+        # マニフェストのディレクトリごとの、リポジトリ内の依存先から外部の候補への表。
+        # 候補がなく、リポジトリの中と決まっていれば None。
+        self.outside_sources = {}
+        self.known_owners = {}
+        self.known_dependencies = {}
+        self.known_providers = {}
         self.attributes = {}
         self.packages = {}
+        # ディレクトリごとの、マニフェストに書かれた名前。
+        self.names = {}
         # マニフェストのディレクトリごとの、依存名から (対象, 状態) への表。
         self.dependencies = {}
         # マニフェストごとの (依存名, 対象, 状態, 見つからない取得元があるか) の一覧。
@@ -439,7 +460,7 @@ class Graph:
     def unknown(self, name):
         return self.stream.node("unknown_target", "unknown://python/" + name, name)
 
-    def declare(self, files, manifests, names):
+    def declare(self, files, manifests):
         """依存宣言の対象を決める。取得元がリポジトリの中なら、そのパッケージに結ぶ。"""
         projects = {path.parent for path in manifests if path.name in PROJECT_MANIFESTS}
         workspaces = {path.parent: data["workspace"] for path, data in manifests.items()
@@ -453,7 +474,7 @@ class Graph:
             if root is not None and is_workspace_member(directory, root, workspaces[root]):
                 workspace_roots[directory] = root
         members = {}
-        for directory, name in names.items():
+        for directory, name in self.names.items():
             root = workspace_roots.get(directory)
             if root is not None:
                 members.setdefault((root, normalized(name)), []).append(directory)
@@ -484,6 +505,7 @@ class Graph:
 
         # 表にある取得元は、同じ名前を何度宣言しても一度だけ調べる。
         from_table = {}
+        directories = {package: directory for directory, package in self.packages.items()}
         rank = {"unresolved": 0, "external": 1}
         for path, data in sorted(manifests.items()):
             directory = path.parent
@@ -507,6 +529,10 @@ class Graph:
                         from_table[base, key] = resolve(base, key, tables[base][key] if base else [None])
                     found = from_table[base, key]
                 self.declarations[path].append((name, *found))
+                local = [directories[target] for target in found[0] if target in directories]
+                outside = next((target for target in found[0] if target not in directories), None)
+                prefer_local(self.outside_sources.setdefault(directory, {}),
+                             dict.fromkeys(local, outside))
                 # 同じ依存を別のファイルでも宣言していれば、リポジトリの中、外、未解決の順に選ぶ。
                 declared[key] = max(declared.get(key, found[:2]), found[:2],
                                     key=lambda item: rank.get(item[1], 2))
@@ -514,8 +540,12 @@ class Graph:
     def index(self, files, manifests):
         root = PurePosixPath(".")
         anchors = {root: min(files)}
-        names = {}
+        names = self.names
         entry_files = set()
+        # 道具の設定だけのファイルは、プロジェクトの境界にしない。
+        self.projects = {root, *(path.parent for path in files if path.name in PROJECT_MANIFESTS
+                                 and (path not in manifests or manifests[path]["is_project"]
+                                      or path.with_name("setup.py") in files))}
         self.dependencies[root] = {}
         for path in sorted(files):
             if path in manifests:
@@ -539,7 +569,7 @@ class Graph:
             if directory != root:
                 owner = self.packages[nearest(directory, self.packages)]
                 self.stream.relation(owner, [package], "contains", anchor, file_span(""))
-        self.declare(files, manifests, names)
+        self.declare(files, manifests)
         for path in sorted(files):
             directory = nearest(path, self.packages)
             owner = self.packages[directory]
@@ -553,10 +583,6 @@ class Graph:
                                    **({"content_hash": digest} if digest else {}))
             self.files[path] = key
             self.stream.relation(owner, [key], "contains", path, file_span(""))
-            if source:
-                parts = module_parts(path)
-                if parts and all(part.isidentifier() for part in parts):
-                    self.modules.setdefault(".".join(parts), key)
         # 同じ場所を表すファイルは、パッケージ、.py、.pyi の順に選ぶ。
         for path in sorted(self.files, key=lambda p: (p.stem != "__init__", p.suffix)):
             if path.name.endswith(SOURCE):
@@ -564,6 +590,11 @@ class Graph:
                 self.locations.setdefault(parts, self.files[path])
                 if path.stem == "__init__":
                     self.locations.setdefault(parts[:-1], self.files[path])
+                # 登録済みのディレクトリより上は、すでに登録してある。
+                while parts and parts[:-1] not in (roots := self.package_roots.setdefault(
+                        parts[-1], set())):
+                    roots.add(parts[:-1])
+                    parts = parts[:-1]
 
     def resolve_relative(self, directory, base, member):
         """import したファイルからの位置で決まるので、上のディレクトリの名前は関係しない。"""
@@ -576,6 +607,85 @@ class Graph:
             return target
         return None
 
+    def owners(self, directory):
+        """(プロジェクト, 最寄りのマニフェストのディレクトリ) を返す。"""
+        if directory not in self.known_owners:
+            self.known_owners[directory] = (nearest(directory / "module", self.projects),
+                                            nearest(directory / "module", self.dependencies))
+        return self.known_owners[directory]
+
+    def find_module(self, roots, base, member):
+        """起点ごとの対象を返す。「from a import b」は、どこかに a.b があれば a に結ばない。"""
+        for module in ([(*base, member)] if member else []) + [tuple(base)]:
+            found = {root: self.locations[*root, *module] for root in roots
+                     if (*root, *module) in self.locations}
+            if found:
+                return found
+        return {}
+
+    def has_package(self, root, top):
+        return root in self.package_roots.get(top, ())
+
+    def distributed_roots(self, project, top):
+        """配布物に入るモジュールの起点を返す。src/ にある名前は、その外からは探さない。"""
+        flat, *layouts = source_roots(project)
+        # src/ 自体がパッケージなら、起点ではない。
+        layouts = [root for root in layouts if self.has_package(root[:-1], root[-1]) and root not in self.locations]
+        found = [root for root in layouts if self.has_package(root, top)]
+        if found or normalized(top) != normalized(self.names.get(project, "")) and top in NOT_DISTRIBUTED:
+            return found
+        is_found = (*flat, top) in self.locations if layouts else self.has_package(flat, top)
+        return [flat] if is_found else []
+
+    def providers(self, project, manifest_directory, top):
+        """リポジトリ内の依存先のうち先頭の名前を持つものを、起点から外部の候補への表で返す。"""
+        owners = project, manifest_directory
+        if owners not in self.known_dependencies:
+            outside = dict(self.outside_sources.get(project, {}))
+            prefer_local(outside, self.outside_sources.get(manifest_directory, {}))
+            self.known_dependencies[owners] = {root: (dependency, target)
+                                               for dependency, target in outside.items()
+                                               for root in source_roots(dependency)}
+        dependencies = self.known_dependencies[owners]
+        if (*owners, top) not in self.known_providers:
+            named = dict(dependencies[root] for root in self.package_roots.get(top, ())
+                         if root in dependencies)
+            self.known_providers[*owners, top] = {root: target for dependency, target in named.items()
+                                                  for root in self.distributed_roots(dependency, top)}
+        return self.known_providers[*owners, top]
+
+    def project_roots(self, project, path, base):
+        """プロジェクトの中で先頭の名前を探す起点と、それが通常のパッケージかを返す。"""
+        top = base[0]
+        # src/ の中のファイルからは、プロジェクト直下の起動用スクリプトなどより src/ を先に探す。
+        roots = sorted((root for root in source_roots(project) if self.has_package(root, top)),
+                       key=lambda root: path.parts[:len(root)] == root and -len(root))
+        # 「a.b」の a は、単独のファイルではなくパッケージでなければならない。
+        location = (top,) if len(base) == 1 else (top, "__init__")
+        regular = [root for root in roots if (*root, *location) in self.locations]
+        if top in self.stream.stdlib:
+            # 標準モジュールより先に見つかるのは、プロジェクト直下の通常のパッケージだけ。
+            return [root for root in regular if root == project.parts], True
+        # 通常のパッケージは、名前空間パッケージより優先し、ほかの場所の同じ名前と合わさらない。
+        return regular[:1] or roots, bool(regular)
+
+    def resolve_absolute(self, path, base, member):
+        """自分のプロジェクト、リポジトリ内の依存先、スキャンのルートの順に探す。"""
+        project, manifest_directory = self.owners(path.parent)
+        top = base[0]
+        own, is_regular = self.project_roots(project, path, base)
+        providers = {} if is_regular else self.providers(project, manifest_directory, top)
+        if not own and not providers and top not in self.stream.stdlib:
+            # 先頭の名前がルートにしかないときだけ、ルートから探す。
+            own, _ = self.project_roots(PurePosixPath("."), path, base)
+        provided = [root for root in providers if (*root, top) in self.locations]
+        found = {} if provided else self.find_module(own, base, member)
+        if found:
+            return list(found.values())[:1]
+        found = self.find_module(provided or providers, base, member)
+        targets = {*found.values(), *(providers[root] for root in found)} - {None}
+        return sorted(targets) if len(targets) <= MAX_SOURCES else []
+
     def resolve(self, path, spec, level, base, member):
         if level:
             # parents の末尾はスキャンのルートを表す「.」。それより上は探さない。
@@ -584,14 +694,13 @@ class Graph:
             if target:
                 return [target], "resolved"
         elif base:
-            if member and f"{base}.{member}" in self.modules:
-                return [self.modules[f"{base}.{member}"]], "resolved"
-            if base in self.modules:
-                return [self.modules[base]], "resolved"
+            targets = self.resolve_absolute(path, base.split("."), member)
+            if targets:
+                return targets, "resolved" if len(targets) == 1 else "candidates"
             top = base.partition(".")[0]
             if top in self.stream.stdlib:
                 return [self.external(top, "stdlib")], "external"
-            declared = self.dependencies[nearest(path, self.dependencies)]
+            declared = self.dependencies[self.owners(path.parent)[1]]
             targets, status = declared.get(normalized(top), ([], "unresolved"))
             if status != "unresolved":
                 return targets, status

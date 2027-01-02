@@ -504,3 +504,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 指定した先が見つからない場合やリポジトリの外を指す場合は、`local_dependency_not_found` を診断し、未解決にします。
 - 取得元を書いていない依存は、同じ名前のパッケージがリポジトリにあっても、これまでどおり外部パッケージです。
 - リポジトリ内のパッケージへの依存には、`health` と `cleanup` の `unused-dependency` と `test-only-dependency` を出しません。
+
+## Python の絶対 import を、プロジェクトごとに解決する
+
+- `pyproject.toml` か `setup.cfg` のあるディレクトリごとに、そのディレクトリと直下の `src/` から絶対 import を探します。`services/billing/app/` の中の `from app.config import X` が、ルートの `app/config.py` に結ばれることはなくなります。
+- uv の workspace のメンバーの中やテストから、`packages/<名前>/src/` にあるモジュールへの import を解決します。取得元をリポジトリの中に指定した依存からの import も、そのパッケージのファイルに結ぶので、`impact` が使う側に届きます。
+- `from src.settings import X` のように、`src` を名前に含む import も解決します。
+- ほかのプロジェクトにだけある名前は、依存を宣言していなければ未解決です。
+- 複数の依存先に同じモジュールがあるときは、候補を並べます。
+- 標準モジュールと同じ名前のファイルに結ぶのは、プロジェクト直下に `queue.py` や `queue/__init__.py` があるときだけです。`src/types.py` や、`__init__.py` のない `email/` があっても、`import types` や `import email.message` は標準モジュールへの import のままです。

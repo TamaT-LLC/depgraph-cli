@@ -57,9 +57,15 @@ class WorkerTest(unittest.TestCase):
                          {(e["site_id"], e["target"]) for e in self.edges if "site_id" in e})
         return data
 
-    def targets(self):
-        return {s["specifier"]: (s["resolution_status"], self.nodes[s["target_ids"][0]]["display_name"])
+    def imported_files(self):
+        """import を (書かれたファイル, 表記) から (状態, 対象) への表にする。"""
+        return {(s["evidence"][0]["path"], s["specifier"]):
+                (s["resolution_status"], *sorted(self.nodes[t]["display_name"]
+                                                 for t in s["target_ids"]))
                 for s in self.sites if s["kind"] != "package_dependency"}
+
+    def targets(self):
+        return {specifier: target for (_, specifier), target in self.imported_files().items()}
 
     def test_package_before_dot_in_lexical_order(self):
         self.put("-pkg/__init__.py")
@@ -379,6 +385,164 @@ absent = { path = "../libs/absent" }
                                           "broken": ("unresolved", "broken")})
         self.assertEqual({d["code"] for d in self.diagnostics},
                          {"local_dependency_not_found", "invalid_manifest"})
+
+    def test_absolute_imports_start_at_the_project_of_the_file(self):
+        # 独立した2つのプロジェクトが、同じ名前のパッケージを持つ。
+        for project in ("", "services/billing/"):
+            self.put(project + "app/__init__.py")
+            self.put(project + "app/config.py")
+        self.put("app/root_only.py")
+        self.put("services/billing/setup.cfg", "[metadata]\nname = billing")
+        self.put("services/billing/app/main.py", "from app.config import NAME\n"
+                 "import app.root_only\nimport shared\nimport services.billing.app.config")
+        self.put("services/mail/pyproject.toml", '[project]\nname = "mail"')
+        # 道具の設定だけのファイルは、プロジェクトを分けない。
+        self.put("services/mail/tests/setup.cfg", "[flake8]\nmax-line-length = 99")
+        self.put("services/mail/tests/pyproject.toml", "[tool.ruff]")
+        self.put("services/mail/src/mailer/send.py")
+        self.put("services/mail/src/tests/helper.py")
+        self.put("services/mail/tests/test_send.py",
+                 "from mailer.send import send\nimport app.config\nimport src.mailer.send")
+        self.put("shared.py")
+        self.put("src/settings.py")
+        self.put("tests/test_settings.py", "from src.settings import X\nimport settings\n"
+                 "import mailer.send")
+        self.scan()
+        billing, mail, root = ("services/billing/app/main.py", "services/mail/tests/test_send.py",
+                               "tests/test_settings.py")
+        self.assertEqual(self.imported_files(), {
+            (billing, "app.config.NAME"): ("resolved", "services/billing/app/config.py"),
+            # 自分のプロジェクトの app に隠れるので、ルートの app には結ばない。
+            (billing, "app.root_only"): ("unresolved", "app.root_only"),
+            (billing, "shared"): ("resolved", "shared.py"),
+            (billing, "services.billing.app.config"): ("resolved", "services/billing/app/config.py"),
+            (mail, "mailer.send.send"): ("resolved", "services/mail/src/mailer/send.py"),
+            (mail, "app.config"): ("resolved", "app/config.py"),
+            (mail, "src.mailer.send"): ("resolved", "services/mail/src/mailer/send.py"),
+            (root, "src.settings.X"): ("resolved", "src/settings.py"),
+            (root, "settings"): ("resolved", "src/settings.py"),
+            # ほかのプロジェクトにだけある名前は結ばない。
+            (root, "mailer.send"): ("unresolved", "mailer.send"),
+        })
+
+    def test_absolute_imports_reach_the_declared_projects_of_the_repository(self):
+        self.put("pyproject.toml", '[tool.uv.workspace]\nmembers = ["packages/*"]')
+        sources = "".join(f"{name} = {{ workspace = true }}\n" for name in ("seeds-core", "flat", "acme-a"))
+        sources += 'acme-b = [{ workspace = true, marker = "a" }, { index = "private", marker = "b" }]'
+        self.put("packages/feeder/pyproject.toml", '[project]\nname = "feeder"\ndependencies = '
+                 f'["seeds-core", "flat", "acme-a", "acme-b"]\n[tool.uv.sources]\n{sources}')
+        for name in ("seeds-core", "acme-a", "acme-b", "undeclared"):
+            self.put(f"packages/{name}/pyproject.toml", f'[project]\nname = "{name}"')
+        self.put("packages/seeds-core/src/seeds/bar.py")
+        self.put("packages/seeds-core/src/tools/fmt.py")
+        self.put("packages/seeds-core/src/logging.py")
+        self.put("packages/seeds-core/tests/helper.py")
+        self.put("packages/seeds-core/conftest.py")
+        self.put("packages/flat/pyproject.toml", '[project]\nname = "flat"')
+        self.put("packages/flat/flat/__init__.py")
+        self.put("packages/flat/docs/conf.py")
+        self.put("tools/fmt.py")
+        self.put("packages/undeclared/src/undeclared/x.py")
+        # 名前空間パッケージは、宣言した依存先どうしで合わさる。
+        for name in ("a", "b"):
+            self.put(f"packages/acme-{name}/src/acme/{name}.py")
+            self.put(f"packages/acme-{name}/src/acme/both.py")
+            self.put(f"packages/acme-{name}/src/legacy/__init__.py")
+        self.put("packages/acme-a/src/legacy/only_a.py")
+        self.put("packages/feeder/src/acme/own.py")
+        self.put("acme/root_only.py")
+        self.put("packages/feeder/requirements.txt", "requests")
+        self.put("packages/feeder/src/feeder/main.py", "from seeds.bar import sow\nimport acme.a\n"
+                 "from acme import b, both, own\nimport acme.root_only\nimport undeclared.x\n"
+                 "import tests.helper, conftest, tools.fmt, flat, docs.conf\n"
+                 "from legacy import only_a\nimport seeds_core\nimport requests\nimport logging")
+        # 下のマニフェストが取得元を決めていれば、外部の候補を足さない。
+        self.put("packages/feeder/src/inner/requirements.txt", "acme-b @ file:../../../acme-b")
+        self.put("packages/feeder/src/inner/use.py", "import acme.b as inner_b")
+        self.scan()
+        imported = self.imported_files()
+        self.assertEqual(imported.pop(("packages/feeder/src/inner/use.py", "acme.b")),
+                         ("resolved", "packages/acme-b/src/acme/b.py"))
+        self.assertEqual({spec: target for (_, spec), target in imported.items()}, {
+            "logging": ("external", "logging"),
+            "seeds.bar.sow": ("resolved", "packages/seeds-core/src/seeds/bar.py"),
+            "acme.a": ("resolved", "packages/acme-a/src/acme/a.py"),
+            # 環境によって外から取る依存は、外部のパッケージも候補にする。
+            "acme.b": ("candidates", "acme-b", "packages/acme-b/src/acme/b.py"),
+            "acme.both": ("candidates", "acme-b", "packages/acme-a/src/acme/both.py",
+                          "packages/acme-b/src/acme/both.py"),
+            "acme.own": ("resolved", "packages/feeder/src/acme/own.py"),
+            "acme.root_only": ("unresolved", "acme.root_only"),
+            "undeclared.x": ("unresolved", "undeclared.x"),
+            "tests.helper": ("unresolved", "tests.helper"), "conftest": ("unresolved", "conftest"),
+            "docs.conf": ("unresolved", "docs.conf"),
+            "tools.fmt": ("resolved", "packages/seeds-core/src/tools/fmt.py"),
+            "flat": ("resolved", "packages/flat/flat/__init__.py"),
+            "legacy.only_a": ("resolved", "packages/acme-a/src/legacy/only_a.py"),
+            # ファイルが見つからなければ、依存宣言と同じパッケージに結ぶ。
+            "seeds_core": ("resolved", "seeds-core"),
+            "requests": ("external", "requests"),
+        })
+
+    def test_absolute_imports_follow_the_order_of_the_module_search_path(self):
+        self.put("libs/shared/pyproject.toml", '[project]\nname = "shared"')
+        self.put("libs/shared/src/shared/__init__.py")
+        self.put("libs/shared/src/shared/config.py")
+        self.put("libs/tools/pyproject.toml", '[project]\nname = "tools"')
+        self.put("libs/tools/tools/fmt.py")
+        self.put("tools/fmt.py")
+        self.put("libs/mix/pyproject.toml", '[project]\nname = "mix"')
+        self.put("libs/mix/mix/__init__.py")
+        self.put("libs/mix/helpers/x.py")
+        self.put("libs/mix/src/build_ext.py")
+        self.put("svc/pyproject.toml", '[project]\ndependencies = ["shared", "tools", "mix"]\n'
+                 + "[tool.uv.sources]\n" + "".join(f'{name} = {{ path = "../libs/{name}" }}\n'
+                                                   for name in ("shared", "tools", "mix")))
+        self.put("svc/shared/config.py")
+        self.put("svc/app/__init__.py")
+        self.put("svc/src/app/__init__.py")
+        self.put("svc/src/app/only.py")
+        self.put("svc/src/types.py")
+        self.put("svc/email/message.py")
+        self.put("svc/queue.py")
+        self.put("json.py")
+        # ルートから探すときも、通常のパッケージを優先する。
+        self.put("common/config.py")
+        self.put("src/common/__init__.py")
+        self.put("src/common/config.py")
+        self.put("svc/main.py", "import common.config\nimport app.only\n"
+                 "import shared.config\nimport tools.fmt\nimport mix\nimport helpers.x\n"
+                 "from app import public\nimport types\nfrom email.message import Message\n"
+                 "import queue\nimport json")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            # 名前空間パッケージの svc/shared より、依存先の通常のパッケージを優先する。
+            "shared.config": ("resolved", "libs/shared/src/shared/config.py"),
+            "tools.fmt": ("resolved", "libs/tools/tools/fmt.py"),
+            "mix": ("resolved", "libs/mix/mix/__init__.py"),
+            "helpers.x": ("unresolved", "helpers.x"),
+            # src/app は svc/app に隠れる。
+            "app.only": ("unresolved", "app.only"), "app.public": ("resolved", "svc/app/__init__.py"),
+            "common.config": ("resolved", "src/common/config.py"),
+            # 標準モジュールより先に見つかるのは、プロジェクト直下のモジュールだけ。
+            "types": ("external", "types"), "email.message.Message": ("external", "email"),
+            "queue": ("resolved", "svc/queue.py"), "json": ("external", "json"),
+        })
+
+    def test_a_launcher_does_not_hide_the_package_in_src(self):
+        self.put("app.py", "from app.config import X")
+        self.put("src/app/__init__.py")
+        self.put("src/app/config.py")
+        self.put("src/app/main.py", "from app import config\nimport app.config\nimport app")
+        self.put("tests/test_app.py", "import app.config\nimport app")
+        self.scan()
+        config, package = ("resolved", "src/app/config.py"), ("resolved", "src/app/__init__.py")
+        self.assertEqual(self.imported_files(), {
+            ("app.py", "app.config.X"): config,
+            ("src/app/main.py", "app.config"): config, ("src/app/main.py", "app"): package,
+            ("tests/test_app.py", "app.config"): config,
+            ("tests/test_app.py", "app"): ("resolved", "app.py"),
+        })
 
     def test_manifests_and_external(self):
         self.put("pyproject.toml", '[project]\nname="demo"\ndependencies=["Foo-Bar[cli]>=1", "Foo-Bar"]')
