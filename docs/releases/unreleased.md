@@ -449,7 +449,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `.astro` のテンプレートで、既定の import をタグに使った `.svg`、`.vue`、`.svelte` が未解決になっていた誤りを直しました（#773）。`renders` がそのファイルのコンポーネントを指し、`client:load` などを付けると `hydrates` と `client_boundary` も出ます。
 - `?url` や `?raw` を付けた import は文字列なので、コンポーネントにしません。画像として読む SVG の `loads` は変わりません。
 - `.vue` と `.svelte` の中の import は、これまでどおり読まず、`web.unsupported_file_kind` で示します。
-- 大きなパッケージを複数の回に分けて解析するとき、SVG のコンポーネントは最初の回でだけ解決します。ほかの回では `astro_component_file_not_covered` の未解決になります。
+- 大きなパッケージを複数の回に分けて解析するとき、SVG のコンポーネントは、`pages` の下の `.astro` を含む最初の回でだけ解決します。ほかの回と、SVG が 10,000 個を超えるパッケージでは `astro_component_file_not_covered` の未解決になります。
 
 ## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
 

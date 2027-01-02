@@ -76,12 +76,16 @@ const ANALYSIS_AUXILIARY_BASENAMES = new Set([
   "npm-shrinkwrap.json",
 ]);
 
+/** A file that the worker covers without reading dependencies from it. */
+function isResourceFile(relativePath: string): boolean {
+  return isStyleFile(relativePath) || isSvgFile(relativePath);
+}
+
 function isAnalysisAuxiliaryPath(relativePath: string): boolean {
   const basename = path.basename(relativePath);
   return ANALYSIS_AUXILIARY_BASENAMES.has(basename)
     || isTypeScriptConfigPath(relativePath)
-    || isStyleFile(relativePath)
-    || isSvgFile(relativePath)
+    || isResourceFile(relativePath)
     || isMetadataConfig(basename);
 }
 
@@ -435,8 +439,8 @@ export async function validateAnalysisUnitForRoot(
   for (const relative of [...request.context_paths, ...request.source_paths, ...request.auxiliary_paths]) {
     if (seen.has(relative)) continue;
     seen.add(relative);
-    // The inventory leaves out symbolic links, and a unit can do without a style.
-    if (!inventory.has(relative) && isStyleFile(relative)) continue;
+    // The inventory leaves out symbolic links, and a unit can do without a resource.
+    if (!inventory.has(relative) && isResourceFile(relative)) continue;
     if (!inventory.has(relative)) throw new Error(`analysis unit path ${relative} is absent from the repository inventory`);
     uniquePaths.push(relative);
   }

@@ -22,8 +22,8 @@ use crate::{
         plan_analysis_units, plan_analysis_units_with_preflight, source_path_belongs_to_adapter,
     },
     analysis_split::{
-        AnalysisAdapterBoundary, AnalysisSplitBudget, AnalysisSplitInput, AnalysisSplitPlan,
-        AnalysisStage, measure_source_sizes, plan_analysis_split,
+        AnalysisAdapterBoundary, AnalysisExecutionUnit, AnalysisSplitBudget, AnalysisSplitInput,
+        AnalysisSplitPlan, AnalysisStage, measure_source_sizes, plan_analysis_split,
     },
     cache::{
         PreflightInventorySnapshot, ScanCachePreparation, ToolOutputCheck,
@@ -1241,14 +1241,45 @@ fn source_batch_auxiliary_paths(
     }
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
-    // batch as well. An image is a component only there. Other auxiliary
-    // dependencies remain syntax-owned.
-    context
+    // batch as well; other auxiliary dependencies remain syntax-owned.
+    web_route_config_paths(context).cloned().collect()
+}
+
+/// More images than this are not listed, so that a request of a package with a
+/// large icon set stays below the size that the worker accepts.
+const MAX_COMPONENT_IMAGES: usize = 10_000;
+
+/// Images that the Web worker may turn into components of an Astro page.
+fn component_images(context: &SourceBatchContext) -> Vec<String> {
+    let images = context
         .auxiliary_paths
         .iter()
-        .filter(|path| is_web_route_config_path(path) || is_svg_path(path))
+        .filter(|path| is_svg_path(path))
         .cloned()
-        .collect()
+        .collect::<Vec<_>>();
+    if images.len() > MAX_COMPONENT_IMAGES {
+        return Vec::new();
+    }
+    images
+}
+
+/// The batch that owns the images of its unit. The worker builds the graph of
+/// Astro only in a batch with a page, and one batch has to own a component.
+fn component_image_batch(batches: &[&AnalysisExecutionUnit]) -> Option<u64> {
+    let owns = |is_match: &dyn Fn(&str) -> bool| {
+        batches
+            .iter()
+            .find(|batch| {
+                batch
+                    .ownership
+                    .source_paths
+                    .iter()
+                    .any(|path| is_match(path))
+            })
+            .map(|batch| batch.batch_index)
+    };
+    owns(&|path| is_astro_path(path) && path.split('/').any(|part| part == "pages"))
+        .or_else(|| owns(&is_astro_path))
 }
 
 fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
@@ -1297,8 +1328,11 @@ fn source_batch_requests_for_stage(
 ) -> Vec<(String, serde_json::Value)> {
     let stage_name = stage.as_str();
     let context_paths = source_batch_context_paths(unit, stage, context);
-    split_plan
-        .execution_units_for(&unit.id, stage)
+    let execution_units = split_plan.execution_units_for(&unit.id, stage);
+    let image_batch = (stage == AnalysisStage::Semantic)
+        .then(|| component_image_batch(&execution_units))
+        .flatten();
+    execution_units
         .into_iter()
         .map(|execution_unit| {
             let paths = &execution_unit.ownership.source_paths;
@@ -1307,10 +1341,15 @@ fn source_batch_requests_for_stage(
                 &json!({"contract":SOURCE_BATCH_CONTRACT,"unit":unit.id,"stage":stage_name,"paths":paths}),
             );
             let index = execution_unit.batch_index;
+            let mut auxiliary_paths = source_batch_auxiliary_paths(unit.adapter, stage, index, context);
+            if image_batch == Some(index) {
+                auxiliary_paths.extend(component_images(context));
+                auxiliary_paths.sort();
+            }
             let mut request = json!({
                 "contract_version":SOURCE_BATCH_CONTRACT,"unit_id":unit.id,"adapter":unit.adapter.as_str(),
                 "unit_root":unit.unit_root,"source_paths":paths,"context_paths":context_paths,
-                "auxiliary_paths":source_batch_auxiliary_paths(unit.adapter, stage, index, context),
+                "auxiliary_paths":auxiliary_paths,
                 "context_fingerprint":context.context_fingerprint,"stage":stage_name,
                 "chunk_id":chunk_id,"chunk_index":index,"chunk_count":execution_unit.batch_count,
             });
@@ -2532,7 +2571,7 @@ mod tests {
     }
 
     #[test]
-    fn first_semantic_batch_of_a_unit_with_astro_files_owns_its_images() -> Result<()> {
+    fn the_first_semantic_batch_with_an_astro_page_owns_the_images_of_its_unit() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         for (path, text) in [
@@ -2541,9 +2580,10 @@ mod tests {
                 r#"{"name":"root","workspaces":["app","lib"]}"#,
             ),
             ("app/package.json", r#"{"name":"app"}"#),
+            ("app/Card.astro", "<p />"),
             (
-                "app/index.astro",
-                "---\nimport Logo from './logo.svg';\n---\n<Logo />",
+                "app/pages/index.astro",
+                "---\nimport Logo from '../logo.svg';\n---\n<Logo />",
             ),
             ("app/other.ts", "export const other = 1;"),
             ("app/logo.svg", "<svg />"),
@@ -2580,10 +2620,10 @@ mod tests {
             )
         };
         let none = Vec::<String>::new;
-        assert_eq!(images("app", "syntax")?, [none(), none()]);
+        assert_eq!(images("app", "syntax")?, [none(), none(), none()]);
         assert_eq!(
             images("app", "semantic")?,
-            [vec!["app/logo.svg".to_owned()], none()]
+            [none(), none(), vec!["app/logo.svg".to_owned()]]
         );
         assert_eq!(images("lib", "semantic")?, [none()]);
         Ok(())

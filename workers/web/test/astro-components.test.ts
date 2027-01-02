@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { parseAnalysisUnitRequest, validateAnalysisUnitForRoot } from "../src/analysis-unit";
 import { walkFiles } from "../src/fs";
 import { scan } from "../src/scanner";
-import { parseAnalysisUnitRequest } from "../src/analysis-unit";
 import type { ScanModel } from "../src/types";
 
 type Files = Readonly<Record<string, string>>;
@@ -92,12 +92,17 @@ import Tabs from "../components/Tabs.svelte";
 `,
   });
   const files = [...await walkFiles(root), ...sources.slice(0, 2).map((file) => path.join(root, file))];
-  const scanUnit = async (ownedImages: string[]): Promise<ScanModel> => await scan(root, files, [], undefined, parseAnalysisUnitRequest({
-    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:site", adapter: "web", unit_root: ".",
-    source_paths: sources, context_paths: sources, auxiliary_paths: ownedImages,
-    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "d".repeat(64),
-  }));
-  const model = await scanUnit(images);
+  await symlink("logo.svg", path.join(root, "src/components/linked.svg"));
+  const scanUnit = async (ownedImages: string[]): Promise<ScanModel> => {
+    const request = parseAnalysisUnitRequest({
+      contract_version: "depgraph-analysis-unit-v2", unit_id: "web:site", adapter: "web", unit_root: ".",
+      source_paths: sources, context_paths: sources, auxiliary_paths: ownedImages,
+      stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "d".repeat(64),
+    });
+    await validateAnalysisUnitForRoot(root, files, request);
+    return await scan(root, files, [], undefined, request);
+  };
+  const model = await scanUnit(["src/components/linked.svg", ...images]);
   const withoutLogo = [
     "client_boundary Counter -> Counter.vue",
     "client_boundary Tabs -> Tabs.svelte",
@@ -110,6 +115,6 @@ import Tabs from "../components/Tabs.svelte";
   ];
   assert.deepEqual(componentUses(model), [...withoutLogo, "renders Logo -> logo.svg"].sort());
   assert.deepEqual(model.files.map(({ path: file }) => file).filter((file) => file.endsWith(".svg")), [images[0]]);
-  // A later batch of the unit does not own the images.
+  // Only one batch of the unit owns the images.
   assert.deepEqual(componentUses(await scanUnit([])), [...withoutLogo, "renders Logo -> astro_component_file_not_covered"].sort());
 });
