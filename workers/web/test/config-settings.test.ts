@@ -86,6 +86,8 @@ test("knows which settings only running the config can tell", () => {
     'const inner = (c) => ({ ...c, basePath: "/x" }); const wrap = (c) => inner(c); export default wrap({ basePath: "/docs" });',
     'const key = "basePath"; const wrap = (c) => ({ ...c, [key]: "/x" }); export default wrap({ basePath: "/docs" });',
     'const wrap = (c) => ({ ...c, ...require("./base") }); module.exports = wrap({ basePath: "/docs" });',
+    'exports.output = "export"; if (process.env.CI) exports.basePath = "/docs";',
+    'const wrap = (options, config) => ({ ...config }); export default wrap({ basePath: "/a" }, { output: "export" });',
     'const pick = (c) => c.prod; module.exports = pick({ basePath: "/no", prod: { output: "x" } });',
     'const config = { basePath: "/docs" }; config[key] = "/x"; export default config;',
     'const config = { basePath: "/docs" }; delete config.basePath; export default config;',
@@ -134,6 +136,7 @@ test("says when a part of the config is in another file", () => {
     'import base from "./base"; export default base;',
     'import base from "./base"; export default { ...base, output: "export" };',
     "module.exports = createConfig();",
+    'import base from "./base"; export default withPlugin(() => base, { org: "x" });',
     'const base = require("./base"); const wrap = (c) => ({ ...c, ...base }); module.exports = wrap({ output: "export" });',
     'import base from "./base"; const wrap = (c) => Object.assign({}, c, base); export default wrap({ output: "export" });',
     'const config = { basePath: "/outer" }; export default (config) => config;',
@@ -147,6 +150,11 @@ test("says when a part of the config is in another file", () => {
   ]) assert.equal(configReader(source)("basePath").canBeSetElsewhere, true, source);
   // What follows the imported part wins.
   assert.deepEqual(configReader('import base from "./base"; export default { ...base, basePath: "/docs" };')("basePath"), { setting: docs, canBeSetElsewhere: false });
+});
+
+test("a compound assignment keeps what is not known", () => {
+  const source = 'import base from "./base"; let config = base; config ??= {}; export default config;';
+  assert.deepEqual(configReader(source)("basePath"), { setting: unread, canBeSetElsewhere: true });
 });
 
 test("reads the first of two calls, whose second one gets other values", () => {

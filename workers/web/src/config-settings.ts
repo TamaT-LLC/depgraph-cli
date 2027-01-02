@@ -252,10 +252,12 @@ const isCertainUpdate = ({ tokens, scopes }: ConfigModule, use: TypeScriptSyntax
 );
 
 /** Whether nothing is exported yet. A module always exports something, so that is never the config. */
-const isFirstExport = ({ text }: TypeScriptSyntaxToken, earlier: SettingReading): boolean => text === MODULE_EXPORTS && earlier === NOTHING;
+const isFirstExport = ({ text }: TypeScriptSyntaxToken, earlier: SettingReading, { property }: Update): boolean => (
+  text === MODULE_EXPORTS && property === null && earlier === NOTHING
+);
 
 const replaces = (module: ConfigModule, use: TypeScriptSyntaxToken, earlier: SettingReading, update: Update): boolean => (
-  isFirstExport(use, earlier) || isCertainUpdate(module, use, update)
+  isFirstExport(use, earlier, update) || isCertainUpdate(module, use, update)
 );
 
 /** What a variable holds after an update. */
@@ -416,7 +418,7 @@ function readConfigVariable(module: ConfigModule, use: TypeScriptSyntaxToken, de
     empty: NOTHING,
     isRelevant: ({ property }) => property === null || property === module.name,
     read: (inner, { values, property, isPlain }) => {
-      if (!isPlain) return certain(property === null ? ABSENT : UNREAD);
+      if (!isPlain) return { setting: UNREAD, canBeSetElsewhere: property === null };
       return property === null
         ? readMerged(inner, values, depth)
         : certain(readValue(inner, values[0]!, depth));
@@ -437,9 +439,12 @@ function localFunction(module: ConfigModule, expression: Tokens): Tokens | null 
   return startsFunction(called) ? called : null;
 }
 
+/** Whether an expression is a function with parameters. */
+const takesValues = (called: Tokens | null): boolean => called !== null && !called.slice(0, 4).map(({ text }) => text).join("").includes("()");
+
 /** Whether an argument is a callback such as that of `reduce`. A function that gives the config states the setting, or is alone. */
 function isCallback(module: ConfigModule, part: Tokens, { setting }: SettingReading, { length }: readonly Tokens[]): boolean {
-  return setting.kind === "absent" && length > 1 && localFunction(module, part) !== null;
+  return setting.kind === "absent" && length > 1 && takesValues(localFunction(module, part));
 }
 
 /** Whether an argument is no list of plugins, and no constant. */
@@ -510,11 +515,14 @@ function readLocalCall(module: ConfigModule, called: Tokens, parts: readonly Tok
   return passed.has("argument") ? readPassedArguments(module, called, parts, depth, passed.has("more")) : readConfig(module, called, depth);
 }
 
+/** Whether the setting can be in an argument that the function does not give back. */
+const isAmbiguous = ({ length }: readonly Tokens[], { setting }: SettingReading): boolean => length > 1 && setting.kind !== "absent";
+
 /** Reads the config that a function gives back with changes. It can state the setting too. */
 function readPassedArguments(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number, hasMore: boolean): SettingReading {
   const reading = readArguments(module, parts, depth);
   if (called.some((token) => textOf(token) === module.name)) return { ...reading, setting: UNREAD };
-  return hasMore ? overriddenElsewhere(reading) : reading;
+  return hasMore || isAmbiguous(parts, reading) ? overriddenElsewhere(reading) : reading;
 }
 
 /** Reads the config that a plugin of another file gives. In `withPlugins([], config)(phase)`, only the first call gets it. */
