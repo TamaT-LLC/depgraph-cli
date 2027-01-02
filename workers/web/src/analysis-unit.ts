@@ -104,7 +104,7 @@ function isAncestorWorkspaceManifest(relativePath: string, unitRoot: string): bo
 function isSharedStaticMetadata(relativePath: string): boolean {
   const basename = path.basename(relativePath);
   return isTypeScriptConfigPath(relativePath)
-    || (ANALYSIS_AUXILIARY_BASENAMES.has(basename) && !WORKSPACE_MANIFEST_BASENAMES.has(basename));
+    || (isSharedMetadataName(basename) && !WORKSPACE_MANIFEST_BASENAMES.has(basename));
 }
 
 /** Profile identity is scoped to one source chunk and stage. */

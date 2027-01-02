@@ -1738,19 +1738,21 @@ fn web_repository_fingerprint(root: &Path) -> Result<String, ()> {
     Ok(format!("{config}:{head}"))
 }
 
-/// The worker reads the setting in the same files, and decides what it means.
+/// Whether the setting may be there. The worker follows links, so a file that cannot be read here counts.
 fn uses_branch_lockfiles(root: &Path) -> bool {
     ["pnpm-workspace.yaml", "pnpm-workspace.yml"]
         .iter()
-        .filter_map(|name| {
+        .filter(|name| fs::symlink_metadata(root.join(name)).is_ok())
+        .any(|name| {
             depgraph_protocol::read_bounded_repository_file(
                 root,
                 Path::new(name),
                 CACHE_MAX_FILE_BYTES as usize,
             )
-            .ok()
+            .map_or(true, |bytes| {
+                String::from_utf8_lossy(&bytes).contains("gitBranchLockfile")
+            })
         })
-        .any(|bytes| String::from_utf8_lossy(&bytes).contains("gitBranchLockfile"))
 }
 
 fn git_file_fingerprint(root: &Path, file: &str, label: &str) -> Result<String, ()> {

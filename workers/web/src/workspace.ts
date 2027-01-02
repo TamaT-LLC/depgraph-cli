@@ -3,6 +3,7 @@ import { percentDecoded } from "./percent-encoding";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
+import { findPnpmLockfile } from "./pnpm-branch-lockfile";
 import { detectManager, isManagerEvidence, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, withParentDirectories, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
@@ -926,16 +927,17 @@ async function repositoryIdentity(
   return stableId("repository", { identity: "relative-package-manifests", manifests });
 }
 
+function filesIssues(code: WorkspaceIssue["code"], directory: string, files: readonly string[], reason: string): WorkspaceIssue[] {
+  return files.map((file) => ({ code, path: normalizeRelative(path.join(directory, file)), reason }));
+}
+
 /** The lockfiles that leave the package manager of a workspace open, and the ones that it does not read. */
 function managerIssues({ ambiguousLockfiles, conflict, unread }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
   const where = workspaceRoot === "." ? "across lockfiles" : `in workspace ${workspaceRoot}`;
   const cause = conflict ?? `package manager is ambiguous ${where}: ${ambiguousLockfiles.join(", ")}`;
-  const issuesOf = (code: WorkspaceIssue["code"], files: readonly string[], reason: string) => (
-    files.map((file) => ({ code, path: normalizeRelative(path.join(workspaceRoot, file)), reason }))
-  );
   return [
-    ...issuesOf("web.package_manager_ambiguous", ambiguousLockfiles, `${cause}; no lockfile was selected`),
-    ...issuesOf("web.lockfile_unsupported", unread.files, unread.reason),
+    ...filesIssues("web.package_manager_ambiguous", workspaceRoot, ambiguousLockfiles, `${cause}; no lockfile was selected`),
+    ...filesIssues("web.lockfile_unsupported", workspaceRoot, unread.files, unread.reason),
   ];
 }
 
@@ -1964,8 +1966,15 @@ interface PackageLockfile {
   loaded: LockLoadResult;
 }
 
+interface PackageLockfiles {
+  locks: PackageLockfile[];
+  issues: WorkspaceIssue[];
+}
+
 interface ScopeMembers {
   files: ReadonlySet<string>;
+  /** The names of the files in a directory that tell its package manager or lockfile. */
+  evidenceIn: (directory: string) => ReadonlySet<string>;
   /** By the root of a scope, the directories that its lockfile has, if they can be read. */
   importers: ReadonlyMap<string, ReadonlySet<string> | undefined>;
   members: (scopeRoot: string) => readonly string[];
@@ -1978,21 +1987,27 @@ function sharedImporters(scope: WorkspaceScope, isShared: boolean | null, import
 }
 
 /** The workspace packages that the lockfile of their workspace does not lock. */
-async function separatelyLocked(root: string, scope: WorkspaceScope, { files, importers, members }: ScopeMembers): Promise<string[]> {
+async function separatelyLocked(root: string, scope: WorkspaceScope, { files, importers, members }: ScopeMembers): Promise<Array<{ member: string; workspace: string }>> {
   const source = await pnpmWorkspaceSource(root, scope.root, files);
   const shared = sharedImporters(scope, pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile"), importers);
   if (shared === undefined) return [];
-  return members(scope.root).filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))));
+  return members(scope.root)
+    .filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))))
+    .map((member) => ({ member, workspace: scope.root }));
 }
 
-/** The `pnpm-lock.yaml` of each workspace package that the lockfile of its workspace does not lock. */
-async function packageLockfiles(root: string, scopes: readonly WorkspaceScope[], scopeMembers: ScopeMembers): Promise<PackageLockfile[]> {
+/** The lockfile of each workspace package that the lockfile of its workspace does not lock. */
+async function packageLockfiles(root: string, scopes: readonly WorkspaceScope[], scopeMembers: ScopeMembers): Promise<PackageLockfiles> {
   const pnpmScopes = scopes.filter(({ manager }) => manager === "pnpm");
   const found = await Promise.all(pnpmScopes.map((scope) => separatelyLocked(root, scope, scopeMembers)));
-  const entries = found.flat()
-    .map((member) => ({ member, lockfile: `${member}/pnpm-lock.yaml` }))
-    .filter(({ lockfile }) => scopeMembers.files.has(lockfile));
-  return Promise.all(entries.map(async (entry) => ({ ...entry, loaded: await loadLockInstances(root, "pnpm", entry.lockfile) })));
+  const selected = await Promise.all(found.flat().map(async ({ member, workspace }) => (
+    { member, ...await findPnpmLockfile(root, workspace, scopeMembers.evidenceIn(member)) }
+  )));
+  const locks = await Promise.all(selected.flatMap(({ member, lockfile }) => (lockfile === null ? [] : [`${member}/${lockfile}`].map(async (file) => (
+    { member, lockfile: file, loaded: await loadLockInstances(root, "pnpm", file) }
+  )))));
+  const unread = selected.flatMap(({ member, unread: { files, reason } }) => filesIssues("web.lockfile_unsupported", member, files, reason));
+  return { locks, issues: [...unread, ...locks.flatMap(({ lockfile, loaded }) => lockfileIssues(lockfile, loaded))] };
 }
 
 function pnpmPackageScope(member: string, lockfile: string, loaded: LockLoadResult): WorkspaceScope {
@@ -2193,12 +2208,13 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
-  const packageLocks = await packageLockfiles(root, scopes, {
+  const { locks: packageLocks, issues: packageLockIssues } = await packageLockfiles(root, scopes, {
     files: relativeFiles,
+    evidenceIn,
     importers: lockedImportersByScope,
     members: (scopeRoot) => (packagesByScope.get(scopeRoot) ?? []).map(([relative]) => relative),
   });
-  issues.push(...packageLocks.flatMap(({ lockfile: file, loaded }) => lockfileIssues(file, loaded)));
+  issues.push(...packageLockIssues);
   // Every later lookup of lockfile-derived facts goes through these wrappers,
   // so a semantic checkpoint can bind exactly the facts its analysis read.
   const lockfileReads = new LockfileReadRecorder({

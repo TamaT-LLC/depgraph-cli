@@ -130,12 +130,31 @@ test("branch lockfiles that are not read are reported, and still tell the packag
     lockfile: null,
     issues: ["pnpm-lock.feature!one!2.yaml", "pnpm-lock.main.yaml"].map((file) => ["web.lockfile_unsupported", file, reason]),
   });
-  assert.deepEqual(await found({ ".git/HEAD": "0123456789abcdef0123456789abcdef01234567\n" }), unread(".git/HEAD names no branch"));
+  assert.deepEqual(await found({ ".git/HEAD": "0123456789abcdef0123456789abcdef01234567\n" }), unread(".git/HEAD cannot be read or names no branch"));
   assert.deepEqual(await found({ ".git/HEAD": "ref: refs/heads/new\n" }), unread("the current branch uses pnpm-lock.new.yaml"));
   assert.deepEqual(
     await found({ "pnpm-workspace.yaml": "packages: []\n" }),
     unread("the pnpm-workspace.yaml at the root of the repository does not set gitBranchLockfile"),
   );
+});
+
+test("a leftover branch lockfile does not hide the lockfile of another manager", async (context) => {
+  const { "pnpm-workspace.yaml": _, ".git/HEAD": __, ...leftover } = BRANCH;
+  const { manager, lockfile } = await discoverRepository(context, { ...leftover, "package-lock.json": '{"lockfileVersion":3,"packages":{}}' });
+  assert.deepEqual([manager, lockfile], ["npm", "package-lock.json"]);
+});
+
+test("gitBranchLockfile applies to the lockfiles of the packages too", async (context) => {
+  const { "packages/app/pnpm-lock.yaml": locked, ...rest } = SPLIT;
+  const branches = {
+    ...rest,
+    "pnpm-workspace.yaml": `${SPLIT["pnpm-workspace.yaml"]}gitBranchLockfile: true\n`,
+    ".git/HEAD": "ref: refs/heads/main\n",
+    "packages/app/pnpm-lock.main.yaml": locked,
+  };
+  assert.deepEqual(await select(context, branches, "packages/app", "ms"), ["pnpm:ms@2.1.3 exact"]);
+  const other = await discoverRepository(context, { ...branches, ".git/HEAD": "ref: refs/heads/other\n" });
+  assert.deepEqual(other.issues.map(({ code, path }) => [code, path]), [["web.lockfile_unsupported", "packages/app/pnpm-lock.main.yaml"]]);
 });
 
 test("pnpm-workspace.yaml tells the package manager where no lockfile or manifest does", async (context) => {

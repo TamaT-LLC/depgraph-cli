@@ -120,19 +120,24 @@ impl WebInputs {
             projects: BTreeMap::new(),
         };
         let mut locked = BTreeMap::new();
-        // The worker picks the lockfile of the current branch. Any of them tells what is external.
-        let mut pnpm_locked = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut branch_locked = Vec::new();
         for path in files.keys() {
             let name = path.rsplit('/').next().unwrap_or(path);
             if matches!(name, "tsconfig.json" | "jsconfig.json") {
                 project_groups.insert(path.clone(), projects.load_group(path)?);
             }
-            if matches!(name, "pnpm-lock.yaml" | "pnpm-lock.yml") || is_pnpm_branch_lockfile(name) {
+            if name == "pnpm-lock.yaml" || name == "pnpm-lock.yml" {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
-                pnpm_locked
-                    .entry(parent_directory(path).to_owned())
-                    .or_default()
-                    .extend(pnpm_packages(&String::from_utf8_lossy(&bytes)));
+                locked.insert(
+                    parent_directory(path).to_owned(),
+                    pnpm_packages(&String::from_utf8_lossy(&bytes)),
+                );
+            } else if is_pnpm_branch_lockfile(name) {
+                // One that cannot be read may belong to another branch.
+                if let Ok(bytes) = read_bounded(root, path, MAX_MANIFEST_BYTES) {
+                    let packages = pnpm_packages(&String::from_utf8_lossy(&bytes));
+                    branch_locked.push((parent_directory(path).to_owned(), packages));
+                }
             } else if matches!(name, "package-lock.json" | "npm-shrinkwrap.json") {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
                 if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
@@ -155,7 +160,13 @@ impl WebInputs {
                 }
             }
         }
-        locked.extend(pnpm_locked);
+        // The worker picks one by the branch. Any of them tells what is external.
+        for (directory, packages) in branch_locked {
+            locked
+                .entry(directory)
+                .or_insert_with(BTreeSet::new)
+                .extend(packages);
+        }
         lockfiles::add_yarn_and_bun(root, files, &mut locked);
         Ok(Self {
             project_groups,

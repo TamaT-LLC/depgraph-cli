@@ -77,7 +77,7 @@ test("metadata outside a nested analysis unit is limited to ancestor manifests a
     unit_id: "web:nested", adapter: "web", unit_root: "apps/web",
     source_paths: ["apps/web/index.ts"], context_paths: ["apps/web/index.ts"],
     auxiliary_paths: [
-      "package.json", "packages/config/tsconfig.base.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json",
+      "package.json", "packages/config/tsconfig.base.json", "pnpm-lock.main.yaml", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json",
     ],
     stage: "syntax", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1,
     context_fingerprint: "a".repeat(64),
@@ -670,7 +670,7 @@ test("semantic source batches retain transitive workspace dependency context", a
   assert.ok(model.nodes.some((node) => (
     node.kind === "package_instance"
       && node.id === sharedSymbol?.properties.package_id
-      && node.properties.locator === "npm:workspace:@fixture/shared@1.0.0#frontend/packages/shared"
+      && node.properties.locator === "pnpm:workspace:@fixture/shared@1.0.0#frontend/packages/shared"
   )));
   assert.ok(model.sites.some((site) => site.specifier === "@fixture/shared"));
   assert.equal(

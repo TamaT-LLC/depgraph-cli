@@ -35,12 +35,11 @@ interface PresentLockfile {
   lockfile: string;
 }
 
-/** One lockfile of each manager. `pnpmLockfiles` has the one that pnpm reads, or those that it does not, which still tell the manager. */
-function presentLockfiles(files: ReadonlySet<string>, pnpmLockfiles: readonly string[]): PresentLockfile[] {
-  const others = MANAGER_LOCKFILES.filter(([manager]) => manager !== "pnpm");
-  return [["pnpm", pnpmLockfiles] as const, ...others].flatMap(([manager, lockfiles]) => {
-    const lockfile = lockfiles.find((file) => files.has(file));
-    return lockfile === undefined ? [] : [{ manager, lockfile }];
+/** One lockfile of each manager. `pnpmLockfile` is the one that pnpm reads. */
+function presentLockfiles(files: ReadonlySet<string>, pnpmLockfile: string | null): PresentLockfile[] {
+  return MANAGER_LOCKFILES.flatMap(([manager, lockfiles]) => {
+    const lockfile = manager === "pnpm" ? pnpmLockfile : lockfiles.find((file) => files.has(file));
+    return typeof lockfile === "string" ? [{ manager, lockfile }] : [];
   });
 }
 
@@ -171,8 +170,9 @@ async function withNpmLockfile(
   return readsShrinkwrap === false ? withoutShrinkwrap(detection, files) : withComparedNpmLocks(root, detection, files);
 }
 
+/** The manager where nothing is declared and no lockfile can be read. */
 function assumedManager(files: ReadonlySet<string>): string {
-  return [...files].some(isPnpmWorkspaceFile) ? "pnpm" : "npm";
+  return [...files].some((file) => isPnpmWorkspaceFile(file) || isPnpmBranchLockfile(file)) ? "pnpm" : "npm";
 }
 
 function namesOf(declared: readonly DeclaredManager[]): string[] {
@@ -189,7 +189,7 @@ export async function detectManager(
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
   const { lockfile, unread } = await findPnpmLockfile(repository, directory, files);
-  const present = presentLockfiles(files, lockfile === null ? unread.files : [lockfile]);
+  const present = presentLockfiles(files, lockfile);
   const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), present, assumedManager(files));
   if (detection.manager === "pnpm") return { ...detection, lockfile, unread };
   return withNpmLockfile(path.join(repository, directory), detection, files, npmReadsShrinkwrap([npmVersions(pinned), npmVersions(engines)]));
