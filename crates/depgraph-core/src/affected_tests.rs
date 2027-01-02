@@ -177,7 +177,7 @@ fn web_test_file_name(name: &str) -> bool {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
     };
-    is_web_language(path_language(Some(name)))
+    web_path(name)
         // `.d.ts` などの型の宣言は実行できない。
         && !stem.ends_with(".d")
         && (matches!(stem, "test" | "spec")
@@ -215,10 +215,11 @@ fn imports_test_runner(site: &SiteRecord) -> bool {
             .is_some_and(|specifier| WEB_TEST_RUNNERS.contains(&specifier))
 }
 
-/// テストランナーを import していれば、テストとみなすファイル。
+/// 名前ではテストと分からないが、テストランナーを import していればテストとみなすファイル。
 /// `playwright.config.ts` などの設定も同じモジュールを import するが、テストではない。
 fn may_be_test_by_import(path: &str) -> bool {
-    is_web_language(path_language(Some(path)))
+    web_path(path)
+        && !test_path(path)
         && !fixture_path(path)
         && !file_name(path).contains(".config.")
 }
@@ -263,11 +264,8 @@ pub fn test_match_reason(
     }
 }
 
-fn is_web_language(language: &str) -> bool {
-    matches!(
-        language,
-        "web" | "typescript" | "javascript" | "astro" | "js" | "ts"
-    )
+fn web_path(path: &str) -> bool {
+    matches!(path_language(Some(path)), "typescript" | "javascript")
 }
 
 fn path_language(path: Option<&str>) -> &'static str {
@@ -332,7 +330,7 @@ fn hint(
                 })?;
             Some(TestRunHint::Go { package_path })
         }
-        language if is_web_language(language) => Some(TestRunHint::Web {
+        "web" | "typescript" | "javascript" | "astro" | "js" | "ts" => Some(TestRunHint::Web {
             workspace: workspace.map(str::to_owned),
             file_path: path?.to_owned(),
         }),
@@ -835,6 +833,31 @@ fn add_pytest_files(
     Ok(())
 }
 
+/// テストランナーを import しているためにテストとみなすファイル。
+fn runner_import_files<'a>(
+    snapshot: &'a GraphSnapshot,
+    cancellation: &CancellationToken,
+) -> DepgraphServiceResult<BTreeSet<&'a str>> {
+    let mut importers = HashSet::new();
+    for site in &snapshot.sites {
+        check_impact_cancellation(cancellation)?;
+        if imports_test_runner(site) {
+            importers.insert(site.source.as_str());
+        }
+    }
+    if importers.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut files = BTreeSet::new();
+    for node in &snapshot.nodes {
+        check_impact_cancellation(cancellation)?;
+        if importers.contains(node.id.as_str()) {
+            files.extend(path_of(node).filter(|path| may_be_test_by_import(path)));
+        }
+    }
+    Ok(files)
+}
+
 /// 同じノードへの複数経路は最短を残し、到達元はすべて保持する。
 pub fn select_affected_tests(
     snapshot: &GraphSnapshot,
@@ -863,13 +886,7 @@ pub fn select_affected_tests(
     }
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
-    let runner_importers: HashSet<_> = snapshot
-        .sites
-        .iter()
-        .filter(|site| imports_test_runner(site))
-        .map(|site| site.source.as_str())
-        .collect();
-    let mut runner_files = BTreeSet::new();
+    let runner_import_files = runner_import_files(snapshot, cancellation)?;
     let mut packages = BTreeMap::new();
     // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
     // 足した) は None のまま残り、上のパッケージを引かせない。消した `Cargo.toml` は使わない。
@@ -902,9 +919,6 @@ pub fn select_affected_tests(
                     cargo_packages.insert(key, Some(package));
                 }
             }
-        }
-        if runner_importers.contains(node.id.as_str()) {
-            runner_files.extend(path_of(node).filter(|path| may_be_test_by_import(path)));
         }
         if !removed.is_empty()
             && node.kind == "file"
@@ -949,10 +963,11 @@ pub fn select_affected_tests(
             reached_support.push(path);
             continue;
         }
-        let imports_runner = path_of(node).is_some_and(|path| runner_files.contains(path));
-        let Some(match_reason) = test_match_reason(node, test_sources.contains(id))
-            .or_else(|| imports_runner.then_some(TestMatchReason::TestRunnerImport))
-        else {
+        let Some(match_reason) = test_match_reason(node, test_sources.contains(id)).or_else(|| {
+            runner_import_files
+                .contains(path_of(node)?)
+                .then_some(TestMatchReason::TestRunnerImport)
+        }) else {
             continue;
         };
         let match_reason = if candidate.via_conftest {

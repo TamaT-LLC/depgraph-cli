@@ -932,15 +932,13 @@ impl QueryGraphSource<'_> {
         specifiers: &[&str],
     ) -> Result<Vec<SiteRecord>> {
         let specifiers = serde_json::to_string(specifiers)?;
-        let mut sites = select_many_records(
+        select_many_records(
             self.connection,
             &SITES,
             "scan_id=?1 AND resolution_status=?2 AND specifier IN (SELECT value FROM json_each(?3))",
             std::iter::once([self.scan_id.as_str(), resolution_status, &specifiers]),
             site_record,
-        )?;
-        sites.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(sites)
+        )
     }
 
     /// As [`Self::graph_of_sites`], for the sites with these IDs.
