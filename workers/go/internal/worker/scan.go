@@ -181,6 +181,38 @@ func (resolution localModuleResolution) replacementImport(sourceDir, importPath 
 	return targetDir, rewritten, true
 }
 
+// importDirectories returns the directories that the local modules visible from
+// source give to importPath. It returns none when a longer module path owns the
+// import and that module is not local to source.
+func (resolution localModuleResolution) importDirectories(source Module, importPath string) []string {
+	longest := ""
+	var directories []string
+	consider := func(modulePath, moduleDir string) {
+		remainder, inModule := strings.CutPrefix(importPath, modulePath)
+		if !inModule || (remainder != "" && remainder[0] != '/') || len(modulePath) < len(longest) {
+			return
+		}
+		if len(modulePath) > len(longest) {
+			longest = modulePath
+			directories = nil
+		}
+		if moduleDir != "" {
+			directories = append(directories, filepath.Join(moduleDir, filepath.FromSlash(remainder)))
+		}
+	}
+	for dir, module := range resolution.modulesByDir {
+		if !resolution.directlyVisible(source.Dir, dir) {
+			consider(module.Path, "")
+			continue
+		}
+		consider(module.Path, dir)
+		for _, requirement := range module.Requirements {
+			consider(requirement.Path, resolution.replacementTarget[module.Dir][requirement.Path])
+		}
+	}
+	return directories
+}
+
 func (resolution localModuleResolution) requirementTargets(source Module, requirement Requirement) []Module {
 	if targetDir := resolution.replacementTarget[source.Dir][requirement.Path]; targetDir != "" {
 		if target, ok := resolution.modulesByDir[targetDir]; ok {
@@ -211,6 +243,7 @@ type scannerState struct {
 	analysisStage         AnalysisUnitStage
 	goPackages            goPackagesInventory
 	moduleResolution      localModuleResolution
+	missingLocalPackages  map[string]bool // by source module directory and import path
 	inventory             *repositoryInventory
 	confinedFiles         *confinedMetadataCache
 	nodes                 map[string]Node
@@ -646,10 +679,10 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		progress:     progress,
 		analysisUnit: analysisUnit, ownedModules: ownedModules, contextModules: contextModules,
 		ownedSourcePaths: ownedSourcePaths, contextSourcePaths: contextSourcePaths, auxiliaryPaths: auxiliaryPaths, analysisStage: analysisUnitStage(analysisUnit),
-		moduleResolution: moduleResolution,
-		inventory:        inventory,
-		confinedFiles:    newConfinedMetadataCache(absRoot),
-		nodes:            map[string]Node{}, edges: map[string]Edge{}, sites: map[string]Site{}, diagnostics: initialDiagnostics,
+		moduleResolution: moduleResolution, missingLocalPackages: map[string]bool{},
+		inventory:     inventory,
+		confinedFiles: newConfinedMetadataCache(absRoot),
+		nodes:         map[string]Node{}, edges: map[string]Edge{}, sites: map[string]Site{}, diagnostics: initialDiagnostics,
 		callGraphLimitDiagIDs: map[string]struct{}{},
 		files:                 skippedMetadata,
 	}
@@ -2153,8 +2186,10 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 				Condition: source.Condition, Precision: "exact", Evidence: bindingEvidence,
 			}
 			s.addSiteWithEdges(site, importEdgeKind(spec))
+		} else if s.isMissingLocalPackage(source.Module, value) {
+			s.addUnresolvedSite(source, importSiteKind(spec), value, "no Go package was found in the local module that the import path belongs to", bindingEvidence)
 		} else {
-			properties := map[string]any{"ecosystem": "go", "import_path": value, "standard_library": looksLikeStandardLibrary(value)}
+			properties := map[string]any{"ecosystem": "go", "import_path": value, "standard_library": importableStandardPackages[value]}
 			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, properties)
 		}
 	}
@@ -2177,6 +2212,35 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 		completion.Reason = "Go syntax was only partially parsed"
 	}
 	s.files = append(s.files, completion)
+}
+
+// isMissingLocalPackage reports whether importPath belongs to a module that is
+// local to source and none of its directories has Go files. Packages that exist
+// but were not scanned, such as those below testdata, are not missing.
+func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) bool {
+	key := source.Dir + "\x00" + importPath
+	missing, known := s.missingLocalPackages[key]
+	if !known {
+		missing = s.findMissingLocalPackage(source, importPath)
+		s.missingLocalPackages[key] = missing
+	}
+	return missing
+}
+
+func (s *scannerState) findMissingLocalPackage(source *Module, importPath string) bool {
+	directories := s.moduleResolution.importDirectories(*source, importPath)
+	for _, directory := range directories {
+		entries, err := os.ReadDir(directory)
+		if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		for _, entry := range entries {
+			if isGoSourceFileName(entry.Name()) && !s.inventory.excluded(relativePath(s.root, filepath.Join(directory, entry.Name()))) {
+				return false
+			}
+		}
+	}
+	return len(directories) > 0
 }
 
 func (s *scannerState) addUnresolvedSite(source *sourceFile, kind, specifier, reason string, evidence []Evidence) string {

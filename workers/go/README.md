@@ -130,8 +130,12 @@ complete before the semantic profile can claim `semantic-complete`.
   completes
 
 Imports outside the scanned workspace are represented as `external_system`
-nodes; malformed relative imports and unmatched embed patterns target an
-`unknown_target` node.
+nodes. Malformed relative imports, unmatched embed patterns, and imports of a
+package that a local module should contain but that has no Go files target an
+`unknown_target` node. The module itself, the other `go.work` members when it is
+a member, and its local replacement targets are local. When module paths overlap,
+the longest one decides. The `standard_library` property of an import comes from
+the package list of the verified Go release, not from the shape of the path.
 
 ## Semantic coverage
 

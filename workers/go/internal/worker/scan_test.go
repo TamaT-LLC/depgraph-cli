@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -416,6 +417,113 @@ func TestSiblingModulesRequireGoWorkOrLocalReplaceForResolution(t *testing.T) {
 			assertSiteStatus(t, result.Sites, "module_requirement", "example.com/lib", test.wantState)
 			assertSiteStatus(t, result.Sites, "side_effect_import", "example.com/lib/pkg", test.wantState)
 		})
+	}
+}
+
+func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		files      map[string]string
+		excluded   []string
+		importPath string
+		want       string
+	}{
+		{name: "own module without a dot", importPath: "myapp/gen/missing", want: "unresolved"},
+		{name: "directory without Go files", files: map[string]string{"gen/schema.sql": ""}, importPath: "myapp/gen", want: "unresolved"},
+		{name: "excluded Go files", files: map[string]string{"gen/a.go": "package gen\n"}, excluded: []string{"gen/a.go"}, importPath: "myapp/gen", want: "unresolved"},
+		{name: "package that is not scanned", files: map[string]string{"testdata/a/a.go": "package a\n"}, importPath: "myapp/testdata/a", want: "external"},
+		{name: "similar module path", importPath: "myapplication/gen", want: "external"},
+		{
+			name: "required nested module", importPath: "myapp/nested/pkg", want: "external",
+			files: map[string]string{"go.mod": "module myapp\n\ngo 1.26\n\nrequire myapp/nested v1.0.0\n"},
+		},
+		{
+			name: "nested module that is not local", importPath: "myapp/nested/pkg", want: "external",
+			files: map[string]string{"nested/go.mod": "module myapp/nested\n\ngo 1.26\n"},
+		},
+		{
+			name: "workspace member", importPath: "example.test/lib/missing", want: "unresolved",
+			files: map[string]string{"go.work": "go 1.26\n\nuse (\n\t.\n\t./lib\n)\n", "lib/go.mod": "module example.test/lib\n\ngo 1.26\n"},
+		},
+		{
+			name: "local replacement", importPath: "example.test/lib/missing", want: "unresolved",
+			files: map[string]string{
+				"go.mod":     "module myapp\n\ngo 1.26\n\nrequire example.test/lib v1.0.0\n\nreplace example.test/lib => ./lib\n",
+				"lib/go.mod": "module example.test/renamed\n\ngo 1.26\n",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n")
+			writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport _ "+strconv.Quote(test.importPath)+"\n\nfunc main() {}\n")
+			for path, content := range test.files {
+				writeTestFile(t, filepath.Join(root, path), content)
+			}
+			var inventory *repositoryInventory
+			if test.excluded != nil {
+				inventory = &repositoryInventory{paths: []string{"go.mod", "main.go"}, excludedPaths: test.excluded}
+			}
+			result, err := scan(root, inventory, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertSiteStatus(t, result.Sites, "side_effect_import", test.importPath, test.want)
+		})
+	}
+}
+
+func TestStandardLibraryPropertyUsesTheStandardPackages(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport (\n\t_ \"net/http\"\n\t_ \"syscall/js\"\n\t_ \"unknown/pkg\"\n)\n\nfunc main() {}\n")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, node := range result.Nodes {
+		if path, ok := strings.CutPrefix(node.Locator, "go-import:"); ok {
+			got[path] = node.Properties["standard_library"]
+		}
+	}
+	want := map[string]any{"net/http": true, "syscall/js": true, "unknown/pkg": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("standard_library = %v, want %v", got, want)
+	}
+}
+
+func TestImportableStandardPackagesMatchToolchain(t *testing.T) {
+	if runtime.Version() != "go"+verifiedGoVersion {
+		t.Skipf("the list is the one of go%s", verifiedGoVersion)
+	}
+	output, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(strings.TrimSpace(string(output)), "src")
+	got := map[string]bool{}
+	err = filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			name := entry.Name()
+			if path == filepath.Join(source, "cmd") || name == "internal" || name == "vendor" || shouldSkipDirectory(name) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		directory := filepath.Dir(path)
+		if directory != source && isGoSourceFileName(entry.Name()) && !strings.HasSuffix(entry.Name(), "_test.go") {
+			got[relativePath(source, directory)] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, importableStandardPackages) {
+		t.Fatalf("standard packages = %v, want %v", sortedStrings(importableStandardPackages), sortedStrings(got))
 	}
 }
 
