@@ -373,6 +373,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - npm の名前になり得ない指定子の import が未解決のとき、そこから得た名前の呼び出しも、外部パッケージへの辺ではなく未解決にします。
 - `@/logo.svg` や `@/data.json` のように、alias の先のファイルを TypeScript が読み込まないときは、理由 `asset_type_declaration_unavailable` を意味解析の結果に記録します。
 
+## Cloudflare Workers の組み込みモジュールを外部の実行環境として扱う
+
+- `cloudflare:durable-objects`、`cloudflare:email`、`cloudflare:node`、`cloudflare:pipelines`、`cloudflare:sockets`、`cloudflare:test`、`cloudflare:workflows` の import を、`cloudflare:workers` と同じく `package://cloudflare:sockets` などへの `external`、`exact` の辺にします（#838）。これまでは `npm:cloudflare:sockets@unknown` という実在しないパッケージへの辺になり、解析単位に不明な依存があると判定していました。
+- 一致は完全一致だけで判定します。`cloudflare:worker` のような綴り違いや、一覧にない `cloudflare:` のモジュールの扱いは変わりません。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。
