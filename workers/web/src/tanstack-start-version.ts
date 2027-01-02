@@ -1,3 +1,4 @@
+import { START_PACKAGES } from "./tanstack-packages";
 import { compareUtf8 } from "./types";
 import { selectPackageInstallCandidates, type PackageRecord, type Workspace } from "./workspace";
 
@@ -11,9 +12,6 @@ export interface StartVersion {
   /** `assumed` when neither the manifest nor the lockfile tells the version, as for `latest` without a lockfile. */
   support: "supported" | "unsupported" | "assumed";
 }
-
-/** The names of the package, the current one first. */
-export const START_PACKAGES = ["@tanstack/react-start", "@tanstack/start"];
 
 const VERSION = "v?(\\d+)((?:\\.(?:\\d+|x|\\*)){0,2})(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?";
 const COMPARATOR = new RegExp(`^([<>]=?|[~^=])?${VERSION}$`, "iu");

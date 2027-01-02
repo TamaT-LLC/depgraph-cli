@@ -5,6 +5,7 @@ import { isWithinRoot, mapWithConcurrency, normalizeRelative, readJson, readUtf8
 import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
+import { ROUTER_PACKAGES, START_PACKAGES } from "./tanstack-packages";
 import { mayMakeRouter, readPluginSettings, readRouterOptions, type PluginSettings, type RouterOptions } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
@@ -729,7 +730,7 @@ function relativeUnder(base: string, file: string): string[] | null {
   return normalizeRelative(relative).split("/");
 }
 
-function hasDependency(record: PackageRecord, names: string[]): boolean {
+function hasDependency(record: PackageRecord, names: readonly string[]): boolean {
   return names.some((name) => record.dependencies.has(name));
 }
 
@@ -1087,8 +1088,8 @@ export type TanStackFramework = "tanstack-router" | "tanstack-start";
 
 /** The TanStack framework that a package declares as a dependency. Start contains Router, so it wins. */
 export function tanStackDependency(record: PackageRecord): TanStackFramework | null {
-  if (hasDependency(record, ["@tanstack/start", "@tanstack/react-start"])) return "tanstack-start";
-  return hasDependency(record, ["@tanstack/react-router", "@tanstack/router-core"]) ? "tanstack-router" : null;
+  if (hasDependency(record, START_PACKAGES)) return "tanstack-start";
+  return hasDependency(record, ROUTER_PACKAGES) ? "tanstack-router" : null;
 }
 
 const VIRTUAL_SUBTREE_FILE = /__virtual\.[mc]?[jt]s$/u;

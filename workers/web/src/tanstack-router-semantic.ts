@@ -45,6 +45,7 @@ import { navigationReader, resolveNavigationPath, type Navigation, type Navigati
 import { literal, namedImports, property, propertyExpression, typedLiteral, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { COMPONENT_OPTIONS, HOOK_OPTIONS, componentTags, memberRootName, routeOption } from "./tanstack-route-options";
 import { isLocalName } from "./tanstack-scope";
+import { ROUTER_PACKAGES } from "./tanstack-packages";
 import { readVirtualRoutes, type VirtualRoute, type VirtualRouteFile, type VirtualRouteSource } from "./tanstack-virtual-routes";
 import {
   brokenOutLayouts,
@@ -81,7 +82,7 @@ import type { PackageRecord } from "./workspace";
 type ImportSite = TypeScriptRawDependencyDelta["sites"][number];
 type ComponentOption = (typeof COMPONENT_OPTIONS)[number];
 
-const ROUTER_MODULES = new Set(["@tanstack/react-router", "@tanstack/router-core"]);
+const ROUTER_MODULES: ReadonlySet<string> = new Set(ROUTER_PACKAGES);
 const TREE_BUILDERS: ReadonlySet<string | undefined> = new Set(["addChildren", "createRouter"]);
 /** Methods that return the route they are called on. */
 const ROUTE_CHAIN_METHODS = new Set(["addChildren", "lazy"]);

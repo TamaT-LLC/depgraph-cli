@@ -498,3 +498,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - ファイルルートの URL にも、`createRouter({ basepath: "/app" })` の値を付けます。これまでは `vite.config.ts` などの設定ファイルの値だけを読んでいました。ルーターと設定ファイルの値が違うときは、ルーターの値を使います。`basepath` をソースに書いているリポジトリでは、ルートのノードの名前と ID、そのルートにつながる辺の ID が変わります。
 - `basepath` が文字列リテラルに決まらないときと、同じパッケージの `createRouter` で値が違うときは、URL に付けず、診断 `web.static_config_unresolved` に残します。`createRouter` の `rewrite` も同じ診断に残します。`__tests__`、`test`、`e2e` などのディレクトリと、`.test.`、`.stories.` などのファイルにあるルーターは読みません。
 - コードで宣言したルートの `basepath` も、`@tanstack` のパッケージから import した `createRouter` と `Router` の引数だけから読みます。同じファイルにある、ルーターと関係のない `basePath` の値は付けません。
+
+## TanStack の Solid 版と Vue 版を読む
+
+- `@tanstack/solid-router`、`@tanstack/solid-start`、`@tanstack/vue-router`、`@tanstack/vue-start` を使うパッケージからも、React 版と同じルート、リンク、サーバー関数の辺を出します（#792）。これまでは React 版と `@tanstack/router-core`、`@tanstack/start` だけを読み、ほかは診断も出しませんでした。
+- これらのパッケージを使うリポジトリでは、ルートとサーバー関数のノードと辺が増えます。
+- `.vue` ファイルに書いた部品は、これまでどおり読みません。

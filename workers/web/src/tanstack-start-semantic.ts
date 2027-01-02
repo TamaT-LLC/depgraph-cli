@@ -25,7 +25,8 @@ import { stableId } from "./ids";
 import { appendGroupedItem } from "./semantic-validation-utils";
 import { effectiveExpression, effectiveItem, literal, namedImports, propertyExpression, replacementsOf, unwrap, visit, withoutTypes } from "./tanstack-ast";
 import { CALLED, type ChainStep } from "./tanstack-call-chain";
-import { START_PACKAGES, startVersion, type PackageVersions } from "./tanstack-start-version";
+import { START_PACKAGES } from "./tanstack-packages";
+import { startVersion, type PackageVersions } from "./tanstack-start-version";
 import { definitionLookup } from "./tanstack-definitions";
 import { routeOption } from "./tanstack-route-options";
 import { declarationFinder, declaredValue, exportedNames, fileNameKey, type FileName, type ModuleFile } from "./tanstack-module-names";
@@ -59,7 +60,7 @@ const STARTED_CHAINS: ReadonlyMap<string | undefined, StartedChain> = new Map<st
 ]);
 /** The options of `createStart` that hold middleware. */
 const GLOBAL_MIDDLEWARE = ["requestMiddleware", "functionMiddleware"];
-const START_MODULES = new Set(START_PACKAGES);
+const START_MODULES: ReadonlySet<string> = new Set(START_PACKAGES);
 
 type Span = {
   start_line: number;
