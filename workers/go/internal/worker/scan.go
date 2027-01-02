@@ -57,7 +57,7 @@ type packageGroup struct {
 // or an effective local replace directive.
 type localModuleResolution struct {
 	workspaceMembers  map[string]bool
-	hasUnreadMember   bool // go.work uses a module that was not discovered
+	workIncomplete    bool // go.work was not fully read or uses an undiscovered module
 	modulesByDir      map[string]Module
 	modulesByPath     map[string][]Module
 	replacementTarget map[string]map[string]string
@@ -67,7 +67,7 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 	workspaceMembers, hasOutsideMember := goWorkMemberDirectories(root, work)
 	resolution := localModuleResolution{
 		workspaceMembers:  workspaceMembers,
-		hasUnreadMember:   hasOutsideMember,
+		workIncomplete:    hasOutsideMember || work.ParseIssues > 0,
 		modulesByDir:      make(map[string]Module, len(modules)),
 		modulesByPath:     map[string][]Module{},
 		replacementTarget: map[string]map[string]string{},
@@ -78,7 +78,7 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 	}
 	for member := range resolution.workspaceMembers {
 		if _, discovered := resolution.modulesByDir[member]; !discovered {
-			resolution.hasUnreadMember = true
+			resolution.workIncomplete = true
 		}
 	}
 	for modulePath := range resolution.modulesByPath {
@@ -249,6 +249,7 @@ type scannerState struct {
 	goPackages            goPackagesInventory
 	moduleResolution      localModuleResolution
 	moduleOwners          map[string]map[string][]string // by source module directory; "" for go.work members
+	submoduleDirs         []string                       // nil until submodules reads them
 	inventory             *repositoryInventory
 	confinedFiles         *confinedMetadataCache
 	nodes                 map[string]Node
@@ -516,6 +517,7 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 	// itself: its packages come from the import graph of the modules that are.
 	loadModules := modules
 	moduleResolution := buildLocalModuleResolution(absRoot, modules, work)
+	moduleResolution.workIncomplete = moduleResolution.workIncomplete || untrustedWorkPath != ""
 	if analysisUnit != nil {
 		if err := analysisUnit.ValidateForRoot(absRoot); err != nil {
 			return Result{}, err
@@ -2224,11 +2226,11 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 // path owns an import. Packages that exist but were not scanned, such as those
 // below testdata, are not missing.
 func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) bool {
+	if s.moduleResolution.workIncomplete {
+		return false
+	}
 	scope := source.Dir
 	if s.moduleResolution.workspaceMembers[source.Dir] {
-		if s.moduleResolution.hasUnreadMember {
-			return false
-		}
 		// All members see the same modules.
 		scope = ""
 	}
@@ -2251,34 +2253,39 @@ func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) 
 	return false
 }
 
-// mayContainGoPackage reports whether directory has Go files or whether that
-// cannot be told from the files that belong to this repository.
+// mayContainGoPackage reports whether directory has Go files, or whether the
+// files that the core watches cannot tell. Excluded files count: they exist.
 func (s *scannerState) mayContainGoPackage(directory string) bool {
 	directory = canonicalPathForConfinement(directory)
-	if !isWithinRoot(s.root, directory) {
+	if !isWithinRoot(s.root, directory) || slices.ContainsFunc(s.submodules(), func(submodule string) bool {
+		return isWithinRoot(submodule, directory)
+	}) {
 		return true
 	}
-	// The core neither lists these directories nor notices changes in them.
-	for _, name := range strings.Split(relativePath(s.root, directory), "/") {
-		if shouldSkipInventoryDirectory(name) {
-			return true
-		}
+	if slices.ContainsFunc(strings.Split(relativePath(s.root, directory), "/"), shouldSkipInventoryDirectory) {
+		return true
 	}
 	entries, err := os.ReadDir(directory)
-	if err != nil && !os.IsNotExist(err) {
-		return true
+	if err != nil {
+		return !os.IsNotExist(err)
 	}
-	for _, entry := range entries {
-		if isGoSourceFileName(entry.Name()) && !s.inventory.excluded(relativePath(s.root, filepath.Join(directory, entry.Name()))) {
-			return true
+	return slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return isGoSourceFileName(entry.Name()) })
+}
+
+// submodules returns the directories that .gitmodules names. They are empty
+// until Git checks them out, and the core does not watch their files.
+func (s *scannerState) submodules() []string {
+	if s.submoduleDirs == nil {
+		s.submoduleDirs = []string{}
+		content, _ := readRegularFileWithinRoot(s.root, filepath.Join(s.root, ".gitmodules"))
+		for _, line := range strings.Split(string(content), "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			if directory := unquote(strings.TrimSpace(value)); strings.TrimSpace(key) == "path" && directory != "" {
+				s.submoduleDirs = append(s.submoduleDirs, filepath.Join(s.root, filepath.FromSlash(directory)))
+			}
 		}
 	}
-	for os.IsNotExist(err) && directory != s.root {
-		directory = filepath.Dir(directory)
-		entries, err = os.ReadDir(directory)
-	}
-	// Git leaves an empty directory where a submodule is not checked out.
-	return err != nil || len(entries) == 0
+	return s.submoduleDirs
 }
 
 // addMissingPackageSite records an import of a package that a local module

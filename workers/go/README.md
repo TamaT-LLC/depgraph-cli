@@ -135,8 +135,8 @@ package that a local module should contain but that has no Go files target an
 `unknown_target` node. The module itself, the other `go.work` members when it is
 a member, and its local replacement targets are local. When module paths overlap,
 the longest one decides. An import stays external when the worker cannot tell
-whether its package exists, as with an empty directory, which can be a submodule
-that is not checked out, or a `go.work` member outside the scan root. The `standard_library` property of an import comes from
+whether its package exists, as in a Git submodule, which can be empty until it is
+checked out, or when `go.work` has a member outside the scan root. The `standard_library` property of an import comes from
 the package list of the verified Go release, not from the shape of the path.
 
 ## Semantic coverage

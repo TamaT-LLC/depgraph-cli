@@ -430,7 +430,7 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 	}{
 		{name: "own module without a dot", importPath: "myapp/gen/missing", want: "unresolved"},
 		{name: "directory without Go files", files: map[string]string{"gen/schema.sql": ""}, importPath: "myapp/gen", want: "unresolved"},
-		{name: "excluded Go files", files: map[string]string{"gen/a.go": "package gen\n"}, excluded: []string{"gen/a.go"}, importPath: "myapp/gen", want: "unresolved"},
+		{name: "excluded Go files", files: map[string]string{"gen/a.go": "package gen\n"}, excluded: []string{"gen/a.go"}, importPath: "myapp/gen", want: "external"},
 		{name: "package that is not scanned", files: map[string]string{"testdata/a/a.go": "package a\n"}, importPath: "myapp/testdata/a", want: "external"},
 		{name: "standard package below the module path", files: map[string]string{"go.mod": "module net\n\ngo 1.26\n"}, importPath: "net/http", want: "external"},
 		{name: "directory that the cache does not watch", importPath: "myapp/target/gen", want: "external"},
@@ -452,6 +452,14 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 		{
 			name: "workspace with a member outside the root", importPath: "myapp/lib", want: "external",
 			files: map[string]string{"go.work": "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n"},
+		},
+		{
+			name: "workspace that is only partly read", importPath: "myapp/lib", want: "external",
+			files: map[string]string{"go.work": "go 1.26\n\nuse .\nunknown ./lib\n"},
+		},
+		{
+			name: "submodule that is not checked out", importPath: "myapp/submodule/pkg", want: "external",
+			files: map[string]string{".gitmodules": "[submodule \"submodule\"]\n\tpath = submodule\n\turl = https://example.test/submodule\n"},
 		},
 		{
 			name: "local replacement", importPath: "example.test/lib/missing", want: "unresolved",
@@ -481,13 +489,10 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 	}
 }
 
-func TestUncertainLocalDirectoriesAreNotMissingPackages(t *testing.T) {
+func TestLinkedDirectoryOutsideTheRootIsNotAMissingPackage(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n")
-	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport (\n\t_ \"myapp/submodule/pkg\"\n\t_ \"myapp/linked\"\n)\n\nfunc main() {}\n")
-	if err := os.Mkdir(filepath.Join(root, "submodule"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport _ \"myapp/linked\"\n\nfunc main() {}\n")
 	if err := os.Symlink(t.TempDir(), filepath.Join(root, "linked")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
@@ -495,7 +500,6 @@ func TestUncertainLocalDirectoriesAreNotMissingPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertSiteStatus(t, result.Sites, "side_effect_import", "myapp/submodule/pkg", "external")
 	assertSiteStatus(t, result.Sites, "side_effect_import", "myapp/linked", "external")
 }
 
