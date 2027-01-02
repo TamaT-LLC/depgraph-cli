@@ -155,11 +155,12 @@ fn shared_metadata_digest(
         .iter()
         .filter_map(serde_json::Value::as_str)
     {
+        let is_config = crate::analysis_plan::is_typescript_config(path);
         let readers: Vec<_> = units
             .iter()
             .filter(|reader| {
-                reader.id != unit.id
-                    && crate::analysis_plan::is_typescript_config(path)
+                is_config
+                    && reader.id != unit.id
                     && reader
                         .config_paths
                         .binary_search_by(|config| config.as_str().cmp(path))
@@ -1146,12 +1147,12 @@ fn collect_auxiliary_paths_by_unit<'a>(
             relevant_paths.entry(style.as_str()).or_default();
         }
     }
-    let is_component_image = |path: &str, owner: &AnalysisUnit| {
+    let mut has_astro_source = HashMap::<&str, bool>::new();
+    let mut is_component_image = |path: &str, owner: &'a AnalysisUnit| {
         is_svg_path(path)
-            && owner
-                .source_paths
-                .iter()
-                .any(|source| is_astro_path(source))
+            && *has_astro_source
+                .entry(owner.id.as_str())
+                .or_insert_with(|| owner.source_paths.iter().any(|path| is_astro_path(path)))
     };
     for path in inventory {
         let owner = match relevant_paths.get(path.as_str()) {
@@ -1266,26 +1267,31 @@ fn component_images(context: &SourceBatchContext) -> Vec<String> {
 /// The batch that owns the images of its unit. The worker builds the graph of
 /// Astro only in a batch with a page, and one batch has to own a component.
 fn component_image_batch(unit: &AnalysisUnit, batches: &[&AnalysisExecutionUnit]) -> Option<u64> {
-    let prefix = if unit.unit_root == "." {
-        ""
-    } else {
-        &format!("{}/", unit.unit_root)
-    };
-    let default_pages = format!("{prefix}src/pages/");
-    let is_page = |path: &str, is_below_pages: bool| {
-        is_below_pages && is_astro_path(path) && !path.split('/').any(|part| part.starts_with('_'))
-    };
-    let owner = |is_match: &dyn Fn(&str) -> bool| {
-        batches.iter().find(|batch| {
-            let paths = &batch.ownership.source_paths;
-            paths.iter().any(|path| is_match(path))
+    let default_pages = crate::analysis_plan::join_relative(&unit.unit_root, "src/pages")?;
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let paths = batch.ownership.source_paths.iter();
+            paths.map(|path| (path, batch.batch_index))
         })
-    };
-    // Without the config, a `srcDir` shows only in the names of the directories.
-    owner(&|path| is_page(path, path.starts_with(&default_pages)))
-        .or_else(|| owner(&|path| is_page(path, path.split('/').any(|part| part == "pages"))))
-        .or_else(|| owner(&is_astro_path))
-        .map(|batch| batch.batch_index)
+        .filter(|(path, _)| is_astro_path(path))
+        .map(|(path, index)| (astro_page_rank(path, &default_pages), index))
+        .min()
+        .map(|(_, index)| index)
+}
+
+/// How likely an Astro file is a page, where 0 is the most likely. Without the
+/// config, a `srcDir` shows only in the names of the directories.
+fn astro_page_rank(path: &str, default_pages: &str) -> u8 {
+    if path.split('/').any(|part| part.starts_with('_')) {
+        2
+    } else if crate::analysis_plan::is_within(path, default_pages) {
+        0
+    } else if path.split('/').any(|part| part == "pages") {
+        1
+    } else {
+        2
+    }
 }
 
 fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {

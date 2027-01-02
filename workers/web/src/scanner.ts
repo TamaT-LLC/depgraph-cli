@@ -3954,7 +3954,7 @@ export async function scan(
         fileNode: (relativePath) => graph.fileNode(path.resolve(root, relativePath)),
         ensureFileCoverage: (relativePath) => {
           // The inventory of the sources leaves images out.
-          const isOwnImage = isSvgFile(relativePath) && analysisAuxiliaryPaths?.has(relativePath) !== false;
+          const isOwnImage = isSvgFile(relativePath) && (analysisAuxiliaryPaths?.has(relativePath) ?? true);
           if (isOwnImage) graph.ensureCoverage(graph.fileNode(path.resolve(root, relativePath)), relativePath);
           return graph.files.has(relativePath);
         },
