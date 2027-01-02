@@ -435,6 +435,7 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 		{name: "standard package below the module path", files: map[string]string{"go.mod": "module net\n\ngo 1.26\n"}, importPath: "net/http", want: "external"},
 		{name: "directory that the cache does not watch", importPath: "myapp/target/gen", want: "external"},
 		{name: "path that is not canonical", importPath: "myapp/gen/../missing", want: "external"},
+		{name: "absolute path", importPath: "/myapp/gen", want: "external"},
 		{name: "similar module path", importPath: "myapplication/gen", want: "external"},
 		{
 			name: "required nested module", importPath: "myapp/nested/pkg", want: "external",

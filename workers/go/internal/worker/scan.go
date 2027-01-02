@@ -64,8 +64,10 @@ type localModuleResolution struct {
 }
 
 func buildLocalModuleResolution(root string, modules []Module, work WorkFile) localModuleResolution {
+	workspaceMembers, hasOutsideMember := goWorkMemberDirectories(root, work)
 	resolution := localModuleResolution{
-		workspaceMembers:  goWorkMemberDirectories(root, work),
+		workspaceMembers:  workspaceMembers,
+		hasUnreadMember:   hasOutsideMember,
 		modulesByDir:      make(map[string]Module, len(modules)),
 		modulesByPath:     map[string][]Module{},
 		replacementTarget: map[string]map[string]string{},
@@ -74,19 +76,16 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 		resolution.modulesByDir[module.Dir] = module
 		resolution.modulesByPath[module.Path] = append(resolution.modulesByPath[module.Path], module)
 	}
+	for member := range resolution.workspaceMembers {
+		if _, discovered := resolution.modulesByDir[member]; !discovered {
+			resolution.hasUnreadMember = true
+		}
+	}
 	for modulePath := range resolution.modulesByPath {
 		sort.Slice(resolution.modulesByPath[modulePath], func(i, j int) bool {
 			return resolution.modulesByPath[modulePath][i].Dir < resolution.modulesByPath[modulePath][j].Dir
 		})
 	}
-
-	discoveredMembers := 0
-	for member := range resolution.workspaceMembers {
-		if _, discovered := resolution.modulesByDir[member]; discovered {
-			discoveredMembers++
-		}
-	}
-	resolution.hasUnreadMember = discoveredMembers < len(slices.Compact(slices.Sorted(slices.Values(work.Uses))))
 
 	workReplacements := map[string]Replacement{}
 	for _, replacement := range work.Replacements {
@@ -139,10 +138,11 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 	return resolution
 }
 
-func goWorkMemberDirectories(root string, work WorkFile) map[string]bool {
-	members := map[string]bool{}
+// goWorkMemberDirectories also reports whether go.work uses a module outside root.
+func goWorkMemberDirectories(root string, work WorkFile) (members map[string]bool, hasOutsideMember bool) {
+	members = map[string]bool{}
 	if work.Path == "" {
-		return members
+		return members, false
 	}
 	workDir := filepath.Dir(work.Path)
 	for _, use := range work.Uses {
@@ -156,9 +156,11 @@ func goWorkMemberDirectories(root string, work WorkFile) map[string]bool {
 		}
 		if isWithinRoot(root, member) {
 			members[member] = true
+		} else {
+			hasOutsideMember = true
 		}
 	}
-	return members
+	return members, hasOutsideMember
 }
 
 func (resolution localModuleResolution) directlyVisible(sourceDir, targetDir string) bool {
@@ -192,40 +194,28 @@ func (resolution localModuleResolution) replacementImport(sourceDir, importPath 
 	return targetDir, rewritten, true
 }
 
-// importDirectories returns the directories that the local modules visible from
-// source give to importPath. It returns none when a longer module path owns the
-// import and that module is not local to source, or when go.work uses a module
-// whose path is not known.
-func (resolution localModuleResolution) importDirectories(source Module, importPath string) []string {
-	if path.Clean(importPath) != importPath || (resolution.hasUnreadMember && resolution.workspaceMembers[source.Dir]) {
-		return nil
-	}
-	longest := ""
-	var directories []string
-	consider := func(modulePath, moduleDir string) {
-		remainder, inModule := strings.CutPrefix(importPath, modulePath)
-		if !inModule || (remainder != "" && remainder[0] != '/') || len(modulePath) < len(longest) {
-			return
-		}
-		if len(modulePath) > len(longest) {
-			longest = modulePath
-			directories = nil
-		}
-		if moduleDir != "" {
-			directories = append(directories, filepath.Join(moduleDir, filepath.FromSlash(remainder)))
-		}
+// moduleOwners maps the module paths that an import in source can belong to to
+// the directories of the modules. A module that is not local to source has none.
+func (resolution localModuleResolution) moduleOwners(source Module) map[string][]string {
+	owners := map[string][]string{}
+	add := func(modulePath string, directories ...string) {
+		owners[modulePath] = append(owners[modulePath], directories...)
 	}
 	for dir, module := range resolution.modulesByDir {
 		if !resolution.directlyVisible(source.Dir, dir) {
-			consider(module.Path, "")
+			add(module.Path)
 			continue
 		}
-		consider(module.Path, dir)
+		add(module.Path, dir)
 		for _, requirement := range module.Requirements {
-			consider(requirement.Path, resolution.replacementTarget[module.Dir][requirement.Path])
+			if target := resolution.replacementTarget[dir][requirement.Path]; target != "" {
+				add(requirement.Path, target)
+			} else {
+				add(requirement.Path)
+			}
 		}
 	}
-	return directories
+	return owners
 }
 
 func (resolution localModuleResolution) requirementTargets(source Module, requirement Requirement) []Module {
@@ -258,7 +248,7 @@ type scannerState struct {
 	analysisStage         AnalysisUnitStage
 	goPackages            goPackagesInventory
 	moduleResolution      localModuleResolution
-	missingLocalPackages  map[string]bool // by source module directory and import path
+	moduleOwners          map[string]map[string][]string // by source module directory; "" for go.work members
 	inventory             *repositoryInventory
 	confinedFiles         *confinedMetadataCache
 	nodes                 map[string]Node
@@ -694,7 +684,7 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		progress:     progress,
 		analysisUnit: analysisUnit, ownedModules: ownedModules, contextModules: contextModules,
 		ownedSourcePaths: ownedSourcePaths, contextSourcePaths: contextSourcePaths, auxiliaryPaths: auxiliaryPaths, analysisStage: analysisUnitStage(analysisUnit),
-		moduleResolution: moduleResolution, missingLocalPackages: map[string]bool{},
+		moduleResolution: moduleResolution, moduleOwners: map[string]map[string][]string{},
 		inventory:     inventory,
 		confinedFiles: newConfinedMetadataCache(absRoot),
 		nodes:         map[string]Node{}, edges: map[string]Edge{}, sites: map[string]Site{}, diagnostics: initialDiagnostics,
@@ -2230,17 +2220,35 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 }
 
 // isMissingLocalPackage reports whether importPath belongs to a module that is
-// local to source and none of its directories has Go files. Packages that exist
-// but were not scanned, such as those below testdata, are not missing.
+// local to source and none of its directories has Go files. The longest module
+// path owns an import. Packages that exist but were not scanned, such as those
+// below testdata, are not missing.
 func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) bool {
-	key := source.Dir + "\x00" + importPath
-	missing, known := s.missingLocalPackages[key]
-	if !known {
-		directories := s.moduleResolution.importDirectories(*source, importPath)
-		missing = len(directories) > 0 && !slices.ContainsFunc(directories, s.mayContainGoPackage)
-		s.missingLocalPackages[key] = missing
+	scope := source.Dir
+	if s.moduleResolution.workspaceMembers[source.Dir] {
+		if s.moduleResolution.hasUnreadMember {
+			return false
+		}
+		// All members see the same modules.
+		scope = ""
 	}
-	return missing
+	owners, known := s.moduleOwners[scope]
+	if !known {
+		owners = s.moduleResolution.moduleOwners(*source)
+		s.moduleOwners[scope] = owners
+	}
+	if path.Clean(importPath) != importPath || path.IsAbs(importPath) {
+		return false
+	}
+	for modulePath := importPath; modulePath != "."; modulePath = path.Dir(modulePath) {
+		if moduleDirs, owned := owners[modulePath]; owned {
+			inModule := filepath.FromSlash(strings.TrimPrefix(importPath, modulePath))
+			return len(moduleDirs) > 0 && !slices.ContainsFunc(moduleDirs, func(dir string) bool {
+				return s.mayContainGoPackage(filepath.Join(dir, inModule))
+			})
+		}
+	}
+	return false
 }
 
 // mayContainGoPackage reports whether directory has Go files or whether that
@@ -2252,7 +2260,7 @@ func (s *scannerState) mayContainGoPackage(directory string) bool {
 	}
 	// The core neither lists these directories nor notices changes in them.
 	for _, name := range strings.Split(relativePath(s.root, directory), "/") {
-		if name == "node_modules" || name == "target" || strings.HasPrefix(name, ".") && name != "." {
+		if shouldSkipInventoryDirectory(name) {
 			return true
 		}
 	}
@@ -2291,7 +2299,7 @@ func (s *scannerState) addUnresolvedSite(source *sourceFile, kind, specifier, re
 	return s.addUnresolvedSiteTo(source, s.ensureUnknownNode(), kind, specifier, reason, evidence)
 }
 
-func (s *scannerState) addUnresolvedSiteTo(source *sourceFile, unknownID, kind, specifier, reason string, evidence []Evidence) string {
+func (s *scannerState) addUnresolvedSiteTo(source *sourceFile, targetID, kind, specifier, reason string, evidence []Evidence) string {
 	line := 0
 	column := 0
 	if len(evidence) > 0 {
@@ -2300,7 +2308,7 @@ func (s *scannerState) addUnresolvedSiteTo(source *sourceFile, unknownID, kind, 
 	}
 	site := Site{
 		ID:     s.scopedID("site", source.RelPath, strconv.Itoa(line), strconv.Itoa(column), kind, specifier),
-		Source: source.FileNodeID, Kind: kind, Specifier: specifier, ResolutionStatus: "unresolved", TargetIDs: []string{unknownID},
+		Source: source.FileNodeID, Kind: kind, Specifier: specifier, ResolutionStatus: "unresolved", TargetIDs: []string{targetID},
 		ProfileID: s.profile.ID, Condition: source.Condition, Precision: "heuristic", Evidence: evidence, Reason: reason,
 	}
 	s.addSiteWithEdges(site, edgeKindForSite(kind))
