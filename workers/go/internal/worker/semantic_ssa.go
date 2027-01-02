@@ -10,8 +10,6 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/callgraph"
-	"golang.org/x/tools/go/callgraph/cha"
-	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/callgraph/vta"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
@@ -21,8 +19,8 @@ import (
 const goVTACallGraphEngine = "golang.org/x/tools/go/callgraph/vta@v0.54.0"
 
 // Heartbeat cadence for SSA candidate mapping. The Go APIs expose no
-// finer checkpoint inside packages.Load or ssa.Program.Build, so the
-// inactivity deadline can only be extended between inputs and while
+// finer checkpoint inside packages.Load, and progress inside the SSA build is
+// not reported, so the inactivity deadline is extended between inputs and while
 // mapping pending call sites onto repository symbols.
 const goSSAMappingProgressInterval = 64
 
@@ -64,11 +62,6 @@ func (e *goSemanticExtractor) emitSSACalls() {
 		pendingSites: len(e.pendingCalls), algorithms: map[string]bool{}, fallbackReasons: map[string]bool{},
 	}
 	defer e.recordSSAOutcome(outcome)
-	if len(e.pendingCalls) == 0 {
-		e.state.reportProgress("go_ssa_mapping", "completed", 0)
-		return
-	}
-
 	inputs := make([]*goSSAInput, 0)
 	seenInputs := map[*goSSAInput]bool{}
 	pendingKeysByInput := map[*goSSAInput]map[goSSACallKey]struct{}{}
@@ -98,6 +91,11 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			}
 		}
 	}
+	e.releaseGoSSADependenciesExcept(seenInputs)
+	if len(e.pendingCalls) == 0 {
+		e.state.reportProgress("go_ssa_mapping", "completed", 0)
+		return
+	}
 	sort.Slice(inputs, func(left, right int) bool {
 		if inputs[left].ModuleRelativeDir != inputs[right].ModuleRelativeDir {
 			return inputs[left].ModuleRelativeDir < inputs[right].ModuleRelativeDir
@@ -119,7 +117,22 @@ func (e *goSemanticExtractor) emitSSACalls() {
 	}
 	for _, input := range inputs {
 		scopeByInput[input] = input.programScope()
-		build, err := buildGoSSA(input)
+		pendingKeys := pendingKeysByInput[input]
+		var facts *goCallFacts
+		build, err := buildGoSSAWith(input, func(program *ssa.Program) {
+			// The SSA packages hold the syntax that they still have to build. Drop
+			// the loader's Syntax and TypesInfo first, so the typed AST does not
+			// stay beside the SSA program.
+			releaseGoSSASyntaxAfterBuild(input, e)
+			facts = input.Dependencies.callFacts(program, pendingPkgsByInput[input])
+			if outcome.requestedVTA {
+				// VTA reads the bodies of all functions.
+				program.Build()
+			} else {
+				facts.buildAndCondense()
+			}
+		})
+		input.releaseDependencies()
 		if err != nil {
 			buildFailures[input] = true
 			if outcome.requestedVTA {
@@ -131,10 +144,6 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			reportInputCompleted()
 			continue
 		}
-		// SSA has copied the syntax it needs. Drop the loader's Syntax and
-		// TypesInfo before CHA and candidate mapping so a large package does
-		// not retain the typed AST beside the SSA program.
-		releaseGoSSASyntaxAfterBuild(input, e)
 		completeByInput[input] = build.complete
 		switch {
 		case build.scope == goSSAProgramScopePackage:
@@ -154,13 +163,7 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			}
 		}
 
-		pendingKeys := pendingKeysByInput[input]
-		pendingPkgs := pendingPkgsByInput[input]
-
-		// Build the raw CHA graph without mutating it (synthetic wrappers are
-		// resolved on demand during indexing) so VTA can reuse the exact same
-		// CHA graph instead of computing cha.CallGraph(program) a second time.
-		chaGraph, err := buildGoCHAGraphRaw(build.program, build.scope, input, pendingKeys, pendingPkgs)
+		chaIndex, err := buildGoCHAIndex(facts, build.scope, input, pendingKeys)
 		if err != nil {
 			buildFailures[input] = true
 			e.complete = false
@@ -168,42 +171,26 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			reportInputCompleted()
 			continue
 		}
-		chaByInput[input] = indexGoSSAGraphForKeys(input, chaGraph, pendingKeys, pendingPkgs)
+		chaByInput[input] = chaIndex
 
 		if outcome.requestedVTA && build.complete {
-			vtaGraph, vtaErr := buildGoVTAGraphRaw(build.program, chaGraph)
+			vtaGraph, vtaErr := buildGoVTAGraphRaw(build.program)
 			if vtaErr != nil {
 				vtaFallbackByInput[input] = "vta_construction_failed_fallback"
 				outcome.fallbackReasons[vtaFallbackByInput[input]] = true
 				e.addSSAVTAFallbackDiagnostic(input, vtaErr)
 			} else {
-				vtaByInput[input] = indexGoSSAGraphForKeys(input, vtaGraph, pendingKeys, pendingPkgs)
+				vtaByInput[input] = indexGoSSAGraphForKeys(input, vtaGraph, pendingKeys, pendingPkgsByInput[input])
 			}
 		}
 
-		rtaIndex := newGoSSAGraphIndex()
-		rtaTargets := rtaPkgsByInput[input]
-		if build.complete && len(rtaTargets) > 0 {
-			mains := goSSAMainPackages(build.initial)
-			for _, mainPackage := range mains {
-				if !goSSAMainReachesAnyPackage(mainPackage, rtaTargets) {
-					continue
-				}
-				roots := goSSAMainRoots(mainPackage)
-				if len(roots) == 0 {
-					continue
-				}
-				rtaGraph, rtaErr := buildGoRTAGraphRaw(roots)
-				if rtaErr != nil {
-					buildFailures[input] = true
-					e.complete = false
-					e.addSSABuildDiagnostic(input, fmt.Errorf("RTA construction failed: %w", rtaErr))
-					break
-				}
-				mergeGoSSAGraphIndex(&rtaIndex, indexGoSSAGraphForKeys(input, rtaGraph, pendingKeys, pendingPkgs))
+		if targetPkgs := rtaPkgsByInput[input]; build.complete && len(targetPkgs) > 0 {
+			rtaIndex, err := buildGoRTAIndex(facts, build.initial, targetPkgs, input, pendingKeys)
+			if err != nil {
+				buildFailures[input] = true
+				e.complete = false
+				e.addSSABuildDiagnostic(input, fmt.Errorf("RTA construction failed: %w", err))
 			}
-		}
-		if !buildFailures[input] {
 			rtaByInput[input] = rtaIndex
 		}
 		reportInputCompleted()
@@ -309,11 +296,23 @@ func (e *goSemanticExtractor) emitSSACalls() {
 	}
 }
 
-// releaseGoSSASyntaxAfterBuild drops the loader's Syntax and TypesInfo after
-// ssa.Program.Build. The SSA program keeps the function syntax it needs for
-// mapping; CHA and candidate mapping do not consult the typed AST. Clearing
-// the AST-retaining maps on the extractor context lets the garbage collector
-// reclaim the typed trees before call-graph construction on a large package.
+// releaseGoSSADependenciesExcept lets go of the SSA functions that were built
+// for modules without a call to resolve.
+func (e *goSemanticExtractor) releaseGoSSADependenciesExcept(used map[*goSSAInput]bool) {
+	for _, context := range e.contexts {
+		if input := context.typed.SSAInput; !used[input] {
+			input.releaseDependencies()
+		}
+	}
+}
+
+// releaseGoSSASyntaxAfterBuild drops the loader's Syntax and TypesInfo. It must
+// run after the SSA packages were created, and can run before their functions
+// are built: the packages hold what the build needs, and the functions keep the
+// syntax for mapping. CHA and candidate mapping do not consult the typed AST.
+// Clearing the AST-retaining maps on the extractor context lets the garbage
+// collector reclaim the typed trees before call-graph construction on a large
+// package.
 func releaseGoSSASyntaxAfterBuild(input *goSSAInput, extractor *goSemanticExtractor) {
 	if input == nil {
 		return
@@ -471,7 +470,9 @@ func (e *goSemanticExtractor) declaredProgramScope() goSSAProgramScope {
 	return scope
 }
 
-func buildGoSSA(input *goSSAInput) (build goSSABuild, err error) {
+// buildGoSSAWith creates the SSA packages and leaves building their functions
+// to buildFunctions.
+func buildGoSSAWith(input *goSSAInput, buildFunctions func(*ssa.Program)) (build goSSABuild, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("SSA build panicked: %v", recovered)
@@ -490,7 +491,6 @@ func buildGoSSA(input *goSSAInput) (build goSSABuild, err error) {
 	if len(initialPackages) == 0 {
 		return goSSABuild{}, fmt.Errorf("SSA input has no non-nil packages")
 	}
-	mode := ssa.InstantiateGenerics | ssa.BuildSerially
 	scope := input.programScope()
 	if scope == goSSAProgramScopePackage {
 		// The loader declared declaration-only dependencies. Verify the
@@ -501,25 +501,27 @@ func buildGoSSA(input *goSSAInput) (build goSSABuild, err error) {
 		if reason := goSSAPackageScopeInputCheck(initialPackages); reason != "" {
 			return goSSABuild{}, fmt.Errorf("package-scope SSA input violates its declaration: %s", reason)
 		}
-		program, initial := ssautil.Packages(initialPackages, mode)
+		program, initial := ssautil.Packages(initialPackages, goSSAMode)
 		if program == nil {
 			return goSSABuild{}, fmt.Errorf("SSA program is unavailable")
 		}
-		program.Build()
+		buildFunctions(program)
 		return goSSABuild{program: program, initial: initial, complete: false, scope: scope}, nil
 	}
-	complete, reason := goSSAInputCompleteness(initialPackages)
+	complete, reason := goSSAProgramCompleteness(initialPackages, input.Dependencies)
 	var program *ssa.Program
 	var initial []*ssa.Package
-	if complete {
-		program, initial = ssautil.AllPackages(initialPackages, mode)
+	if complete && input.Dependencies != nil {
+		program, initial = input.Dependencies.complete(initialPackages)
+	} else if complete {
+		program, initial = ssautil.AllPackages(initialPackages, goSSAMode)
 	} else {
-		program, initial = ssautil.Packages(initialPackages, mode)
+		program, initial = ssautil.Packages(initialPackages, goSSAMode)
 	}
 	if program == nil {
 		return goSSABuild{}, fmt.Errorf("SSA program is unavailable")
 	}
-	program.Build()
+	buildFunctions(program)
 	return goSSABuild{program: program, initial: initial, complete: complete, reason: reason, scope: scope}, nil
 }
 
@@ -591,7 +593,9 @@ func goSSAPackageScopeInputCheck(roots []*packages.Package) string {
 	return ""
 }
 
-func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
+// goSSAProgramCompleteness reports whether all packages can have bodies: they
+// are built already, or their syntax and type information are there.
+func goSSAProgramCompleteness(roots []*packages.Package, built *goSSADependencies) (bool, string) {
 	queue := append([]*packages.Package(nil), roots...)
 	seen := map[*packages.Package]bool{}
 	for len(queue) > 0 {
@@ -617,6 +621,7 @@ func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
 			return false, fmt.Sprintf("package %q has no type package", label)
 		case pkg.TypesSizes == nil:
 			return false, fmt.Sprintf("package %q has no type-size information", label)
+		case built.has(pkg):
 		case len(pkg.CompiledGoFiles) > 0 && len(pkg.Syntax) != len(pkg.CompiledGoFiles):
 			return false, fmt.Sprintf(
 				"package %q dependency syntax count %d does not match compiled file count %d",
@@ -648,74 +653,7 @@ func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
 	return true, ""
 }
 
-func buildGoCHAGraph(program *ssa.Program, scope goSSAProgramScope) (graph *callgraph.Graph, err error) {
-	graph, err = buildGoCHAGraphRaw(program, scope, nil, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	inlineGoSSASyntheticWrappers(graph)
-	return graph, nil
-}
-
-func buildGoCHAGraphRaw(
-	program *ssa.Program,
-	scope goSSAProgramScope,
-	input *goSSAInput,
-	pendingKeys map[goSSACallKey]struct{},
-	pendingPkgs map[*types.Package]struct{},
-) (graph *callgraph.Graph, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%v", recovered)
-			graph = nil
-		}
-	}()
-	if program == nil {
-		return nil, fmt.Errorf("SSA program is unavailable")
-	}
-	if scope == goSSAProgramScopePackage {
-		// Dependencies carry declarations only; restore the whole-program
-		// candidate universe from their method sets (see semantic_cha_scope.go).
-		graph = goPackageScopeCallGraphForKeys(program, input, pendingKeys, pendingPkgs)
-	} else {
-		graph = cha.CallGraph(program)
-	}
-	return graph, nil
-}
-
-func buildGoRTAGraph(roots []*ssa.Function) (graph *callgraph.Graph, err error) {
-	graph, err = buildGoRTAGraphRaw(roots)
-	if err != nil {
-		return nil, err
-	}
-	inlineGoSSASyntheticWrappers(graph)
-	return graph, nil
-}
-
-func buildGoRTAGraphRaw(roots []*ssa.Function) (graph *callgraph.Graph, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%v", recovered)
-			graph = nil
-		}
-	}()
-	result := rta.Analyze(roots, true)
-	if result == nil || result.CallGraph == nil {
-		return nil, fmt.Errorf("RTA returned no call graph")
-	}
-	return result.CallGraph, nil
-}
-
-func buildGoVTAGraph(program *ssa.Program) (graph *callgraph.Graph, err error) {
-	graph, err = buildGoVTAGraphRaw(program, nil)
-	if err != nil {
-		return nil, err
-	}
-	inlineGoSSASyntheticWrappers(graph)
-	return graph, nil
-}
-
-func buildGoVTAGraphRaw(program *ssa.Program, baseCHA *callgraph.Graph) (graph *callgraph.Graph, err error) {
+func buildGoVTAGraphRaw(program *ssa.Program) (graph *callgraph.Graph, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("%v", recovered)
@@ -729,12 +667,9 @@ func buildGoVTAGraphRaw(program *ssa.Program, baseCHA *callgraph.Graph) (graph *
 	if len(functions) == 0 {
 		return nil, fmt.Errorf("SSA program contains no functions")
 	}
-	// VTA uses the sound CHA graph as its refinement boundary. Reuse an
-	// unmutated CHA graph when available to avoid computing CHA twice.
-	if baseCHA == nil {
-		baseCHA = cha.CallGraph(program)
-	}
-	graph = vta.CallGraph(functions, baseCHA)
+	// VTA refines the sound CHA candidates. Without an initial graph it asks for
+	// them call by call.
+	graph = vta.CallGraph(functions, nil)
 	if graph == nil {
 		return nil, fmt.Errorf("VTA returned no call graph")
 	}
@@ -767,7 +702,7 @@ func isInlineableSyntheticWrapper(graph *callgraph.Graph, node *callgraph.Node) 
 	if node == nil || node == graph.Root || node.Func == nil {
 		return false
 	}
-	return node.Func.Syntax() == nil && !goSSAFunctionIsPackageInit(node.Func) && len(node.Out) > 0
+	return goSSAFunctionIsSynthetic(node.Func) && len(node.Out) > 0
 }
 
 func resolveNonWrapperTargets(
@@ -807,48 +742,11 @@ func resolveNonWrapperTargets(
 	return targets
 }
 
-// inlineGoSSASyntheticWrappers applies the reachability-preserving part of
-// callgraph.Graph.DeleteSyntheticNodes, but deliberately keeps synthetic leaf
-// functions. Deleting a leaf would silently remove an unknown candidate; by
-// retaining it, the mapping pass can conservatively leave the source call
-// unresolved when that target cannot be represented as a repository symbol.
-func inlineGoSSASyntheticWrappers(graph *callgraph.Graph) {
-	if graph == nil {
-		return
-	}
-	edges := map[callgraph.Edge]bool{}
-	for _, node := range graph.Nodes {
-		for _, edge := range node.Out {
-			edges[*edge] = true
-		}
-	}
-	candidates := make([]*callgraph.Node, 0)
-	for function, node := range graph.Nodes {
-		if node == nil || node == graph.Root || function == nil || function.Syntax() != nil ||
-			goSSAFunctionIsPackageInit(function) || len(node.Out) == 0 {
-			continue
-		}
-		candidates = append(candidates, node)
-	}
-	sort.Slice(candidates, func(left, right int) bool {
-		return candidates[left].Func.String() < candidates[right].Func.String()
-	})
-	for _, node := range candidates {
-		if node == nil || node.Func == nil || graph.Nodes[node.Func] != node {
-			continue
-		}
-		for _, incoming := range append([]*callgraph.Edge(nil), node.In...) {
-			for _, outgoing := range append([]*callgraph.Edge(nil), node.Out...) {
-				edge := callgraph.Edge{Caller: incoming.Caller, Site: incoming.Site, Callee: outgoing.Callee}
-				if edges[edge] {
-					continue
-				}
-				callgraph.AddEdge(edge.Caller, edge.Site, edge.Callee)
-				edges[edge] = true
-			}
-		}
-		graph.DeleteNode(node)
-	}
+// goSSAFunctionIsSynthetic reports whether the SSA builder made up the function,
+// like the wrapper of an embedded or bound method. Call targets are looked up
+// behind such functions, so their bodies have to stay.
+func goSSAFunctionIsSynthetic(function *ssa.Function) bool {
+	return function.Syntax() == nil && !goSSAFunctionIsPackageInit(function)
 }
 
 func goSSAFunctionIsPackageInit(function *ssa.Function) bool {
@@ -963,68 +861,6 @@ func indexGoSSAGraphForKeys(
 		}
 	}
 	return index
-}
-
-func indexGoSSAGraph(input *goSSAInput, graph *callgraph.Graph) goSSAGraphIndex {
-	index := newGoSSAGraphIndex()
-	if graph == nil {
-		return index
-	}
-	for _, node := range graph.Nodes {
-		if node == nil || node.Func == nil {
-			continue
-		}
-		callerTypes := goSSAFunctionPackage(node.Func)
-		if callerTypes == nil {
-			continue
-		}
-		for _, block := range node.Func.Blocks {
-			for _, instruction := range block.Instrs {
-				site, ok := instruction.(ssa.CallInstruction)
-				if !ok || site.Common().Pos() == token.NoPos {
-					continue
-				}
-				index.sites[goSSACallKey{input: input, callerTypes: callerTypes, position: site.Common().Pos()}] = true
-			}
-		}
-	}
-	for _, node := range graph.Nodes {
-		if node == nil {
-			continue
-		}
-		for _, edge := range node.Out {
-			if edge == nil || edge.Site == nil || edge.Caller == nil || edge.Caller.Func == nil || edge.Callee == nil || edge.Callee.Func == nil {
-				continue
-			}
-			if edge.Site.Common().Pos() == token.NoPos {
-				continue
-			}
-			callerTypes := goSSAFunctionPackage(edge.Caller.Func)
-			if callerTypes == nil {
-				continue
-			}
-			key := goSSACallKey{input: input, callerTypes: callerTypes, position: edge.Site.Common().Pos()}
-			if index.targets[key] == nil {
-				index.targets[key] = map[*ssa.Function]bool{}
-			}
-			index.targets[key][edge.Callee.Func] = true
-		}
-	}
-	return index
-}
-
-func mergeGoSSAGraphIndex(destination *goSSAGraphIndex, source goSSAGraphIndex) {
-	for key := range source.sites {
-		destination.sites[key] = true
-	}
-	for key, functions := range source.targets {
-		if destination.targets[key] == nil {
-			destination.targets[key] = map[*ssa.Function]bool{}
-		}
-		for function := range functions {
-			destination.targets[key][function] = true
-		}
-	}
 }
 
 func goSSAFunctionPackage(function *ssa.Function) *types.Package {

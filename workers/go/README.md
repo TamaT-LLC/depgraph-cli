@@ -4,7 +4,7 @@
 workspaces. It first asks the installed Go toolchain for typed syntax through
 `go/packages`, then uses the standard-library parser as the authoritative source
 inventory and fallback. When a confined typed load succeeds, `go/types` and
-serial SSA facts are emitted as protocol semantic nodes, dependency sites, and
+SSA facts are emitted as protocol semantic nodes, dependency sites, and
 edges. It never runs `go generate`, cgo, project binaries, tests, or source-level
 hooks.
 
@@ -92,10 +92,14 @@ only over that declared program scope; `go_call_graph_program_scope` is
 omitted on whole-program streams.
 
 Progress is reported at parsed-file, completed-package, completed-SSA-input,
-and SSA-mapping (every 64 pending call sites) boundaries. A single
-`go/packages` load and a single SSA program build remain atomic operations;
-after `ssa.Program.Build` the worker drops `Syntax` and `TypesInfo` before
-CHA and mapping. The core sets `GOMEMLIMIT` to 75% of the per-unit worker
+and SSA-mapping (every 64 pending call sites) boundaries. A single module load
+and a single SSA program build remain atomic operations. The load lists the
+packages with `go/packages` and then type-checks them, dependencies first. A
+dependency gives up its `Syntax` and `TypesInfo` as soon as it is type-checked
+(typed stage) or as its SSA functions are built and condensed (semantic stage,
+on a quarter of the threads until all packages are type-checked, because the load
+has a time limit). The VTA profile keeps them
+until `ssa.Program.Build`. The core sets `GOMEMLIMIT` to 75% of the per-unit worker
 memory budget, leaving headroom for memory outside the Go runtime and child
 processes. The RSS watch enforces the full configured budget over the process
 tree. Profile properties record these granularity limits and
@@ -155,8 +159,8 @@ and functions outside the scanned workspace emit exact `calls` edges with
 `resolution_status=external`. Go conversions are treated as type uses rather
 than calls.
 
-Interface and function-value dispatch is analyzed with serial SSA using
-`InstantiateGenerics`. A complete main or test program uses RTA when the call
+Interface and function-value dispatch is analyzed with SSA using
+`InstantiateGenerics`. Packages are built on several threads. A complete main or test program uses RTA when the call
 site is reachable. Libraries, incomplete programs, and RTA-unreachable sites
 use conservative CHA. Candidate sites retain `resolution_status=candidates`
 and `precision=overapprox`, with one sorted `may_call` edge per candidate. A
@@ -233,7 +237,8 @@ Safe scans always report `project_code_executed=false`.
 
 Stable identities use canonical SHA-256 input. Modules, packages, nodes, sites,
 edges, diagnostics, file coverage, conditions, and candidate target sets are
-canonically sorted, and SSA is built serially. For identical source bytes, Go
+canonically sorted. SSA packages can be built in any order: the candidates of a
+call do not depend on it. For identical source bytes, Go
 toolchain, GOOS/GOARCH, configured tags, and offline dependency availability,
 two scans produce the same nodes, sites, edges, and coverage. Moving the same
 source tree to another absolute checkout root preserves its semantic graph

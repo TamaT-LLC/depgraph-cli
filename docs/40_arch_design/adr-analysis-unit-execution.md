@@ -63,8 +63,8 @@ The final semantic stage performs SSA and establishes full semantic coverage onl
 If SSA stops, the completed typed graph remains available in the partial attempt and can be reused after restart.
 Go compiler objects cannot be restored from graph records, so SSA reconstructs its type universe on restart even when the typed graph checkpoint is reused.
 No checkpoint is available inside an unfinished `packages.Load` or SSA builder call.
-After `ssa.Program.Build` the worker drops its own `Syntax` and `TypesInfo`
-references before CHA and candidate mapping, and reports `go_ssa_mapping`
+Once the SSA packages exist, the worker drops its own `Syntax` and `TypesInfo`
+references before it builds their functions, and reports `go_ssa_mapping`
 progress every 64 pending call sites so a large package can extend the
 inactivity deadline during mapping. Package-bounded semantic checkpoints
 also fold the worker-reported `go_reference_fingerprint` into
