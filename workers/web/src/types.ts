@@ -63,6 +63,12 @@ export type Condition =
   | { op: "in"; key: string; values: JsonPrimitive[] }
   | { op: "defined"; key: string };
 
+/** Whether a condition states one of the values. */
+export function conditionStates(condition: Condition, key: string, values: readonly string[]): boolean {
+  if (condition.op === "all") return condition.conditions.some((item) => conditionStates(item, key, values));
+  return condition.op === "eq" && condition.key === key && values.includes(String(condition.value));
+}
+
 function compareUtf8Fallback(left: string, right: string): number {
   const bytes = Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
   return bytes || (left < right ? -1 : 1);

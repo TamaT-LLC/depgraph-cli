@@ -224,17 +224,23 @@ pub fn print_findings_human(findings: &[HealthFinding]) {
     }
 }
 
-pub fn findings_page_summary(findings: &[HealthFinding]) -> depgraph_core::InteractiveQuerySummary {
+/// `findings` says how many have a kind and a confidence.
+pub fn findings_page_summary(
+    findings: impl IntoIterator<Item = (FindingKind, Confidence, usize)>,
+) -> depgraph_core::InteractiveQuerySummary {
+    let mut total_items = 0;
     let mut by_kind = BTreeMap::<String, u64>::new();
     let mut by_confidence = BTreeMap::<String, u64>::new();
-    for finding in findings {
-        *by_kind.entry(finding.kind.as_str().to_owned()).or_insert(0) += 1;
+    for (kind, confidence, count) in findings {
+        let count = count as u64;
+        total_items += count;
+        *by_kind.entry(kind.as_str().to_owned()).or_insert(0) += count;
         *by_confidence
-            .entry(finding.confidence.as_str().to_owned())
-            .or_insert(0) += 1;
+            .entry(confidence.as_str().to_owned())
+            .or_insert(0) += count;
     }
     depgraph_core::InteractiveQuerySummary {
-        total_items: findings.len() as u64,
+        total_items,
         by_status: count_summary(&by_confidence),
         by_phase: QueryCountSummary {
             groups: Vec::new(),

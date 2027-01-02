@@ -10,7 +10,7 @@ semantic issues, skipped input, unsupported input, and unresolved sites are all
 zero. Explicit `candidates` and `external` sites do not prevent the marker.
 
 The Rust semantic backend uses confined Cargo metadata, a ready project model,
-and the verified Rust `1.93.1` toolchain. `depgraph` sets
+and the verified Rust `1.101.0` toolchain. `depgraph` sets
 `RUSTUP_AUTO_INSTALL=0`; if the toolchain is absent, it reports installation
 instructions instead of installing it implicitly. Source builds report
 `rust_hir_enable_gate=release-gate-pending`; only a worker launched from a
