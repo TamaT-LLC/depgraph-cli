@@ -5,7 +5,7 @@ import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
-import { readPluginSettings, readRouterOptions, type PluginSettings } from "./tanstack-plugin-settings";
+import { readPluginSettings, readRouterOptions, type PluginSettings, type RouterOptions } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
   readVirtualRouteConfigs,
@@ -14,6 +14,7 @@ import {
   type VirtualRouteConfigReference,
 } from "./tanstack-route-source";
 import type { VirtualRouteSource } from "./tanstack-virtual-routes";
+import { TYPESCRIPT_SOURCE_EXTENSIONS } from "./typescript-compiler";
 import { compareUtf8, type Evidence } from "./types";
 import { owningPackage, type PackageRecord, type Workspace } from "./workspace";
 
@@ -245,8 +246,6 @@ interface VirtualRouteConfig {
 interface StaticRouteConfig {
   nextBasePath: string;
   astroBasePath: string;
-  /** Null when no config states it. The source of the router can then do so. */
-  statedTanStackBase: string | null;
   tanstackBasePath: string;
   nextPageExtensions: readonly string[];
   astroPageRoots: string[];
@@ -585,7 +584,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   const diagnostics: RouteConfigDiagnostic[] = [];
   let nextBasePath = "";
   let astroBasePath = "";
-  let tanstackBasePath: string | null = null;
+  let tanstackBasePath = "";
   let nextPageExtensions: Set<string> | null = null;
   let astroPageRoots = [path.join(record.absolutePath, "src", "pages")];
   const virtualRouteConfigs: VirtualRouteConfig[] = [];
@@ -673,8 +672,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
   return {
     nextBasePath,
     astroBasePath,
-    statedTanStackBase: tanstackBasePath,
-    tanstackBasePath: tanstackBasePath ?? "",
+    tanstackBasePath,
     nextPageExtensions: sortedNextPageExtensions(nextPageExtensions),
     astroPageRoots,
     tanstackRouteRoots,
@@ -1295,52 +1293,64 @@ async function isFileRoute(root: string, file: string): Promise<boolean> {
   return FILE_ROUTE_FACTORIES.has(readExportedTanStackRoute(source, path.extname(file) !== ".ts")?.factory ?? "");
 }
 
-const ROUTER_OPTIONS = ["basepath", "rewrite"] as const;
-/** The files with routers that the app itself does not use. */
-const TRIAL_FILE = /(?:^|\/)__tests__\/|\.(?:test|spec|stories)\.[^/]+$/u;
+/** The files with routers that the app itself does not use, by their path in the package. */
+const TRIAL_FILE = /(?:^|\/)(?:__tests__|__mocks__|tests?|e2e)\/|(?:^|\/)test-?utils?\.[^/]+$|\.(?:test|spec|stories)\.[^/]+$/iu;
+const ROUTER_READ_CONCURRENCY = 64;
 
-interface RouterSource extends Record<(typeof ROUTER_OPTIONS)[number], string | null | undefined> {
+interface RouterSource extends RouterOptions {
   relativeFile: string;
 }
 
 async function routersIn(root: string, file: string): Promise<RouterSource[]> {
+  const source = await readUtf8(root, file);
+  if (!source?.includes("@tanstack/")) return [];
   const relativeFile = normalizeRelative(path.relative(root, file));
-  const source = TRIAL_FILE.test(relativeFile) ? null : await readUtf8(root, file);
-  if (!source?.includes("createRouter")) return [];
-  return readRouterOptions(source, path.extname(file) !== ".ts", ROUTER_OPTIONS).map((options) => ({ ...options, relativeFile }));
+  return readRouterOptions(source, path.extname(file) !== ".ts").map((options) => ({ ...options, relativeFile }));
+}
+
+/** The routers that a package makes in its own files. */
+async function packageRouters(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace): Promise<RouterSource[]> {
+  const files = packageScripts(record, fileIndex, workspace, TYPESCRIPT_SOURCE_EXTENSIONS)
+    .filter((file) => !TRIAL_FILE.test(normalizeRelative(path.relative(record.absolutePath, file))));
+  const routers: RouterSource[] = [];
+  for (let offset = 0; offset < files.length; offset += ROUTER_READ_CONCURRENCY) {
+    const batch = files.slice(offset, offset + ROUTER_READ_CONCURRENCY);
+    routers.push(...(await Promise.all(batch.map((file) => routersIn(workspace.root, file)))).flat());
+  }
+  return routers;
 }
 
 const unreadRouterOption = ({ relativeFile }: RouterSource, problem: string): RouteConfigDiagnostic => (
   { severity: "warning", code: "web.static_config_unresolved", message: `TanStack router ${problem}`, path: relativeFile }
 );
 
-/** What is wrong with the base paths of the routers of a package, if anything. */
-function unsharedRouterBase(routers: readonly RouterSource[]): RouteConfigDiagnostic[] {
+/** What is wrong with the base paths of some routers, if anything. */
+function routerBaseProblem(routers: readonly RouterSource[], bases: readonly string[]): RouteConfigDiagnostic | null {
   const unread = routers.find(({ basepath }) => basepath === null);
-  if (unread) return [unreadRouterOption(unread, "basepath is not a static string literal")];
-  const different = routers.find(({ basepath }) => basepath !== routers[0]!.basepath);
-  return different ? [unreadRouterOption(different, "basepath differs between the routers of the package")] : [];
+  if (unread) return unreadRouterOption(unread, "basepath is not a static string literal");
+  const different = routers[bases.findIndex((base) => base !== bases[0])];
+  return different ? unreadRouterOption(different, "basepath differs between the routers of the package") : null;
 }
 
-/** The base path that the routers of a package share. */
-function sharedRouterBase(routers: readonly RouterSource[], diagnostics: RouteConfigDiagnostic[]): string {
-  const problems = unsharedRouterBase(routers);
-  diagnostics.push(...problems);
-  const [router] = routers.filter(({ basepath }) => basepath);
-  if (!router || problems.length > 0) return "";
-  const base = canonicalBasePath(router.basepath!, "basepath", router.relativeFile, diagnostics);
-  diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack basepath=${base || "/"}`, path: router.relativeFile });
-  return base;
+/** The base path that the routers of a package share. Null when they state none or do not settle one. */
+function sharedRouterBase(routers: readonly RouterSource[], diagnostics: RouteConfigDiagnostic[]): string | null {
+  if (routers.every(({ basepath }) => basepath === undefined)) return null;
+  const bases = routers.map(({ basepath, relativeFile }) => canonicalBasePath(basepath ?? "", "basepath", relativeFile, diagnostics));
+  const base = bases[0]!;
+  const problem = routerBaseProblem(routers, bases);
+  const applied = `Applied static TanStack basepath=${base || "/"}`;
+  diagnostics.push(problem ?? { severity: "info", code: "web.static_config_literal_applied", message: applied, path: routers[0]!.relativeFile });
+  return problem ? null : base;
 }
 
 const isPackageOfUnit = (record: PackageRecord, unitRoot: string | null): boolean => unitRoot === null || record.relativePath === unitRoot;
 
-/** The config with what `createRouter({ basepath })` adds to it. */
+/** The config with the base path of the router, which is the one that the app uses. That of a config is a guess by its name. */
 async function withRouterBase(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, config: StaticRouteConfig): Promise<StaticRouteConfig> {
-  const routers = (await Promise.all(packageScripts(record, fileIndex, workspace).map((file) => routersIn(workspace.root, file)))).flat();
-  const diagnostics = [...config.diagnostics, ...routers.filter(({ rewrite }) => rewrite !== undefined)
+  const routers = await packageRouters(record, fileIndex, workspace);
+  const diagnostics = [...config.diagnostics, ...routers.filter(({ hasRewrite }) => hasRewrite)
     .map((router) => unreadRouterOption(router, "rewrite changes the URLs in a way that only running it can tell"))];
-  return { ...config, tanstackBasePath: config.statedTanStackBase ?? sharedRouterBase(routers, diagnostics), diagnostics };
+  return { ...config, tanstackBasePath: sharedRouterBase(routers, diagnostics) ?? config.tanstackBasePath, diagnostics };
 }
 
 /** What the configs and the router of a package state. Only the units of a package search it for the router, because that reads all of its files. */
@@ -1349,10 +1359,10 @@ async function routeConfig(record: PackageRecord, fileIndex: RouteFileIndex, wor
   return tanStackDependency(record) && isPackageOfUnit(record, unitRoot) ? withRouterBase(record, fileIndex, workspace, config) : config;
 }
 
-/** The scripts of a package that TanStack can read, without those of the packages inside of it. */
-function packageScripts(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace): string[] {
+/** The scripts of a package, without those of the packages inside of it. */
+function packageScripts(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace, extensions: ReadonlySet<string> = TANSTACK_EXTENSIONS): string[] {
   return filesUnderDirectory(fileIndex, record.absolutePath)
-    .filter((file) => TANSTACK_EXTENSIONS.has(path.extname(file)) && owningPackage(workspace, file) === record)
+    .filter((file) => extensions.has(path.extname(file)) && owningPackage(workspace, file) === record)
     .sort(compareUtf8);
 }
 

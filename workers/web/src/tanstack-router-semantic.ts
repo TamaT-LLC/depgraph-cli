@@ -576,6 +576,17 @@ function addRouteOnce(routes: Map<string, SemanticRoute[]>, key: string, route: 
 }
 
 /** Nothing can navigate to such a layout, because its URL is that of its parent. */
+/** The ID of a file route that adds nothing to the URL: `/_layout` or `/(group)`. */
+const PATHLESS_ID = /\/(?:_[^/]*|\([^/]*\))$/u;
+const isPathlessFileRoute = ({ treeRouteId = "" }: RouteEntry): boolean => PATHLESS_ID.test(treeRouteId);
+/** The root, and the half of a route that loads later. */
+const SECONDARY_KINDS: ReadonlySet<RouteDeclaration["kind"]> = new Set(["root", "lazy-file"]);
+
+/** Whether a route only has the URL of the route that a name means. */
+function sharesUrl({ declaration, entry }: SemanticRoute): boolean {
+  return (declaration !== null && SECONDARY_KINDS.has(declaration.kind)) || (entry !== null && isPathlessFileRoute(entry));
+}
+
 function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
@@ -1362,7 +1373,7 @@ export function collectTanStackRouterSemanticDelta(
   /** The one route that a mask names. `/posts` is not its index route `/posts/`. */
   const maskSource = (from: string, relativePath: string): SemanticRoute | null => {
     const routes = routeTargets(from, relativePath);
-    const named = routes.length === 1 ? routes : routes.filter(({ pattern }) => pattern === joinRoutePath(packageBaseFor(relativePath), from));
+    const named = routes.length === 1 ? routes : routes.filter((route) => route.pattern === joinRoutePath(packageBaseFor(relativePath), from) && !sharesUrl(route));
     return named.length === 1 ? named[0]! : null;
   };
   // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
@@ -1375,7 +1386,7 @@ export function collectTanStackRouterSemanticDelta(
     else addDiagnostic({
       severity: "warning",
       code: "web.tanstack_route_mask_unresolved",
-      message: `TanStack Router createRouteMask from ${from ?? "<dynamic-route>"} does not state a target for exactly one known route`,
+      message: `TanStack Router createRouteMask from ${from ?? "<dynamic-route>"} does not state a target for exactly one route of its analysis unit`,
       path: mask.relativePath,
       profile_id: PROFILE_ID,
       evidence: semanticEvidence(mask.relativePath, spanFor(input.sources.get(mask.relativePath) ?? "", mask.call), "tanstack_route_mask_unresolved"),

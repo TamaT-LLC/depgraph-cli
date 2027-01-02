@@ -540,33 +540,56 @@ export function readPluginSettings(source: string): PluginSettings {
   return call ? calledSettings(tokens, call) : looseSettings(tokens);
 }
 
-/** What the TanStack module calls the function that makes a router. */
-const ROUTER_FACTORY = "createRouter";
+/** What makes a router: `createRouter()`, and `new Router()` of earlier versions. */
+const ROUTER_FACTORIES: ReadonlySet<string> = new Set(["createRouter", "Router"]);
 const TANSTACK_MODULE = /^@tanstack\//u;
 
-/** The names under which a file imports `createRouter`, as `import { createRouter as createTanStackRouter }` does. */
+/** The names under which a file imports what makes a router, as `import { createRouter as createTanStackRouter }` does. */
 function routerFactoryNames(tokens: Tokens): ReadonlySet<string> {
   const names = importClauses(tokens)
     .filter(({ end }) => TANSTACK_MODULE.test(tokens[end]?.value ?? ""))
-    .flatMap(({ start, end }) => tokens.slice(start, end).flatMap(({ text }, index) => (text === ROUTER_FACTORY ? [start + index] : [])));
+    .flatMap(({ start, end }) => tokens.slice(start, end).flatMap(({ text }, index) => (ROUTER_FACTORIES.has(text) ? [start + index] : [])));
   return new Set(names.map((index) => tokens[kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? index + 2 : index]!.text));
+}
+
+const ANGLES: ReadonlyMap<SyntaxKind | undefined, number> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
+
+/** The index after the type arguments that start at an index, as those of `createRouter<Tree>()`. */
+function afterTypeArguments(tokens: Tokens, index: number): number {
+  if (kindAt(tokens, index) !== SyntaxKind.LessThanToken) return index;
+  let depth = 0;
+  const length = tokens.slice(index).findIndex(({ kind }) => {
+    depth += ANGLES.get(kind) ?? 0;
+    return depth === 0;
+  });
+  return length < 0 ? tokens.length : index + length + 1;
 }
 
 /** The first argument of each call of the functions with some names. */
 function firstArguments(tokens: Tokens, names: ReadonlySet<string>): Tokens[] {
-  const calls = tokens.flatMap(({ text }, index) => (names.has(text) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? [index + 1] : []));
+  const calls = tokens.flatMap(({ text }, index) => (names.has(text) ? [afterTypeArguments(tokens, index + 1)] : []))
+    .filter((index) => kindAt(tokens, index) === SyntaxKind.OpenParenToken);
   return calls.map((index) => commaParts(argumentTokens(tokens, index))[0] ?? []);
 }
 
-function routerOption(lookup: ValueLookup, options: Tokens, name: string): string | null | undefined {
-  const { isPossible, value } = readSetting(lookup, options, name, null);
-  return isPossible ? null : value;
+/** What the code that makes a router says about its URLs. */
+export interface RouterOptions {
+  /** Null when the code does not settle the value, and undefined when it states none. */
+  basepath: string | null | undefined;
+  hasRewrite: boolean;
 }
 
-/** What each `createRouter` call of a file says about its options: null for a value that is no string literal, and undefined for none. */
-export function readRouterOptions<Name extends string>(source: string, jsx: boolean, names: readonly Name[]): Array<Record<Name, string | null | undefined>> {
+function routerBasepath({ isPossible, hasUnread, value }: SettingReading): RouterOptions["basepath"] {
+  if (isPossible) return null;
+  return value === undefined && hasUnread ? null : value;
+}
+
+/** Reads the options of each router that a file makes. */
+export function readRouterOptions(source: string, jsx: boolean): RouterOptions[] {
   const tokens = scanTypeScriptSyntaxTokens(source, jsx);
   const lookup = valueLookup(tokens);
-  return firstArguments(tokens, routerFactoryNames(tokens))
-    .map((options) => Object.fromEntries(names.map((name) => [name, routerOption(lookup, options, name)])) as Record<Name, string | null | undefined>);
+  return firstArguments(tokens, routerFactoryNames(tokens)).map((options) => {
+    const rewrite = readSetting(lookup, options, "rewrite", null);
+    return { basepath: routerBasepath(readSetting(lookup, options, "basepath", null)), hasRewrite: rewrite.isPossible || rewrite.isStated };
+  });
 }

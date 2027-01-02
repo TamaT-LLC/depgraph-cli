@@ -495,6 +495,6 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `createRouteMask({ from, to })` のマスクは、`from` が指すルートから `masks_to` の辺を出します（#793）。これまでは、マスクを書いたファイルの最初のルートから辺を出していたため、ルートを持たない `src/router.tsx` に書いたマスクは何も出ず、コードで宣言したルートでは別のルートから出ることがありました。
 - `from` に当たるルートが見つからないか 1 つに決まらないマスクと、`to` を読めないマスクは、診断 `web.tanstack_route_mask_unresolved` に残します。
-- ファイルルートの URL にも、`createRouter({ basepath: "/app" })` の値を付けます。これまでは `vite`、`tanstack`、`router` などの設定ファイルの値だけを読んでいました。設定ファイルに文字列の値があれば、これまでどおりそちらを使います。`basepath` をソースに書いているリポジトリでは、ルートのノードの名前と ID、そのルートにつながる辺の ID が変わります。
-- `basepath` が文字列リテラルに決まらないときと、同じパッケージの `createRouter` で値が違うときは、URL に付けず、診断 `web.static_config_unresolved` に残します。`createRouter` の `rewrite` も同じ診断に残します。テストと Storybook のファイルの `createRouter` は読みません。
-- コードで宣言したルートの `basepath` も、`@tanstack` のパッケージから import した `createRouter` の引数だけから読みます。同じファイルにある、ルーターと関係のない `basePath` の値は付けません。
+- ファイルルートの URL にも、`createRouter({ basepath: "/app" })` の値を付けます。これまでは `vite.config.ts` などの設定ファイルの値だけを読んでいました。ルーターと設定ファイルの値が違うときは、ルーターの値を使います。`basepath` をソースに書いているリポジトリでは、ルートのノードの名前と ID、そのルートにつながる辺の ID が変わります。
+- `basepath` が文字列リテラルに決まらないときと、同じパッケージの `createRouter` で値が違うときは、URL に付けず、診断 `web.static_config_unresolved` に残します。`createRouter` の `rewrite` も同じ診断に残します。`__tests__`、`test`、`e2e` などのディレクトリと、`.test.`、`.stories.` などのファイルにあるルーターは読みません。
+- コードで宣言したルートの `basepath` も、`@tanstack` のパッケージから import した `createRouter` と `Router` の引数だけから読みます。同じファイルにある、ルーターと関係のない `basePath` の値は付けません。

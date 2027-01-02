@@ -361,6 +361,21 @@ test("a relative target of a route mask starts from an unknown place", async (co
   assert.deepEqual(navigations(model, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> ?"]);
 });
 
+test("a route mask starts from the route itself, not from others with its URL", async (context) => {
+  const route = (factory: string, id: string): string => `import { ${factory} } from ${ROUTER}; export const Route = ${factory}("${id}")({});`;
+  const model = await scanApp(context, {
+    "src/routes/posts/$id.lazy.tsx": route("createLazyFileRoute", "/posts/$id"),
+    "src/routes/index.tsx": route("createFileRoute", "/"),
+    "src/router.tsx": `
+      import { createRouteMask } from ${ROUTER};
+      export const masks = [createRouteMask({ from: "/posts/$id", to: "/posts" }), createRouteMask({ from: "/", to: "/posts" })];
+    `,
+  });
+  assert.deepEqual(navigations(model, "masks_to").map((edge) => edge.replace("tanstack-router:", "")).sort(), [
+    "tanstack-file-route:/ -> /posts", "tanstack-file-route:/posts/$id -> /posts",
+  ]);
+});
+
 const maskDiagnostics = (model: ScanModel): string[] => model.diagnostics
   .filter(({ code }) => code === "web.tanstack_route_mask_unresolved").map(({ path: file, message }) => `${file}: ${message}`);
 

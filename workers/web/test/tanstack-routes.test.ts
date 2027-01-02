@@ -1336,28 +1336,33 @@ test("file routes get the base path that the source gives to the router", async 
   const stated = [
     routerFile('{ routeTree, basepath: "/app" }'),
     routerFile("options", 'const base = { basepath: "app/" as const }; const options = { routeTree, ...base };'),
+    'import { createRouter, type Register } from "@tanstack/react-router"; export const router = createRouter<Tree, Array<string>>({ basepath: "/app" });',
+    'import { Router } from "@tanstack/react-router"; export const router = new Router({ basepath: "/app" }), other = new Router({ basepath: "app/" });',
   ];
   for (const source of stated) {
     assert.deepEqual(routerBase(await scanWhole(await project(context, baseApp({ "src/router.tsx": source })))), { urls: ["/app", "/app/about"], reports: [] });
   }
 });
 
-test("the base path of a config and that of an app win over other routers", async (context) => {
+test("the base path of the router of the app wins over a config, and over routers of tests and other libraries", async (context) => {
   const config = await scanWhole(await project(context, baseApp({
     "vite.config.ts": 'export default { basepath: "/config" };', "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }'),
   })));
-  assert.deepEqual(routerBase(config), { urls: ["/config", "/config/about"], reports: [] });
+  assert.deepEqual(routerBase(config), { urls: ["/app", "/app/about"], reports: [] });
   const tested = await scanWhole(await project(context, baseApp({
     "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }'),
     "src/router.test.tsx": routerFile('{ routeTree, basepath: "/test" }'),
+    "src/test/render.tsx": routerFile("{ routeTree }"),
     "src/trpc.ts": 'import { createRouter } from "./server"; export const api = createRouter({ basepath: "/api" });',
   })));
   assert.deepEqual(routerBase(tested), { urls: ["/app", "/app/about"], reports: [] });
 });
 
 test("a base path that the source does not settle is reported", async (context) => {
+  const unread = ["src/router.tsx: TanStack router basepath is not a static string literal"];
   const cases: Array<[Files, string[]]> = [
-    [{ "src/router.tsx": routerFile("{ routeTree, basepath: import.meta.env.BASE_URL }") }, ["src/router.tsx: TanStack router basepath is not a static string literal"]],
+    [{ "src/router.tsx": routerFile("{ routeTree, ...shared }", 'import { shared } from "./shared";') }, unread],
+    [{ "src/router.tsx": routerFile("{ routeTree, basepath: import.meta.env.BASE_URL }") }, unread],
     [
       { "src/a.tsx": routerFile('{ routeTree, basepath: "/a" }'), "src/b.tsx": routerFile("{ routeTree }") },
       ["src/b.tsx: TanStack router basepath differs between the routers of the package"],
