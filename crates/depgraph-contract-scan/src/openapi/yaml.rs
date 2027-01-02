@@ -1,6 +1,6 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc};
 
-use saphyr_parser::{Event, Parser, ScalarStyle, StrInput, Tag};
+use saphyr_parser::{BufferedInput, Event, Parser, ScalarStyle, Tag};
 use serde_json::{Map, Number, Value};
 
 use super::{
@@ -9,9 +9,10 @@ use super::{
 };
 
 const DEPTH_LIMIT_EXCEEDED: &str = "yaml-depth-limit-exceeded";
-/// The parser reads a whole flow collection before its first event, so the
+/// The characters the parser may read before it returns the next event. It
+/// queues every token of a flow collection that could be a mapping key, so the
 /// value limit alone would come too late.
-const MAX_FLOW_INDICATORS: usize = 5 * MAX_OPENAPI_VALUES;
+const MAX_LOOKAHEAD_CHARACTERS: usize = 1024 * 1024;
 
 /// The size of one tree. A scalar has no height.
 #[derive(Clone, Copy, Debug)]
@@ -26,8 +27,29 @@ struct AnchoredNode {
     size: TreeSize,
 }
 
-struct YamlReader<'a> {
-    events: Parser<'a, StrInput<'a>>,
+/// Characters of the source, which end early at the lookahead limit.
+struct BoundedCharacters<I> {
+    characters: I,
+    /// Shared with the reader, which resets it at every event.
+    read_since_event: Rc<Cell<usize>>,
+}
+
+impl<I: Iterator<Item = char>> Iterator for BoundedCharacters<I> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let read = self.read_since_event.get();
+        if read > MAX_LOOKAHEAD_CHARACTERS {
+            return None;
+        }
+        self.read_since_event.set(read + 1);
+        self.characters.next()
+    }
+}
+
+struct YamlReader<'a, I: Iterator<Item = char>> {
+    events: Parser<'a, BufferedInput<BoundedCharacters<I>>>,
+    read_since_event: Rc<Cell<usize>>,
     anchors: BTreeMap<usize, AnchoredNode>,
     read_values: usize,
     /// Anchors and aliases each copy the tree they name.
@@ -39,15 +61,15 @@ struct YamlReader<'a> {
 /// JSON schema, mapping keys to scalars, and the copies made by aliases are
 /// bounded.
 pub(super) fn parse_bounded_yaml(source: &str) -> Result<Value, String> {
-    let flow_indicators = source
-        .bytes()
-        .filter(|byte| matches!(byte, b'[' | b'{' | b','))
-        .count();
-    if flow_indicators > MAX_FLOW_INDICATORS {
-        return Err("yaml-flow-indicator-limit-exceeded".to_owned());
-    }
+    let source = join_surrogate_escapes(source);
+    let read_since_event = Rc::new(Cell::new(0));
+    let characters = BoundedCharacters {
+        characters: source.chars(),
+        read_since_event: Rc::clone(&read_since_event),
+    };
     let mut reader = YamlReader {
-        events: Parser::new_from_str(source),
+        events: Parser::new_from_iter(characters),
+        read_since_event,
         anchors: BTreeMap::new(),
         read_values: 0,
         copied_values: 0,
@@ -61,8 +83,8 @@ pub(super) fn parse_bounded_yaml(source: &str) -> Result<Value, String> {
                 let root_event = next_event(&mut reader)?;
                 let root = read_node(&mut reader, root_event, 0)?;
                 match document {
-                    None => document = Some(root),
-                    // A closing `---` starts another document without content.
+                    // `---` at either end of the file adds a document without content.
+                    None | Some(Value::Null) => document = Some(root),
                     Some(_) if root.is_null() => {}
                     Some(_) => return Err("yaml-has-multiple-documents".to_owned()),
                 }
@@ -73,14 +95,66 @@ pub(super) fn parse_bounded_yaml(source: &str) -> Result<Value, String> {
     document.ok_or_else(|| "yaml-document-is-empty".to_owned())
 }
 
-fn next_event<'a>(reader: &mut YamlReader<'a>) -> Result<Event<'a>, String> {
-    match reader.events.next_event() {
+/// JSON writers escape a character outside the basic plane as two surrogates,
+/// which the YAML parser would reject one by one.
+fn join_surrogate_escapes(source: &str) -> Cow<'_, str> {
+    let mut joined = String::new();
+    let mut copied_until = 0;
+    for (index, _) in source.match_indices("\\u") {
+        let preceding_backslashes = source.as_bytes()[..index]
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'\\')
+            .count();
+        if preceding_backslashes % 2 == 1 {
+            continue;
+        }
+        if let Some(character) = source
+            .get(index..index + 12)
+            .and_then(decode_surrogate_escapes)
+        {
+            joined.push_str(&source[copied_until..index]);
+            joined.push(character);
+            copied_until = index + 12;
+        }
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(source);
+    }
+    joined.push_str(&source[copied_until..]);
+    Cow::Owned(joined)
+}
+
+/// Decodes `\uD83D\uDE00`.
+fn decode_surrogate_escapes(escapes: &str) -> Option<char> {
+    let (high, low) = escapes.strip_prefix("\\u")?.split_once("\\u")?;
+    let units = [
+        u16::from_str_radix(high, 16).ok()?,
+        u16::from_str_radix(low, 16).ok()?,
+    ];
+    let mut characters = char::decode_utf16(units);
+    let character = characters.next()?.ok()?;
+    characters.next().is_none().then_some(character)
+}
+
+fn next_event<'a, I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'a, I>,
+) -> Result<Event<'a>, String> {
+    let event = reader.events.next_event();
+    if reader.read_since_event.replace(0) > MAX_LOOKAHEAD_CHARACTERS {
+        return Err("yaml-lookahead-limit-exceeded".to_owned());
+    }
+    match event {
         Some(Ok((event, _))) => Ok(event),
         Some(Err(_)) | None => Err("invalid-yaml".to_owned()),
     }
 }
 
-fn read_node(reader: &mut YamlReader<'_>, event: Event<'_>, depth: usize) -> Result<Value, String> {
+fn read_node<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
+    event: Event<'_>,
+    depth: usize,
+) -> Result<Value, String> {
     if depth > MAX_OPENAPI_DEPTH {
         return Err(DEPTH_LIMIT_EXCEEDED.to_owned());
     }
@@ -107,8 +181,8 @@ fn read_node(reader: &mut YamlReader<'_>, event: Event<'_>, depth: usize) -> Res
     Ok(value)
 }
 
-fn remember_anchor(
-    reader: &mut YamlReader<'_>,
+fn remember_anchor<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
     anchor: usize,
     value: &Value,
 ) -> Result<(), String> {
@@ -126,8 +200,8 @@ fn remember_anchor(
     Ok(())
 }
 
-fn copy_anchored_node(
-    reader: &mut YamlReader<'_>,
+fn copy_anchored_node<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
     anchor: usize,
     depth: usize,
 ) -> Result<Value, String> {
@@ -144,7 +218,10 @@ fn copy_anchored_node(
     Ok(reader.anchors[&anchor].value.clone())
 }
 
-fn charge_copy(reader: &mut YamlReader<'_>, size: TreeSize) -> Result<(), String> {
+fn charge_copy<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
+    size: TreeSize,
+) -> Result<(), String> {
     reader.copied_values += size.values;
     reader.copied_bytes += size.bytes;
     if reader.copied_values > MAX_OPENAPI_VALUES || reader.copied_bytes > MAX_OPENAPI_DOCUMENT_BYTES
@@ -178,7 +255,10 @@ fn tree_size(value: &Value) -> TreeSize {
     )
 }
 
-fn read_sequence(reader: &mut YamlReader<'_>, depth: usize) -> Result<Value, String> {
+fn read_sequence<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
+    depth: usize,
+) -> Result<Value, String> {
     let mut items = Vec::new();
     loop {
         let event = next_event(reader)?;
@@ -189,7 +269,10 @@ fn read_sequence(reader: &mut YamlReader<'_>, depth: usize) -> Result<Value, Str
     }
 }
 
-fn read_mapping(reader: &mut YamlReader<'_>, depth: usize) -> Result<Value, String> {
+fn read_mapping<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
+    depth: usize,
+) -> Result<Value, String> {
     let mut object = Map::new();
     loop {
         let event = next_event(reader)?;
@@ -208,7 +291,10 @@ fn read_mapping(reader: &mut YamlReader<'_>, depth: usize) -> Result<Value, Stri
 
 /// A scalar key is its source text, so an unquoted `200` or `1.10` is not
 /// reformatted as a number.
-fn read_mapping_key(reader: &mut YamlReader<'_>, event: Event<'_>) -> Result<String, String> {
+fn read_mapping_key<I: Iterator<Item = char>>(
+    reader: &mut YamlReader<'_, I>,
+    event: Event<'_>,
+) -> Result<String, String> {
     let key = match event {
         Event::Scalar(text, ScalarStyle::Plain, ..) if text == "<<" => {
             return Err("yaml-merge-keys-are-not-supported".to_owned());
@@ -371,8 +457,34 @@ apostrophe: The pet's owner
     }
 
     #[test]
-    fn a_closing_document_marker_does_not_start_a_second_document() {
-        for source in ["a: 1\n---\n", "---\na: 1\n...\n", "a: 1\n---\n# end\n"] {
+    fn json_surrogate_escapes_are_read_as_one_character() {
+        assert_eq!(
+            parse_bounded_yaml(r#"{"a": "\uD83D\uDE00\u0041", "b": "\\uD83D\\uDE00"}"#).unwrap(),
+            json!({"a": "\u{1f600}A", "b": r"\uD83D\uDE00"})
+        );
+        assert_eq!(
+            parse_bounded_yaml(r#"a: "\uD83D""#).unwrap_err(),
+            "invalid-yaml"
+        );
+    }
+
+    #[test]
+    fn csv_text_in_a_block_scalar_is_not_a_flow_collection() {
+        let row = format!("    {}\n", "1,".repeat(20_000));
+        let source = (0..30)
+            .map(|index| format!("x-{index}: |\n{row}"))
+            .collect::<String>();
+        assert!(parse_bounded_yaml(&source).is_ok());
+    }
+
+    #[test]
+    fn documents_without_content_are_ignored() {
+        for source in [
+            "---\n# start\n---\na: 1\n",
+            "a: 1\n---\n",
+            "---\na: 1\n...\n",
+            "a: 1\n---\n# end\n",
+        ] {
             assert_eq!(
                 parse_bounded_yaml(source).unwrap(),
                 json!({"a": 1}),
@@ -406,10 +518,20 @@ apostrophe: The pet's owner
             "yaml-value-count-limit-exceeded"
         );
 
-        let buffered = format!("- [{}]", "1,".repeat(MAX_FLOW_INDICATORS));
+        for buffered in ["1,", "&a ", "'',"] {
+            let repetitions = MAX_LOOKAHEAD_CHARACTERS / buffered.len() + 1;
+            let source = format!("- [{}]", buffered.repeat(repetitions));
+            assert_eq!(
+                parse_bounded_yaml(&source).unwrap_err(),
+                "yaml-lookahead-limit-exceeded",
+                "{buffered}"
+            );
+        }
+
+        let truncated = format!("a: 1\n{}b: 2\n", "#\n".repeat(MAX_LOOKAHEAD_CHARACTERS));
         assert_eq!(
-            parse_bounded_yaml(&buffered).unwrap_err(),
-            "yaml-flow-indicator-limit-exceeded"
+            parse_bounded_yaml(&truncated).unwrap_err(),
+            "yaml-lookahead-limit-exceeded"
         );
 
         let mut many_values = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_owned();
