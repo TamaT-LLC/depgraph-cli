@@ -71,7 +71,7 @@ test("route nodes shared by several files record the defining file as source_pat
   await writeFile(path.join(root, "router", "package.json"), JSON.stringify({ name: "router-app", dependencies: { "@tanstack/react-router": "1.0.0" } }));
   // The file route and the generated route tree both describe "/about"; the
   // generated tree only restates the route the file defines.
-  await writeFile(path.join(root, "router", "src", "routes", "about.tsx"), "export const value = 1;\n");
+  await writeFile(path.join(root, "router", "src", "routes", "about.tsx"), "export const Route = declare();\n");
   await writeFile(path.join(root, "router", "src", "routeTree.gen.ts"), "export interface Routes {\n  about: { fullPath: '/about' };\n}\n");
   const result = await run("route-source", root);
   assert.equal(result.events.at(-1)?.event, "scan_completed");
@@ -372,7 +372,7 @@ test("worker emits deterministic protocol graph without executing project code",
   );
   assert.deepEqual(
     [...new Set(frameworkEdges.map((edge) => edge.kind))].sort(),
-    ["client_boundary", "declared_in", "implemented_by", "parent_route", "renders", "route_entry", "server_boundary"],
+    ["client_boundary", "declared_in", "implemented_by", "loads", "parent_route", "renders", "route_entry", "server_boundary"],
   );
   const codeLinkOccurrence = (node: Record<string, any>, suffix: "implementation" | "declaration"): string => {
     const framework = node.properties.framework;
@@ -439,7 +439,7 @@ test("worker emits deterministic protocol graph without executing project code",
   const productComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "Product");
   const clientComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ClientPanel");
   const lazyComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "LazyPanel");
-  const getComponent = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "GET");
+  const pingHandler = frameworkNodes.find((node) => node.kind === "component" && node.display_name === "ping");
   const sharedHandlerRoute = frameworkNodes.find((node) => (
     node.kind === "route"
     && node.properties.canonical_identity?.route_pattern === "/shop/api/shared"
@@ -452,7 +452,7 @@ test("worker emits deterministic protocol graph without executing project code",
   assert.equal(productComponent?.properties.runtime, "edge");
   assert.equal(clientComponent?.properties.environment, "browser");
   assert.deepEqual(clientComponent?.properties.directives, ["use client"]);
-  assert.deepEqual(getComponent?.properties.directives, ["use server"]);
+  assert.deepEqual(pingHandler?.properties.directives, ["use server"]);
   assert.deepEqual(
     sharedHandlerComponents.map((node) => node.properties.component_kind).sort(),
     ["next-app-route-handler-get", "next-app-route-handler-post"],
@@ -463,7 +463,7 @@ test("worker emits deterministic protocol graph without executing project code",
     edge.kind === kind && edge.source === sourceId && edge.target === targetId
   ));
   const clientBoundary = frameworkEdge("client_boundary", productComponent?.id, clientComponent?.id);
-  const serverBoundary = frameworkEdge("server_boundary", getComponent?.id, getComponent?.id);
+  const serverBoundary = frameworkEdge("server_boundary", pingHandler?.id, pingHandler?.id);
   const literalDynamicRender = frameworkEdge("renders", productComponent?.id, lazyComponent?.id);
   const sharedHandlerIds = new Set(sharedHandlerComponents.map((node) => node.id));
   const sharedHandlerRenders = frameworkEdges.filter((edge) => (
@@ -688,6 +688,10 @@ test("worker emits deterministic protocol graph without executing project code",
 
   const startNodes = allFrameworkNodes.filter((node) => node.properties.canonical_identity?.framework === "tanstack-start");
   const startSites = allFrameworkSites.filter((site) => site.evidence[0]?.properties?.framework === "tanstack-start");
+  // The root of the Start app in the polyglot fixture is `index.tsx`.
+  const startParents = startSites.filter((site) => site.kind === "parent_route");
+  assert.equal(startParents.length, 4);
+  assert.ok(startParents.every((site) => site.resolution_status === "resolved"));
   const startEdges = allFrameworkEdges.filter((edge) => edge.evidence[0]?.properties?.framework === "tanstack-start");
   assert.deepEqual(
     [...new Set(startNodes.map((node) => node.kind))].sort(),
@@ -892,7 +896,7 @@ test("TanStack Start version ranges are classified without crossing the v1 bound
     assert.ok(nodes.some((node) => node.kind === "server_function" && node.properties.framework === "tanstack-start"), range);
     assert.ok(!diagnostics.some((diagnostic) => diagnostic.code === "web.tanstack_start_version_unsupported"), range);
   }
-  for (const [index, range] of ["2.0.0", "1.0.0 - 2.0.0", "^1 || ^2"].entries()) {
+  for (const [index, range] of ["2.0.0", "2.0.0 - 3.0.0", "^2 || ^3"].entries()) {
     const result = await scanRange(range, index + 10);
     const profile = result.events.find((event) => event.event === "profile_declared")?.profile;
     const ledger = JSON.parse(profile?.properties.web_framework_completeness_ledger ?? "null");
@@ -906,6 +910,12 @@ test("TanStack Start version ranges are classified without crossing the v1 bound
     assert.equal(profile?.properties.web_framework_completeness_status, "incomplete");
     assert.ok(ledger.find((entry: Record<string, any>) => entry.framework === "tanstack-start")
       ?.reasons.includes("diagnostic:web.tanstack_start_version_unsupported"), range);
+  }
+  // Without a lockfile nothing tells which of the two majors is installed.
+  for (const [index, range] of ["1.0.0 - 2.0.0", "^1 || ^2"].entries()) {
+    const { events } = await scanRange(range, index + 20);
+    assert.ok(events.some((event) => event.event === "node_upsert" && event.node.kind === "server_function"), range);
+    assert.ok(events.some((event) => event.event === "diagnostic" && event.diagnostic.code === "web.tanstack_start_version_unresolved"), range);
   }
 });
 
@@ -1104,6 +1114,59 @@ test("Next JSX import correlation preserves CRLF offsets", async (context) => {
   assert.equal(rawSiteIdentity[3], pageSource.indexOf("SecondWidget"));
 });
 
+test("a Next render stays a candidate when only some projects have the alias of its import", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-next-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "app");
+  await mkdir(app);
+  const server = { include: ["app"], compilerOptions: { jsx: "preserve" } };
+  const contents = {
+    "package.json": { name: "next-projects", version: "1.0.0", type: "module", dependencies: { next: "16.2.10" } },
+    "tsconfig.json": { files: [], references: [{ path: "./tsconfig.client.json" }, { path: "./tsconfig.server.json" }] },
+    "tsconfig.client.json": { ...server, compilerOptions: { ...server.compilerOptions, paths: { "@/*": ["./app/*"] } } },
+    "tsconfig.server.json": server,
+  };
+  await Promise.all([
+    ...Object.entries(contents).map(([name, content]) => writeFile(path.join(root, name), JSON.stringify(content))),
+    writeFile(path.join(app, "page.tsx"), 'import { Widget } from "@/Widget";\nimport { Known } from "./Known";\nexport default function Page(): unknown { return <><Widget /><Known /></>; }\n'),
+    writeFile(path.join(app, "Widget.tsx"), '"use client";\nexport function Widget(): unknown { return null; }\n'),
+    writeFile(path.join(app, "Known.tsx"), "export function Known(): unknown { return null; }\n"),
+  ]);
+  const { events } = await run("next-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && ["@/Widget", "./Known"].includes(site.specifier))
+    .map(({ site }) => [site.specifier, site.resolution_status, site.reason])
+    .sort();
+  const boundaries = events.filter(({ site }) => site?.kind === "client_boundary").map(({ site }) => site.specifier);
+  assert.deepEqual(boundaries, ["@/Widget"]);
+  assert.deepEqual(renders, [["./Known", "resolved", null], ["@/Widget", "candidates", "path_alias_differs_between_projects"]]);
+});
+
+test("an Astro component chosen in frontmatter keeps the targets of uncertain imports", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-astro-projects-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const pages = path.join(root, "src", "pages");
+  await mkdir(pages, { recursive: true });
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "astro-projects", version: "1.0.0", type: "module", dependencies: { astro: "5.0.0" } })),
+    // The package that it extends may replace the aliases of the first config.
+    writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ extends: ["./tsconfig.paths.json", "astro/tsconfigs/strict"] })),
+    writeFile(path.join(root, "tsconfig.paths.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } })),
+    writeFile(path.join(root, "src", "A.astro"), "<p>a</p>\n"),
+    writeFile(path.join(root, "src", "B.astro"), "<p>b</p>\n"),
+    writeFile(path.join(pages, "index.astro"), '---\nimport A from "@/A.astro";\nimport B from "@/B.astro";\nconst Chosen = Astro.url.search ? A : B;\n---\n<Chosen />\n<A server:defer />\n<Chosen server:defer />\n'),
+  ]);
+  const { events } = await run("astro-projects", root);
+  const renders = events
+    .filter(({ site }) => site?.kind === "renders" && site.specifier === "Chosen")
+    .map(({ site }) => [site.resolution_status, site.reason, site.target_ids.length]);
+  assert.deepEqual(renders, Array(2).fill(["candidates", "path_alias_config_unresolved", 2]));
+  const boundaries = events.filter(({ site }) => site?.kind === "server_boundary").map(({ site }) => [site.specifier, site.target_ids.length]);
+  assert.deepEqual(boundaries, [["A", 1]]);
+  const omitted = events.filter(({ diagnostic }) => diagnostic?.code === "web.astro_hydration_candidates_unresolved").map(({ diagnostic }) => diagnostic.message);
+  assert.deepEqual(omitted.map((message) => message.includes("server:defer for component Chosen")), [true]);
+});
+
 test("stable IDs and events are independent of checkout directory", async (context) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-checkouts-"));
   context.after(async () => rm(temp, { recursive: true, force: true }));
@@ -1227,6 +1290,55 @@ test("Yarn classic and Berry lock scalars preserve quoted and unquoted versions"
   assert.equal(versions(classic).get("lodash"), "4.17.21");
   assert.equal(versions(modern).get("lodash"), "4.17.21");
   assert.equal(versions(modern).get("modern-quoted"), "1.2.3");
+});
+
+test("pnpm aliases of one package share its node, and the sites keep each alias", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const imported = (name: string, specifier: string, version: string) => `      ${name}:\n        specifier: '${specifier}'\n        version: '${version}'\n`;
+  const sources: Record<string, string> = {
+    "package.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      packageManager: "pnpm@10.33.0",
+      dependencies: { core: "catalog:", "core-next": "npm:other-core@8.4.0", "other-core": "^7.0.0", "core-unlocked": "npm:other-core@8.4.0" },
+    }),
+    "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+${imported("core", "catalog:", "other-core@8.4.0")}${imported("core-next", "npm:other-core@8.4.0", "other-core@8.4.0")}${imported("other-core", "^7.0.0", "7.2.0")}
+packages:
+
+  other-core@7.2.0:
+    resolution: {integrity: sha512-a}
+
+  other-core@8.4.0:
+    resolution: {integrity: sha512-b}
+`,
+    "src/index.ts": 'import { a } from "core";\nimport { b } from "core-next/plugin";\nimport { c } from "other-core";\nexport const all = [a, b, c];\n',
+    "node_modules/core/package.json": JSON.stringify({ name: "other-core", version: "8.4.0", exports: "./index.js" }),
+    "node_modules/core/index.js": "export const a = 1;\n",
+  };
+  for (const [relative, source] of Object.entries(sources)) {
+    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await writeFile(path.join(root, relative), source);
+  }
+
+  const { events } = await run("pnpm-aliases", root);
+  const nodes = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node]));
+  const targetsOf = (kind: string) => Object.fromEntries(events
+    .filter((event) => event.site?.kind === kind)
+    .map(({ site }) => [site.specifier, site.target_ids.map((id: string) => [nodes.get(id)?.locator, nodes.get(id)?.properties.name])]));
+  const next = [["package://pnpm:other-core@8.4.0", "other-core"]];
+  const stable = [["package://pnpm:other-core@7.2.0", "other-core"]];
+  const { "core-unlocked": unlocked, ...declared } = targetsOf("package_dependency");
+  assert.deepEqual(declared, { core: next, "core-next": next, "other-core": stable });
+  // Without an importer entry, only the manifest says what the alias is.
+  assert.deepEqual(unlocked, [["package://pnpm:core-unlocked@npm:other-core@8.4.0", "core-unlocked"]]);
+  assert.deepEqual(targetsOf("import"), { core: next, "core-next/plugin": next, "other-core": stable });
 });
 
 test("workspace package selection respects explicit local references and incompatible external locks", async (context) => {
@@ -1478,7 +1590,7 @@ test("an oversized import alias keeps the semantic import without a local name",
   assert.ok(!("local_name" in named.evidence[0].properties));
 });
 
-test("missing explicit workspace, file, link, and portal targets remain unresolved", async (context) => {
+test("missing explicit workspace, file, link, portal, and relative targets remain unresolved", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-missing-explicit-local-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const dependencies = {
@@ -1486,6 +1598,7 @@ test("missing explicit workspace, file, link, and portal targets remain unresolv
     "missing-file": "file:./packages/missing-file",
     "missing-link": "link:./packages/missing-link",
     "missing-portal": "portal:./packages/missing-portal",
+    "missing-relative": "./packages/missing-relative",
   };
   await Promise.all([
     writeFile(path.join(root, "package.json"), JSON.stringify({ name: "missing-explicit-local", dependencies })),
@@ -1504,6 +1617,117 @@ test("missing explicit workspace, file, link, and portal targets remain unresolv
   }
 });
 
+test("a relative directory without file: names the package of the repository", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-relative-local-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "packages", "app");
+  const dependencies = {
+    ext: "../../ext",
+    sibling: "./sibling",
+    parent: "..",
+    archive: "../../ext.tgz",
+    home: "~/ext",
+    absolute: "/ext",
+    shorthand: "user/repo",
+  };
+  await Promise.all([app, path.join(app, "sibling"), path.join(root, "ext")].map((directory) => mkdir(directory, { recursive: true })));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] })),
+    writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
+    writeFile(path.join(app, "sibling", "package.json"), JSON.stringify({ name: "sibling", version: "1.0.0" })),
+    writeFile(path.join(root, "ext", "package.json"), JSON.stringify({ name: "ext", version: "1.0.0" })),
+    writeFile(path.join(root, "packages", "package.json"), JSON.stringify({ name: "packages", version: "1.0.0" })),
+  ]);
+  const result = await run("relative-local", root);
+  const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
+  const targets = Object.fromEntries(result.events
+    .filter((event) => event.site?.kind === "package_dependency")
+    .map(({ site }) => [site.specifier, [site.resolution_status, ...site.target_ids.map((id: string) => locators.get(id))]]));
+  assert.deepEqual(targets, {
+    ext: ["resolved", "package://npm:workspace:ext@1.0.0#ext"],
+    sibling: ["resolved", "package://npm:workspace:sibling@1.0.0#packages/app/sibling"],
+    parent: ["resolved", "package://npm:workspace:packages@1.0.0#packages"],
+    archive: ["external", "package://npm:archive@../../ext.tgz"],
+    home: ["external", "package://npm:home@~/ext"],
+    absolute: ["external", "package://npm:absolute@/ext"],
+    shorthand: ["external", "package://npm:shorthand@user/repo"],
+  });
+});
+
+test("workspace: names a package through an alias or a relative path", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-workspace-alias-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const dependencies = {
+    lib: "workspace:*",
+    libalias: "workspace:lib@*",
+    libpath: "workspace:../lib",
+    utilalias: "workspace:@x/util@^1.0.0",
+    "@x/util": "workspace:packages/@x/util",
+    root: "workspace:./",
+    versioned: "workspace:lib@v2/versioned",
+    tool: "workspace:./packages/tool",
+    absent: "workspace:gone@*",
+    outside: "workspace:../../../outside",
+    unnamed: "workspace:nameless@*",
+    unnamedpath: "workspace:../nameless",
+    escaped: "workspace:../lib%20v2",
+    slashes: "workspace:.//own",
+  };
+  const app = path.join(root, "packages", "app");
+  const lib = path.join(root, "packages", "lib");
+  const util = path.join(root, "packages", "@x", "util");
+  const tool = path.join(root, "packages", "tool");
+  const versioned = path.join(root, "lib@v2", "versioned");
+  const others = { nameless: {}, "lib%20v2": { name: "escaped-v2" }, "lib v2": { name: "spaced-v2" }, "app/own": { name: "own" } };
+  await Promise.all(Object.entries(others).map(async ([directory, manifest]) => {
+    await mkdir(path.join(root, "packages", directory), { recursive: true });
+    await writeFile(path.join(root, "packages", directory, "package.json"), JSON.stringify({ version: "1.0.0", private: true, ...manifest }));
+  }));
+  await Promise.all([app, lib, util, tool, versioned].map((directory) => mkdir(directory, { recursive: true })));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", packageManager: "pnpm@12.29.0" })),
+    writeFile(path.join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/**\n  - lib@v2/*\n"),
+    writeFile(path.join(app, "package.json"), JSON.stringify({ name: "app", dependencies })),
+    writeFile(path.join(app, "index.ts"), Object.keys(dependencies).map((name) => `import "${name}";\n`).join("")),
+    writeFile(path.join(lib, "package.json"), JSON.stringify({ name: "lib", version: "1.0.0", main: "index.ts" })),
+    writeFile(path.join(lib, "index.ts"), "export {};\n"),
+    writeFile(path.join(util, "package.json"), JSON.stringify({ name: "@x/util", version: "1.0.0", main: "index.ts" })),
+    writeFile(path.join(util, "index.ts"), "export {};\n"),
+    writeFile(path.join(versioned, "package.json"), JSON.stringify({ name: "versioned", version: "1.0.0" })),
+    writeFile(path.join(tool, "package.json"), JSON.stringify({ name: "tool", version: "1.0.0" })),
+  ]);
+  const result = await run("workspace-alias", root);
+  const locators = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node.locator]));
+  const targetsOf = (kind: string) => Object.fromEntries(result.events
+    .filter((event) => event.site?.kind === kind)
+    .map(({ site }) => [site.specifier, site.resolution_status === "resolved" ? site.target_ids.map((id: string) => locators.get(id)) : site.reason]));
+  const libPackage = ["package://pnpm:workspace:lib@1.0.0#packages/lib"];
+  const utilPackage = ["package://pnpm:workspace:@x/util@1.0.0#packages/@x/util"];
+  const missing = "explicit_local_package_target_not_found";
+  assert.deepEqual(targetsOf("package_dependency"), {
+    lib: libPackage,
+    libalias: libPackage,
+    libpath: libPackage,
+    utilalias: utilPackage,
+    "@x/util": utilPackage,
+    root: ["package://pnpm:workspace:root@1.0.0#."],
+    // Yarn counts these paths from the root of the workspace.
+    tool: ["package://pnpm:workspace:tool@1.0.0#packages/tool"],
+    versioned: ["package://pnpm:workspace:versioned@1.0.0#lib@v2/versioned"],
+    absent: missing,
+    outside: missing,
+    // The package has no name, so only its path leads to it.
+    unnamed: missing,
+    unnamedpath: ["package://pnpm:workspace:nameless@1.0.0#packages/nameless"],
+    escaped: ["package://pnpm:workspace:escaped-v2@1.0.0#packages/lib%20v2"],
+    slashes: ["package://pnpm:workspace:own@1.0.0#packages/app/own"],
+  });
+  const imports = targetsOf("side_effect_import");
+  assert.deepEqual([imports.libalias, imports.libpath], [imports.lib, imports.lib]);
+  assert.match(imports.lib[0], /packages\/lib\/index\.ts/u);
+  assert.deepEqual([imports.absent, imports.outside], [missing, missing]);
+});
+
 test("Yarn manager-native resolution identity preserves same-version install instances", async (context) => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-instance-identity-"));
   context.after(async () => rm(parent, { recursive: true, force: true }));
@@ -1514,22 +1738,22 @@ test("Yarn manager-native resolution identity preserves same-version install ins
   ]);
   for (const [variant, lock] of locks) {
     const root = path.join(parent, variant);
-    await mkdir(root);
+    await mkdir(path.join(root, "packages/app"), { recursive: true });
     await Promise.all([
       writeFile(path.join(root, "package.json"), JSON.stringify({
         name: `yarn-${variant}`,
         packageManager: "yarn@4.0.0",
+        workspaces: ["packages/*"],
         dependencies: { twin: "^1.0.0" },
       })),
+      writeFile(path.join(root, "packages/app/package.json"), JSON.stringify({ name: "app", dependencies: { twin: "~1.0.0" } })),
       writeFile(path.join(root, "yarn.lock"), lock),
     ]);
     const result = await run(`yarn-${variant}-identity`, root);
     const nodes = new Map(result.events.filter((event) => event.node).map((event) => [event.node.id, event.node]));
-    const site = result.events.find((event) => event.site?.kind === "package_dependency" && event.site?.specifier === "twin")?.site;
-    assert.equal(site?.resolution_status, "candidates", variant);
-    assert.equal(site?.reason, "multiple_locked_package_instances", variant);
-    assert.equal(site?.target_ids.length, 2, variant);
-    const targets = site.target_ids.map((id: string) => nodes.get(id));
+    const sites = result.events.map((event) => event.site).filter((site) => site?.kind === "package_dependency" && site.specifier === "twin");
+    assert.deepEqual(sites.map((site) => site.resolution_status), ["external", "external"], variant);
+    const targets = sites.flatMap((site) => site.target_ids).map((id: string) => nodes.get(id));
     assert.equal(new Set(targets.map((node: any) => node.id)).size, 2, variant);
     assert.equal(new Set(targets.map((node: any) => node.properties.locator)).size, 2, variant);
     assert.ok(targets.every((node: any) => node.properties.version === "1.0.0"), variant);
@@ -1571,6 +1795,24 @@ test("Yarn fallback locators are independent of descriptor order and checkout pa
   assert.equal(first?.properties.locator, second?.properties.locator);
   assert.equal(first?.id, second?.id);
   assert.ok(!first?.properties.locator.includes(parent));
+});
+
+test("Yarn local targets are read below a checkout with punctuation in its name", async (context) => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-checkout-name-"));
+  context.after(async () => rm(parent, { recursive: true, force: true }));
+  await Promise.all(["my-app", "my.app (1)"].map(async (name) => {
+    const root = path.join(parent, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "package.json"), JSON.stringify({ name: "checkout-name", packageManager: "yarn@4.0.0", dependencies: { twin: "^1.0.0" } })),
+      // The path of another checkout with the same name, as `/var` and `/private/var` give on macOS.
+      writeFile(path.join(root, "yarn.lock"), `"twin@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "twin@portal:/elsewhere/${name}/packages/twin"\n`),
+    ]);
+    const result = await run(`yarn-checkout-${name}`, root);
+    const twin = result.events.find((event) => event.node?.kind === "external_system" && event.node.display_name === "twin")?.node;
+    assert.match(twin?.properties.locator, /\.\/packages\/twin$/u, name);
+    assert.doesNotMatch(twin.properties.locator, /elsewhere/u, name);
+  }));
 });
 
 test("pnpm peer contexts remain separate lock instances and graph nodes", async () => {
@@ -2285,7 +2527,7 @@ test("references to a workspace package without a located file name the package 
   const lib = target("@demo/lib", "packages/lib/dist/index.js");
   // Each of these searches meets a limit, a `#` target that it does not follow,
   // or a local dependency on an unknown package.
-  const incompleteSearches = new Set(["@demo/lib/many", "aliased", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
+  const incompleteSearches = new Set(["@demo/lib/many", "unbuilt", "#a0", "#a39", "#c0", "#deep"]);
   // One missing condition drops the edge to the file of another one as well.
   const filesWithoutEdge: Record<string, string[]> = {
     "#partial": ["packages/source/index.ts"],
@@ -2337,8 +2579,7 @@ test("references to a workspace package without a located file name the package 
     unnamed: [target("unnamed", "packages/unnamed/index.*", "packages/unnamed/index/index.*")],
     // The dependency has another name than the package at its path.
     "renamed/browser": [target("@demo/lib", "packages/lib/dist/browser.js")],
-    // The worker does not look up the package behind an alias.
-    aliased: [],
+    aliased: [lib],
     // No package is at the path yet.
     unbuilt: [],
     packed: undefined,
@@ -3293,6 +3534,21 @@ test("a package-scoped TypeScript path cannot resolve imports from a different w
   }
 });
 
+test("a hyphenated name in a JSDoc tag keeps the TypeScript semantic graph", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-jsdoc-hyphen-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "jsdoc-hyphen", version: "1.0.0" })),
+    writeFile(path.join(root, "button.ts"), "/** @see aria-pressed */\nexport function press(): void {}\n"),
+    writeFile(path.join(root, "index.ts"), 'import { press } from "./button";\npress();\n'),
+  ]);
+
+  const { events } = await run("jsdoc-hyphen", root);
+  assert.deepEqual(events.flatMap((event) => event.diagnostic?.code ?? []).filter((code) => code.endsWith("_discarded")), []);
+  const calls = events.filter((event) => event.site?.kind === "call").map((event) => event.site);
+  assert.deepEqual(calls.map((site) => [site.specifier, site.resolution_status]), [["press", "resolved"]]);
+});
+
 test("quoted star and equals exports and binding-scheme modules survive semantic refinement", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-quoted-bindings-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -3353,6 +3609,50 @@ test("quoted star and equals exports and binding-scheme modules survive semantic
   ));
   assert.equal(bindingScheme?.evidence[0]?.properties.module_specifier, 'binding:["pkg","X"]');
   assert.equal(bindingScheme?.resolution_status, "external");
+});
+
+test("calls on long expressions keep the TypeScript semantic graph and separate bounded targets", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-long-calls-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const maxChars = 2_048;
+  const prefix = "typescript:stdlib:";
+  const digestLength = "…sha256:".length + 64;
+  const emoji = "\u{1f600}";
+  const joinOf = (length: number): string => `["${"x".repeat(length - '[""].join'.length)}"].join`;
+  const longestUncut = joinOf(maxChars - prefix.length);
+  const oneCharOver = joinOf(maxChars - prefix.length + 1);
+  const sameStart = `${oneCharOver.slice(0, -".join".length)}.concat`;
+  // The limits fall inside the emoji: for the specifier here, and for the target of the next one.
+  const cutInSpecifier = `["${"x".repeat(maxChars - 3)}${emoji}"].join`;
+  const cutInTarget = `["${"x".repeat(maxChars - digestLength - prefix.length - 3)}${emoji}${"x".repeat(digestLength)}"].join`;
+  const callees = [longestUncut, oneCharOver, sameStart, cutInSpecifier, cutInTarget];
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "long-calls", version: "1.0.0" })),
+    writeFile(path.join(root, "text.ts"), callees
+      .map((callee, index) => `export const text${index} = ${callee}("");\n`).join("")),
+  ]);
+
+  const { events } = await run("long-calls", root);
+  assert.deepEqual(events.flatMap((event) => event.diagnostic?.code ?? []).filter((code) => code.endsWith("_discarded")), []);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  const calls = events.filter((event) => event.site?.kind === "call").map((event) => event.site)
+    .sort((left, right) => left.evidence[0].start_line - right.evidence[0].start_line);
+  assert.deepEqual(calls.map((site) => site.specifier), [
+    longestUncut,
+    oneCharOver,
+    sameStart,
+    `${cutInSpecifier.slice(0, maxChars - 1)}\ufffd`,
+    cutInTarget.slice(0, maxChars),
+  ]);
+
+  const targets: string[] = calls.map((site) => names.get(site.target_ids[0]));
+  assert.equal(new Set(targets).size, callees.length);
+  assert.equal(targets[0], `${prefix}${longestUncut}`);
+  for (const target of targets.slice(1)) {
+    assert.equal(target.length, maxChars);
+    assert.match(target.slice(-digestLength), /^…sha256:[0-9a-f]{64}$/u);
+  }
+  assert.ok(targets[4]!.slice(0, -digestLength).endsWith("x\ufffd"));
 });
 
 test("qualified namespace and import-type references resolve the same canonical nested type", async (context) => {
@@ -3442,7 +3742,9 @@ test("Next intercepting routes move to parent/root and root special files become
     "src/app/a/b/@modal/(...)root/page.tsx",
     "src/app/default-mdx/page.mdx",
     "src/proxy.ts",
-    "instrumentation.ts",
+    "src/instrumentation.ts",
+    // Next reads this name only from `src` here, because the routers are there.
+    "instrumentation.js",
   ];
   await Promise.all(files.map((file) => mkdir(path.dirname(path.join(root, file)), { recursive: true })));
   await Promise.all([
@@ -3461,7 +3763,8 @@ test("Next intercepting routes move to parent/root and root special files become
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const routeSites = result.events.filter((event) => event.site?.kind === "route_entry").map((event) => event.site);
   assert.ok(routeSites.some((site) => site.specifier === "/_next/special/proxy" && nodeById.get(site.source)?.display_name === "src/proxy.ts"));
-  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "instrumentation.ts"));
+  assert.ok(routeSites.some((site) => site.specifier === "/_next/special/instrumentation" && nodeById.get(site.source)?.display_name === "src/instrumentation.ts"));
+  assert.ok(!routeSites.some((site) => nodeById.get(site.source)?.display_name === "instrumentation.js"));
 });
 
 test("Next compound pageExtensions remove the full suffix in App and Pages routes", async (context) => {
@@ -3474,7 +3777,7 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
     "app/dashboard/page.page.tsx",
     "app/settings/page.custom",
     "app/ignored/page.tsx",
-    "src/middleware.page.tsx",
+    "middleware.page.tsx",
     "proxy.custom",
     "instrumentation.ts",
   ];
@@ -3510,6 +3813,114 @@ test("Next compound pageExtensions remove the full suffix in App and Pages route
   assert.equal(result.events.at(-1)?.coverage.unsupported_syntax, 0);
   assert.deepEqual(result.events.at(-1)?.coverage.completeness, []);
   assert.ok(!result.events.some((event) => event.site?.kind === "unsupported_route_source"));
+});
+
+test("Next Pages Router API routes resolve their default export handler", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-route-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api", dependencies: { next: "16.5.3" } }),
+    "pages/api/hello.js": "export default function handler(req, res) { res.status(200).json({ ok: true }); }\n",
+    "pages/api/named.js": "export function GET() {}\nexport default function named(req, res) { res.end(); }\n",
+    "pages/api/renamed.js": "function renamed(req, res) { res.end(); }\nexport { renamed as default };\n",
+    "pages/api/service.js": "class Service { service() {} }\nconst service = () => new Service().service();\nexport default service;\n",
+    "pages/api/job.js": "export default function job() { class Job { run() {} } new Job().run(); }\n",
+    "pages/api/anonymous.js": "export default async () => { class Task { start() {} } new Task().start(); };\n",
+    "pages/api/class.js": "export default class Service { handle() {} }\n",
+    "pages/api/typed.ts": "function typed() {}\nexport default (typed as Function) satisfies Function;\n",
+    "pages/api/shared.js": "export { default } from \"../../server/shared\";\n",
+    "server/shared.js": "\n\n\nexport default function shared(req, res) { res.end(); }\n",
+    "app/api/alias/route.js": "function handle() {}\nexport { handle as PUT };\n",
+    "app/api/ok/route.js": "export async function GET() { return Response.json({ ok: true }); }\nexport default function ignored() {}\n",
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-route", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  const edges = events
+    .filter((event) => event.edge?.phase === "semantic" && ["renders", "route_entry"].includes(event.edge.kind))
+    .map((event) => event.edge);
+  assert.deepEqual(edges.map((edge) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`).sort(), [
+    "renders next:app:route:/api/alias -> handle",
+    "renders next:app:route:/api/ok -> GET",
+    "renders next:pages:api-route:/api/hello -> handler",
+    "renders next:pages:api-route:/api/job -> job",
+    "renders next:pages:api-route:/api/named -> named",
+    "renders next:pages:api-route:/api/renamed -> renamed",
+    "renders next:pages:api-route:/api/service -> service",
+    "renders next:pages:api-route:/api/shared -> shared",
+    "renders next:pages:api-route:/api/typed -> typed",
+    "route_entry GET -> next:app:route:/api/ok",
+    "route_entry handle -> next:app:route:/api/alias",
+    "route_entry handler -> next:pages:api-route:/api/hello",
+    "route_entry job -> next:pages:api-route:/api/job",
+    "route_entry named -> next:pages:api-route:/api/named",
+    "route_entry pages/api/anonymous.js -> next:pages:api-route:/api/anonymous",
+    "route_entry pages/api/class.js -> next:pages:api-route:/api/class",
+    "route_entry renamed -> next:pages:api-route:/api/renamed",
+    "route_entry service -> next:pages:api-route:/api/service",
+    "route_entry shared -> next:pages:api-route:/api/shared",
+    "route_entry typed -> next:pages:api-route:/api/typed",
+  ]);
+  // The evidence of a re-exported handler stays inside the file that it names.
+  const reexported = edges.filter((edge) => edge.evidence[0].path === "pages/api/shared.js");
+  assert.deepEqual(reexported.map((edge) => edge.evidence[0].start_line), [1, 1]);
+  // An anonymous function has no name to link, and the class in its body is not the handler.
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code === "web.next_component_export_unresolved").map((event) => event.diagnostic.path),
+    ["pages/api/class.js", "pages/api/anonymous.js"],
+  );
+  // Next also loads the files whose handler has no edge, or comes from another file.
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "loads" && event.edge.phase === "semantic").map((event) => names.get(event.edge.target)).sort(),
+    ["pages/api/anonymous.js", "pages/api/class.js", "pages/api/shared.js"],
+  );
+  // A Pages Router handler branches on the method at run time, so no edge claims one.
+  const methodRenders = edges.filter((edge) => edge.kind === "renders" && JSON.stringify(edge.condition).includes('"next.method"'));
+  assert.deepEqual(methodRenders.map((edge) => names.get(edge.target)).sort(), ["GET", "handle"]);
+});
+
+test("Next keeps its graph when an API route renders a class component", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-api-class-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "next-api-class", dependencies: { next: "16.5.3" } }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "preserve", moduleResolution: "bundler", paths: { "@/*": ["./*"] } } }),
+    "emails/mail.tsx": "export class Mail { render() { return null; } }\n",
+    "pages/api/mail.tsx": 'import { Mail } from "../../emails/mail";\nexport default function mail() { return <Mail />; }\n',
+    "pages/api/alias.tsx": 'import { Mail } from "@/emails/mail";\nexport default function alias() { return <Mail />; }\n',
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("next-api-class", root);
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.code.startsWith("web.next_")).map((event) => [event.diagnostic.code, event.diagnostic.path]).sort(),
+    [
+      ["web.next_component_import_unresolved", "pages/api/alias.tsx"],
+      ["web.next_component_import_unresolved", "pages/api/mail.tsx"],
+    ],
+  );
+});
+
+test("Next resolves a renamed default export of a page without an API route in the project", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-next-renamed-page-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "pages"));
+  await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "next-renamed-page", dependencies: { next: "16.5.3" } }));
+  await writeFile(path.join(root, "pages/index.jsx"), "function Home() { return null; }\nexport { Home as default };\n");
+
+  const { events } = await run("next-renamed-page", root);
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  assert.deepEqual(
+    events.filter((event) => event.edge?.kind === "renders").map((event) => names.get(event.edge.target)),
+    ["Home"],
+  );
 });
 
 test("Astro Markdown and MDX routes report unsupported dependency inventory without parsing their bodies", async (context) => {
@@ -3888,6 +4299,248 @@ test("188-file Next safe scan stays within the product target on regular express
   await assert.rejects(import("node:fs/promises").then(({ stat }) => stat(marker)));
 });
 
+async function writeRepository(prefix: string, files: Record<string, string>): Promise<string> {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+  return root;
+}
+
+function component(name: string): string {
+  return `export default function ${name}() { return null; }\n`;
+}
+
+/** Semantic edges as `kind source -> target`, in sorted order. */
+function semanticEdgeLabels(events: Array<Record<string, any>>, kinds: readonly string[]): string[] {
+  const names = new Map(events.filter((event) => event.node).map((event) => [event.node.id, event.node.display_name]));
+  return events
+    .filter((event) => event.edge?.phase === "semantic" && kinds.includes(event.edge.kind))
+    .map(({ edge }) => `${edge.kind} ${names.get(edge.source)} -> ${names.get(edge.target)}`)
+    .sort();
+}
+
+function diagnosticCodes(events: Array<Record<string, any>>): string[] {
+  return events.filter((event) => event.diagnostic).map((event) => event.diagnostic.code);
+}
+
+test("Next files loaded by name have an incoming edge and wrap every Pages Router page", async (context) => {
+  const root = await writeRepository("depgraph-next-special-files-", {
+    "package.json": JSON.stringify({ name: "next-special", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "app/page.jsx": component("Page"),
+    "app/layout.jsx": component("Root"),
+    "proxy.js": "export function proxy() {}\n",
+    "instrumentation.js": "export function register() {}\n",
+    "instrumentation-client.js": "export function onRouterTransitionStart() {}\n",
+    "mdx-components.jsx": "export function useMDXComponents() { return {}; }\n",
+    "components/shell.jsx": component("Shell"),
+    "pages/_app.jsx": 'import Shell from "../components/shell";\nexport default function App({ Component, pageProps }) { return <Shell><Component {...pageProps} /></Shell>; }\n',
+    "pages/_document.jsx": component("Doc"),
+    "pages/_error.jsx": component("Err"),
+    "pages/about.jsx": component("About"),
+    "pages/docs/_app.jsx": component("NestedIsNotAnApp"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-special-files", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "loads", "parent_route"]), [
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
+    "loads next:root:instrumentation:/_next/special/instrumentation -> instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.jsx",
+    "loads next:root:proxy:/_next/special/proxy -> proxy.js",
+    "parent_route next:app:page:/ -> next:app:layout:/",
+    "parent_route next:pages:_app:/_next/special/_app -> next:pages:_document:/_next/special/_document",
+    "parent_route next:pages:_error:/_next/special/_error -> next:pages:_app:/_next/special/_app",
+    "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
+    "renders App -> Shell",
+    "renders next:app:layout:/ -> Root",
+    "renders next:app:page:/ -> Page",
+    "renders next:pages:_app:/_next/special/_app -> App",
+    "renders next:pages:_document:/_next/special/_document -> Doc",
+    "renders next:pages:_error:/_next/special/_error -> Err",
+    "renders next:pages:page:/about -> About",
+  ]);
+  const routeIds = new Set(events
+    .filter((event) => event.node?.kind === "route" && String(event.node.properties.pattern).startsWith("/_next/special/"))
+    .map((event) => event.node.id));
+  assert.equal(routeIds.size, 7);
+  // Special files have no URL, so the URL hierarchy does not contain them.
+  assert.deepEqual(events.filter((event) => event.edge?.kind === "parent_route" && routeIds.has(event.edge.source)), []);
+});
+
+test("Next files below pages keep the Pages Router when their path contains an app directory", async (context) => {
+  const root = await writeRepository("depgraph-next-pages-app-directory-", {
+    "packages/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "packages/app/pages/_app.jsx": component("App"),
+    "packages/app/pages/app/settings.jsx": component("Settings"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-pages-app-directory", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["parent_route"]), [
+    "parent_route next:pages:page:/app/settings -> next:pages:_app:/_next/special/_app",
+  ]);
+});
+
+test("Next route groups and special files follow the router directory, not the names around it", async (context) => {
+  const root = await writeRepository("depgraph-next-router-directory-", {
+    "apps/app/package.json": JSON.stringify({ name: "site", dependencies: { next: "16.5.3" } }),
+    "apps/app/instrumentation-client.js": "export function onRouterTransitionStart() {}\n",
+    "apps/app/src/app/(shop)/layout.jsx": component("Shop"),
+    "apps/app/src/app/(shop)/cart/page.jsx": component("Cart"),
+    "apps/app/src/app/(blog)/layout.jsx": component("Blog"),
+    "apps/app/src/app/(blog)/news/page.jsx": component("News"),
+    "apps/app/src/pages/_app/index.jsx": component("App"),
+    "apps/app/src/pages/_document.jsx": component("Doc"),
+    "apps/app/src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-router-directory", root);
+  const routes = new Map(events.filter((event) => event.node?.kind === "route").map((event) => [event.node.id, event.node]));
+  const parentFiles = events
+    .filter((event) => event.edge?.kind === "parent_route" && event.edge.phase === "semantic")
+    .map(({ edge }) => [edge.source, edge.target].map((id) => routes.get(id)?.properties.source_path.replace("apps/app/src/", "")).join(" -> "))
+    .sort();
+  assert.deepEqual(parentFiles, [
+    "app/(blog)/news/page.jsx -> app/(blog)/layout.jsx",
+    "app/(shop)/cart/page.jsx -> app/(shop)/layout.jsx",
+    "pages/_app/index.jsx -> pages/_document.jsx",
+    "pages/about.jsx -> pages/_app/index.jsx",
+  ]);
+  // Next loads this file in the browser only.
+  const clientLoads = events.filter((event) => event.edge?.kind === "loads" && routes.get(event.edge.source)?.properties.source_path.endsWith("instrumentation-client.js"));
+  assert.deepEqual(clientLoads.map(({ edge }) => [edge.environment, routes.get(edge.source)?.properties.environment]), [["browser", "browser"]]);
+});
+
+test("Next loads a wrapped _app, and root files only from the directory that holds the routers", async (context) => {
+  const root = await writeRepository("depgraph-next-root-files-", {
+    "package.json": JSON.stringify({ name: "next-root-files", dependencies: { next: "16.5.3" } }),
+    "proxy.js": "export function proxy() {}\n",
+    "instrumentation-client.js": "export {};\n",
+    "mdx-components.jsx": "export function useMDXComponents() { return {}; }\n",
+    "src/mdx-components.tsx": "export function useMDXComponents() { return {}; }\n",
+    "src/instrumentation.js": "export function register() {}\n",
+    "src/pages/_app.jsx": "const wrap = (value) => value;\nfunction MyApp() { return null; }\nexport default wrap(MyApp);\n",
+    "src/pages/about.jsx": component("About"),
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-root-files", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads", "parent_route"]), [
+    "loads next:pages:_app:/_next/special/_app -> src/pages/_app.jsx",
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.js",
+    "loads next:root:instrumentation:/_next/special/instrumentation -> src/instrumentation.js",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.jsx",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> src/mdx-components.tsx",
+    "parent_route next:pages:page:/about -> next:pages:_app:/_next/special/_app",
+  ]);
+  // Wrapping the App is common, so it must not mark the whole profile as incomplete.
+  assert.ok(!diagnosticCodes(events).includes("web.next_component_export_unresolved"));
+});
+
+test("Next pages use _document as the parent when there is no _app", async (context) => {
+  const root = await writeRepository("depgraph-next-document-only-", {
+    "package.json": JSON.stringify({ name: "next-document", dependencies: { next: "16.5.3" } }),
+    "src/pages/_document.tsx": component("Doc"),
+    "src/pages/blog/[slug].tsx": component("Post"),
+    "src/pages/api/hello.ts": "export default function handler() {}\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-document-only", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["parent_route"]), [
+    "parent_route next:pages:page:/blog/$slug -> next:pages:_document:/_next/special/_document",
+  ]);
+});
+
+test("Next routes load entry files that only re-export or wrap a component", async (context) => {
+  const root = await writeRepository("depgraph-next-route-loads-", {
+    "package.json": JSON.stringify({ name: "next-loads", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "lib/view.jsx": "export default function View() { return null; }\nexport function GET() {}\nexport function POST() {}\n",
+    "app/reexport/page.jsx": 'export { default } from "../../lib/view";\n',
+    "app/api/reexport/route.js": 'export { GET, POST } from "../../../lib/view";\n',
+    "app/anonymous/page.jsx": "export default () => null;\n",
+    "app/api/handlers/route.js": "const handlers = {};\nexport const { GET, POST } = handlers;\n",
+    "app/declared/page.jsx": "export default function Declared() { return null; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-route-loads", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads"]), [
+    "loads next:app:page:/anonymous -> app/anonymous/page.jsx",
+    "loads next:app:page:/reexport -> app/reexport/page.jsx",
+    "loads next:app:route:/api/handlers -> app/api/handlers/route.js",
+    "loads next:app:route:/api/reexport -> app/api/reexport/route.js",
+  ]);
+});
+
+test("Next keeps the semantic graph when two files claim the same special route", async (context) => {
+  const root = await writeRepository("depgraph-next-duplicate-app-", {
+    "package.json": JSON.stringify({ name: "next-duplicate", dependencies: { next: "16.5.3" } }),
+    "pages/_app.js": "export default function OldApp() { return null; }\n",
+    "pages/_app.tsx": "export default function NewApp() { return null; }\n",
+    "pages/index.tsx": "export default function Home() { return null; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-duplicate-app", root);
+  assert.ok(!diagnosticCodes(events).includes("web.next_semantic_delta_discarded"));
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "parent_route"]), [
+    "parent_route next:pages:page:/ -> next:pages:_app:/_next/special/_app",
+    "renders next:pages:_app:/_next/special/_app -> NewApp",
+    "renders next:pages:_app:/_next/special/_app -> OldApp",
+    "renders next:pages:page:/ -> Home",
+  ]);
+});
+
+test("Next resolves a class component to the class instead of its methods", async (context) => {
+  const root = await writeRepository("depgraph-next-class-component-", {
+    "package.json": JSON.stringify({ name: "next-class", dependencies: { next: "16.5.3", react: "19.3.1" } }),
+    "components/shell.jsx": "export default function Shell() { return null; }\n",
+    "pages/local.jsx": "export default function Local() { class NotFound extends Error { describe() {} } function helper() {} const onClick = () => {}; return new NotFound() && null; }\n",
+    "pages/_document.jsx": 'import Document from "next/document";\nexport default class MyDocument extends Document { static async getInitialProps() { return {}; } render() { return null; } }\n',
+    "pages/_app.jsx": 'import { Component } from "react";\nimport Shell from "../components/shell";\nclass MyApp extends Component { componentDidMount() {} render() { const renderShell = () => <Shell />; return renderShell(); } }\nexport default MyApp;\n',
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-class-component", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["renders", "loads", "declared_in"]), [
+    "declared_in Local -> pages/local.jsx",
+    "declared_in MyApp -> pages/_app.jsx",
+    "declared_in MyDocument -> pages/_document.jsx",
+    "declared_in Shell -> components/shell.jsx",
+    "renders MyApp -> Shell",
+    "renders next:pages:_app:/_next/special/_app -> MyApp",
+    "renders next:pages:_document:/_next/special/_document -> MyDocument",
+    "renders next:pages:page:/local -> Local",
+  ]);
+  assert.ok(!diagnosticCodes(events).includes("web.next_component_export_unresolved"));
+});
+
+test("Next loads special files only from the places and extensions it reads", async (context) => {
+  const root = await writeRepository("depgraph-next-special-places-", {
+    "package.json": JSON.stringify({ name: "next-places", dependencies: { next: "16.5.3" } }),
+    "next.config.mjs": "export default { pageExtensions: ['page.tsx'] };\n",
+    "app/page.page.tsx": "export default function Page() { return null; }\n",
+    "app/dashboard/proxy.page.tsx": "export function proxy() {}\n",
+    "app/dashboard/instrumentation.page.tsx": "export function register() {}\n",
+    "proxy.page.tsx": "export function proxy() {}\n",
+    "instrumentation.ts": "export function register() {}\n",
+    "instrumentation-client.ts": "export function onRouterTransitionStart() {}\n",
+    "mdx-components.tsx": "export function useMDXComponents() { return {}; }\n",
+  });
+  context.after(async () => rm(root, { recursive: true, force: true }));
+
+  const { events } = await run("next-special-places", root);
+  assert.deepEqual(semanticEdgeLabels(events, ["loads"]), [
+    "loads next:root:instrumentation-client:/_next/special/instrumentation-client -> instrumentation-client.ts",
+    "loads next:root:mdx-components:/_next/special/mdx-components -> mdx-components.tsx",
+    "loads next:root:proxy:/_next/special/proxy -> proxy.page.tsx",
+  ]);
+});
+
 test("worker reports usage errors on stderr without protocol output", async () => {
   await assert.rejects(
     execute(process.execPath, [worker, "--scan-id", "missing-root"]),
@@ -3978,4 +4631,111 @@ test("TanStack slash navigation resolves with a base path and either registered 
     assert.equal(sites.length, 3);
     assert.ok(sites.every((site) => site.resolution_status === "resolved"), registered);
   }
+});
+
+test("Astro processed scripts and template expressions reach the files they load", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-scripts-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "site", private: true, workspaces: ["packages/*"], dependencies: { astro: "7.5.3", "@site/env": "workspace:*", "@site/server-only": "workspace:*", "@site/browser-only": "workspace:*" }, imports: { "#client": { browser: "./src/scripts/client.ts" } } }),
+    "src/scripts/client.ts": "export {};\n",
+    "packages/docs/package.json": JSON.stringify({ name: "@site/docs", version: "1.0.0", dependencies: { astro: "7.5.3" } }),
+    "packages/docs/public/analytics.js": "",
+    "packages/docs/src/scripts/entry.ts": 'import "/shared/setup";\n',
+    // The root is also an Astro project, but the package is closer to its own source.
+    "astro.config.mjs": "export default {};\n",
+    "src/scripts/entry.ts": "export {};\n",
+    "shared/setup.ts": "export {};\n",
+    // This manifest only configures its directory.
+    "packages/docs/src/pages/package.json": JSON.stringify({ type: "module" }),
+    "packages/docs/src/pages/index.astro": '<script src="/src/scripts/entry.ts"></script>\n<script src="/analytics.js"></script>\n',
+    // This project has no manifest of its own.
+    "examples/basic/astro.config.mjs": "export default {};\n",
+    "examples/basic/src/scripts/card.ts": "export {};\n",
+    "examples/basic/src/pages/index.astro": '<script src="/src/scripts/card.ts"></script>\n',
+    "packages/browser-only/package.json": JSON.stringify({ name: "@site/browser-only", version: "1.0.0", exports: { ".": { browser: "./index.js" } } }),
+    "packages/browser-only/index.js": "export {};\n",
+    "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }),
+    "packages/env/package.json": JSON.stringify({ name: "@site/env", version: "1.0.0", exports: { ".": { browser: "./browser.js", node: "./server.js" } } }),
+    "packages/server-only/package.json": JSON.stringify({ name: "@site/server-only", version: "1.0.0", exports: { ".": { browser: null, node: "./index.js" } } }),
+    "packages/server-only/index.js": "export {};\n",
+    "packages/env/browser.js": "export const env = 'browser';\n",
+    "packages/env/server.js": "export const env = 'server';\n",
+    "src/scripts/track.ts": "export const track = () => {};\n",
+    "src/scripts/card.ts": "console.log('card');\n",
+    "src/scripts/alias.ts": "console.log('alias');\n",
+    "src/scripts/lazy.ts": "export const lazy = 1;\n",
+    "packages/duplicate-a/package.json": JSON.stringify({ name: "@site/duplicate", version: "1.0.0", exports: { ".": { browser: "./browser.js", node: "./server.js" } } }),
+    "packages/duplicate-a/browser.js": "export {};\n",
+    "packages/duplicate-a/server.js": "export {};\n",
+    "packages/duplicate-b/package.json": JSON.stringify({ name: "@site/duplicate", version: "1.0.0", exports: { ".": "./missing.js" } }),
+    "src/scripts/inline.ts": "export {};\n",
+    "src/components/Card.astro": '<b>card</b>\n<script src="../scripts/card.ts"></script>\n<script src="@/scripts/alias.ts"></script>\n',
+    "src/pages/index.astro": [
+      "---",
+      'import Card from "../components/Card.astro";',
+      "---",
+      "<Card />",
+      '<p>{(await import("../scripts/lazy")).lazy}</p>',
+      "<script>",
+      '  import { track } from "../scripts/track";',
+      '  import { env } from "@site/env";',
+      '  import "@site/server-only";',
+      '  import "@site/browser-only";',
+      '  import "@site/duplicate";',
+      '  import "#client";',
+      "  track(env);",
+      "</script>",
+      '<script is:inline>import "../scripts/inline";</script>',
+    ].join("\n"),
+  };
+  for (const [file, source] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), source);
+  }
+
+  const { events } = await run("astro-scripts", root);
+  const paths = new Map(events.filter((event) => event.node?.kind === "file").map((event) => [event.node.id, event.node.properties.path]));
+  const sourceEdges = events
+    .filter((event) => event.edge?.phase === "source" && String(paths.get(event.edge.source)).endsWith(".astro") && paths.has(event.edge.target))
+    .map(({ edge }) => ({ edge, label: `${edge.kind} ${paths.get(edge.source)} -> ${paths.get(edge.target)}` }));
+  assert.deepEqual(sourceEdges.map(({ label }) => label).sort(), [
+    "imports src/pages/index.astro -> packages/env/browser.js",
+    "imports src/pages/index.astro -> src/components/Card.astro",
+    "imports src/pages/index.astro -> src/scripts/track.ts",
+    "lazy_imports src/pages/index.astro -> src/scripts/lazy.ts",
+    "side_effect_imports examples/basic/src/pages/index.astro -> examples/basic/src/scripts/card.ts",
+    "side_effect_imports packages/docs/src/pages/index.astro -> packages/docs/src/scripts/entry.ts",
+    "side_effect_imports src/components/Card.astro -> src/scripts/alias.ts",
+    "side_effect_imports src/components/Card.astro -> src/scripts/card.ts",
+    "side_effect_imports src/pages/index.astro -> packages/browser-only/index.js",
+    "side_effect_imports src/pages/index.astro -> packages/duplicate-a/browser.js",
+    "side_effect_imports src/pages/index.astro -> src/scripts/client.ts",
+  ]);
+  // The application can also be rooted at the repository.
+  assert.ok(events.some((event) => (
+    event.edge?.kind === "side_effect_imports" && paths.get(event.edge.source) === "packages/docs/src/scripts/entry.ts" && paths.get(event.edge.target) === "shared/setup.ts"
+  )));
+  const edgesTo = (target: string) => sourceEdges.filter(({ edge }) => paths.get(edge.target) === target).map(({ edge }) => edge);
+  assert.deepEqual(edgesTo("src/scripts/lazy.ts").map((edge) => edge.environment), ["server"]);
+  // Two packages have this name, and leaving out the server files does not tell which one is meant.
+  assert.deepEqual(edgesTo("packages/duplicate-a/browser.js").map((edge) => edge.resolution_status), ["candidates"]);
+  const browserOnly = sourceEdges.filter(({ edge }) => /(?:track|card|alias|client|env\/browser|browser-only\/index)\.[jt]s$/u.test(paths.get(edge.target)));
+  assert.equal(browserOnly.length, 7);
+  for (const { edge, label } of browserOnly) {
+    assert.equal(edge.environment, "browser", label);
+    assert.equal(edge.resolution_status, "resolved", label);
+    assert.equal(edge.precision, "exact", label);
+    assert.ok(edge.condition.conditions.some((condition: Record<string, unknown>) => (
+      condition.op === "eq" && condition.key === "environment" && condition.value === "browser"
+    )), label);
+  }
+  const serverOnly = events.filter((event) => event.site?.kind === "side_effect_import" && event.site.specifier === "@site/server-only").map((event) => event.site);
+  assert.deepEqual(serverOnly.map((site) => [site.resolution_status, site.reason]), [["unresolved", "package_subpath_blocked"]]);
+  assert.deepEqual(
+    events.filter((event) => event.diagnostic?.severity === "warning").map((event) => event.diagnostic.code)
+      // This one depends on the Node.js that runs the test.
+      .filter((code) => code !== "web.best_effort_node_version"),
+    [],
+  );
 });

@@ -140,7 +140,8 @@ meaningful fingerprint change. Changing hotspot weights changes the finding ID
 and collection digest as well as the fingerprint; this is intentional
 fail-closed provenance, rather than an in-place baseline change. Issue #440
 bumped the analyzer version to `1.0.2`. The subsequent non-unused confidence
-guard fix used `1.0.3`, and adapter-scoped dependency coverage uses `1.0.4`.
+guard fix used `1.0.3`, adapter-scoped dependency coverage used `1.0.4`, and the
+fixes to dependency and entry-point detection after v0.8.0 use `1.0.5`.
 Operators that want a clean baseline may regenerate fingerprints, while
 retaining old records is safe because matching
 continues by stable ID and no automatic rewrite is performed.
@@ -229,6 +230,19 @@ Hard blockers: `public-surface`, `entry-point`, `dynamic-loading`,
 `incomparable-profile-matrix`, `incomparable-coverage`,
 `incomparable-policy`, `incomparable-contract`.
 
+`entry-point` covers what runs or is read without an import. For Python these are
+`pyproject.toml`, `setup.cfg`, and `requirements*.txt`; `__init__.py`,
+`__init__.pyi`, `__main__.py`, and `setup.py`; and the files that a manifest declares in
+`project.scripts`, `project.gui-scripts`, `project.entry-points`,
+`tool.poetry.scripts`, or `tool.poetry.plugins`, which the worker marks with
+`file.properties.entry_point`. The Web worker sets the same property on the
+JavaScript and TypeScript Worker entries that a Cloudflare configuration names:
+`main` and `env.<name>.main` in a `wrangler.json`, `wrangler.jsonc`, or
+`wrangler.toml` inside the package of the entry or in a directory above it, and
+a literal `entrypoint` in a `cloudflare.config.ts` of the same package. Test code, meaning `file.properties.test` or a
+`conftest.py`, carries the same blocker, but it is not a public surface for
+`health_audit`.
+
 Score-layer blockers (`churn-unavailable`, `runtime-not-observed`) degrade
 that layer to zero and do not, by themselves, invent a `confirmed` unused
 finding.
@@ -256,12 +270,19 @@ into ranges whose estimated load, index, and analysis work fits the unchanged
 per-phase budget of 1,000,000 steps (`MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS`).
 The planner itself is bounded by `MAX_HEALTH_PLANNER_ROWS` (4,000,000 rows) and
 `MAX_HEALTH_RANGES` (256); exceeding either is `RESOURCE_EXHAUSTED`, never a
-partial plan. The temporary site-target projection the planner and the range
-loader seek through counts toward the same row bound: it is filled in batches
-of sites whose target rows are charged before they are inserted, cancellation
-is polled between batches, and a projection that does not fit is dropped rather
-than left on the connection. The plan digest binds identity, limits,
-statistics, and range boundaries.
+partial plan. The planner counts the sites of every target in one pass over the
+sites; each target counts toward the same row bound and polls cancellation, and
+a pass that does not fit leaves nothing on the connection. The plan digest binds
+identity, limits, statistics, and range boundaries.
+
+`HealthRangeReader` loads the ranges. The rows that reach one range lie anywhere
+in their tables, so it passes over the edges and the sites once for several
+planned ranges and keeps their stored rows until each range is analyzed: about
+256 MiB at most besides the next range. A range that few rows reach is read
+through the index of the edge targets and a list of the site targets instead,
+and so is one that more rows reach than its budget covers. When the analysis of
+a loaded range overruns, its halves are taken from the loaded records and count
+as if they were loaded again.
 
 Execution charges four independent budgets of the same size: the snapshot-wide
 context (profiles, profile matrix, coverage, coverage-omitted paths, Go
@@ -277,6 +298,39 @@ Dependency loading selects the references that can match a declaration before
 materializing edges. It reads node metadata and manifest sites, resolves the
 requested Go module paths, and loads usage edges by matching target or import
 site. Matching uses exact package names and slash-delimited Go module prefixes.
+An external Cargo node carries no package name, so a dependency on one is matched
+by the node it resolves to, which covers `package = "…"` renames, and by the crate
+that Rust HIR names on an external path or that a qualified macro, derive, or
+attribute path starts with (`log::info!`, `serde::Serialize`). The expansion of a
+macro stays unresolved. Cargo usage is matched across the whole graph: a dependency
+that one crate uses is not reported for another crate that declares it under the
+same name or resolves it to the same node.
+
+The Rust worker does not record every path into an external crate. A path without a
+`use`, such as `hex::encode(…)`, is a usage only when HIR resolves it, which it does
+not do for build scripts, and a crate whose library name differs from its package
+name is not matched. So a used Cargo dependency can still be reported as unused, and
+an external one is never reported as `test-only-dependency`.
+
+An external Python node carries no package name either, so a Python dependency is
+matched only by the node it resolves to: the distribution whose normalized name an
+import has. The analyzer knows neither the modules nor the commands that a
+distribution provides, so `unused-dependency` and `test-only-dependency` of Python
+always carry `incomplete-coverage`. Projects share the node of a distribution, so one
+that a project uses is not reported for another that declares it. An entry of
+`requirements*.txt` is never reported as `test-only-dependency`, because the file does
+not say what is only for development.
+
+A Web import of a workspace package ends at a file of the package, or at an unknown
+target before the package is built, and not at the package. It is a usage of the
+declared package that its specifier names, such as `@scope/name` in
+`@scope/name/button`, when its target is unknown or below the directory of that
+package. A computed specifier and a path alias or a `#` subpath that does not name the
+package are not usages, and neither is a relative path into the package, because it
+does not need the declaration. An import from inside that directory is one only when
+the importing package declares the dependency; otherwise the package imports itself.
+Usage is matched across the whole graph here too.
+
 An iterative traversal retains every structural ancestor needed to determine
 the usage owner's manifest scope, including ambiguous parents and cycles.
 Distinct manifest paths and content hashes remain available for discovery and
@@ -302,7 +356,9 @@ digest, the range's first and last subject IDs, the shared-context digest, the
 analyzer version, and the finding-contract version; a foreign or stale key is a
 miss, an unwritable checkpoint directory degrades to no checkpoints, and reuse
 never changes a finding, fingerprint, or collection digest. Resume therefore
-reuses completed ranges and recomputes the rest.
+reuses completed ranges and recomputes the rest. A range that was split leaves a
+`.overrun.json` file under the same key, so that a later request splits it
+without analyzing it first; it only saves time.
 
 Ranges that fail after the maximum re-split depth, or ranges left unanalysed by
 cancellation, make the collection fail closed with `RESOURCE_EXHAUSTED` /
@@ -400,6 +456,22 @@ the same way as a mismatched or unavailable manifest. Drift adds
 `manifest-drift` and forces `indeterminate`. Reads use the repository's
 bounded, no-follow file primitive so symlink components and read-time swaps
 fail closed. The digest enters the collection digest and pagination cursor.
+
+The manifest of a declaration is the `manifest_path` of its package node. A
+Python directory can hold `pyproject.toml`, `setup.cfg`, and several
+`requirements*.txt` files, so its package node has none and the evidence path of
+the site names the manifest. A Python manifest that declared nothing at scan time has
+no such site, so its file node names it. It is compared only when its content has
+changed since the scan: the worker has read or rejected the recorded content. These
+manifests have their own bounds of 1,024 files and 16 MiB, and the ones that do not fit
+are not compared, so configuration files of tools do not fail the request.
+
+`manifest-mismatch` compares both directions: a site whose name the manifest no
+longer declares, and a declaration without a site. Only the sections that workers
+record sites for are compared, so `devDependencies` of `package.json` and the
+inheritable `[workspace.dependencies]` of `Cargo.toml` are not. A dependency that
+moved to one of them after the scan is reported until the next scan, like one that
+was removed.
 
 ### Audit snapshot pair
 

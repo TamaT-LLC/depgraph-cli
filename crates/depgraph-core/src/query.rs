@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use depgraph_protocol::canonical_json;
 use depgraph_protocol::{Condition, stable_id_from_value};
 use depgraph_store::{
-    DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphTopology, NodeRecord,
-    PhaseCoverageRecord, ProfileCorrelationRecord, ProfileMatrixRecord, SiteRecord,
-    phase_coverage_for_effective_profile, runtime_context_for_edge,
+    DiagnosticRecord, EdgeRecord, EvidenceRecord, GraphSnapshot, GraphTopology, ListedSite,
+    NodeCandidates, NodeColumns, NodeRecord, PhaseCoverageRecord, ProfileCorrelationRecord,
+    ProfileMatrixRecord, QueryGraphSource, SiteRecord, phase_coverage_for_effective_profile,
+    runtime_context_for_edge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -314,6 +315,22 @@ pub fn traversal_page_items(result: &TraversalResult) -> Result<Vec<TraversalPag
         .collect()
 }
 
+/// As [`unresolved_summary`], without the complete results.
+pub(crate) fn unresolved_summary_of_listed(sites: &[ListedSite]) -> InteractiveQuerySummary {
+    summarize_query_items(
+        sites.iter().map(|_| "unresolved"),
+        sites
+            .iter()
+            .flat_map(|site| site.phases.iter().map(|phase| &**phase)),
+        sites.iter().map(|site| site.profile_id.as_str()),
+        sites.iter().map(|site| site.kind.as_str()),
+        sites
+            .iter()
+            .map(|site| site.reason.as_deref().unwrap_or("unspecified")),
+        sites.len(),
+    )
+}
+
 pub fn unresolved_summary(result: &[UnresolvedResult]) -> InteractiveQuerySummary {
     summarize_query_items(
         result
@@ -367,6 +384,53 @@ fn bounded_count_summary<'a>(values: impl Iterator<Item = &'a str>) -> QueryCoun
     }
 }
 
+/// The items of a result from `offset` on. The others are only counted.
+#[derive(Debug, Clone)]
+pub struct InteractiveQueryWindow<'a, T> {
+    pub items: &'a [T],
+    pub offset: usize,
+    pub total: usize,
+}
+
+impl<'a, T> InteractiveQueryWindow<'a, T> {
+    #[must_use]
+    pub const fn whole(items: &'a [T]) -> Self {
+        Self {
+            items,
+            offset: 0,
+            total: items.len(),
+        }
+    }
+}
+
+/// What a cursor of an interactive query belongs to.
+fn interactive_query_context_digest(
+    command: &str,
+    scan_id: &str,
+    snapshot_id: &str,
+    context: &Value,
+) -> String {
+    stable_id_from_value(
+        "interactive-query-context",
+        &json!({
+            "contract_version": INTERACTIVE_QUERY_PAGE_CONTRACT_VERSION,
+            "command": command,
+            "scan_id": scan_id,
+            "snapshot_id": snapshot_id,
+            "context": context,
+        }),
+    )
+}
+
+/// The number of items before the page that `cursor` claims to be of. Only
+/// building the page checks the cursor and reports a wrong one.
+#[must_use]
+pub fn interactive_query_offset(cursor: Option<&str>) -> usize {
+    cursor
+        .and_then(|cursor| cursor.split('.').nth(1)?.parse().ok())
+        .unwrap_or(0)
+}
+
 pub fn paginate_interactive_query<T>(
     items: &[T],
     summary: InteractiveQuerySummary,
@@ -375,31 +439,45 @@ pub fn paginate_interactive_query<T>(
 where
     T: Clone + Serialize,
 {
+    paginate_interactive_query_window(InteractiveQueryWindow::whole(items), summary, request)
+}
+
+/// As [`paginate_interactive_query`], for a result of which only the items of
+/// the page are at hand: the window starts at the page or before it.
+pub fn paginate_interactive_query_window<T>(
+    window: InteractiveQueryWindow<'_, T>,
+    summary: InteractiveQuerySummary,
+    request: InteractiveQueryPageRequest<'_>,
+) -> Result<InteractiveQueryPage<T>>
+where
+    T: Clone + Serialize,
+{
     validate_interactive_query_bounds(request.max_items, request.max_bytes, None)?;
-    let context_digest = stable_id_from_value(
-        "interactive-query-context",
-        &json!({
-            "contract_version": INTERACTIVE_QUERY_PAGE_CONTRACT_VERSION,
-            "command": request.command,
-            "scan_id": request.scan_id,
-            "snapshot_id": request.snapshot_id,
-            "context": request.context,
-        }),
+    let context_digest = interactive_query_context_digest(
+        request.command,
+        request.scan_id,
+        request.snapshot_id,
+        request.context,
     );
     let offset = request
         .cursor
         .map(|cursor| decode_interactive_query_cursor(cursor, &context_digest))
         .transpose()?
         .unwrap_or(0);
-    if offset > items.len() {
+    let total = window.total;
+    if offset > total {
         bail!("interactive query cursor is beyond the available canonical result");
     }
 
-    let maximum_count = request.max_items.min(items.len() - offset);
+    let maximum_count = request.max_items.min(total - offset);
+    let items = offset
+        .checked_sub(window.offset)
+        .and_then(|start| window.items.get(start..start + maximum_count))
+        .context("the items of an interactive query page are missing")?;
     let mut item_prefix_bytes = Vec::with_capacity(maximum_count + 1);
     item_prefix_bytes.push(0_usize);
     let mut running_bytes = 0_usize;
-    for item in &items[offset..offset + maximum_count] {
+    for item in items {
         let item_len = canonical_serialized_len(item)?;
         running_bytes = running_bytes.saturating_add(item_len);
         item_prefix_bytes.push(running_bytes);
@@ -413,7 +491,7 @@ where
     };
 
     let maximum_bytes = measure_interactive_query_page_bytes(
-        items.len(),
+        total,
         &summary,
         &request,
         &context_digest,
@@ -429,7 +507,7 @@ where
         while low < high {
             let count = low + (high - low).div_ceil(2);
             let bytes = measure_interactive_query_page_bytes(
-                items.len(),
+                total,
                 &summary,
                 &request,
                 &context_digest,
@@ -446,9 +524,9 @@ where
         }
     }
 
-    let remaining_item_exceeds_budget = low == 0 && offset < items.len();
+    let remaining_item_exceeds_budget = low == 0 && offset < total;
     let final_bytes = measure_interactive_query_page_bytes(
-        items.len(),
+        total,
         &summary,
         &request,
         &context_digest,
@@ -463,12 +541,12 @@ where
         );
     }
     let mut page = build_interactive_query_page(
-        items,
+        &items[..low],
+        total,
         &summary,
         &request,
         &context_digest,
         offset,
-        low,
         remaining_item_exceeds_budget,
     );
     page.serialized_output_bytes = final_bytes;
@@ -649,18 +727,19 @@ fn interactive_page_diagnostics(
 
 fn build_interactive_query_page<T>(
     items: &[T],
+    total_len: usize,
     summary: &InteractiveQuerySummary,
     request: &InteractiveQueryPageRequest<'_>,
     context_digest: &str,
     offset: usize,
-    count: usize,
     remaining_item_exceeds_budget: bool,
 ) -> InteractiveQueryPage<T>
 where
     T: Clone,
 {
+    let count = items.len();
     let page_end = offset + count;
-    let output_truncated = page_end < items.len();
+    let output_truncated = page_end < total_len;
     let complete = request.traversal_complete && !output_truncated;
     let diagnostics = interactive_page_diagnostics(
         request,
@@ -686,7 +765,7 @@ where
         summary: summary.clone(),
         diagnostics,
         next_cursor,
-        items: items[offset..page_end].to_vec(),
+        items: items.to_vec(),
     }
 }
 
@@ -835,14 +914,21 @@ impl GraphQueryFilter {
             && self.environments.is_empty()
     }
 
+    /// Whether an edge of this phase and profile can match the filter.
+    pub(crate) fn allows_phase_and_profile(&self, phase: &str, profile_id: &str) -> bool {
+        filter_allows(&self.phases, phase) && filter_allows(&self.profiles, profile_id)
+    }
+
+    /// Whether the filter reads the runtime evidence of an edge.
+    pub(crate) fn needs_runtime_context(&self) -> bool {
+        !self.sessions.is_empty() || !self.environments.is_empty()
+    }
+
     pub fn matches_edge(&self, snapshot: &GraphSnapshot, edge: &EdgeRecord) -> bool {
-        if !self.phases.is_empty() && self.phases.binary_search(&edge.phase).is_err() {
+        if !self.allows_phase_and_profile(&edge.phase, &edge.profile_id) {
             return false;
         }
-        if !self.profiles.is_empty() && self.profiles.binary_search(&edge.profile_id).is_err() {
-            return false;
-        }
-        if self.sessions.is_empty() && self.environments.is_empty() {
+        if !self.needs_runtime_context() {
             return true;
         }
         if edge.phase != "runtime" {
@@ -1002,13 +1088,21 @@ pub(crate) fn file_selector_path(
     }
 }
 
-pub(crate) fn resolve_selector_bounded_cancellable(
-    snapshot: &GraphSnapshot,
-    selector: &str,
-    maximum_work: usize,
-    is_cancelled: &mut impl FnMut() -> bool,
-) -> Result<NodeRecord> {
-    let (kind, query) = selector
+/// Whether the sorted `values` of a filter name `value`.
+pub(crate) fn filter_names(values: &[String], value: &str) -> bool {
+    values
+        .binary_search_by(|item| item.as_str().cmp(value))
+        .is_ok()
+}
+
+/// Like [`filter_names`], for a filter that allows everything when it is empty.
+pub(crate) fn filter_allows(values: &[String], value: &str) -> bool {
+    values.is_empty() || filter_names(values, value)
+}
+
+/// The kind of a selector (`bare` without a prefix) and what follows it.
+fn split_selector(selector: &str) -> (&str, &str) {
+    selector
         .split_once(':')
         .filter(|(prefix, _)| {
             matches!(
@@ -1016,7 +1110,75 @@ pub(crate) fn resolve_selector_bounded_cancellable(
                 "id" | "path" | "file" | "package" | "route" | "symbol" | "type"
             )
         })
-        .unwrap_or(("bare", selector));
+        .unwrap_or(("bare", selector))
+}
+
+/// The kinds of the nodes that a selector of this kind names, or `None` for
+/// every kind.
+fn selector_node_kinds(selector_kind: &str) -> Option<&'static [&'static str]> {
+    match selector_kind {
+        "package" => Some(&["package_instance", "external_system"]),
+        "route" => Some(&["route"]),
+        "path" | "file" => Some(&["file"]),
+        "symbol" => Some(&["symbol"]),
+        "type" => Some(&["type"]),
+        _ => None,
+    }
+}
+
+/// Every node that [`resolve_selector_among`] can choose or name for `selector`,
+/// and possibly others. So what matches there has to be kept here.
+pub(crate) fn load_selector_candidates(
+    source: &QueryGraphSource<'_>,
+    selector: &str,
+) -> Result<Vec<NodeRecord>> {
+    let (kind, query) = split_selector(selector);
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind == "id" {
+        return source.nodes_by_id([query]);
+    }
+    let is_named = |node: &NodeColumns<'_>| {
+        [node.id, node.locator, node.display_name]
+            .iter()
+            .any(|name| name.contains(query))
+    };
+    let Some(kinds) = selector_node_kinds(kind) else {
+        return source.nodes(NodeCandidates::Any, is_named);
+    };
+    let locator = selector.trim();
+    let property = match kind {
+        "package" => query.rsplit_once('@').map_or(query, |(name, _)| name),
+        _ => query,
+    };
+    source.nodes(NodeCandidates::OfKinds { kinds, locator }, |node| {
+        kind == "file"
+            || node.locator == locator
+            || is_named(node)
+            // An equal property is stored either literally or with escapes.
+            || node.properties_json.contains(property)
+            || node.properties_json.contains('\\')
+    })
+}
+
+pub(crate) fn resolve_selector_bounded_cancellable(
+    snapshot: &GraphSnapshot,
+    selector: &str,
+    maximum_work: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<NodeRecord> {
+    resolve_selector_among(&snapshot.nodes, selector, maximum_work, is_cancelled)
+}
+
+pub(crate) fn resolve_selector_among(
+    nodes: &[NodeRecord],
+    selector: &str,
+    maximum_work: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<NodeRecord> {
+    let (kind, query) = split_selector(selector);
     let file_path = if kind == "file" {
         file_selector_path(query)?
     } else {
@@ -1034,11 +1196,12 @@ pub(crate) fn resolve_selector_bounded_cancellable(
     let locator_selector = (!matches!(kind, "bare" | "id" | "file") && query.starts_with("//"))
         .then(|| selector.trim());
 
+    let node_kinds = selector_node_kinds(kind);
     let mut work = SelectorWork::new(maximum_work);
     let mut exact = SelectorCandidates::default();
     let mut partial = SelectorCandidates::default();
     let mut identity_exact = SelectorCandidates::default();
-    for (ordinal, node) in snapshot.nodes.iter().enumerate() {
+    for (ordinal, node) in nodes.iter().enumerate() {
         work.step(is_cancelled)?;
         #[cfg(test)]
         SELECTOR_NODE_SCAN_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1053,14 +1216,10 @@ pub(crate) fn resolve_selector_bounded_cancellable(
                 continue;
             }
         }
-        let kind_matches = match kind {
-            "package" => node.kind == "package_instance" || is_external_package_node(node),
-            "route" => node.kind == "route",
-            "path" | "file" => node.kind == "file",
-            "symbol" => node.kind == "symbol",
-            "type" => node.kind == "type",
-            _ => true,
-        };
+        let kind_matches = node_kinds.is_none_or(|kinds| kinds.contains(&node.kind.as_str()))
+            && (kind != "package"
+                || node.kind != "external_system"
+                || is_external_package_node(node));
         if !kind_matches {
             continue;
         }
@@ -2009,6 +2168,19 @@ impl QueryPostprocessingWork {
     fn stage_count(&self, stage: QueryPostprocessingStage) -> usize {
         self.stage_counts[stage as usize]
     }
+}
+
+/// What looking up the details of every edge counts as snapshot scans.
+#[cfg(test)]
+pub(crate) fn path_step_scan_work(snapshot: &GraphSnapshot) -> Result<usize> {
+    let materializer = PathStepMaterializer::new(
+        snapshot,
+        &GraphQueryFilter::default(),
+        &snapshot.edges,
+        MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,
+        &mut || false,
+    )?;
+    Ok(materializer.work.scanned())
 }
 
 #[derive(Debug)]
@@ -3604,6 +3776,87 @@ mod tests {
                 .map(|step| step.edge.id.clone())
                 .collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_makes_the_same_pages_as_the_whole_result() -> Result<()> {
+        let items = (0..20).collect::<Vec<_>>();
+        let summary = traversal_summary(&TraversalResult {
+            root: snapshot().nodes[0].clone(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            steps: Vec::new(),
+        });
+        let context = json!({});
+        fn request<'a>(
+            cursor: Option<&'a str>,
+            context: &'a Value,
+        ) -> InteractiveQueryPageRequest<'a> {
+            InteractiveQueryPageRequest {
+                command: "test",
+                scan_id: "scan",
+                snapshot_id: "snapshot:scan",
+                context,
+                cursor,
+                max_items: 6,
+                max_bytes: 64 * 1024,
+                traversal_complete: true,
+                traversed_items: 20,
+                root: None,
+                diagnostics: Vec::new(),
+            }
+        }
+        let mut cursor = None::<String>;
+        let mut seen = Vec::new();
+        loop {
+            let cursor_of_page = cursor.as_deref();
+            let offset = interactive_query_offset(cursor_of_page);
+            let window = InteractiveQueryWindow {
+                items: &items[offset..items.len().min(offset + 6)],
+                offset,
+                total: items.len(),
+            };
+            let whole = paginate_interactive_query(
+                &items,
+                summary.clone(),
+                request(cursor_of_page, &context),
+            )?;
+            let page = paginate_interactive_query_window(
+                window,
+                summary.clone(),
+                request(cursor_of_page, &context),
+            )?;
+            assert_eq!(page, whole);
+            seen.extend(page.items);
+            let next_cursor = page.next_cursor;
+            if next_cursor.is_none() {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        assert_eq!(seen, items);
+        for wrong in ["", "a.b.c", "iqc1.7.0", "x.99999999999999999999.y"] {
+            let offset = interactive_query_offset(Some(wrong)).min(items.len());
+            let window = InteractiveQueryWindow {
+                items: &items[offset..],
+                offset,
+                total: items.len(),
+            };
+            let error = |page: Result<InteractiveQueryPage<i32>>| page.unwrap_err().to_string();
+            assert_eq!(
+                error(paginate_interactive_query_window(
+                    window,
+                    summary.clone(),
+                    request(Some(wrong), &context)
+                )),
+                error(paginate_interactive_query(
+                    &items,
+                    summary.clone(),
+                    request(Some(wrong), &context)
+                ))
+            );
+        }
         Ok(())
     }
 

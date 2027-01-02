@@ -30,14 +30,15 @@ Requests bind a logical unit, stage, chunk ID/index/count, context fingerprint, 
 
 | Field | Meaning |
 | --- | --- |
-| `context_paths` | All source files owned by the logical module or project |
+| `context_paths` | All source files owned by the logical module or project; a Web request adds the static configs that can declare virtual routes |
 | `source_paths` | Source files whose records this request may emit |
 | `auxiliary_paths` | Metadata or assembly records emitted by this request only |
 | `split` (optional) | Loader target and execution-unit identity from the [pre-split plan](adr-presplit-analysis-planning.md); sent only to workers advertising `analysis-loader-scope-v1` |
 
 The scheduler derives every batch from the pre-split plan before any worker starts and emits syntax work before semantic work.
 Go workers also advertising `analysis-unit-typed-v1` receive a separate `typed` stage between them.
-Each later stage waits until all preceding chunks of its own unit have been saved and ingested; other units can proceed concurrently.
+A later stage waits for the output of the last chunk of the stage before it in its own unit; other units can proceed concurrently.
+The Go semantic stage waits longer, until every typed chunk of its unit has been saved and ingested.
 Web stages use source batches; TypeScript retains the project context while AST transfer and dependency extraction select the current batch.
 Side-effect imports retain direct file-target AST witnesses without recursively
 collecting unused declarations. A later named reference upgrades a witness to
@@ -85,6 +86,7 @@ A conflicting payload aborts that unit's ingestion instead of silently replacing
 
 A Go worker advertising only `analysis-unit-v1` retains the module/stage v1 request.
 Rust and workers without unit support retain repository requests.
+The checkpoint of the Rust request binds the paths of all files, and the content of all but the sources of other languages, which the Rust worker does not open.
 Discovery or input-proof failure also preserves this fallback and its existing diagnostics.
 
 ## Resources and progress
@@ -116,9 +118,33 @@ Linux and macOS account for process-group resident memory; Windows uses [Job Obj
 Sampling allows a brief overshoot between observations.
 Protocol, line, and retained-stderr byte limits remain per worker.
 
-Concurrency and buffered results share the configured admission window.
+At most `max_concurrent_units` workers run at a time.
 Results enter the Store in plan order, regardless of completion order.
+While a slow unit holds back the results behind it, later units whose stage may start are prepared and run, in plan order.
+Units that are already prepared also start while the Store takes a result.
+They stop starting once the finished results that wait for the Store hold 256 MiB; then only the `max_concurrent_units` units next in plan order may start.
+No unit past those is prepared while 128 units are prepared, running, or waiting for the Store.
+The Web units of one scan share a private directory, which core creates outside the scan root and removes with the scan.
+In it they keep the lexical facts of each source file, keyed by path and text, and the type diagnostics of a compiler context, keyed by every file and option that the compiler receives.
+A unit reads an entry only where it would compute the same value, and computes it when the entry is missing or unreadable.
+A killed scan leaves its directory beside the Store; a later scan with Web units removes such directories after 24 hours.
+A Web worker may run several units of one stage of a scan, one at a time.
+It never goes on to another stage, because the configured worker may be a script that acts on the stage it finds on its command line before it starts the real one.
+Core sets `DEPGRAPH_ANALYSIS_UNIT_REQUESTS=stdin` for the first while other Web units of the stage wait; a worker that knows the variable ends the output of each unit with the line `{"analysis_unit_finished":true}` on stdout and stderr, and reads the next request from stdin.
+It keeps its TypeScript compiler open, which reuses the unchanged files of the next compiler context, and the checked program when the context is the same.
+What it derives from the syntax tree of a file alone, it derives once for as long as the compiler keeps that tree.
+A unit extracts and validates the definitions of its whole compiler context, and builds graph records only for the ones in its files, the ones that its dependency sites name, the generic instances, and the owners of all these.
+A unit with a framework route or configuration still builds all of them, because the framework collectors look definitions up across the context.
+A worker that does not know the variable exits after its unit, and core starts another one.
+Timeouts, output limits, and the memory limit apply to each unit as they do in a worker of its own; on Windows the measured peak covers all units of the worker.
+A unit that fails in a worker that already finished another one runs again in a new worker, except after a cancellation, a security policy violation, or an exceeded output limit.
+Core checks the output and the inventory after each of the two runs, before it decides whether the unit runs again.
+Sending the next request counts as a part of the unit, so its time limit and a cancellation end that as well.
+A waiting worker takes the place of a running one: both together are at most `max_concurrent_units`.
+Core ends the longest-waiting workers of a stage when more of them wait than units of that stage, and ends a worker instead of giving it a unit while it holds a quarter of `max_worker_memory_bytes`.
+In the progress, a finished unit stays `running`, and a reused one `queued`, until the Store takes its result.
 Cancellation stops admission and reaps active process trees.
+The Store still takes the results that already finished, at most about 256 MiB, before the scan ends as cancelled.
 The total-budget guard also cancels during synchronous discovery.
 Its supported range is 1 through 30,931,200 seconds, leaving seven days of terminal retention within the operation journal's existing maximum retention window.
 
@@ -143,11 +169,19 @@ A Web semantic key replaces the `pnpm-lock.yaml` bytes with the projection of th
 The worker is the only lockfile parser: when the lockfile bytes are new, the unit's syntax run of the same scan answers the projection of the stored read set, and a missing or invalid answer re-runs the semantic unit.
 A Web key binds the current state of the `node_modules` paths its stored run looked up, absent candidates included, and of the paths it looked up under a `node_modules` link's target elsewhere in the root; without a usable list it binds every installed declaration in the root. A result whose read files no longer hold the bytes the worker read is not stored.
 Core asks for the read witness only when the cache is on, by sending the protocol line and output limits (`witness_line_bytes`, `witness_stream_bytes`) in the unit request; the worker drops witness parts that would not fit, and a staged checkpoint stores the stream without the witness.
-The read sets are lookup hints only: a key that uses them still requires the checkpoint file of that exact key, and every replay is validated.
+The read sets are lookup hints only: a key that uses them still requires the checkpoint file of that exact key, and the events of every replay are validated before Store takes them.
 `DEPGRAPH_VERIFY_CHECKPOINTS=1` runs units whose checkpoints would be reused and compares the results, without changing the scan result.
 A per-unit key record (`unit-key-*.json`) keeps the parts of the last committed key so that a re-run can name the parts that changed; it never decides reuse.
-Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or inventory-covered vendored files.
-A checksum entry alone does not certify the bytes in an external module cache, so unproved remote dependencies disable typed/semantic reuse while retaining syntax checkpoints.
+A scan whose units all return what they returned in the scan of the current snapshot completes with that snapshot instead of storing the graph again.
+`completed-scan` holds the digests to compare. The attempt checks the digest of every checkpoint, but parses and validates only those that differ from the ones the snapshot came of or whose events Store takes after all, and keeps its own unit ledger, and Store checks the snapshot's seal, root, revision, plan and units.
+A result that differs, a policy, a strict failure or an input that changes during the scan gives the attempt rows of its own. A cancelled attempt gets none of the results that it still holds back.
+An attempt that needs rows of its own copies those of the current snapshot when the configuration, workers and depgraph version are the same. The copy is one transaction on a second connection, made and committed while the units run. What differs is replaced in one transaction after the last unit.
+Between the two, the attempt compares each result with the stored one of the scan before, removes the copied nodes, sites and edges whose events differ, and ingests from every result only the events with those IDs and the events that are no nodes, sites or edges. The Store checks the seal of the copied snapshot as well, in the state in which it was copied; a later check of it proves nothing about the copy.
+Whether a record is written again depends only on its ID and events, so the copied rows equal those of a full ingestion. When a unit fails, or an earlier result is gone, the attempt removes the copy and ingests every result. A result that the Store rejects at the end loses the checkpoint that was stored in the meantime.
+Go typed and semantic reuse also require a scoped dependency witness for repository-local replacements, workspace members, or external modules in the module cache. Files in `vendor` prove nothing, because the worker loads with `-mod=readonly` and leaves them out.
+A checksum entry alone does not certify the bytes in an external module cache. For a unit that needs external modules, Core hashes every module that the checksum files of the unit's closure list, as `go mod verify` does, and binds the result to the typed and semantic keys. A requirement counts as proved only when the module cache holds what its checksum entries say.
+A required module that is missing, changed, or only partly downloaded disables typed/semantic reuse, and so does reading more than 400,000 files or 4 GiB in one scan. So does a `go.work` at the repository root, because Go also loads modules without a checksum in a workspace. A listed module that nothing requires only changes the key, unless its files cannot be read. Syntax checkpoints never depend on the module cache.
+A typed or semantic result is neither stored nor reused when its modules in the module cache changed since the plan.
 
 Writes use a temporary file and atomic rename.
 The temporary stream remains invisible to checkpoint readers until Store ingestion accepts the complete unit; rejected units discard their staged file.
