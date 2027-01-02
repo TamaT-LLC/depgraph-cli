@@ -691,6 +691,16 @@ fn discover_analysis_plan_with_exclusions(
         })
         .collect::<BTreeMap<_, _>>();
     let go_replacements_by_module = go_replacements_by_module(&parsed, &manifest_to_go_module_id);
+    let go_tools_by_manifest = parsed
+        .iter()
+        .filter(|manifest| !manifest.go_tools.is_empty())
+        .map(|manifest| {
+            (
+                manifest.path.clone(),
+                manifest.go_tools.iter().cloned().collect(),
+            )
+        })
+        .collect::<BTreeMap<String, Vec<String>>>();
     let web_name_to_project_ids = web_name_index(&units, &web_scopes);
     let web_resolution = WebResolutionContext {
         scopes: &web_scopes,
@@ -756,6 +766,7 @@ fn discover_analysis_plan_with_exclusions(
         &mut references,
         &SourceImportPlanContext {
             go_replacements: &go_replacements_by_module,
+            go_tools: &go_tools_by_manifest,
             active_go_workspace: active_go_workspace_member_ids.as_ref(),
             web: &web_resolution,
         },
@@ -1152,6 +1163,8 @@ struct WebResolutionContext<'a> {
 
 struct SourceImportPlanContext<'a> {
     go_replacements: &'a BTreeMap<String, Vec<GoReplacement>>,
+    /// By go.mod path.
+    go_tools: &'a BTreeMap<String, Vec<String>>,
     active_go_workspace: Option<&'a BTreeSet<String>>,
     web: &'a WebResolutionContext<'a>,
 }
@@ -1163,6 +1176,9 @@ struct ParsedManifest {
     locator: String,
     dependencies: Vec<RawDependency>,
     go_replacements: Vec<GoReplacement>,
+    /// The packages in the `tool` directives of a go.mod. A workspace member can name
+    /// a tool of another member without a `require`.
+    go_tools: BTreeSet<String>,
     workspace_members: Vec<String>,
     workspace: bool,
 }
@@ -1552,6 +1568,7 @@ fn parse_manifests(root: &Path, paths: &[String]) -> Result<Vec<ParsedManifest>>
                 locator: path.clone(),
                 dependencies: Vec::new(),
                 go_replacements: Vec::new(),
+                go_tools: BTreeSet::new(),
                 workspace_members: pnpm_workspace_packages(&text)
                     .unwrap_or_else(|| vec![UNREAD_WORKSPACE.to_owned()]),
                 workspace: true,
@@ -1637,6 +1654,7 @@ fn parse_cargo_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         locator: package_name,
         dependencies,
         go_replacements: Vec::new(),
+        go_tools: BTreeSet::new(),
         workspace_members,
         workspace,
     })
@@ -1646,6 +1664,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     let mut locator = String::new();
     let mut dependencies = Vec::new();
     let mut go_replacements = Vec::new();
+    let mut go_tools = BTreeSet::new();
     let mut block = None::<&str>;
     for raw_line in text.lines() {
         let line = raw_line
@@ -1656,8 +1675,10 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
             continue;
         }
         let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() == 2 && fields[1] == "(" && matches!(fields[0], "require" | "replace") {
-            block = Some(fields[0]);
+        if let Some(name) = line.strip_suffix('(').map(str::trim)
+            && matches!(name, "require" | "replace" | "tool")
+        {
+            block = Some(name);
             continue;
         }
         if line == ")" {
@@ -1678,6 +1699,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                     });
                 }
                 "replace" => add_go_replacement(path, &fields, &mut go_replacements),
+                "tool" => add_go_tool(&fields, &mut go_tools),
                 _ => {}
             }
             continue;
@@ -1694,6 +1716,7 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
                 external_hint: true,
             }),
             Some("replace") => add_go_replacement(path, &fields[1..], &mut go_replacements),
+            Some("tool") => add_go_tool(&fields[1..], &mut go_tools),
             _ => {}
         }
     }
@@ -1703,9 +1726,19 @@ fn parse_go_mod_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         locator,
         dependencies,
         go_replacements,
+        go_tools,
         workspace_members: Vec::new(),
         workspace: false,
     })
+}
+
+fn add_go_tool(fields: &[&str], tools: &mut BTreeSet<String>) {
+    if let [package] = fields
+        && *package != "()"
+        && tools.len() < MAX_IMPORTS_PER_FILE
+    {
+        tools.insert(package.trim_matches(['"', '`']).to_owned());
+    }
 }
 
 fn add_go_replacement(path: &str, fields: &[&str], replacements: &mut Vec<GoReplacement>) {
@@ -1795,6 +1828,7 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         locator: path.to_owned(),
         dependencies: Vec::new(),
         go_replacements,
+        go_tools: BTreeSet::new(),
         workspace_members: members,
         workspace: true,
     })
@@ -2013,6 +2047,7 @@ fn parse_web_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
         locator,
         dependencies,
         go_replacements: Vec::new(),
+        go_tools: BTreeSet::new(),
         workspace_members,
         workspace,
     })
@@ -2529,7 +2564,7 @@ fn add_static_source_imports(
         }
     }
     for (path, kind) in files {
-        if !kind.is_source() && *kind != FileKind::GoManifest {
+        if !kind.is_source() && !context.go_tools.contains_key(path) {
             continue;
         }
         let Some(adapter) = kind.adapter() else {
@@ -2546,7 +2581,7 @@ fn add_static_source_imports(
                 .extend(web_inputs.source_config(path));
         }
         let imports = match adapter {
-            AnalysisAdapter::Go if *kind == FileKind::GoManifest => extract_go_tools(root, path)?,
+            AnalysisAdapter::Go if let Some(tools) = context.go_tools.get(path) => tools.clone(),
             AnalysisAdapter::Go => extract_go_imports(root, path)?,
             AnalysisAdapter::Web => extract_web_imports(root, path)?,
             AnalysisAdapter::Rust => Vec::new(),
@@ -2892,36 +2927,6 @@ fn extract_go_imports(root: &Path, path: &str) -> Result<Vec<String>> {
     imports.sort();
     imports.dedup();
     Ok(imports)
-}
-
-/// The packages in the `tool` directives of a go.mod. A workspace member can name
-/// a tool of another member without a `require`.
-fn extract_go_tools(root: &Path, path: &str) -> Result<Vec<String>> {
-    let text = String::from_utf8_lossy(&read_bounded(root, path, MAX_MANIFEST_BYTES)?).into_owned();
-    let mut tools = BTreeSet::new();
-    let mut block = String::new();
-    for line in text.lines() {
-        let line = line.split_once("//").map_or(line, |(line, _)| line).trim();
-        if let Some(name) = line.strip_suffix('(') {
-            name.trim().clone_into(&mut block);
-        } else if line == ")" {
-            block.clear();
-        } else {
-            let mut fields = line.split_whitespace();
-            let directive = if block.is_empty() {
-                fields.next().unwrap_or_default()
-            } else {
-                &block
-            };
-            if directive == "tool"
-                && let Some(package) = fields.next().filter(|package| *package != "()")
-                && tools.len() < MAX_IMPORTS_PER_FILE
-            {
-                tools.insert(package.trim_matches(['"', '`']).to_owned());
-            }
-        }
-    }
-    Ok(tools.into_iter().collect())
 }
 
 fn extract_web_imports(root: &Path, path: &str) -> Result<Vec<String>> {

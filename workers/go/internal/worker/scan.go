@@ -887,9 +887,8 @@ func (s *scannerState) addManifestCompletions(modules []Module, work WorkFile) {
 		if s.analysisUnit != nil && !s.ownsAuxiliaryPath(rel) {
 			continue
 		}
-		completion := FileCompletion{
-			Path: rel, DiscoveredSites: len(module.Requirements) + len(module.Tools), EmittedSites: len(module.Requirements) + len(module.Tools),
-		}
+		siteCount := len(module.Requirements) + len(module.Tools)
+		completion := FileCompletion{Path: rel, DiscoveredSites: siteCount, EmittedSites: siteCount}
 		if s.hasReadDiagnostic("go_mod_read", rel) {
 			// A read failure is one incomplete inventory item regardless of any
 			// parser diagnostics recovered before the failure. Keep already emitted
@@ -2153,25 +2152,37 @@ func (s *scannerState) addModuleTools(modules []Module, moduleNodes map[string]N
 			site := Site{
 				ID:     s.scopedID("site", manifest, strconv.Itoa(tool.Line), "tool", tool.PackagePath),
 				Source: moduleNodes[module.Dir].ID, Kind: "side_effect_import", Specifier: tool.PackagePath,
-				ResolutionStatus: "resolved", ProfileID: s.profile.ID,
-				Condition: AlwaysCondition(), Precision: "exact", Evidence: sourceEvidence(manifest, tool.Line, 1, tool.Line, 1, "tool "+tool.PackagePath),
+				ProfileID: s.profile.ID, Condition: AlwaysCondition(), Precision: "exact",
+				Evidence: sourceEvidence(manifest, tool.Line, 1, tool.Line, 1, "tool "+tool.PackagePath),
 			}
-			for _, target := range resolveLocalGroups(&module, tool.PackagePath, groups, s.moduleResolution) {
-				site.TargetIDs = append(site.TargetIDs, target.PackageNode.ID)
-			}
-			switch {
-			case len(site.TargetIDs) > 1:
-				site.ResolutionStatus = "candidates"
-			case len(site.TargetIDs) == 1:
-			case !importableStandardPackages[tool.PackagePath] && s.isMissingLocalPackage(&module, tool.PackagePath):
-				site.ResolutionStatus, site.Precision, site.Reason = "unresolved", "heuristic", missingLocalPackageReason
+			site.ResolutionStatus, site.TargetIDs = s.classifyImport(&module, tool.PackagePath, groups)
+			switch site.ResolutionStatus {
+			case "unresolved":
+				site.Precision, site.Reason = "heuristic", missingLocalPackageReason
 				site.TargetIDs = []string{s.addMissingPackageNode(tool.PackagePath)}
-			default:
-				site.ResolutionStatus = "external"
+			case "external":
 				site.TargetIDs = []string{s.addExternalNode("external_system", "go-import:"+tool.PackagePath, tool.PackagePath, externalPackageProperties(tool.PackagePath))}
 			}
 			s.addSiteWithEdges(site, "side_effect_imports")
 		}
+	}
+}
+
+// classifyImport decides what an import path names for importer. It returns the
+// package nodes when the status is resolved or candidates.
+func (s *scannerState) classifyImport(importer *Module, importPath string, groups map[string][]*packageGroup) (status string, packageIDs []string) {
+	for _, target := range resolveLocalGroups(importer, importPath, groups, s.moduleResolution) {
+		packageIDs = append(packageIDs, target.PackageNode.ID)
+	}
+	switch {
+	case len(packageIDs) > 1:
+		return "candidates", packageIDs
+	case len(packageIDs) == 1:
+		return "resolved", packageIDs
+	case !importableStandardPackages[importPath] && s.isMissingLocalPackage(importer, importPath):
+		return "unresolved", nil
+	default:
+		return "external", nil
 	}
 }
 
@@ -2222,26 +2233,19 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 			s.addUnresolvedSite(source, importSiteKind(spec), value, "relative or non-canonical imports are not resolved in module mode", bindingEvidence)
 			continue
 		}
-		if targets := resolveLocalGroups(source.Module, value, groups, s.moduleResolution); len(targets) > 0 {
+		switch status, targetIDs := s.classifyImport(source.Module, value, groups); status {
+		case "unresolved":
+			s.addMissingPackageSite(source, importSiteKind(spec), value, bindingEvidence)
+		case "external":
+			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, externalPackageProperties(value))
+		default:
 			siteID := s.scopedID("site", source.RelPath, strconv.Itoa(position.Offset), "import", value)
-			targetIDs := make([]string, 0, len(targets))
-			for _, target := range targets {
-				targetIDs = append(targetIDs, target.PackageNode.ID)
-			}
-			status := "resolved"
-			if len(targetIDs) > 1 {
-				status = "candidates"
-			}
 			site := Site{
 				ID: siteID, Source: source.FileNodeID, Kind: importSiteKind(spec), Specifier: value,
 				ResolutionStatus: status, TargetIDs: targetIDs, ProfileID: s.profile.ID,
 				Condition: source.Condition, Precision: "exact", Evidence: bindingEvidence,
 			}
 			s.addSiteWithEdges(site, importEdgeKind(spec))
-		} else if !importableStandardPackages[value] && s.isMissingLocalPackage(source.Module, value) {
-			s.addMissingPackageSite(source, importSiteKind(spec), value, bindingEvidence)
-		} else {
-			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, externalPackageProperties(value))
 		}
 	}
 
@@ -3240,12 +3244,12 @@ func memoizedModuleForSource(absRoot string, modules []Module) func(string) *Mod
 	}
 }
 
-func resolveLocalGroups(source *Module, importPath string, groups map[string][]*packageGroup, resolution localModuleResolution) []*packageGroup {
-	vendorRoot := filepath.Join(source.Dir, "vendor")
+func resolveLocalGroups(importer *Module, importPath string, groups map[string][]*packageGroup, resolution localModuleResolution) []*packageGroup {
+	vendorRoot := filepath.Join(importer.Dir, "vendor")
 	var vendor []*packageGroup
 	var ordinary []*packageGroup
 	for _, group := range groups[importPath] {
-		if !resolution.directlyVisible(source.Dir, group.Module.Dir) {
+		if !resolution.directlyVisible(importer.Dir, group.Module.Dir) {
 			continue
 		}
 		if isWithinRoot(vendorRoot, group.Dir) {
@@ -3258,7 +3262,7 @@ func resolveLocalGroups(source *Module, importPath string, groups map[string][]*
 		sort.Slice(vendor, func(i, j int) bool { return vendor[i].PackageNode.ID < vendor[j].PackageNode.ID })
 		return vendor
 	}
-	if targetDir, rewritten, replaced := resolution.replacementImport(source.Dir, importPath); replaced {
+	if targetDir, rewritten, replaced := resolution.replacementImport(importer.Dir, importPath); replaced {
 		var targets []*packageGroup
 		for _, group := range groups[rewritten] {
 			if group.Module.Dir == targetDir {

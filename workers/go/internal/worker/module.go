@@ -152,7 +152,7 @@ func parseGoMod(path, root string) (Module, []Diagnostic) {
 			sectionEntries = 0
 			continue
 		}
-		if name, empty := strings.CutSuffix(syntax, "()"); empty && section == "" && isSupportedGoModBlock(strings.TrimSpace(name)) {
+		if section == "" && isEmptyBlock(syntax, isSupportedGoModBlock) {
 			continue
 		}
 		if strings.HasSuffix(syntax, "(") {
@@ -306,7 +306,7 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 			sectionEntries = 0
 			continue
 		}
-		if name, empty := strings.CutSuffix(syntax, "()"); empty && section == "" && isSupportedGoWorkBlock(strings.TrimSpace(name)) {
+		if section == "" && isEmptyBlock(syntax, isSupportedGoWorkBlock) {
 			continue
 		}
 		if strings.HasSuffix(syntax, "(") {
@@ -405,6 +405,13 @@ func parseRequirement(line string, lineNo int) (Requirement, bool) {
 		return Requirement{}, false
 	}
 	return Requirement{Path: path, Version: version, Indirect: indirect, Line: lineNo}, true
+}
+
+// isEmptyBlock reports whether syntax is a supported block without entries on one
+// line, such as "tool ()".
+func isEmptyBlock(syntax string, isSupported func(string) bool) bool {
+	name, empty := strings.CutSuffix(syntax, "()")
+	return empty && isSupported(strings.TrimSpace(name))
 }
 
 func isSupportedGoModBlock(section string) bool {
