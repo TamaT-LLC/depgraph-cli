@@ -42,6 +42,9 @@ const stated = {
   "a list of plugins": 'export default withPlugins([withA, withB], { basePath: "/docs" });',
   "a reducer over plugins": 'const config = { basePath: "/docs" }; export default plugins.reduce((acc, plugin) => plugin(acc), config);',
   "a parameter with the name of the config": 'const config = { basePath: "/docs" }; const withX = (config = {}) => ({ ...config }); module.exports = withX(config);',
+  "a function beside the options of a plugin": 'export default withPlugin(async (phase) => ({ basePath: "/docs" }), { org: "x" });',
+  "defaults below the earlier config": 'let config = { basePath: "/docs" }; config = { basePath: "/no", ...config }; export default config;',
+  "the default export of a compiled module": 'Object.defineProperty(exports, "__esModule", { value: true }); const config = { basePath: "/docs" }; exports.default = config;',
   "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
 };
 
@@ -62,6 +65,10 @@ test("knows which settings only running the config can tell", () => {
     'let basePath; if (isProduction) basePath = "/docs"; export default { basePath };',
     'const { basePath = "/docs" } = process.env; export default { basePath };',
     'const config = {}; config.basePath ??= "/docs"; export default config;',
+    'const config = {}; isProduction && (config.basePath = "/docs"); export default config;',
+    'export default (phase) => { const config = {}; if (phase) return config; config.basePath = "/docs"; return config; }',
+    'const defaults = { basePath: "/docs" }; const withDefaults = (c) => ({ ...defaults, ...c }); export default withDefaults({ output: "export" });',
+    'const config = { output: "standalone" }; export default withPlugin(config, { basePath: "/assets" });',
     'const withDocs = (config) => ({ ...config, basePath: "/docs" }); export default withDocs({ output: "export" });',
     'if (process.env.CI) { module.exports = { basePath: "/ci" }; } else { module.exports = { basePath: "/docs" }; }',
     'const config = {}; if (isProduction) config.basePath = "/docs"; export default config;',
@@ -76,7 +83,7 @@ test("a setting of something else is absent", () => {
     "", "export default {};",
     'export default { vite: { basePath: "/no" } };',
     'export default { images: { matches: /\\{/ } }; // basePath: "/no"',
-    'const other = { basePath: "/no" }; export default { other };',
+    'import { basePath } from "./paths"; export default { assetPrefix: basePath };',
   ]) {
     assert.deepEqual(configReader(source)("basePath"), { setting: absent, canBeSetElsewhere: false }, source);
   }
@@ -88,6 +95,10 @@ test("tells constants and lists from strings", () => {
     { kind: "constant", value: null }, { kind: "constant", value: false }, { kind: "constant", value: undefined },
     { kind: "strings", value: ["tsx", "mdx"] }, unread,
   ]);
+  for (const source of [
+    'const list = ["tsx"]; list.push("mdx"); export default { list };',
+    'const config = { list: ["tsx"] }; config.list.push("mdx"); export default config;',
+  ]) assert.deepEqual(configReader(source)("list").setting, unread, source);
 });
 
 test("says when a part of the config is in another file", () => {

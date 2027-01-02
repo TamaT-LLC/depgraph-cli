@@ -1,6 +1,6 @@
 import { SyntaxKind } from "typescript/unstable/ast";
 import type { TypeScriptSyntaxToken } from "./imports";
-import { declarationIndexOf, importClauses, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { declarationIndexOf, importClauses, kindAt, literalOf, PROPERTY_SEPARATORS, type Kinds, type Tokens } from "./tanstack-route-source";
 
 export const MEMBER_ACCESS: Kinds = new Set([SyntaxKind.DotToken, SyntaxKind.QuestionDotToken]);
 /** The tokens that take a part of the object before them, or choose another value. */
@@ -63,6 +63,8 @@ const CLOSER_OF: ReadonlyMap<SyntaxKind | undefined, SyntaxKind> = new Map([
 ]);
 const OPENERS: Kinds = new Set(CLOSER_OF.keys());
 const CLOSERS: Kinds = new Set(CLOSER_OF.values());
+const PROPERTY_NAME_ENDS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
+
 /** The tokens between the parentheses of a call. */
 export function argumentTokens(tokens: Tokens, openIndex: number): Tokens {
   const inner = tokens.slice(openIndex + 1);
@@ -293,3 +295,23 @@ export function valueOfMember(member: Tokens): Tokens | null {
 }
 
 export const textOf = (token: TypeScriptSyntaxToken): string => literalOf(token)?.value ?? token.text;
+
+const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
+
+/** Whether a property can start at an index. The scanner can read a quote in a regular expression as a string that hides the comma. */
+const canStartProperty = (tokens: Tokens, index: number): boolean => (
+  PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) || tokens[index - 1]?.unterminated === true
+);
+
+/** The indexes of the names in `{ name: value }` and `{ name }`. `name: string` in a type states no value. */
+export function propertyIndexes(tokens: Tokens, name: string): number[] {
+  return tokens
+    .flatMap((_, index) => (isNamed(tokens, index, name) && canStartProperty(tokens, index) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
+    .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword);
+}
+
+/** The tokens outside of the import clauses, whose names state no property. */
+export function tokensWithoutImports(tokens: Tokens): Tokens {
+  const clauses = importClauses(tokens);
+  return tokens.filter((_, index) => !clauses.some(({ start, end }) => index >= start && index < end));
+}

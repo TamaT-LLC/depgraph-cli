@@ -15,11 +15,13 @@ import {
   objectAtStart,
   outerIndexes,
   plainExpression,
+  propertyIndexes,
   QUESTION,
   resolvedValue,
   returnedValue,
   startsFunction,
   textOf,
+  tokensWithoutImports,
   valueLookup,
   valueOfMember,
   withPlainKey,
@@ -49,7 +51,6 @@ const STRING_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBrace
 const PLUGIN_NAME = /^tanstack(?:start(?:vite)?(?:plugin)?|router(?:generator)?(?:vite|rspack|webpack|esbuild)?)$/iu;
 /** The modules whose default export is the plugin. */
 const PLUGIN_MODULE = /^@tanstack\/router-plugin\//u;
-const PROPERTY_NAME_ENDS: Kinds = new Set([SyntaxKind.ColonToken, SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 /** The tokens after the name of a default import. */
 const DEFAULT_IMPORT_ENDS: Kinds = new Set([SyntaxKind.FromKeyword, SyntaxKind.CommaToken]);
 /** The objects in the options that hold more settings. */
@@ -84,20 +85,6 @@ function pluginCalls(tokens: Tokens): PluginCall[] {
       const options = argumentTokens(tokens, index + 1);
       return { name, options, isMisread: !hasMatchingBrackets(tokens.slice(index + 1, index + 3 + options.length)) };
     });
-}
-
-const isNamed = (tokens: Tokens, index: number, name: string): boolean => [name, `"${name}"`, `'${name}'`].includes(tokens[index]!.text);
-
-/** Whether a property can start at an index. The scanner can read a quote in a regular expression as a string that hides the comma. */
-const canStartProperty = (tokens: Tokens, index: number): boolean => (
-  PROPERTY_SEPARATORS.has(kindAt(tokens, index - 1)) || tokens[index - 1]?.unterminated === true
-);
-
-/** The indexes of the names in `{ name: value }` and `{ name }`. `name: string` in a type states no value. */
-function propertyIndexes(tokens: Tokens, name: string): number[] {
-  return tokens
-    .flatMap((_, index) => (isNamed(tokens, index, name) && canStartProperty(tokens, index) && PROPERTY_NAME_ENDS.has(kindAt(tokens, index + 1)) ? [index] : []))
-    .filter((index) => kindAt(tokens, index + 2) !== SyntaxKind.StringKeyword);
 }
 
 /** The string that a property states. That of `{ name }` is null. */
@@ -214,12 +201,6 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
   };
   return readExpression(options, startDepth);
-}
-
-/** The tokens outside of the import clauses, whose names state no property. */
-function tokensWithoutImports(tokens: Tokens): Tokens {
-  const clauses = importClauses(tokens);
-  return tokens.filter((_, index) => !clauses.some(({ start, end }) => index >= start && index < end));
 }
 
 /** The settings of tokens whose structure is not known. A property anywhere in them counts. */
