@@ -7,13 +7,19 @@ export function isConfigOf(file: string, tools: readonly string[]): boolean {
   return tools.includes(CONFIG_FILE_NAME.exec(path.basename(file))?.[1] ?? "");
 }
 
-const VITE_CONFIGS = ["js", "mjs", "ts", "cjs", "mts", "cts"].map((extension) => `vite.config.${extension}`);
+/** The config files that a tool looks for. It loads only the first one that exists. */
+const CONFIG_EXTENSIONS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["vite", ["js", "mjs", "ts", "cjs", "mts", "cts"]],
+  ["next", ["js", "mjs", "ts", "mts"]],
+]);
 
-/** Leaves out the configs of a directory that Vite does not load, because it loads only the first one that exists. */
+/** Leaves out the configs of a directory that their tool does not load. */
 export function loadedConfigs(files: readonly string[]): string[] {
   const names = new Set(files.map((file) => path.basename(file)));
-  const loaded = VITE_CONFIGS.find((name) => names.has(name));
-  return files.filter((file) => loaded === undefined || path.basename(file) === loaded || !isConfigOf(file, ["vite"]));
+  return [...CONFIG_EXTENSIONS].reduce((kept: readonly string[], [tool, extensions]) => {
+    const loaded = extensions.map((extension) => `${tool}.config.${extension}`).find((name) => names.has(name));
+    return kept.filter((file) => loaded === undefined || path.basename(file) === loaded || !isConfigOf(file, [tool]));
+  }, files).slice();
 }
 
 /** The tools whose config is metadata of a package, and no source. */

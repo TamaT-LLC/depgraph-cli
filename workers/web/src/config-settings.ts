@@ -6,7 +6,6 @@ import {
   functionBody,
   hasMatchingBrackets,
   isDynamicMember,
-  isEnclosed,
   MAX_DEPTH,
   MEMBER_ACCESS,
   namedFunction,
@@ -22,8 +21,8 @@ import {
   withPlainKey,
   type ValueLookup,
 } from "./config-expressions";
-import { scanTypeScriptSyntaxTokens } from "./imports";
-import { kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
+import { declarationIndexOf, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What a config module says about one setting. */
 export type ConfigSetting =
@@ -50,7 +49,12 @@ interface Reading {
 interface ConfigModule {
   tokens: Tokens;
   lookup: ValueLookup;
+  /** The setting to read. */
   name: string;
+  /** The variables around the expression, which can name themselves. */
+  resolving: ReadonlySet<string>;
+  /** Objects that name each other can double the work at every step, so the whole search has a limit. */
+  work: { left: number };
 }
 
 const ABSENT: ConfigSetting = { kind: "absent" };
@@ -58,20 +62,29 @@ const UNREAD: ConfigSetting = { kind: "unread" };
 const NOTHING: Reading = { setting: ABSENT, hasUnreadPart: false };
 const ELSEWHERE: Reading = { setting: ABSENT, hasUnreadPart: true };
 
-const EQUALS: Kinds = new Set([SyntaxKind.EqualsToken]);
+const MAX_READS = 2_000;
+/** `module.exports` as one name. Assignments fill it like a variable. */
+const MODULE_EXPORTS = "module.exports";
+const VARIABLE_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
+/** The tokens before a name that is no variable of its own, as in `config.name` and `const name`, and before the one of a parameter. */
+const NAME_PREFIXES: Kinds = new Set([...MEMBER_ACCESS, ...VARIABLE_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken]);
+/** The tokens before the brace of an object or a pattern. A block has other ones. */
+const OBJECT_PREFIXES: Kinds = new Set([...VARIABLE_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken, SyntaxKind.ColonToken, SyntaxKind.EqualsToken]);
+const ASSIGNMENTS: Kinds = new Set([SyntaxKind.EqualsToken, SyntaxKind.BarBarEqualsToken, SyntaxKind.AmpersandAmpersandEqualsToken, SyntaxKind.QuestionQuestionEqualsToken, SyntaxKind.PlusEqualsToken]);
 const CONDITION_PARTS: Kinds = new Set([SyntaxKind.QuestionToken, SyntaxKind.ColonToken]);
 const FALLBACKS: Kinds = new Set([SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken]);
-const CALL_OPENERS: Kinds = new Set([SyntaxKind.OpenParenToken]);
-const OPEN_BRACES: Kinds = new Set([SyntaxKind.OpenBraceToken]);
-const VARIABLE_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
-/** The tokens before a name that is no variable of its own, as in `config.name` and `const name`. */
-const NAME_PREFIXES: Kinds = new Set([...MEMBER_ACCESS, ...VARIABLE_KEYWORDS]);
-const FUNCTION_NAMES: Kinds = new Set([SyntaxKind.Identifier, SyntaxKind.FunctionKeyword]);
-const STATEMENT_SEPARATORS: Kinds = new Set([SyntaxKind.SemicolonToken, SyntaxKind.CloseBraceToken, SyntaxKind.OpenBraceToken]);
+/** The words in front of parentheses whose statement runs only sometimes. */
 const GUARDS: Kinds = new Set([SyntaxKind.IfKeyword, SyntaxKind.ElseKeyword, SyntaxKind.ForKeyword, SyntaxKind.WhileKeyword]);
+/** The words in front of parentheses and a block that is no function. */
+const BLOCK_WORDS: Kinds = new Set([...GUARDS, SyntaxKind.SwitchKeyword, SyntaxKind.CatchKeyword, SyntaxKind.WithKeyword]);
+const STATEMENT_SEPARATORS: Kinds = new Set([undefined, SyntaxKind.SemicolonToken, SyntaxKind.CloseBraceToken, SyntaxKind.OpenBraceToken]);
+/** The tokens that no return type has, apart from objects, which are not read. */
+const NO_TYPE: Kinds = new Set([...STATEMENT_SEPARATORS, SyntaxKind.EqualsToken, SyntaxKind.CommaToken]);
 const CONSTANTS: ReadonlyMap<string, boolean | null | undefined> = new Map([["true", true], ["false", false], ["null", null], ["undefined", undefined]]);
 
 const isSameSetting = (left: ConfigSetting, right: ConfigSetting): boolean => JSON.stringify(left) === JSON.stringify(right);
+
+const certain = (setting: ConfigSetting): Reading => ({ setting, hasUnreadPart: false });
 
 /** What a later part of an object leaves of an earlier one. */
 function followedBy(earlier: Reading, later: Reading): Reading {
@@ -113,35 +126,36 @@ function operatorResults(expression: Tokens): Tokens[] | null {
 
 /** The index of the parenthesis that one at an index closes. */
 function openerOf(tokens: Tokens, closer: number): number {
-  return tokens.findIndex(({ kind }, index) => kind === SyntaxKind.OpenParenToken && index + argumentTokens(tokens, index).length + 1 === closer);
+  let depth = 0;
+  return tokens.findLastIndex(({ kind }, index) => {
+    if (index > closer) return false;
+    depth += Number(kind === SyntaxKind.CloseParenToken) - Number(kind === SyntaxKind.OpenParenToken);
+    return depth === 0;
+  });
+}
+
+const isReturnType = (type: Tokens): boolean => type.length > 0 && !type.some(({ kind }) => NO_TYPE.has(kind));
+
+/** The index of the parenthesis behind the parameters of the function whose body can start at a brace. */
+function parametersEnd(tokens: Tokens, brace: number): number | null {
+  if (kindAt(tokens, brace - 1) === SyntaxKind.CloseParenToken) return brace - 1;
+  // A return type is between the two.
+  const end = tokens.slice(0, brace).findLastIndex(({ kind }, index) => kind === SyntaxKind.CloseParenToken && kindAt(tokens, index + 1) === SyntaxKind.ColonToken);
+  return end < 0 || !isReturnType(tokens.slice(end + 2, brace)) ? null : end;
 }
 
 /** Whether a brace opens the body of a function or a method. */
 function opensFunction(tokens: Tokens, brace: number): boolean {
   if (kindAt(tokens, brace - 1) === SyntaxKind.EqualsGreaterThanToken) return true;
-  if (kindAt(tokens, brace - 1) !== SyntaxKind.CloseParenToken) return false;
-  return FUNCTION_NAMES.has(kindAt(tokens, openerOf(tokens, brace - 1) - 1));
+  const end = parametersEnd(tokens, brace);
+  return end !== null && !BLOCK_WORDS.has(kindAt(tokens, openerOf(tokens, end) - 1));
 }
 
 /** The body of a function without those of the functions in it. */
 function withoutInnerFunctions(body: Tokens): Tokens {
-  const inner = body.findIndex(({ kind }, index) => index > 0 && kind === SyntaxKind.OpenBraceToken && opensFunction(body, index));
-  if (inner < 0) return body;
-  return [...body.slice(0, inner), ...withoutInnerFunctions(body.slice(inner + 2 + argumentTokens(body, inner).length))];
-}
-
-/** The expressions that a function can return. */
-function returnedExpressions(expression: Tokens): Tokens[] {
-  const rest = functionBody(expression);
-  if (kindAt(rest, 0) !== SyntaxKind.OpenBraceToken) return [rest.slice(0, valueEnd(rest))];
-  const body = rest.slice(0, argumentTokens(rest, 0).length + 2);
-  const statements = withoutInnerFunctions(body);
-  return statements.flatMap(({ kind }, index) => {
-    if (kind !== SyntaxKind.ReturnKeyword) return [];
-    const { start } = statements[index]!;
-    // The whole body has the functions in the returned expression too.
-    return [valueBehind(body, body.findIndex((token) => token.start === start))];
-  });
+  const openers = body.flatMap(({ kind }, index) => (index > 0 && kind === SyntaxKind.OpenBraceToken ? [index] : []));
+  const inner = openers.filter((index) => opensFunction(body, index)).map((index) => [index, index + argumentTokens(body, index).length + 1] as const);
+  return body.filter((_, index) => !inner.some(([start, end]) => start <= index && index <= end));
 }
 
 /** The value behind a token such as `=` or `return`. */
@@ -150,42 +164,41 @@ function valueBehind(tokens: Tokens, index: number): Tokens {
   return rest.slice(0, valueEnd(rest));
 }
 
-/** The arguments of the last call in `plugin(options)(config)`. Null when the expression is no call. */
-function lastArguments(expression: Tokens): Tokens[] | null {
-  const opener = outerIndexes(expression, null).findLast((index) => kindAt(expression, index) === SyntaxKind.CloseParenToken);
-  if (opener !== expression.length - 1) return null;
-  const start = expression.findIndex(({ kind }, index) => CALL_OPENERS.has(kind) && isEnclosed(expression.slice(index)));
-  return start <= 0 ? null : commaParts(argumentTokens(expression, start));
+/** The expressions that a function can return. */
+function returnedExpressions(expression: Tokens): Tokens[] {
+  const rest = functionBody(expression);
+  if (kindAt(rest, 0) !== SyntaxKind.OpenBraceToken) return [rest.slice(0, valueEnd(rest))];
+  const body = rest.slice(0, argumentTokens(rest, 0).length + 2);
+  return withoutInnerFunctions(body)
+    .filter(({ kind }) => kind === SyntaxKind.ReturnKeyword)
+    // The whole body has the functions in the returned expression too.
+    .map((keyword) => valueBehind(body, body.indexOf(keyword)));
+}
+
+/** The index of the parenthesis of the last call in `plugin(options)(config)`. Null when the expression is no call. */
+function lastCall(expression: Tokens): number | null {
+  const end = expression.length - 1;
+  const opener = kindAt(expression, end) === SyntaxKind.CloseParenToken ? openerOf(expression, end) : 0;
+  return opener > 0 ? opener : null;
 }
 
 /** How many braces are open in front of a token. */
 function braceDepth(tokens: Tokens, index: number): number {
   return tokens.slice(0, index).reduce((depth, { kind }) => (
-    depth + Number(OPEN_BRACES.has(kind)) - Number(kind === SyntaxKind.CloseBraceToken)
+    depth + Number(kind === SyntaxKind.OpenBraceToken) - Number(kind === SyntaxKind.CloseBraceToken)
   ), 0);
 }
 
-interface Assignment {
+/** A statement that changes a variable after its declaration. */
+interface Update {
+  index: number;
   /** The name of the property that gets the value, and null when the variable itself gets it. */
   property: string | null;
-  index: number;
-  value: Tokens;
-}
-
-/** The index of the `=` behind `name`, `name.property` or `name["property"]`. */
-function equalsIndex(tokens: Tokens, index: number): number | undefined {
-  return [index + 1, index + 3, index + 4].find((position) => EQUALS.has(kindAt(tokens, position)) && isTarget(tokens.slice(index + 1, position)));
-}
-
-/** What `name = value`, `name.property = value` and `name["property"] = value` assign. */
-function assignmentsTo(tokens: Tokens, name: string): Assignment[] {
-  const isVariable = (index: number): boolean => tokens[index]!.text === name && !NAME_PREFIXES.has(kindAt(tokens, index - 1));
-  return tokens.flatMap((_, index) => {
-    const equals = isVariable(index) ? equalsIndex(tokens, index) : undefined;
-    if (equals === undefined) return [];
-    const property = equals === index + 1 ? null : textOf(tokens[index + 2]!);
-    return [{ property, index, value: valueBehind(tokens, equals) }];
-  });
+  values: Tokens[];
+  /** Whether the earlier value stays below the new one: in `Object.assign(name, value)` and `name = { ...name }`. */
+  isMerge: boolean;
+  /** Whether the operator is `=`. The value of another one depends on the earlier value. */
+  isPlain: boolean;
 }
 
 /** Whether tokens behind a name are nothing, `.property` or `["property"]`. */
@@ -194,26 +207,93 @@ function isTarget(tokens: Tokens): boolean {
   return tokens.length === 0 || (kindAt(tokens, 0) === SyntaxKind.OpenBracketToken && literalOf(tokens[1]) !== null);
 }
 
+/** The index of the operator behind `name`, `name.property` or `name["property"]`. */
+function operatorIndex(tokens: Tokens, index: number): number | undefined {
+  return [index + 1, index + 3, index + 4].find((position) => ASSIGNMENTS.has(kindAt(tokens, position)) && isTarget(tokens.slice(index + 1, position)));
+}
+
+/** Whether a name stands for the variable. A default in `{ name = value }` and a parameter give other ones. */
+function isVariableAt(tokens: Tokens, index: number, name: string): boolean {
+  const before = kindAt(tokens, index - 1);
+  if (tokens[index]!.text !== name || NAME_PREFIXES.has(before)) return false;
+  return before !== SyntaxKind.OpenBraceToken || !OBJECT_PREFIXES.has(kindAt(tokens, index - 2));
+}
+
+/** `name = value`, `name.property = value` and `name["property"] = value`. */
+function assignmentAt(tokens: Tokens, index: number, name: string): Update[] {
+  const operator = isVariableAt(tokens, index, name) ? operatorIndex(tokens, index) : undefined;
+  if (operator === undefined) return [];
+  const value = valueBehind(tokens, operator);
+  return [{
+    index,
+    property: operator === index + 1 ? null : textOf(tokens[index + 2]!),
+    values: [value],
+    isMerge: value.some(({ text }) => text === name),
+    isPlain: kindAt(tokens, operator) === SyntaxKind.EqualsToken,
+  }];
+}
+
+const isObjectAssign = (tokens: Tokens, opener: number): boolean => tokens.slice(Math.max(0, opener - 3), opener).map(({ text }) => text).join("") === "Object.assign";
+
+/** `Object.assign(name, value)`. */
+function mergeAt(tokens: Tokens, index: number, name: string): Update[] {
+  if (tokens[index]!.text !== name || !isObjectAssign(tokens, index - 1)) return [];
+  const values = commaParts(argumentTokens(tokens, index - 1)).slice(1);
+  return [{ index: index - 4, property: null, values, isMerge: true, isPlain: true }];
+}
+
+function updatesOf(tokens: Tokens, name: string): Update[] {
+  return tokens.flatMap((_, index) => [...assignmentAt(tokens, index, name), ...mergeAt(tokens, index, name)]);
+}
+
 /** Whether a statement without braces belongs to the `if`, `else` or loop in front of it. */
 function isGuarded(tokens: Tokens, index: number): boolean {
   const before = index - 1;
   return GUARDS.has(kindAt(tokens, kindAt(tokens, before) === SyntaxKind.CloseParenToken ? openerOf(tokens, before) - 1 : before));
 }
 
-/** Whether an assignment runs whenever the declaration of its variable does. */
-function isCertainAssignment(tokens: Tokens, name: string, { index }: Assignment): boolean {
-  const declaration = tokens.findIndex(({ text }, position) => text === name && VARIABLE_KEYWORDS.has(kindAt(tokens, position - 1)));
-  const isStatement = STATEMENT_SEPARATORS.has(kindAt(tokens, index - 1)) || (startsStatement(tokens, index) && !isGuarded(tokens, index));
-  return isStatement && braceDepth(tokens, declaration) === braceDepth(tokens, index);
+const isStatement = (tokens: Tokens, index: number): boolean => (
+  STATEMENT_SEPARATORS.has(kindAt(tokens, index - 1)) || (startsStatement(tokens, index) && !isGuarded(tokens, index))
+);
+
+/** Whether an update runs whenever the declaration of its variable does. */
+function isCertainUpdate(tokens: Tokens, name: string, { index }: Update): boolean {
+  return isStatement(tokens, index) && braceDepth(tokens, declarationIndexOf(tokens, name) ?? 0) === braceDepth(tokens, index);
 }
 
-/** The expressions that can be the value of a variable. None when the file does not declare it. */
-function valuesOf({ tokens, lookup }: ConfigModule, name: string): Tokens[] {
-  const declared = lookup(name);
-  const assigned = assignmentsTo(tokens, name)
-    .filter(({ property, value }) => property === null && !value.some(({ text }) => text === name))
-    .map(({ value }) => value);
-  return declared ? [declared, ...assigned] : assigned;
+/** What a variable holds after an update. */
+function afterUpdate({ tokens }: ConfigModule, name: string, earlier: Reading, update: Update, later: Reading): Reading {
+  const result = update.isMerge || update.property !== null ? followedBy(earlier, later) : later;
+  return isCertainUpdate(tokens, name, update) ? result : oneOf([earlier, result]);
+}
+
+/** What a variable holds before its first update. An import and a parameter are not known. */
+function initialReading(module: ConfigModule, name: string, read: (value: Tokens) => Reading, empty: Reading): Reading | null {
+  const declared = module.lookup(name);
+  if (declared) return read(declared);
+  return name === MODULE_EXPORTS || declarationIndexOf(module.tokens, name) !== null ? empty : null;
+}
+
+interface VariableReader {
+  /** What `let name;` holds. */
+  empty: Reading;
+  isRelevant: (update: Update) => boolean;
+  read: (module: ConfigModule, update: Pick<Update, "values" | "property" | "isPlain">) => Reading;
+}
+
+/** Follows a variable from its declaration through its updates. Null for a variable that the file does not declare. */
+function readVariable(outer: ConfigModule, name: string, { empty, isRelevant, read }: VariableReader): Reading | null {
+  const module = { ...outer, resolving: new Set([...outer.resolving, name]) };
+  const initial = initialReading(module, name, (value) => read(module, { values: [value], property: null, isPlain: true }), empty);
+  return initial && updatesOf(module.tokens, name)
+    .filter(isRelevant)
+    .reduce((earlier, update) => afterUpdate(module, name, earlier, update, read(module, update)), initial);
+}
+
+/** Whether the search goes on. Each call counts as one step of it. */
+function hasWorkLeft({ work }: ConfigModule, depth: number): boolean {
+  work.left -= 1;
+  return work.left >= 0 && depth < MAX_DEPTH;
 }
 
 function constantOf(expression: Tokens): ConfigSetting | null {
@@ -234,13 +314,9 @@ function readStrings(module: ConfigModule, list: Tokens, depth: number): string[
 }
 
 function readList(module: ConfigModule, list: Tokens, depth: number): ConfigSetting {
-  const value = isEnclosed(list) ? readStrings(module, list, depth) : null;
+  const isWhole = argumentTokens(list, 0).length + 2 === list.length;
+  const value = isWhole ? readStrings(module, list, depth) : null;
   return value ? { kind: "strings", value } : UNREAD;
-}
-
-function readVariable(module: ConfigModule, name: string, depth: number): ConfigSetting {
-  const [first = UNREAD, ...others] = valuesOf(module, name).map((value) => readValue(module, value, depth));
-  return others.every((other) => isSameSetting(first, other)) ? first : UNREAD;
 }
 
 /** The setting that one token states: a string or a constant. Null for a variable. */
@@ -249,21 +325,31 @@ function literalSetting(expression: Tokens): ConfigSetting | null {
   return literal ? { kind: "string", value: literal.value } : constantOf(expression);
 }
 
+function readVariableValue(module: ConfigModule, name: string, depth: number): ConfigSetting {
+  if (module.resolving.has(name)) return UNREAD;
+  const reading = readVariable(module, name, {
+    empty: certain({ kind: "constant", value: undefined }),
+    isRelevant: ({ property }) => property === null,
+    read: (inner, { values, isPlain }) => certain(isPlain ? readValue(inner, values.at(-1) ?? [], depth) : UNREAD),
+  });
+  return reading?.setting ?? UNREAD;
+}
+
 function readToken(module: ConfigModule, expression: Tokens, depth: number): ConfigSetting {
   if (expression.length !== 1) return UNREAD;
-  return literalSetting(expression) ?? readVariable(module, expression[0]!.text, depth);
+  return literalSetting(expression) ?? readVariableValue(module, expression[0]!.text, depth);
 }
 
 /** Reads the value of the setting itself. */
 function readValue(module: ConfigModule, source: Tokens, depth: number): ConfigSetting {
-  const expression = depth < MAX_DEPTH ? plainExpression(source) : [];
+  const expression = hasWorkLeft(module, depth) ? plainExpression(source) : [];
   const isList = kindAt(expression, 0) === SyntaxKind.OpenBracketToken;
   return isList ? readList(module, expression, depth + 1) : readToken(module, expression, depth + 1);
 }
 
 function readProperty(module: ConfigModule, member: Tokens, depth: number): Reading {
   const value = textOf(member[0]!) === module.name ? valueOfMember(member) : null;
-  return value ? { setting: readValue(module, value, depth), hasUnreadPart: false } : NOTHING;
+  return value ? certain(readValue(module, value, depth)) : NOTHING;
 }
 
 function readMember(module: ConfigModule, member: Tokens, depth: number): Reading {
@@ -273,28 +359,67 @@ function readMember(module: ConfigModule, member: Tokens, depth: number): Readin
 
 /** Reads the config that a variable holds, with the properties that it gets later. */
 function readConfigVariable(module: ConfigModule, name: string, depth: number): Reading {
-  const values = valuesOf(module, name);
-  const assigned = assignmentsTo(module.tokens, name)
-    .filter(({ property }) => property === module.name)
-    .map((assignment): Reading => ({
-      setting: isCertainAssignment(module.tokens, name, assignment) ? readValue(module, assignment.value, depth) : UNREAD,
-      hasUnreadPart: false,
-    }));
-  return [oneOf(values.map((value) => readConfig(module, value, depth))), ...assigned].reduce(followedBy);
+  // An object that names itself adds nothing.
+  if (module.resolving.has(name)) return NOTHING;
+  const reading = readVariable(module, name, {
+    empty: NOTHING,
+    isRelevant: ({ property }) => property === null || property === module.name,
+    read: (inner, { values, property, isPlain }) => {
+      if (!isPlain) return certain(property === null ? ABSENT : UNREAD);
+      return property === null
+        ? values.map((value) => readConfig(inner, value, depth)).reduce(followedBy, NOTHING)
+        : certain(readValue(inner, values[0]!, depth));
+    },
+  });
+  return reading ?? ELSEWHERE;
+}
+
+/** The value of a name that the file declares with `function` or a keyword such as `const`. */
+function namedValue({ tokens, lookup }: ConfigModule, name: Tokens): Tokens {
+  return namedFunction(tokens, name) ?? lookup(name[0]!.text) ?? [];
+}
+
+/** The function that an expression is or names. Null for anything else. */
+function localFunction(module: ConfigModule, expression: Tokens): Tokens | null {
+  const called = plainExpression(expression.length === 1 ? namedValue(module, expression) : expression);
+  return startsFunction(called) ? called : null;
+}
+
+/** Whether an argument can be the config: no list of plugins, and no function beside another argument. */
+function canBeConfig(module: ConfigModule, part: Tokens, { length }: readonly Tokens[]): boolean {
+  const isList = kindAt(plainExpression(part), 0) === SyntaxKind.OpenBracketToken;
+  return !isList && (length === 1 || localFunction(module, part) === null);
 }
 
 /** Reads the config out of the arguments of a function that gives it back, such as `defineConfig` or a plugin. */
 function readArguments(module: ConfigModule, parts: readonly Tokens[], depth: number): Reading {
-  const readings = parts.map((part) => readConfig(module, part, depth));
+  const readings = parts.filter((part) => canBeConfig(module, part, parts)).map((part) => readConfig(module, part, depth));
   const stated = readings.filter(({ setting }) => setting.kind !== "absent");
-  return stated.length > 0 ? oneOf(stated) : readings[0] ?? ELSEWHERE;
+  return {
+    setting: stated.length > 0 ? oneOf(stated).setting : ABSENT,
+    hasUnreadPart: readings.length === 0 || readings.some(({ hasUnreadPart }) => hasUnreadPart),
+  };
+}
+
+/** Reads the config that a function of the file makes out of its arguments. It can state the setting too. */
+function readLocalCall(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number): Reading {
+  if (parts.length === 0) return readConfig(module, called, depth);
+  const reading = readArguments(module, parts, depth);
+  return called.some((token) => textOf(token) === module.name) ? { ...reading, setting: UNREAD } : reading;
+}
+
+/** Reads the config that the call at the end of an expression gives. */
+function readCall(module: ConfigModule, expression: Tokens, opener: number, depth: number): Reading {
+  const parts = commaParts(argumentTokens(expression, opener));
+  if (isObjectAssign(expression, opener)) return parts.map((part) => readConfig(module, part, depth)).reduce(followedBy, NOTHING);
+  const called = localFunction(module, expression.slice(0, opener));
+  return called ? readLocalCall(module, called, parts, depth) : readArguments(module, parts, depth);
 }
 
 /** The expressions of which one gives the value: the results of a condition or of a function. Null for other expressions. */
-function possibleResults({ tokens }: ConfigModule, expression: Tokens): Tokens[] | null {
-  const called = namedFunction(tokens, expression) ?? expression;
-  if (startsFunction(called)) return returnedExpressions(called);
-  return conditionResults(expression) ?? operatorResults(expression);
+function possibleResults(module: ConfigModule, expression: Tokens): Tokens[] | null {
+  const called = localFunction(module, expression);
+  return called ? returnedExpressions(called) : conditionResults(expression) ?? operatorResults(expression);
 }
 
 /** Reads an expression without alternatives. */
@@ -302,8 +427,8 @@ function readSingleConfig(module: ConfigModule, expression: Tokens, depth: numbe
   const object = objectAtStart(expression);
   if (object) return commaParts(argumentTokens(object, 0)).map((member) => readMember(module, withPlainKey(member), depth)).reduce(followedBy, NOTHING);
   if (expression.length === 1) return readConfigVariable(module, expression[0]!.text, depth);
-  const parts = lastArguments(expression);
-  return parts ? readArguments(module, parts, depth) : ELSEWHERE;
+  const opener = lastCall(expression);
+  return opener === null ? ELSEWHERE : readCall(module, expression, opener, depth);
 }
 
 const hasNoSettings = (expression: Tokens): boolean => expression.length === 0 || constantOf(expression) !== null;
@@ -311,29 +436,38 @@ const hasNoSettings = (expression: Tokens): boolean => expression.length === 0 |
 /** Reads what an expression that gives a config, or a part of one, says about the setting. */
 function readConfig(module: ConfigModule, source: Tokens, startDepth: number): Reading {
   const depth = startDepth + 1;
-  if (depth >= MAX_DEPTH) return ELSEWHERE;
+  if (!hasWorkLeft(module, depth)) return { setting: UNREAD, hasUnreadPart: true };
   const expression = plainExpression(source.slice(Number(kindAt(source, 0) === SyntaxKind.AwaitKeyword)));
   if (hasNoSettings(expression)) return NOTHING;
   const results = possibleResults(module, expression);
   return results ? oneOf(results.map((result) => readConfig(module, result, depth))) : readSingleConfig(module, expression, depth);
 }
 
-/** The tokens in front of the config that a module exports. */
-const CONFIG_EXPORTS = [["export", "default"], ["export", "="], ["module", ".", "exports", "="]];
-
-/** The index of the last token in front of the config that the module exports. */
-function exportIndex(tokens: Tokens): number {
-  return tokens.findIndex((_, index) => CONFIG_EXPORTS.some((words) => (
-    words.every((word, position) => tokens[index + 1 - words.length + position]?.text === word)
-  )));
+/** How many tokens from an index on are `module.exports`, or an `exports` that gets a property. */
+function exportsLength(tokens: Tokens, index: number): number {
+  if (tokens.slice(index, index + 3).map(({ text }) => text).join("") === MODULE_EXPORTS) return 3;
+  const isShort = tokens[index]!.text === "exports" && kindAt(tokens, index + 1) === SyntaxKind.DotToken;
+  return Number(isShort && kindAt(tokens, index - 1) !== SyntaxKind.DotToken);
 }
 
-/** The expression that the module exports as its config. Null when the file does not show it. */
-function exportedConfig(tokens: Tokens): Tokens | null {
-  const index = exportIndex(tokens);
+/** The tokens with one in place of each name of the exports. */
+function withModuleExports(tokens: Tokens): Tokens {
+  const lengths = tokens.map((_, index) => exportsLength(tokens, index));
+  return tokens.flatMap((token, index) => {
+    if (lengths[index - 1] === 3 || lengths[index - 2] === 3) return [];
+    return lengths[index]! > 0 ? [{ ...token, kind: SyntaxKind.Identifier, text: MODULE_EXPORTS }] : [token];
+  });
+}
+
+/** The tokens in front of the config that an ES module exports. */
+const CONFIG_EXPORTS: readonly string[] = ["export default", "export ="];
+
+/** The expression that the module exports as its config. Empty when the file does not show it. */
+function exportedConfig(tokens: Tokens): Tokens {
+  const index = tokens.findIndex(({ text }, position) => CONFIG_EXPORTS.includes(`${tokens[position - 1]?.text} ${text}`));
   if (index >= 0) return startsFunction(tokens.slice(index + 1)) ? argumentTokens(tokens, index) : valueBehind(tokens, index);
   const listed = tokens.findIndex(({ text }, position) => text === "default" && kindAt(tokens, position - 1) === SyntaxKind.AsKeyword);
-  return listed < 0 ? null : tokens.slice(listed - 2, listed - 1);
+  return listed < 0 ? tokens.filter(({ text }) => text === MODULE_EXPORTS).slice(0, 1) : tokens.slice(listed - 2, listed - 1);
 }
 
 /** What a file without a readable structure says: a setting that it names has an unknown value. */
@@ -346,10 +480,10 @@ function settingsByName(tokens: Tokens): ConfigSettings {
 
 /** Reads the settings that the tokens of a config module state, without running it. */
 export function readConfigSettings(source: string): ConfigSettings {
-  const tokens = scanTypeScriptSyntaxTokens(source);
+  const tokens = withModuleExports(scanTypeScriptSyntaxTokens(source));
   const config = exportedConfig(tokens);
-  if (!config || !hasMatchingBrackets(tokens)) return settingsByName(tokens);
+  if (config.length === 0 || !hasMatchingBrackets(tokens)) return settingsByName(tokens);
   const lookup = valueLookup(tokens);
-  const read = (name: string): Reading => readConfig({ tokens, lookup, name }, config, 0);
+  const read = (name: string): Reading => readConfig({ tokens, lookup, name, resolving: new Set(), work: { left: MAX_READS } }, config, 0);
   return { settingOf: (name) => read(name).setting, hasUnreadPart: read("").hasUnreadPart };
 }

@@ -46,7 +46,8 @@ const configDiagnostics = (model: ScanModel): string[] => model.diagnostics
 
 const inDirectory = (directory: string): string[] => [`${directory}/__root.tsx`, `${directory}/page.tsx`];
 
-test("only the config that Vite loads counts", () => {
+test("only the config that Vite or Next.js loads counts", () => {
+  assert.deepEqual(loadedConfigs(["a/next.config.mts", "a/next.config.ts", "a/vite.config.ts"]), ["a/next.config.ts", "a/vite.config.ts"]);
   const files = ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.mts", "a/vite.config.ts"];
   assert.deepEqual(loadedConfigs(files), ["a/astro.config.js", "a/astro.config.mjs", "a/vite.config.ts"]);
   assert.deepEqual(loadedConfigs(["a/vite.config.ts", "a/vite.config.js"]), ["a/vite.config.js"]);

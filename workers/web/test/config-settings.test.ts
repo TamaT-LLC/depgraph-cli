@@ -30,6 +30,18 @@ const stated = {
   "a declared function": 'function config() { const value = { basePath: "/docs" }; return value; } export default config;',
   "a spread of the file": 'const base = { basePath: "/docs" }; export default { ...base, ...(process.env.CI ? { output: "export" } : {}) };',
   "a spread before the setting": 'const base = { basePath: "/no" }; export default { ...base, basePath: "/docs" };',
+  "a call of a function of the file": 'const create = () => ({ basePath: "/docs" }); module.exports = create();',
+  "a function with a typed method": 'export default async () => { const config = { basePath: "/docs", async headers(): Promise<Header[]> { return []; } }; return config; };',
+  "an object that replaces the variable": 'let config = { basePath: "/no" }; config = { ...config, basePath: "/docs" }; module.exports = config;',
+  "a variable that gets its value later": 'let basePath; basePath = "/docs"; export default { basePath };',
+  "Object.assign": 'const config = { basePath: "/no" }; export default Object.assign({}, config, { basePath: "/docs" });',
+  "Object.assign on the variable": 'const config = {}; Object.assign(config, { basePath: "/docs" }); export default config;',
+  "a property of the exports": 'module.exports = {}; module.exports.basePath = "/docs";',
+  "a later export": 'module.exports = {}; module.exports = { basePath: "/docs" };',
+  "an export that a plugin wraps": 'module.exports = { basePath: "/docs" }; module.exports = withPlugin(module.exports, { silent: true });',
+  "a list of plugins": 'export default withPlugins([withA, withB], { basePath: "/docs" });',
+  "a reducer over plugins": 'const config = { basePath: "/docs" }; export default plugins.reduce((acc, plugin) => plugin(acc), config);',
+  "a parameter with the name of the config": 'const config = { basePath: "/docs" }; const withX = (config = {}) => ({ ...config }); module.exports = withX(config);',
   "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
 };
 
@@ -49,6 +61,11 @@ test("knows which settings only running the config can tell", () => {
     "export default { basePath: basePath() };",
     'import { basePath } from "./paths"; export default { basePath };',
     'let basePath = ""; if (isProduction) basePath = "/docs"; export default { basePath };',
+    'let basePath; if (isProduction) basePath = "/docs"; export default { basePath };',
+    'const { basePath = "/docs" } = process.env; export default { basePath };',
+    'const config = {}; config.basePath ??= "/docs"; export default config;',
+    'const withDocs = (config) => ({ ...config, basePath: "/docs" }); export default withDocs({ output: "export" });',
+    'if (process.env.CI) { module.exports = { basePath: "/ci" }; } else { module.exports = { basePath: "/docs" }; }',
     'const config = {}; if (isProduction) config.basePath = "/docs"; export default config;',
     'const config = {}; if (isProduction) { config.basePath = "/docs"; } export default config;',
     'export default { ...(isProduction && { basePath: "/docs" }) };',
@@ -82,9 +99,18 @@ test("says when a part of the config is in another file", () => {
     'import base from "./base"; export default base;',
     'import base from "./base"; export default { ...base, output: "export" };',
     "module.exports = createConfig();",
+    'import base from "./base"; export default Object.assign({}, base);',
+    'import base from "./base"; export default deepmerge(base, { output: "export" });',
     'export default { [key]: "/docs" };',
     "export const config = {};",
   ]) assert.equal(readConfigSettings(source).hasUnreadPart, true, source);
+});
+
+test("stops at objects that name themselves or double the work", () => {
+  const chain = Array.from({ length: 60 }, (_, index) => `const a${index + 1} = { ...a${index}, ...a${index} };`).join("\n");
+  assert.deepEqual(basePathOf("const a = { ...a, ...a }; export default a;"), absent);
+  assert.deepEqual(basePathOf('const basePath = [...basePath, ...basePath]; export default { basePath };'), unread);
+  assert.equal(readConfigSettings(`const a0 = {};\n${chain}\nexport default a60;`).hasUnreadPart, true);
 });
 
 /** The Next.js routes and the unread settings for one config file. The pages have the extension `page.jsx`. */
