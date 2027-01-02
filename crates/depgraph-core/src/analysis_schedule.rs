@@ -1245,9 +1245,9 @@ fn source_batch_auxiliary_paths(
     web_route_config_paths(context).cloned().collect()
 }
 
-/// More images than this are not listed, so that a request of a package with a
+/// Longer lists of images are left out, so that a request of a package with a
 /// large icon set stays below the size that the worker accepts.
-const MAX_COMPONENT_IMAGES: usize = 10_000;
+const MAX_COMPONENT_IMAGE_BYTES: usize = 256 * 1024;
 
 /// Images that the Web worker may turn into components of an Astro page.
 fn component_images(context: &SourceBatchContext) -> Vec<String> {
@@ -1257,7 +1257,7 @@ fn component_images(context: &SourceBatchContext) -> Vec<String> {
         .filter(|path| is_svg_path(path))
         .cloned()
         .collect::<Vec<_>>();
-    if images.len() > MAX_COMPONENT_IMAGES {
+    if images.iter().map(String::len).sum::<usize>() > MAX_COMPONENT_IMAGE_BYTES {
         return Vec::new();
     }
     images
@@ -1265,21 +1265,27 @@ fn component_images(context: &SourceBatchContext) -> Vec<String> {
 
 /// The batch that owns the images of its unit. The worker builds the graph of
 /// Astro only in a batch with a page, and one batch has to own a component.
-fn component_image_batch(batches: &[&AnalysisExecutionUnit]) -> Option<u64> {
-    let owns = |is_match: &dyn Fn(&str) -> bool| {
-        batches
-            .iter()
-            .find(|batch| {
-                batch
-                    .ownership
-                    .source_paths
-                    .iter()
-                    .any(|path| is_match(path))
-            })
-            .map(|batch| batch.batch_index)
+fn component_image_batch(unit: &AnalysisUnit, batches: &[&AnalysisExecutionUnit]) -> Option<u64> {
+    let prefix = if unit.unit_root == "." {
+        ""
+    } else {
+        &format!("{}/", unit.unit_root)
     };
-    owns(&|path| is_astro_path(path) && path.split('/').any(|part| part == "pages"))
-        .or_else(|| owns(&is_astro_path))
+    let default_pages = format!("{prefix}src/pages/");
+    let is_page = |path: &str, is_below_pages: bool| {
+        is_below_pages && is_astro_path(path) && !path.split('/').any(|part| part.starts_with('_'))
+    };
+    let owner = |is_match: &dyn Fn(&str) -> bool| {
+        batches.iter().find(|batch| {
+            let paths = &batch.ownership.source_paths;
+            paths.iter().any(|path| is_match(path))
+        })
+    };
+    // Without the config, a `srcDir` shows only in the names of the directories.
+    owner(&|path| is_page(path, path.starts_with(&default_pages)))
+        .or_else(|| owner(&|path| is_page(path, path.split('/').any(|part| part == "pages"))))
+        .or_else(|| owner(&is_astro_path))
+        .map(|batch| batch.batch_index)
 }
 
 fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
@@ -1330,7 +1336,7 @@ fn source_batch_requests_for_stage(
     let context_paths = source_batch_context_paths(unit, stage, context);
     let execution_units = split_plan.execution_units_for(&unit.id, stage);
     let image_batch = (stage == AnalysisStage::Semantic)
-        .then(|| component_image_batch(&execution_units))
+        .then(|| component_image_batch(unit, &execution_units))
         .flatten();
     execution_units
         .into_iter()
@@ -2580,10 +2586,10 @@ mod tests {
                 r#"{"name":"root","workspaces":["app","lib"]}"#,
             ),
             ("app/package.json", r#"{"name":"app"}"#),
-            ("app/Card.astro", "<p />"),
+            ("app/src/components/pages/Hero.astro", "<p />"),
             (
-                "app/pages/index.astro",
-                "---\nimport Logo from '../logo.svg';\n---\n<Logo />",
+                "app/src/pages/index.astro",
+                "---\nimport Logo from '../../logo.svg';\n---\n<Logo />",
             ),
             ("app/other.ts", "export const other = 1;"),
             ("app/logo.svg", "<svg />"),
