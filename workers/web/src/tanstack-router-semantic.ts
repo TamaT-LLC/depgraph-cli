@@ -51,6 +51,7 @@ import {
   isGeneratedParent,
   isTanStackEntry,
   isTanStackFileRoute,
+  isPathlessFileRoute,
   isTanStackRootEntry,
   isTanStackRootFile,
   tanStackDependency,
@@ -576,19 +577,16 @@ function addRouteOnce(routes: Map<string, SemanticRoute[]>, key: string, route: 
 }
 
 /** Nothing can navigate to such a layout, because its URL is that of its parent. */
-/** The ID of a file route that adds nothing to the URL: `/_layout` or `/(group)`. */
-const PATHLESS_ID = /\/(?:_[^/]*|\([^/]*\))$/u;
-const isPathlessFileRoute = ({ treeRouteId = "" }: RouteEntry): boolean => PATHLESS_ID.test(treeRouteId);
+function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
+  return declaration?.segment?.path === null;
+}
+
 /** The root, and the half of a route that loads later. */
 const SECONDARY_KINDS: ReadonlySet<RouteDeclaration["kind"]> = new Set(["root", "lazy-file"]);
 
 /** Whether a route only has the URL of the route that a name means. */
 function sharesUrl({ declaration, entry }: SemanticRoute): boolean {
   return (declaration !== null && SECONDARY_KINDS.has(declaration.kind)) || (entry !== null && isPathlessFileRoute(entry));
-}
-
-function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
-  return declaration?.segment?.path === null;
 }
 
 /** The strings that a target can be: one, or those of the branches of a condition. Null for a branch that is not a literal. */
@@ -735,7 +733,7 @@ export function collectTanStackRouterSemanticDelta(
   const routerImports = new Map<string, ReadonlyMap<string, string>>();
   const registrations: Registration[] = [];
   const lazyCalls: Array<{ routeName: string; relativePath: string; call: CallExpression }> = [];
-  const maskCalls: Array<{ relativePath: string; call: CallExpression; options: Expression | undefined }> = [];
+  const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression | null }> = [];
 
   for (const [relativePath, sourceFile] of input.sourceFiles) {
     const bindings = importBindings(sourceFile);
@@ -755,7 +753,8 @@ export function collectTanStackRouterSemanticDelta(
       }
       if (routeName !== null && method === "lazy") lazyCalls.push({ routeName, relativePath, call: node });
       if (isIdentifier(node.expression) && bindings.get(node.expression.text) === "createRouteMask") {
-        maskCalls.push({ relativePath, call: node, options: node.arguments[0] });
+        const [options] = node.arguments;
+        maskCalls.push({ relativePath, call: node, options: options && isObjectLiteralExpression(options) ? options : null });
       }
     });
   }
@@ -1207,7 +1206,8 @@ export function collectTanStackRouterSemanticDelta(
     }
   }
 
-  const virtualRoute = ({ type, routeId, url }: VirtualRoute, { relativePath, basePath: base }: VirtualRouteSource): SemanticRoute => {
+  const virtualRoute = ({ type, routeId, url }: VirtualRoute, { relativePath }: VirtualRouteSource): SemanticRoute => {
+    const base = packageBaseFor(relativePath);
     const owner = input.ownerForPath(relativePath);
     const pattern = url === "/" ? base : joinRoutePath(base, url);
     const node = addNode(routeNode(
@@ -1378,7 +1378,7 @@ export function collectTanStackRouterSemanticDelta(
   };
   // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
   for (const mask of maskCalls) {
-    const optionOf = (name: string): Expression | null => (mask.options && isObjectLiteralExpression(mask.options) ? propertyExpression(mask.options, name) : null);
+    const optionOf = (name: string): Expression | null => mask.options && propertyExpression(mask.options, name);
     const from = literal(optionOf("from"));
     const to = optionOf("to");
     const source = from ? maskSource(from, mask.relativePath) : null;

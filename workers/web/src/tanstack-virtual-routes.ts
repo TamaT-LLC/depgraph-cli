@@ -51,7 +51,6 @@ export interface VirtualRouteSource {
   tree: { exportNames: readonly string[] } | { valueStart: number };
   /** The directories that the `file` of a route can be relative to. */
   routesDirectories: readonly string[];
-  basePath: string;
 }
 
 export interface VirtualRouteFile {

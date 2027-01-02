@@ -264,7 +264,8 @@ interface DirectoryVisitResult {
   issues: FileInventoryIssue[];
 }
 
-async function mapWithConcurrency<T, R>(
+/** Like `Promise.all` over a mapped list, with a limit on how many run at once. */
+export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<R>,

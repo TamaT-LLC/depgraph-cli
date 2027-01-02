@@ -552,22 +552,10 @@ function routerFactoryNames(tokens: Tokens): ReadonlySet<string> {
   return new Set(names.map((index) => tokens[kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? index + 2 : index]!.text));
 }
 
-const ANGLES: ReadonlyMap<SyntaxKind | undefined, number> = new Map([[SyntaxKind.LessThanToken, 1], [SyntaxKind.GreaterThanToken, -1]]);
-
-/** The index after the type arguments that start at an index, as those of `createRouter<Tree>()`. */
-function afterTypeArguments(tokens: Tokens, index: number): number {
-  if (kindAt(tokens, index) !== SyntaxKind.LessThanToken) return index;
-  let depth = 0;
-  const length = tokens.slice(index).findIndex(({ kind }) => {
-    depth += ANGLES.get(kind) ?? 0;
-    return depth === 0;
-  });
-  return length < 0 ? tokens.length : index + length + 1;
-}
-
-/** The first argument of each call of the functions with some names. */
+/** The first argument of each call of the functions with some names, with or without type arguments. */
 function firstArguments(tokens: Tokens, names: ReadonlySet<string>): Tokens[] {
-  const calls = tokens.flatMap(({ text }, index) => (names.has(text) ? [afterTypeArguments(tokens, index + 1)] : []))
+  const typeEnds = new Map(typeArguments(tokens));
+  const calls = tokens.flatMap(({ text }, index) => (names.has(text) ? [(typeEnds.get(index + 1) ?? index) + 1] : []))
     .filter((index) => kindAt(tokens, index) === SyntaxKind.OpenParenToken);
   return calls.map((index) => commaParts(argumentTokens(tokens, index))[0] ?? []);
 }
@@ -582,6 +570,11 @@ export interface RouterOptions {
 function routerBasepath({ isPossible, hasUnread, value }: SettingReading): RouterOptions["basepath"] {
   if (isPossible) return null;
   return value === undefined && hasUnread ? null : value;
+}
+
+/** Whether a file can make a router, without reading its syntax. */
+export function mayMakeRouter(source: string): boolean {
+  return source.includes("@tanstack/") && /\b(?:createRouter|Router)\b/u.test(source);
 }
 
 /** Reads the options of each router that a file makes. */

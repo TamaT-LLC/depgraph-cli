@@ -1,11 +1,11 @@
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
-import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
+import { isWithinRoot, mapWithConcurrency, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
-import { readPluginSettings, readRouterOptions, type PluginSettings, type RouterOptions } from "./tanstack-plugin-settings";
+import { mayMakeRouter, readPluginSettings, readRouterOptions, type PluginSettings, type RouterOptions } from "./tanstack-plugin-settings";
 import {
   readExportedTanStackRoute,
   readVirtualRouteConfigs,
@@ -976,10 +976,19 @@ export function brokenOutLayouts({ treeRouteId = "", escapedRouteId = treeRouteI
     .map((segment) => segment.slice(0, -1));
 }
 
+function isPathlessSegment(segment: string, escaped: string): boolean {
+  return /^(?:_.*|\(.*\))$/u.test(segment) && !LITERAL_START.test(escaped);
+}
+
+/** Whether a file route has the URL of its parent, as `/_layout` and `/(group)` do. */
+export function isPathlessFileRoute({ treeRouteId = "", escapedRouteId = treeRouteId }: RouteEntry): boolean {
+  const last = (routeId: string): string => routeId.split("/").at(-1)!;
+  return isPathlessSegment(last(treeRouteId), last(escapedRouteId));
+}
+
 /** The part of the URL that a segment of a route ID stands for. A pathless layout and a group have none. */
 function urlSegment(segment: string, escaped: string): string {
-  const isPathless = /^(?:_.*|\(.*\))$/u.test(segment);
-  if (isPathless && !LITERAL_START.test(escaped)) return "";
+  if (isPathlessSegment(segment, escaped)) return "";
   return LITERAL_END.test(escaped) ? segment : segment.replace(/_$/u, "");
 }
 
@@ -1138,7 +1147,7 @@ function configuredVirtualRoutes(
   ));
   const routesDirectories = config.tanstackRouteRoots.map(relative);
   const sources = modules.flatMap(({ file, tree }) => (isPackageFile(file, record, workspace)
-    ? [{ relativePath: relative(file), tree, routesDirectories, basePath: withBasePath(config.tanstackBasePath, "/") }]
+    ? [{ relativePath: relative(file), tree, routesDirectories }]
     : []));
   const diagnostics: RouteConfigDiagnostic[] = sources.length === modules.length ? [] : [{
     severity: "warning",
@@ -1303,7 +1312,7 @@ interface RouterSource extends RouterOptions {
 
 async function routersIn(root: string, file: string): Promise<RouterSource[]> {
   const source = await readUtf8(root, file);
-  if (!source?.includes("@tanstack/")) return [];
+  if (!source || !mayMakeRouter(source)) return [];
   const relativeFile = normalizeRelative(path.relative(root, file));
   return readRouterOptions(source, path.extname(file) !== ".ts").map((options) => ({ ...options, relativeFile }));
 }
@@ -1312,12 +1321,7 @@ async function routersIn(root: string, file: string): Promise<RouterSource[]> {
 async function packageRouters(record: PackageRecord, fileIndex: RouteFileIndex, workspace: Workspace): Promise<RouterSource[]> {
   const files = packageScripts(record, fileIndex, workspace, TYPESCRIPT_SOURCE_EXTENSIONS)
     .filter((file) => !TRIAL_FILE.test(normalizeRelative(path.relative(record.absolutePath, file))));
-  const routers: RouterSource[] = [];
-  for (let offset = 0; offset < files.length; offset += ROUTER_READ_CONCURRENCY) {
-    const batch = files.slice(offset, offset + ROUTER_READ_CONCURRENCY);
-    routers.push(...(await Promise.all(batch.map((file) => routersIn(workspace.root, file)))).flat());
-  }
-  return routers;
+  return (await mapWithConcurrency(files, ROUTER_READ_CONCURRENCY, (file) => routersIn(workspace.root, file))).flat();
 }
 
 const unreadRouterOption = ({ relativeFile }: RouterSource, problem: string): RouteConfigDiagnostic => (
