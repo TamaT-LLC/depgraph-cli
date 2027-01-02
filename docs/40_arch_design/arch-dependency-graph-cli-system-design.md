@@ -893,6 +893,7 @@ release compatibilityとdoctorはtarget matrixと`separate-target-specific-first
 - interface dispatchとfunction-value dispatchは`InstantiateGenerics | BuildSerially`のSSAで解析する。
 - completeなmain/test programでRTA到達可能なsiteはRTAを使用する。
 - library、dependency bodyが不完全なprogram、RTAで到達しないsiteはCHAへfallbackする。
+- RTAとCHAは、program全体のcall graphを作らず、候補が必要なsiteと、その先のsynthetic wrapperだけを解決する。whole programの候補は、`rta.Analyze`と`cha.CallGraph`が示すものと同じである。package scopeのCHAは、dependencyが宣言するmethodも候補に入れる。関数、型、interfaceの関係はmain packageの間で共有し、dependencyの関数の本体は、呼び出しを読み取ったあとに解放する。VTAを要求したときは本体を残す。
 - candidate callはsiteを`candidates / overapprox`とし、候補ごとに`may_call` edgeを生成する。候補が1件でもexactへ昇格しない。
 - `profiles.go_call_graph`は`rta-cha`（既定）または`vta`を受け付ける。VTAはworker-pinned `golang.org/x/tools/go/callgraph/vta@v0.54.0`を使い、明示profileでのみ、complete dependency body、`InstantiateGenerics`、serial SSAを前提としてsoundなCHA graphをrefineする。既定profile IDとcandidate topologyは維持し、VTA opt-inはprofile identityへ含める。
 - VTA construction失敗、不完全program、site欠落、空candidate setは既存RTA/CHAへ明示fallbackする。canonical symbolへ写像できないcandidateが1件でもあれば部分集合を出さずunresolvedとする。profileはrequested/effective algorithm、prerequisite、status、fallback reason/countを、site/edge primary evidenceはrequested/effective algorithm、fallback reason、canonical candidate countを保持する。
