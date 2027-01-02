@@ -8,6 +8,7 @@ use super::{
     bounded_scalar_text, bounded_text,
 };
 
+const INVALID_YAML: &str = "invalid-yaml";
 const DEPTH_LIMIT_EXCEEDED: &str = "yaml-depth-limit-exceeded";
 /// The characters the parser may read before it returns the next event. It
 /// queues every token of a flow collection that could be a mapping key, so the
@@ -61,7 +62,18 @@ struct YamlReader<'a, I: Iterator<Item = char>> {
 /// JSON schema, mapping keys to scalars, and the copies made by aliases are
 /// bounded.
 pub(super) fn parse_bounded_yaml(source: &str) -> Result<Value, String> {
-    let source = join_surrogate_escapes(source);
+    let result = read_document(source);
+    // Outside double quotes the same text is literal, so a document that is
+    // already valid must not be rewritten.
+    if result.as_ref().is_err_and(|reason| reason == INVALID_YAML)
+        && let Cow::Owned(joined) = join_surrogate_escapes(source)
+    {
+        return read_document(&joined);
+    }
+    result
+}
+
+fn read_document(source: &str) -> Result<Value, String> {
     let read_since_event = Rc::new(Cell::new(0));
     let characters = BoundedCharacters {
         characters: source.chars(),
@@ -146,7 +158,7 @@ fn next_event<'a, I: Iterator<Item = char>>(
     }
     match event {
         Some(Ok((event, _))) => Ok(event),
-        Some(Err(_)) | None => Err("invalid-yaml".to_owned()),
+        Some(Err(_)) | None => Err(INVALID_YAML.to_owned()),
     }
 }
 
@@ -175,7 +187,7 @@ fn read_node<I: Iterator<Item = char>>(
             json_schema_tag(tag.as_deref())?;
             (anchor, read_mapping(reader, depth)?)
         }
-        _ => return Err("invalid-yaml".to_owned()),
+        _ => return Err(INVALID_YAML.to_owned()),
     };
     remember_anchor(reader, anchor, &value)?;
     Ok(value)
@@ -461,6 +473,10 @@ apostrophe: The pet's owner
         assert_eq!(
             parse_bounded_yaml(r#"{"a": "\uD83D\uDE00\u0041", "b": "\\uD83D\\uDE00"}"#).unwrap(),
             json!({"a": "\u{1f600}A", "b": r"\uD83D\uDE00"})
+        );
+        assert_eq!(
+            parse_bounded_yaml(r"a: '\uD83D\uDE00'").unwrap(),
+            json!({"a": r"\uD83D\uDE00"})
         );
         assert_eq!(
             parse_bounded_yaml(r#"a: "\uD83D""#).unwrap_err(),
