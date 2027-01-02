@@ -40,7 +40,7 @@ async function frameworkFacts(context: TestContext, library: string): Promise<{ 
     await writeFile(path.join(root, relative), source.replaceAll("@tanstack/react-", `@tanstack/${library}-`));
   }
   const model = await scan(root, await walkFiles(root));
-  const names = new Map(model.nodes.map(({ id, display_name: name }) => [id, name]));
+  const names = new Map(model.nodes.map(({ id, display_name: name }) => [id, name.replace(`@tanstack/${library}-`, "@tanstack/react-")]));
   return {
     edges: model.edges.map(({ kind, source, target }) => `${kind} ${names.get(source)} -> ${names.get(target)}`).sort(),
     codes: model.diagnostics.map(({ code }) => code).filter((code) => code !== "web.best_effort_framework_version").sort(),

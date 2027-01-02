@@ -40,6 +40,7 @@ import {
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
 import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
+import { UI_PACKAGES } from "./tanstack-packages";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
 import { installedVersions } from "./tanstack-start-version";
@@ -3065,6 +3066,8 @@ const requested = [...ownedPaths]
  return { paths: state.selected, definitionPaths: state.expandDependencies, contextTargetFiles, truncated: state.truncated };
 }
 
+const baselineProblem = (baseline: string | null): string => (baseline === null ? "has no verified baseline" : `is outside the verified ${baseline} baseline`);
+
 export async function scan(
   root: string,
   allFiles: string[],
@@ -3110,7 +3113,9 @@ export async function scan(
       profile_id: PROFILE_ID,
     });
   }
-  const packageBaselines = new Map([
+  // A package of TanStack for another UI library has no baseline, and is read as that for React.
+  const packageBaselines = new Map<string, string | null>([
+    ...UI_PACKAGES.map((name) => [name, null] as const),
     ["next", "16.2.10"],
     ["astro", "7.0.9"],
     ["@tanstack/react-router", "1.170.18"],
@@ -3122,7 +3127,7 @@ export async function scan(
       graph.addDiagnostic({
         severity: "info",
         code: "web.best_effort_framework_version",
-        message: `${name} ${version} is outside the verified ${baseline} baseline; framework extraction continues on a best-effort basis`,
+        message: `${name} ${version} ${baselineProblem(baseline)}; framework extraction continues on a best-effort basis`,
         path: workspace.lockfile,
         profile_id: PROFILE_ID,
       });
