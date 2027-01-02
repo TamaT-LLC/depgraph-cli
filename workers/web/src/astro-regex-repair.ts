@@ -84,9 +84,15 @@ function restoreText(root: AstroNode, replaced: string, source: string): void {
     const start = replaced.indexOf(text, offsetOf(node.position?.start.offset ?? 0));
     return start < 0 ? text : source.slice(start, start + text.length);
   };
+  const restoreAttribute = (attribute: AttributeNode): void => {
+    attribute.value = original(attribute.value, attribute);
+    attribute.raw &&= original(attribute.raw, attribute);
+    // The name of a spread is its code.
+    if (attribute.kind === "spread") attribute.name = original(attribute.name, attribute);
+  };
   const restore = (node: AstroNode): void => {
     if (node.type === "text") node.value = original(node.value, node);
-    for (const attribute of attributesOf(node)) attribute.value = original(attribute.value, attribute);
+    for (const attribute of attributesOf(node)) restoreAttribute(attribute);
     childrenOf(node).forEach(restore);
   };
   restore(root);
@@ -98,9 +104,7 @@ function restoreText(root: AstroNode, replaced: string, source: string): void {
  * block, and drops the tags after it. The compiler of Astro 7 does not.
  */
 export function parseWithRegexes(source: string, reader: AstroReader): AstroParse {
-  const first = readOnce(source, reader);
-  const last = repaired(first, reader);
-  if (last.misread) return { ...first.result, isMisread: true };
-  if (last.source !== source) restoreText(last.result.ast, last.source, source);
-  return { ...last.result, isMisread: false };
+  const { source: replaced, result, misread } = repaired(readOnce(source, reader), reader);
+  if (replaced !== source) restoreText(result.ast, replaced, source);
+  return { ...result, isMisread: misread !== undefined };
 }
