@@ -433,8 +433,11 @@ function canonicalRoutingSource(value: unknown): string | null {
 /** The scheme, the authority and the rest of a URL. A parameter in the host can have a regular expression in parentheses. */
 const EXTERNAL_URL = /^((?:https?:)?\/\/)((?:\((?:[^()]|\([^()]*\))*\)|[^/?#\\()])+)(.*)$/iu;
 
-/** Whether an authority is only the start of credentials. A password can have a raw `/` or `#`, which seems to end the host. */
-const isCutCredentials = (authority: string, rest: string): boolean => /[^:]:(?!\d+$)/u.test(authority) && !authority.includes("@") && rest.includes("@");
+/** Whether credentials can go on behind an authority. A password can have a raw `/` or `#`, which seems to end the host. */
+const isCutCredentials = (authority: string, rest: string): boolean => /[:@]/u.test(authority) && rest.includes("@");
+
+/** A host in small letters, unless it has a parameter, whose name and regular expression depend on them. */
+const canonicalHost = (host: string): string => (/:[a-z_]|\(/iu.test(host) ? host : host.toLowerCase());
 
 /** The origin of a URL in another site. Its host can have parameters, and can come after credentials. */
 function externalOrigin(value: string): string | null {
@@ -442,7 +445,7 @@ function externalOrigin(value: string): string | null {
   if (url === null) return null;
   const [scheme, authority, rest] = url.slice(1) as [string, string, string];
   const host = isCutCredentials(authority, rest) ? "" : authority.slice(authority.lastIndexOf("@") + 1);
-  return `${scheme}${host || "<redacted>"}`.toLowerCase();
+  return `${scheme.toLowerCase()}${canonicalHost(host) || "<redacted>"}`;
 }
 
 /** The path of a destination in the app, or the origin of one in another site. */

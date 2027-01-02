@@ -819,8 +819,10 @@ test("routing patterns and external destinations of the Next config are observed
   const entries = [
     ["/blog/:path*", "https://user:must-not-be-persisted@Example.com:8443/blog/:path*?token=must-not-be-persisted"],
     ["/tenant/:name", "https://:name.example.com/"],
-    ["/region/:name", "https://:name([^/]+(?:a|b)).example.com/x"],
+    ["/region/:name", "https://:tenantId(\\D[^/]+(?:a|b)).example.com/x"],
     ["/at", "https://example.com/@user"],
+    ["/password-4", "https://user:must@not-be/persisted@example.com/x"],
+    ["/password-5", "https://user:2024/must-not-be-persisted@example.com/x"],
     ["/relative", "//user:must-not-be-persisted@example.com/private"],
     ["/password-1", "https://user:must-not@be-persisted@example.com/x"],
     ["/password-2", "https://user:must-not-be-persisted/x@example.com/x"],
@@ -834,8 +836,10 @@ test("routing patterns and external destinations of the Next config are observed
   assert.deepEqual(new Map(observed.routing.map(({ source, destination }) => [source, destination])), new Map<string, string | null>([
     ["/blog/:path*", "https://example.com:8443"],
     ["/tenant/:name", "https://:name.example.com"],
-    ["/region/:name", "https://:name([^/]+(?:a|b)).example.com"],
+    ["/region/:name", "https://:tenantId(\\D[^/]+(?:a|b)).example.com"],
     ["/at", "https://example.com"],
+    ["/password-4", "https://<redacted>"],
+    ["/password-5", "https://<redacted>"],
     ["/relative", "//example.com"],
     ["/password-1", "https://example.com"],
     ["/password-2", "https://<redacted>"],
