@@ -1301,17 +1301,30 @@ fn component_image_batch(unit: &AnalysisUnit, batches: &[&AnalysisExecutionUnit]
 /// How likely an Astro file is a page, where 0 is the most likely. Without the
 /// config, a `srcDir` shows only in the names of the directories.
 fn astro_page_rank(path: &str, default_pages: &str) -> u8 {
-    let is_private =
-        |name: &str| name.starts_with('_') || (name.starts_with('.') && name != ".well-known");
-    if path.split('/').any(is_private) {
-        2
-    } else if crate::analysis_plan::is_within(path, default_pages) {
-        0
-    } else if path.split('/').any(|part| part == "pages") {
-        1
+    let in_default_pages = crate::analysis_plan::is_within(path, default_pages);
+    let page = if in_default_pages {
+        &path[default_pages.len()..]
     } else {
-        2
+        // The directory can be at the root of the repository.
+        match path
+            .strip_prefix("pages/")
+            .or_else(|| Some(path.split_once("/pages/")?.1))
+        {
+            Some(page) => page,
+            None => return 2,
+        }
+    };
+    match (has_private_name(page), in_default_pages) {
+        (true, _) => 2,
+        (false, true) => 0,
+        (false, false) => 1,
     }
+}
+
+/// Whether Astro gives a file below `pages` no route.
+fn has_private_name(page: &str) -> bool {
+    page.split('/')
+        .any(|name| name.starts_with('_') || (name.starts_with('.') && name != ".well-known"))
 }
 
 fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
@@ -2672,6 +2685,21 @@ mod tests {
         );
         assert_eq!(images("lib", "semantic")?, [none()]);
         Ok(())
+    }
+
+    #[test]
+    fn only_the_names_below_the_pages_directory_hide_an_astro_page() {
+        for (path, rank) in [
+            (".site/src/pages/index.astro", 0),
+            (".site/src/pages/.well-known/x.astro", 0),
+            (".site/src/pages/.drafts/x.astro", 2),
+            (".site/src/pages/_drafts/x.astro", 2),
+            (".site/_app/pages/index.astro", 1),
+            ("pages/index.astro", 1),
+            (".site/src/Card.astro", 2),
+        ] {
+            assert_eq!(astro_page_rank(path, ".site/src/pages"), rank, "{path}");
+        }
     }
 
     #[test]
