@@ -136,7 +136,8 @@ complete before the semantic profile can claim `semantic-complete`.
 
 The `exclude`, `retract`, and `godebug` directives of `go.mod` and the `godebug`
 directive of `go.work` are accepted without adding a dependency. A `go.work`
-file without a `go` directive is read as Go 1.18, as the Go command does.
+file without a `go` directive is read as Go 1.18, as the Go command does. Typed
+loading of such a workspace fails when a member needs a newer version.
 
 Imports outside the scanned workspace are represented as `external_system`
 nodes. Malformed relative imports, unmatched embed patterns, and imports of a

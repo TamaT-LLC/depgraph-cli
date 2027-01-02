@@ -1841,3 +1841,67 @@ func TestScanGivesRepeatedDiagnosticsDistinctIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestImportedPackagesInIgnoredDirectoriesAreAnalyzed(t *testing.T) {
+	for _, directive := range []string{"./static", "static"} {
+		t.Run(directive, func(t *testing.T) {
+			root := ignoredDirectoryFixture(t, directive)
+			result, err := Scan(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(result.Coverage.Completeness, "semantic-complete") {
+				t.Fatalf("completeness = %v, diagnostics = %+v", result.Coverage.Completeness, result.Diagnostics)
+			}
+			nodes := map[string]Node{}
+			for _, node := range result.Nodes {
+				nodes[node.ID] = node
+			}
+			for _, function := range []string{"myapp/static.F", "myapp/static.g"} {
+				site := findSite(result.Sites, "call", function)
+				if site == nil || len(site.TargetIDs) != 1 || nodes[site.TargetIDs[0]].Kind == "external_system" {
+					t.Fatalf("call of %s = %+v", function, site)
+				}
+			}
+			if site := findSite(result.Sites, "call", "myapp/static/unused.h"); site != nil {
+				t.Fatalf("a package that nothing imports was analyzed: %+v", site)
+			}
+		})
+	}
+}
+
+func TestPackageScopeLoaderAcceptsIgnoredDirectories(t *testing.T) {
+	root := ignoredDirectoryFixture(t, "./static")
+	for target, wantPackages := range map[string]string{"static": "1", "static/unused": "0"} {
+		result := goLoaderScanUnit(t, root, scanOptions{loaderMode: goLoaderModePackage, loaderTargets: []goLoaderTargetSpec{{Dir: target}}})
+		if got := result.Profile.Properties["go_loader_target_packages"]; got != wantPackages {
+			t.Fatalf("%s: target packages = %s, want %s", target, got, wantPackages)
+		}
+	}
+}
+
+func ignoredDirectoryFixture(t *testing.T, directive string) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\nignore "+directive+"\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport \"myapp/static\"\n\nfunc main() { static.F() }\n")
+	writeTestFile(t, filepath.Join(root, "static", "static.go"), "package static\n\nfunc F() { g() }\n\nfunc g() {}\n")
+	writeTestFile(t, filepath.Join(root, "static", "unused", "unused.go"), "package unused\n\nfunc F() { h() }\n\nfunc h() {}\n")
+	return root
+}
+
+// The Go command refuses a go.work without a go directive when a member needs a
+// version above the implied 1.18.
+func TestGoWorkWithoutGoDirectiveRejectsNewerMembers(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.work"), "use ./a\n")
+	writeTestFile(t, filepath.Join(root, "a", "go.mod"), "module example.test/a\n\ngo 1.26\n")
+	writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(result.Coverage.Completeness, "semantic-complete") || !hasDiagnostic(result.Diagnostics, "go_packages_load_failed") {
+		t.Fatalf("completeness = %v, diagnostics = %+v", result.Coverage.Completeness, result.Diagnostics)
+	}
+}

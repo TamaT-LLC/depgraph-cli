@@ -289,6 +289,12 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 	for _, module := range orderedModules {
 		delete(unloadedModules, module.Dir)
 	}
+	modulesWithIgnores := map[string]Module{}
+	for _, module := range inventoryModules {
+		if len(module.IgnoredDirectories) > 0 {
+			modulesWithIgnores[module.Dir] = module
+		}
+	}
 	collectedReached := map[string]bool{}
 	for _, module := range orderedModules {
 		if module.ManifestPath == "" {
@@ -490,7 +496,7 @@ func loadGoPackagesInventoryWithModulesProgress(root string, modules, inventoryM
 				}
 			}
 		}
-		reached, reachedErr := reachedMemberPackages(root, loaded, unloadedModules, collectedReached, confinedCache)
+		reached, reachedErr := reachedPackages(root, loaded, unloadedModules, modulesWithIgnores, collectedReached, confinedCache)
 		moduleTypedPackages = append(moduleTypedPackages, reached...)
 		if reachedErr != nil {
 			moduleIncomplete = true
@@ -1549,26 +1555,31 @@ func moduleIsWorkspaceMember(root string, module Module, work WorkFile, sourceWo
 	return false
 }
 
-// reachedMemberPackages returns the typed packages of unloaded go.work members
-// that the load imports, directly or not. No go.mod has to require a member, so
+// reachedPackages returns the typed packages that the load imports, directly or
+// not, and that no "./..." pattern names: those of unloaded go.work members and
+// those in ignored directories of a module. No go.mod has to require a member, so
 // the import graph of the Go command is the only complete record of them. Their
 // type data is already in the load, and loading the whole member instead would
 // also pull in whatever its tests and other packages import. Packages that an
 // earlier module load already collected are left out.
-func reachedMemberPackages(root string, loaded []*packages.Package, unloaded map[string]Module, collected map[string]bool, cache *confinedMetadataCache) ([]goTypedPackage, error) {
-	if len(unloaded) == 0 {
+func reachedPackages(root string, loaded []*packages.Package, unloaded, withIgnores map[string]Module, collected map[string]bool, cache *confinedMetadataCache) ([]goTypedPackage, error) {
+	if len(unloaded) == 0 && len(withIgnores) == 0 {
 		return nil, nil
 	}
 	var reached []goTypedPackage
 	var firstErr error
 	seen := maps.Clone(collected)
 	packages.Visit(loaded, nil, func(pkg *packages.Package) {
-		if pkg.Module == nil || !pkg.Module.Main || seen[pkg.PkgPath] {
+		if pkg.Module == nil || seen[pkg.PkgPath] {
 			return
 		}
-		module, ok := unloaded[cache.dirs.canonicalDir(pkg.Module.Dir)]
-		if !ok {
-			return
+		moduleDir := cache.dirs.canonicalDir(pkg.Module.Dir)
+		module, ok := unloaded[moduleDir]
+		if !ok || !pkg.Module.Main {
+			module, ok = withIgnores[moduleDir]
+			if !ok || !module.ignoresDirectory(cache.dirs.canonicalDir(pkg.Dir)) {
+				return
+			}
 		}
 		seen[pkg.PkgPath] = true
 		typedPackage, err := collectGoTypedPackageCached(root, module, pkg, cache)

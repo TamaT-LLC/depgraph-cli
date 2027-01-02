@@ -532,12 +532,31 @@ func (r *goLoaderRun) execute() {
 		r.targets[pkg.ID] = pkg
 		targetOrder = append(targetOrder, pkg)
 	}
+	// "./..." leaves ignored directories out, so the listing has their packages
+	// only when something imports them. Other packages there are not analyzed.
+	ignoredTargets := 0
+	for dir := range targetDirs {
+		if matched[dir] || !module.ignoresDirectory(dir) {
+			continue
+		}
+		matched[dir] = true
+		ignoredTargets++
+		for _, pkg := range r.byID {
+			if pkg.ID == pkg.PkgPath && r.canonDirs.canonicalDir(pkg.Dir) == dir {
+				r.targets[pkg.ID] = pkg
+				targetOrder = append(targetOrder, pkg)
+			}
+		}
+	}
 	for dir, spec := range targetDirs {
 		if !matched[dir] {
 			r.fail("go_loader_target_missing", fmt.Sprintf("target directory %q has no build-constrained Go package in the module listing", spec.Dir))
 		}
 	}
 	if len(targetOrder) == 0 {
+		if ignoredTargets > 0 {
+			r.finish()
+		}
 		return
 	}
 	sort.SliceStable(targetOrder, func(left, right int) bool {

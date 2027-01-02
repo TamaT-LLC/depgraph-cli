@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,24 @@ type WorkFile struct {
 	Uses         []string
 	Replacements []Replacement
 	ParseIssues  int
+}
+
+// ignoresDirectory reports whether an ignore directive covers directory, which is
+// inside the module. "./x" is relative to the module, and "x" is a directory of
+// that name at any depth, as in the Go command.
+func (module Module) ignoresDirectory(directory string) bool {
+	if len(module.IgnoredDirectories) == 0 {
+		return false
+	}
+	relative := "/" + relativePath(module.Dir, directory) + "/"
+	return slices.ContainsFunc(module.IgnoredDirectories, func(pattern string) bool {
+		pattern, anchored := strings.CutPrefix(pattern, "./")
+		pattern = "/" + strings.Trim(pattern, "/") + "/"
+		if anchored {
+			return strings.HasPrefix(relative, pattern)
+		}
+		return strings.Contains(relative, pattern)
+	})
 }
 
 // impliedGoWorkVersion is what the Go command assumes for a go.work file without
