@@ -13,10 +13,14 @@ import hashlib
 import json
 from pathlib import PurePosixPath
 import tomllib
+from urllib.parse import unquote
 
 
 VERSION = "0.1.0"
 SOURCE = (".py", ".pyi")
+ARCHIVES = (".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz",
+            ".tar.lz", ".tlz", ".tar.lzma", ".tar.zst")
+PROJECT_MANIFESTS = ("pyproject.toml", "setup.cfg")
 # repository_inventory::GENERATED_DIRECTORIES と Python 固有の生成物・仮想環境。
 EXCLUDED = {".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn",
             ".turbo", ".astro", "node_modules", "target", "dist", "build",
@@ -27,6 +31,8 @@ MAX_DEPTH = 32
 MAX_FILE = 1 << 20
 MAX_TOTAL = 64 << 20
 MAX_FACTS = 50_000
+MAX_SOURCES = 64
+MAX_WORKSPACE_PATTERNS = 1024
 ALWAYS = {"op": "all", "conditions": []}
 
 
@@ -117,9 +123,55 @@ def entry_paths(data):
                 yield f"{base}{module}/__init__.py", f"{base}{module}.py"
 
 
+def file_url_path(requirement):
+    """「名前 @ file:...」が指すパスを返す。絶対パスは「/」で始まり、ほかの指定では None。"""
+    rest = requirement.strip().removeprefix(distribution_name(requirement)).lstrip()
+    if rest.startswith("["):
+        rest = rest.partition("]")[2].lstrip()
+    if not rest.startswith("@"):
+        return None
+    url = rest.removeprefix("@").replace("\t", " ")
+    # 環境マーカー、コメント、pip の指定、行の継続を除く。
+    for end in (";", " #", " --", " \\"):
+        url = url.partition(end)[0]
+    url, _, fragment = url.strip().partition("#")
+    if not url.startswith("file:"):
+        return None
+    path = url.removeprefix("file:")
+    if path.startswith("//localhost/"):
+        path = path.removeprefix("//localhost")
+    path = path.removeprefix("//")
+    path = path.removeprefix("/${PROJECT_ROOT}/").removeprefix("${PROJECT_ROOT}/")
+    for option in fragment.split("&"):
+        if option.startswith("subdirectory=") and not path.endswith(ARCHIVES):
+            path += "/" + option.removeprefix("subdirectory=")
+    return unquote(path)
+
+
+def local_path(path):
+    """配布物のファイルはパッケージのディレクトリではないので、外から取る依存と同じに扱う。"""
+    return None if path.endswith(ARCHIVES) else ("path", path)
+
+
+def local_sources(value):
+    """依存の取得元を並べる。(種別, パス) か、リポジトリの外から取るときは None。"""
+    for source in value if isinstance(value, list) else [value]:
+        source = source if isinstance(source, dict) else {}
+        workspace = source.get("workspace")
+        if isinstance(source.get("path"), str):
+            yield local_path(source["path"])
+        elif workspace is True or isinstance(workspace, str):
+            # パスは別の workspace のルートを指す。
+            yield "workspace", None if workspace is True else workspace
+        else:
+            yield None
+
+
 def manifest(filename, text):
     name = None
     entries = []
+    workspace = None
+    sources = {}
     if filename == "pyproject.toml":
         data = tomllib.loads(text)
         project = data.get("project", {})
@@ -128,8 +180,21 @@ def manifest(filename, text):
         requirements = project.get("dependencies", [])
         if not isinstance(requirements, list):
             raise ValueError
-        requirements.extend(key for key in poetry.get("dependencies", {}).keys()
-                            if key.lower() != "python")
+        declared = poetry.get("dependencies", {})
+        # project.dependencies にもある名前は、同じ依存への追加の指定。
+        names = {normalized(distribution_name(item) or "") for item in requirements}
+        requirements.extend(key for key in declared.keys()
+                            if key.lower() != "python" and normalized(key) not in names)
+        uv = table(data, "tool", "uv")
+        uv_sources = {normalized(key): list(local_sources(value)) or [None]
+                      for key, value in table(uv, "sources").items()}
+        if isinstance(uv.get("workspace"), dict):
+            workspace = dict(sources=uv_sources, **{key: glob_patterns(uv["workspace"].get(key))
+                                                    for key in ("members", "exclude")})
+        # Poetry は project.dependencies にある依存の取得元も tool.poetry.dependencies に書く。
+        sources = {normalized(key): found for key, value in declared.items()
+                   if any(found := list(local_sources(value)))}
+        sources.update(uv_sources)
         entries = sorted(set(entry_paths(data)))
     elif filename == "setup.cfg":
         cfg = configparser.ConfigParser(interpolation=None)
@@ -147,12 +212,53 @@ def manifest(filename, text):
             continue
         dependency = distribution_name(item)
         if dependency:
-            dependencies.append(dependency)
+            path = file_url_path(item)
+            dependencies.append((dependency, [local_path(path)] if path else None))
         else:
             unsupported = True
     if name is not None and (not isinstance(name, str) or distribution_name(name) != name):
         raise ValueError
-    return name, dependencies, entries, unsupported
+    return dict(name=name, dependencies=dependencies, entries=entries, unsupported=unsupported,
+                workspace=workspace, sources=sources)
+
+
+def glob_patterns(value):
+    patterns = [pattern for pattern in value if isinstance(pattern, str)] if isinstance(
+        value, list) else []
+    return [[part for part in pattern.split("/") if part not in ("", ".")] for pattern in patterns]
+
+
+def matches_glob(parts, pattern):
+    """パスの要素ごとに比べる。「**」は0個以上の要素に一致する。"""
+    ends = {0}
+    for glob in pattern:
+        if glob == "**":
+            ends = set(range(min(ends), len(parts) + 1)) if ends else ends
+        else:
+            ends = {end + 1 for end in ends
+                    if end < len(parts) and PurePosixPath(parts[end]).match(glob)}
+    return len(parts) in ends
+
+
+def is_workspace_member(directory, root, workspace):
+    parts = directory.relative_to(root).parts
+    return not parts or (any(matches_glob(parts, pattern) for pattern in workspace["members"])
+                         and not any(matches_glob(parts, pattern) for pattern in workspace["exclude"]))
+
+
+def repository_path(directory, relative):
+    """ルートの中のパスに直す。リンクは追わず、外を指すときは None を返す。"""
+    if relative.startswith("/"):
+        return None
+    parts = list(directory.parts)
+    for part in relative.split("/"):
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        elif part not in ("", "."):
+            parts.append(part)
+    return PurePosixPath(*parts)
 
 
 def module_parts(path):
@@ -249,20 +355,20 @@ class Stream:
                                                          profile_id=PROFILE_ID, **properties)))
         return key
 
-    def relation(self, source, target, kind, path, position, *, status="resolved",
+    def relation(self, source, targets, kind, path, position, *, status="resolved",
                  occurrence=None, reason=None):
         evidence = dict(kind="source", extractor="depgraph-python-worker",
                         extractor_version=VERSION, path=str(path), **position)
         common = dict(source=source, profile_id=PROFILE_ID, condition=ALWAYS,
                       resolution_status=status, precision="heuristic" if occurrence else "exact",
                       evidence=[evidence])
-        link = dict(kind=kind, source=source, target=target, profile_id=PROFILE_ID)
+        link = dict(kind=kind, source=source, profile_id=PROFILE_ID)
         if occurrence:
             site_kind, spec, ordinal = occurrence
             identity = dict(source=source, profile_id=PROFILE_ID, kind=site_kind,
                             specifier=spec, path=str(path), span=position, ordinal=ordinal)
             site_id = stable_id("site", identity)
-            site = dict(id=site_id, kind=site_kind, specifier=spec, target_ids=[target], **common)
+            site = dict(id=site_id, kind=site_kind, specifier=spec, target_ids=targets, **common)
             if reason:
                 site["reason"] = reason
             self.emit("dependency_site", site=site)
@@ -270,8 +376,9 @@ class Stream:
             self.counts[status] += 1
             link["site_id"] = site_id
             common["site_id"] = site_id
-        self.emit("edge_upsert", edge=dict(id=stable_id("edge", link), kind=kind,
-                  target=target, phase="source", generated=False, **common))
+        for target in targets:
+            self.emit("edge_upsert", edge=dict(id=stable_id("edge", dict(link, target=target)),
+                      kind=kind, target=target, phase="source", generated=False, **common))
 
     def completed(self, path, sites, error=None):
         self.counts["files_discovered"] += 1
@@ -287,8 +394,8 @@ class Stream:
         self.emit("scan_completed", coverage=coverage)
 
 
-def nearest(path, mapping):
-    return next(parent for parent in path.parents if parent in mapping)
+def nearest(path, mapping, *default):
+    return next((parent for parent in path.parents if parent in mapping), *default)
 
 
 def package_attributes(tree):
@@ -318,13 +425,91 @@ class Graph:
         self.locations = {}
         self.attributes = {}
         self.packages = {}
+        # マニフェストのディレクトリごとの、依存名から (対象, 状態) への表。
         self.dependencies = {}
+        # マニフェストごとの (依存名, 対象, 状態, 見つからない取得元があるか) の一覧。
+        self.declarations = {}
         self.remaining = MAX_FACTS
         self.remaining_attributes = MAX_FACTS
 
     def external(self, name, ecosystem):
         return self.stream.node("external_system", f"{ecosystem}://{name}", name,
                                 ecosystem=ecosystem)
+
+    def unknown(self, name):
+        return self.stream.node("unknown_target", "unknown://python/" + name, name)
+
+    def declare(self, files, manifests, names):
+        """依存宣言の対象を決める。取得元がリポジトリの中なら、そのパッケージに結ぶ。"""
+        projects = {path.parent for path in manifests if path.name in PROJECT_MANIFESTS}
+        workspaces = {path.parent: data["workspace"] for path, data in manifests.items()
+                      if data["workspace"] is not None}
+
+        unread = {path.parent for path in files if path.name == "setup.py"} - projects
+        # メンバーとルート自身のディレクトリから、workspace のルートを引く。
+        workspace_roots = {}
+        for directory in projects:
+            root = nearest(directory / "pyproject.toml", workspaces, None)
+            if root is not None and is_workspace_member(directory, root, workspaces[root]):
+                workspace_roots[directory] = root
+        members = {}
+        for directory, name in names.items():
+            root = workspace_roots.get(directory)
+            if root is not None:
+                members.setdefault((root, normalized(name)), []).append(directory)
+
+        def locate(directory, key, source):
+            kind, relative = source
+            if kind == "path":
+                location = repository_path(directory, relative)
+                # 自分自身と、setup.py だけのディレクトリは、結ぶパッケージがない。
+                if location == directory or location in unread:
+                    return "external"
+                return location if location in projects else None
+            root = repository_path(directory, relative) if relative else workspace_roots.get(directory)
+            found = members.get((root, key), [])
+            return found[0] if len(found) == 1 else None
+
+        def resolve(directory, key, sources):
+            """(対象, 状態, 見つからない取得元があるか) を返す。"""
+            located = [locate(directory, key, source) if source else "external"
+                       for source in sources]
+            found = {self.packages[location] for location in located
+                     if location not in (None, "external")}
+            if "external" in located:
+                found.add(self.external(key, "pypi"))
+            status = ("unresolved" if not found else "candidates" if len(found) > 1 else
+                      "external" if "external" in located else "resolved")
+            return sorted(found) or [self.unknown(key)], status, None in located
+
+        # 表にある取得元は、同じ名前を何度宣言しても一度だけ調べる。
+        from_table = {}
+        rank = {"unresolved": 0, "external": 1}
+        for path, data in sorted(manifests.items()):
+            directory = path.parent
+            # 同じ名前の指定は、workspace のルートより同じディレクトリのものを使う。
+            tables = {}
+            if path.name in PROJECT_MANIFESTS:
+                own = manifests.get(directory / "pyproject.toml", data)
+                root = workspace_roots.get(directory)
+                tables = {directory: own["sources"]}
+                if root is not None:
+                    tables.setdefault(root, workspaces[root]["sources"])
+            declared = self.dependencies.setdefault(directory, {})
+            self.declarations[path] = []
+            for name, sources in data["dependencies"]:
+                key = normalized(name)
+                if sources:
+                    found = resolve(directory, key, sources)
+                else:
+                    base = next((base for base, table in tables.items() if key in table), None)
+                    if (base, key) not in from_table:
+                        from_table[base, key] = resolve(base, key, tables[base][key] if base else [None])
+                    found = from_table[base, key]
+                self.declarations[path].append((name, *found))
+                # 同じ依存を別のファイルでも宣言していれば、リポジトリの中、外、未解決の順に選ぶ。
+                declared[key] = max(declared.get(key, found[:2]), found[:2],
+                                    key=lambda item: rank.get(item[1], 2))
 
     def index(self, files, manifests):
         root = PurePosixPath(".")
@@ -335,13 +520,9 @@ class Graph:
         for path in sorted(files):
             if path in manifests:
                 anchors.setdefault(path.parent, path)
-                name, deps, entries = manifests[path]
-                if name:
-                    names.setdefault(path.parent, name)
-                declared = self.dependencies.setdefault(path.parent, {})
-                for dep in deps:
-                    declared[normalized(dep)] = self.external(normalized(dep), "pypi")
-                for entry in entries:
+                if manifests[path]["name"]:
+                    names.setdefault(path.parent, manifests[path]["name"])
+                for entry in manifests[path]["entries"]:
                     found = [target for candidate in entry
                              if (target := path.parent / candidate) in files]
                     entry_files.update(found[:1])
@@ -357,7 +538,8 @@ class Graph:
             self.packages[directory] = package
             if directory != root:
                 owner = self.packages[nearest(directory, self.packages)]
-                self.stream.relation(owner, package, "contains", anchor, file_span(""))
+                self.stream.relation(owner, [package], "contains", anchor, file_span(""))
+        self.declare(files, manifests, names)
         for path in sorted(files):
             directory = nearest(path, self.packages)
             owner = self.packages[directory]
@@ -370,7 +552,7 @@ class Graph:
                                    test=test, **({"entry_point": True} if path in entry_files else {}),
                                    **({"content_hash": digest} if digest else {}))
             self.files[path] = key
-            self.stream.relation(owner, key, "contains", path, file_span(""))
+            self.stream.relation(owner, [key], "contains", path, file_span(""))
             if source:
                 parts = module_parts(path)
                 if parts and all(part.isidentifier() for part in parts):
@@ -400,19 +582,20 @@ class Graph:
             target = (self.resolve_relative(path.parents[level - 1], base, member)
                       if level <= len(path.parents) else None)
             if target:
-                return target, "resolved"
+                return [target], "resolved"
         elif base:
             if member and f"{base}.{member}" in self.modules:
-                return self.modules[f"{base}.{member}"], "resolved"
+                return [self.modules[f"{base}.{member}"]], "resolved"
             if base in self.modules:
-                return self.modules[base], "resolved"
+                return [self.modules[base]], "resolved"
             top = base.partition(".")[0]
             if top in self.stream.stdlib:
-                return self.external(top, "stdlib"), "external"
+                return [self.external(top, "stdlib")], "external"
             declared = self.dependencies[nearest(path, self.dependencies)]
-            if normalized(top) in declared:
-                return declared[normalized(top)], "external"
-        return self.stream.node("unknown_target", "unknown://python/" + spec, spec), "unresolved"
+            targets, status = declared.get(normalized(top), ([], "unresolved"))
+            if status != "unresolved":
+                return targets, status
+        return [self.unknown(spec)], "unresolved"
 
     def collect(self, path, tree):
         """ファイル全体が上限に収まる場合だけ属性を登録する。AST は保持しない。"""
@@ -452,20 +635,20 @@ class Graph:
             symbol = self.stream.node("symbol", "symbol://python/" + resolver, name,
                                       canonical_identity=identity, symbol_kind=kind,
                                       package_locator=locator, path=str(path), **position)
-            self.stream.relation(source, symbol, "contains", path, position)
+            self.stream.relation(source, [symbol], "contains", path, position)
         duplicates = {}
         for kind, spec, level, base, member, position in occurrences:
             anchor = (kind, spec, tuple(position.values()))
             ordinal = duplicates.get(anchor, 0)
             duplicates[anchor] = ordinal + 1
-            target, status = self.resolve(path, spec, level, base, member)
+            targets, status = self.resolve(path, spec, level, base, member)
             reason = None
             if status == "unresolved":
                 reason = "module_not_found"
                 if kind == "dynamic_import" and not base:
                     reason = "dynamic_import"
                     self.stream.diagnostic(reason, "動的 import の対象を特定できません。", path, **position)
-            self.stream.relation(source, target, "imports", path, position, status=status,
+            self.stream.relation(source, targets, "imports", path, position, status=status,
                                  occurrence=(kind, spec, ordinal), reason=reason)
 
 
@@ -485,18 +668,23 @@ def scan(stream, files):
             errors[path] = error
         elif not path.name.endswith(SOURCE):
             try:
-                name, deps, entries, unsupported = manifest(path.name, text)
+                data = manifest(path.name, text)
             except (ValueError, AttributeError, TypeError, RecursionError, configparser.Error):
                 errors[path] = "invalid_manifest"
                 continue
-            if (len(deps) > graph.remaining or len(name or "") > 1024
-                    or any(len(dep) > 1024 for dep in deps)):
+            names = [data["name"] or "", *(name for name, _ in data["dependencies"])]
+            facts = len(data["dependencies"]) + sum(map(len, data["sources"].values()))
+            patterns = sum(len(data["workspace"][key]) for key in ("members", "exclude")
+                           ) if data["workspace"] else 0
+            if (facts > graph.remaining or patterns > MAX_WORKSPACE_PATTERNS
+                    or any(len(name) > 1024 for name in names)
+                    or any(len(sources) > MAX_SOURCES for sources in data["sources"].values())):
                 errors[path] = "fact_limit"
                 continue
-            if unsupported:
+            if data["unsupported"]:
                 stream.diagnostic("unsupported_requirement", "未対応の依存指定を除外しました。", path)
-            graph.remaining -= len(deps)
-            manifests[path] = name, deps, entries
+            graph.remaining -= facts
+            manifests[path] = data
     if files:
         graph.index(files, manifests)
     # 参照元が初期化ファイルより先に並んでも、採用済みの属性だけで解決する。
@@ -519,10 +707,14 @@ def scan(stream, files):
         error = errors.get(path)
         if path in manifests:
             position = file_span(text)
-            for index, dep in enumerate(manifests[path][1]):
-                target = graph.dependencies[path.parent][normalized(dep)]
-                stream.relation(graph.packages[path.parent], target, "depends_on", path, position,
-                                status="external", occurrence=("package_dependency", dep, index))
+            for index, (name, targets, status, missing) in enumerate(graph.declarations[path]):
+                missing_target = "local_dependency_not_found"
+                if missing:
+                    stream.diagnostic(missing_target, "リポジトリ内の依存先を特定できません。", path,
+                                      properties={"dependency": name})
+                stream.relation(graph.packages[path.parent], targets, "depends_on", path, position,
+                                status=status, occurrence=("package_dependency", name, index),
+                                reason=missing_target if status == "unresolved" else None)
         elif not error:
             graph.emit_source(path, *sources[path])
         if error:
@@ -532,7 +724,7 @@ def scan(stream, files):
 
 
 def python_input(name):
-    return (name.endswith(SOURCE) or name in ("pyproject.toml", "setup.cfg")
+    return (name.endswith(SOURCE) or name in PROJECT_MANIFESTS
             or (name.startswith("requirements") and name.endswith(".txt")))
 
 

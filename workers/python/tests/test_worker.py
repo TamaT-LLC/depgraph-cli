@@ -53,7 +53,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(sum(f["emitted_sites"] for f in self.files.values()), len(self.sites))
         self.assertEqual(self.coverage["dependency_sites"], len(self.sites))
         self.assertEqual(len({s["id"] for s in self.sites}), len(self.sites))
-        self.assertEqual({(s["id"], s["target_ids"][0]) for s in self.sites},
+        self.assertEqual({(s["id"], target) for s in self.sites for target in s["target_ids"]},
                          {(e["site_id"], e["target"]) for e in self.edges if "site_id" in e})
         return data
 
@@ -202,6 +202,183 @@ class WorkerTest(unittest.TestCase):
             ".one.a": ("resolved", "src/pkg/one/__init__.pyi"), ".two.b": ("resolved", "src/pkg/two.py"),
             ".__init__.c": ("resolved", "src/pkg/__init__.py"),
         })
+
+    def declared(self):
+        """依存宣言を (宣言元, 依存名) から (状態, 対象の locator) への表にする。"""
+        return {(self.nodes[s["source"]]["properties"]["path"], s["specifier"]):
+                (s["resolution_status"], *(self.nodes[t]["locator"] for t in s["target_ids"]))
+                for s in self.sites if s["kind"] == "package_dependency"}
+
+    def test_uv_sources_point_to_packages_of_the_repository(self):
+        self.put("pyproject.toml", """
+[project]
+name = "app"
+dependencies = ["core", "Lib_X[extra]>=1", "plain", "twin", "missing", "remote", "split"]
+[tool.uv.workspace]
+members = ["packages/*", "nested/**/deep"]
+exclude = ["packages/old*"]
+[tool.uv.sources]
+core = { workspace = true }
+lib-x = { path = "libs/x", editable = true }
+twin = { workspace = true }
+missing = { path = "../outside" }
+remote = { git = "https://example.test/remote" }
+split = [{ path = "libs/x", marker = "a" }, { path = "packages/core", marker = "b" },
+         { index = "private", marker = "c" }]
+""")
+        for path, name in (("packages/core", "Core"), ("libs/x", "lib.x"), ("packages/plain", "plain"),
+                           ("packages/one", "twin"), ("packages/two", "twin"),
+                           # メンバーでないものは、同じ名前でも数えない。
+                           ("packages/old-core", "core"), ("examples/core", "core")):
+            self.put(path + "/pyproject.toml", f'[project]\nname = "{name}"')
+        # メンバーには、workspace のルートにある取得元も効く。
+        self.put("packages/member/pyproject.toml", """
+[project]
+name = "member"
+dependencies = ["core", "lib-x", "other"]
+[tool.uv.sources]
+lib-x = { path = "../plain" }
+other = { workspace = "../../elsewhere" }
+""")
+        self.put("packages/member/requirements.txt", "core\nlib-x")
+        self.put("packages/member/use.py", "import core, lib_x")
+        self.put("elsewhere/pyproject.toml", "[tool.uv.workspace]\nmembers = ['./other/', 'core']")
+        for path in ("nested/deep", "nested/a/b/deep", "nested/a", "packages/old-app"):
+            self.put(path + "/pyproject.toml", '[project]\ndependencies = ["core"]')
+        self.put("elsewhere/other/pyproject.toml", '[project]\nname = "other"')
+        self.put("elsewhere/core/pyproject.toml", '[project]\nname = "core"')
+        self.scan()
+        package = "package://python/"
+        core, x = package + "packages/core", package + "libs/x"
+        declared = self.declared()
+        split = declared.pop((".", "split"))
+        self.assertEqual(split[0], "candidates")
+        self.assertEqual(set(split[1:]), {core, x, "pypi://split"})
+        self.assertEqual(declared, {
+            (".", "core"): ("resolved", core), (".", "Lib_X"): ("resolved", x),
+            (".", "plain"): ("external", "pypi://plain"),
+            (".", "twin"): ("unresolved", "unknown://python/twin"),
+            (".", "missing"): ("unresolved", "unknown://python/missing"),
+            (".", "remote"): ("external", "pypi://remote"),
+            # requirements.txt には uv の取得元が効かない。
+            ("packages/member", "core"): ("external", "pypi://core"),
+            ("packages/member", "lib-x"): ("external", "pypi://lib-x"),
+            ("packages/member", "other"): ("resolved", package + "elsewhere/other"),
+            ("nested/deep", "core"): ("resolved", core), ("nested/a/b/deep", "core"): ("resolved", core),
+            ("nested/a", "core"): ("external", "pypi://core"),
+            ("packages/old-app", "core"): ("external", "pypi://core"),
+        })
+        self.assertEqual([self.nodes[s["target_ids"][0]]["locator"] for s in self.sites
+                          if s["evidence"][0]["path"] == "packages/member/pyproject.toml"],
+                         [core, package + "packages/plain", package + "elsewhere/other"])
+        self.assertEqual(self.targets(), {"core": ("resolved", "Core"), "lib_x": ("resolved", "plain")})
+        self.assertEqual([(d["code"], d["path"], d["properties"]["dependency"])
+                          for d in self.diagnostics],
+                         [("local_dependency_not_found", "pyproject.toml", name)
+                          for name in ("twin", "missing")])
+
+    def test_poetry_paths_and_file_urls_point_to_packages_of_the_repository(self):
+        self.put("app/pyproject.toml", """
+[project]
+name = "app"
+dependencies = ["both", "url @ file:../libs/b ; python_version > '3'",
+                "rooted @ file:///${PROJECT_ROOT}/lib", "absolute @ file:///libs/b",
+                "web @ https://example.test/web.whl", "above @ file:../../libs/b"]
+[tool.poetry.dependencies]
+python = { path = "../libs/b" }
+both = { path = "../libs/b", develop = true }
+url = { develop = true }
+plain = "*"
+archive = { path = "../libs/archive.whl" }
+absent = { path = "../libs/absent" }
+""")
+        self.put("app/lib/setup.cfg", "[metadata]\nname = rooted")
+        self.put("libs/b/pyproject.toml", '[project]\nname = "b"')
+        self.put("requirements.txt", "b @ file:./libs/b")
+        self.put("app/requirements.txt", "commented==1  # fork @ file:../libs/b\n"
+                 "extra [one,two] @ file:../libs/b\nhashed @ file:../libs/b \\\n"
+                 "itself @ file:.\ninner @ file:../libs#subdirectory=b\n"
+                 "packed @ file:b.tar.gz#subdirectory=b\nlegacy @ file:../legacy")
+        self.put("legacy/setup.py")
+        self.scan()
+        b = ("resolved", "package://python/libs/b")
+        self.assertEqual(self.declared(), {
+            ("app", "both"): b, ("app", "url"): b, (".", "b"): b,
+            ("app", "rooted"): ("resolved", "package://python/app/lib"),
+            ("app", "absolute"): ("unresolved", "unknown://python/absolute"),
+            ("app", "above"): ("unresolved", "unknown://python/above"),
+            ("app", "web"): ("external", "pypi://web"), ("app", "plain"): ("external", "pypi://plain"),
+            ("app", "archive"): ("external", "pypi://archive"),
+            ("app", "absent"): ("unresolved", "unknown://python/absent"),
+            ("app", "commented"): ("external", "pypi://commented"),
+            ("app", "extra"): b, ("app", "hashed"): b, ("app", "inner"): b,
+            ("app", "itself"): ("external", "pypi://itself"),
+            ("app", "packed"): ("external", "pypi://packed"),
+            ("app", "legacy"): ("external", "pypi://legacy"),
+        })
+        self.assertEqual({d["code"] for d in self.diagnostics}, {"local_dependency_not_found"})
+
+    def test_file_urls_drop_comments_fragments_and_percent_encoding(self):
+        self.put("libs/my lib/pyproject.toml", '[project]\nname = "b"')
+        self.put("requirements.txt", "b @ file:./libs/my%20lib  # local\n"
+                 "c @ file:libs/my%20lib#egg=c\nd@file:libs/my lib\n"
+                 "e @ file:libs/my lib --config-settings=x=y\nf @ file:localhost-f\n"
+                 "g @ file://localhost/libs/my lib")
+        self.put("localhost-f/pyproject.toml")
+        self.scan()
+        target = ("resolved", "package://python/libs/my lib")
+        self.assertEqual(self.declared(), {
+            **{(".", name): target for name in "bcde"},
+            (".", "f"): ("resolved", "package://python/localhost-f"),
+            (".", "g"): ("unresolved", "unknown://python/g")})
+
+    def test_sources_beside_the_manifest_win_over_the_workspace_root(self):
+        self.put("pyproject.toml", '[tool.uv.workspace]\nmembers = ["*"]\n[tool.uv.sources]\n'
+                 'core = { workspace = true }\nother = { workspace = true }\n'
+                 '[tool.poetry.dependencies]\nroot-only = { path = "core" }')
+        for name in ("core", "other"):
+            self.put(f"{name}/pyproject.toml", f'[project]\nname = "{name}"')
+        self.put("member/pyproject.toml", '[project]\ndependencies = ["core"]\n'
+                 '[tool.poetry.dependencies]\nboth = { path = "../core" }\n'
+                 '[tool.uv.sources]\ncore = { git = "https://example.test/core" }\n'
+                 'both = { index = "private" }\nlocal = { path = "../core" }')
+        # 動的な依存にも uv の取得元が効く。
+        self.put("member/setup.cfg", "[options]\ninstall_requires =\n    local\n    other\n    root-only")
+        self.scan()
+        self.assertEqual(self.declared(), {
+            ("member", "core"): ("external", "pypi://core"),
+            ("member", "both"): ("external", "pypi://both"),
+            ("member", "local"): ("resolved", "package://python/core"),
+            ("member", "other"): ("resolved", "package://python/other"),
+            # Poetry の取得元は uv のメンバーに効かない。
+            ("member", "root-only"): ("external", "pypi://root-only"),
+            (".", "root-only"): ("resolved", "package://python/core"),
+        })
+
+    def test_a_manifest_with_too_many_sources_of_a_dependency_is_skipped(self):
+        for path, count in (("most", 64), ("over", 65)):
+            sources = ",".join(['{ path = "x" }'] * count)
+            self.put(path + "/pyproject.toml",
+                     f'[project]\ndependencies = ["a"]\n[tool.uv.sources]\na = [{sources}]')
+            self.put(path + "/x/pyproject.toml")
+        self.scan()
+        self.assertEqual(self.declared(), {("most", "a"): ("resolved", "package://python/most/x")})
+        self.assertEqual([(d["code"], d["path"]) for d in self.diagnostics],
+                         [("fact_limit", "over/pyproject.toml")])
+
+    def test_imports_use_the_best_declaration_of_a_dependency(self):
+        self.put("pyproject.toml", '[project]\ndependencies = ["far", "near"]')
+        self.put("requirements-dev.txt", "far @ file:../far\nnear @ file:near")
+        self.put("requirements.txt", "near")
+        self.put("near/pyproject.toml", '[project]\nname = "near"')
+        self.put("broken/pyproject.toml", "[project")
+        self.put("requirements-broken.txt", "broken @ file:broken")
+        self.put("use.py", "import far\nimport near\nimport broken")
+        self.scan()
+        self.assertEqual(self.targets(), {"far": ("external", "far"), "near": ("resolved", "near"),
+                                          "broken": ("unresolved", "broken")})
+        self.assertEqual({d["code"] for d in self.diagnostics},
+                         {"local_dependency_not_found", "invalid_manifest"})
 
     def test_manifests_and_external(self):
         self.put("pyproject.toml", '[project]\nname="demo"\ndependencies=["Foo-Bar[cli]>=1", "Foo-Bar"]')

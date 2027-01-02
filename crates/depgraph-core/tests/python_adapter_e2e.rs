@@ -168,11 +168,13 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("project");
     fs::create_dir_all(root.join("tests"))?;
+    fs::create_dir_all(root.join("libs/core"))?;
     for (path, content) in [
         (
             "pyproject.toml",
-            "[project]\nname='demo'\ndependencies=['Web_Client', 'other-name>=1']\n",
+            "[project]\nname='demo'\ndependencies=['Web_Client', 'other-name>=1', 'core @ file:libs/core']\n",
         ),
+        ("libs/core/pyproject.toml", "[project]\nname='core'\n"),
         ("setup.cfg", "[options]\ninstall_requires =\n    from-cfg\n"),
         ("requirements-dev.txt", "test-runner==1\n"),
         // The graph has no declaration of this one.
@@ -213,7 +215,7 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
 
     fs::write(
         root.join("pyproject.toml"),
-        "[project]\nname='demo'\ndependencies=['web.client', 'added']\n",
+        "[project]\nname='demo'\ndependencies=['web.client', 'added', 'core @ file:libs/core']\n",
     )?;
     fs::write(root.join("requirements-empty.txt"), "first\n")?;
     let edited = findings()?;

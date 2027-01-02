@@ -133,6 +133,8 @@ pub(crate) fn analyze_dependencies_with_budget(
         budget,
         &mut is_cancelled,
     )?;
+    let python_local_dependencies =
+        python_local_dependencies(snapshot, &nodes, budget, &mut is_cancelled)?;
     let mut graph_names_by_manifest = BTreeMap::<String, BTreeSet<String>>::new();
     for site in &snapshot.sites {
         budget.step(&mut is_cancelled)?;
@@ -229,7 +231,11 @@ pub(crate) fn analyze_dependencies_with_budget(
             budget,
             &mut is_cancelled,
         )?;
-        if !used_from_production && !used_from_test {
+        // An import of a Python package in the repository ends at its files, which
+        // carry no distribution, so nothing here tells whether it is used.
+        let is_usage_visible = !is_python_node(source)
+            || !python_local_dependencies.contains(&(source.id.as_str(), declared_name.clone()));
+        if is_usage_visible && !used_from_production && !used_from_test {
             push_finding(
                 &mut findings,
                 &mut finding_ids,
@@ -246,7 +252,8 @@ pub(crate) fn analyze_dependencies_with_budget(
                     scope_uncertain,
                 ),
             )?;
-        } else if production_declared && used_from_test && !used_from_production {
+        } else if is_usage_visible && production_declared && used_from_test && !used_from_production
+        {
             push_finding(
                 &mut findings,
                 &mut finding_ids,
@@ -825,6 +832,38 @@ fn uses_workspace_dependency(
         .is_some_and(|package| dependency.declared_by.contains(package));
     (target.kind == "unknown_target" || is_inside(target))
         && (is_declared_by_importer || !is_inside(importer))
+}
+
+/// The Python dependencies that a declaration resolves to something other than a
+/// distribution, by the declaring package. Another manifest of the package can name the
+/// same dependency without its source, and the imports follow the one that has it.
+fn python_local_dependencies<'a>(
+    snapshot: &'a GraphSnapshot,
+    nodes: &BTreeMap<&str, &NodeRecord>,
+    budget: &mut HealthAnalysisBudget,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeSet<(&'a str, String)>, HealthAnalysisError> {
+    let mut local = BTreeSet::new();
+    for site in &snapshot.sites {
+        check_cancelled(is_cancelled)?;
+        let (Some(source), Some(specifier)) =
+            (nodes.get(site.source.as_str()), site.specifier.as_deref())
+        else {
+            continue;
+        };
+        if !is_package_declaration(site) || !is_python_node(source) {
+            continue;
+        }
+        budget.step(is_cancelled)?;
+        let is_distribution = |id: &String| {
+            let target = nodes.get(id.as_str());
+            target.is_some_and(|node| is_python_distribution(node))
+        };
+        if !site.target_ids.iter().all(is_distribution) {
+            local.insert((site.source.as_str(), declared_name(source, specifier)));
+        }
+    }
+    Ok(local)
 }
 
 /// A declaration of `package.json` or of a Python manifest.
@@ -3230,6 +3269,8 @@ mod tests {
     fn issue_829_python_declarations_belong_to_the_manifest_in_their_evidence() {
         let mut project = ecosystem_file("project", ".", "python");
         project.kind = "package_instance".to_owned();
+        let mut library = ecosystem_file("library", "libs/local", "python");
+        library.kind = "package_instance".to_owned();
         let distribution = |id: &str| {
             let mut node = ecosystem_file(id, "", "python");
             node.kind = "external_system".to_owned();
@@ -3247,11 +3288,14 @@ mod tests {
             ("gone", "gone", "pypi:gone", "pyproject.toml"),
             ("checker", "checker", "pypi:checker", "pyproject.toml"),
             ("runner", "runner", "pypi:runner", "requirements-dev.txt"),
+            ("local", "local", "library", "pyproject.toml"),
+            ("plain", "Local", "pypi:local", "requirements-dev.txt"),
         ];
         let mut snapshot = ecosystem_graph(
             ecosystem_profile("python", "python"),
             vec![
                 project,
+                library,
                 manifest_file,
                 without_declarations,
                 distribution("pypi:used-lib"),
@@ -3259,6 +3303,7 @@ mod tests {
                 distribution("pypi:gone"),
                 distribution("pypi:checker"),
                 distribution("pypi:runner"),
+                distribution("pypi:local"),
                 ecosystem_package("npm:idle", "idle", "node_modules/idle/package.json", "web"),
                 ecosystem_file("main", "src/main.py", "python"),
                 ecosystem_file("test", "tests/test_main.py", "python"),
@@ -3318,8 +3363,11 @@ mod tests {
             drifted: false,
         };
         let manifests = [
-            manifest("pyproject.toml", &["used-lib", "idle", "checker", "added"]),
-            manifest("requirements-dev.txt", &["runner"]),
+            manifest(
+                "pyproject.toml",
+                &["used-lib", "idle", "checker", "added", "local"],
+            ),
+            manifest("requirements-dev.txt", &["runner", "local"]),
         ];
         for snapshot in [&snapshot, &projected] {
             let paths: BTreeSet<_> = manifest_paths_cancellable(snapshot, 500, || false)

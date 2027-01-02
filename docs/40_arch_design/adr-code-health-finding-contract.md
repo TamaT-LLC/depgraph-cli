@@ -319,7 +319,9 @@ distribution provides, so `unused-dependency` and `test-only-dependency` of Pyth
 always carry `incomplete-coverage`. Projects share the node of a distribution, so one
 that a project uses is not reported for another that declares it. An entry of
 `requirements*.txt` is never reported as `test-only-dependency`, because the file does
-not say what is only for development.
+not say what is only for development. A declaration that resolves to a package of the
+repository, or to nothing, has neither finding, because its imports end at the files
+of that package and not at a distribution.
 
 A Web import of a workspace package ends at a file of the package, or at an unknown
 target before the package is built, and not at the package. It is a usage of the
