@@ -6,8 +6,8 @@ use std::{
 
 use depgraph_store::{
     EdgeRecord, GraphSnapshot, MANIFEST_SITE_KINDS, NodeRecord, RUST_MACRO_SITE_KINDS, SiteRecord,
-    WEB_IMPORT_SITE_KINDS, external_crate_name, health_package_name, is_health_go_node,
-    macro_crate_name, rust_crate_name,
+    WEB_IMPORT_SITE_KINDS, external_crate_name, health_package_name, is_declaration_site_kind,
+    is_health_go_node, macro_crate_name, rust_crate_name,
 };
 use serde_json::json;
 
@@ -835,7 +835,7 @@ fn uses_workspace_dependency(
 }
 
 /// The Python dependencies that a declaration resolves to something other than a
-/// distribution, by the declaring package. Another manifest of the package can name the
+/// distribution, by the declaring package. Another manifest or list can name the
 /// same dependency without its source, and the imports follow the one that has it.
 fn python_local_dependencies<'a>(
     snapshot: &'a GraphSnapshot,
@@ -851,7 +851,7 @@ fn python_local_dependencies<'a>(
         else {
             continue;
         };
-        if !is_package_declaration(site) || !is_python_node(source) {
+        if !is_declaration_site_kind(&site.kind) || !is_python_node(source) {
             continue;
         }
         budget.step(is_cancelled)?;
@@ -866,7 +866,7 @@ fn python_local_dependencies<'a>(
     Ok(local)
 }
 
-/// A declaration of `package.json` or of a Python manifest.
+/// A declaration of `package.json` or of a Python manifest that can have findings.
 pub(super) fn is_package_declaration(site: &SiteRecord) -> bool {
     matches!(
         site.kind.as_str(),

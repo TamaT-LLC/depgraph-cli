@@ -117,9 +117,14 @@ fn setup_cfg_requirements(text: &str) -> Vec<String> {
             lines.push(requirement.to_owned());
         }
     }
-    match requirements.remove("options") {
+    let requirements = match requirements.remove("options") {
         Some(own) if own.is_empty() => requirements.remove("DEFAULT").unwrap_or_default(),
         own => own.unwrap_or_default(),
+    };
+    // Setuptools separates a list on a single line with semicolons.
+    match requirements.as_slice() {
+        [line] => line.split(';').map(str::to_owned).collect(),
+        _ => requirements,
     }
 }
 
@@ -201,6 +206,14 @@ gamma = "1"
             ("[options]\n", vec!["inherited"]),
             ("[options]\ninstall_requires =\n", vec![]),
             ("[options]\ninstall_requires = own\n", vec!["own"]),
+            (
+                "[options]\ninstall_requires = own>=1; other\n",
+                vec!["other", "own"],
+            ),
+            (
+                "[options]\ninstall_requires =\n    own; python_version > '3'\n",
+                vec!["own"],
+            ),
             ("[options.extras_require]\n", vec![]),
         ] {
             let text = format!("[DEFAULT]\ninstall_requires =\n    inherited\n{options}");

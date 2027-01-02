@@ -319,7 +319,9 @@ distribution provides, so `unused-dependency` and `test-only-dependency` of Pyth
 always carry `incomplete-coverage`. Projects share the node of a distribution, so one
 that a project uses is not reported for another that declares it. An entry of
 `requirements*.txt` is never reported as `test-only-dependency`, because the file does
-not say what is only for development. A declaration that resolves to a package of the
+not say what is only for development. Extras and dependency groups have site kinds of
+their own and get neither finding, because an extra can be there only for users of the
+package and a group often holds tools that no code imports. A declaration that resolves to a package of the
 repository, or to nothing, has neither finding, because its imports end at the files
 of that package and not at a distribution.
 

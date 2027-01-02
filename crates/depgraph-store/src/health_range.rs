@@ -678,7 +678,7 @@ fn release_site_facts(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The kinds of the sites that declare a dependency in a manifest.
+/// The kinds of the sites that declare a dependency in a manifest and can have findings.
 pub const MANIFEST_SITE_KINDS: [&str; 5] = [
     "cargo_dependency",
     "module_requirement",
@@ -686,6 +686,18 @@ pub const MANIFEST_SITE_KINDS: [&str; 5] = [
     "package_peer_dependency",
     "package_optional_dependency",
 ];
+
+/// Whether the sites of this kind declare a dependency, which includes the extras and
+/// dependency groups of a Python package. Those two have no findings, but tell where the
+/// imports of a dependency lead.
+#[must_use]
+pub fn is_declaration_site_kind(kind: &str) -> bool {
+    MANIFEST_SITE_KINDS.contains(&kind)
+        || matches!(
+            kind,
+            "package_extra_dependency" | "package_group_dependency"
+        )
+}
 
 /// The subjects of a scan, found through the indexes alone.
 fn all_subjects_condition() -> String {

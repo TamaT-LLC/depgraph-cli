@@ -17,7 +17,7 @@ use crate::{
     EdgeRecord, EvidenceRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, NodeRecord,
     SiteRecord, Store,
     graph_rows::JsonView,
-    health_range::{INBOUND_EDGES, MANIFEST_SITE_KINDS, SUBJECT_KINDS, WorkCounter},
+    health_range::{INBOUND_EDGES, SUBJECT_KINDS, WorkCounter, is_declaration_site_kind},
     query_graph::IdTable,
     read::{
         EDGES, EVIDENCE, NODES, SITES, edge_record, evidence_record, load_edges, load_nodes,
@@ -392,7 +392,7 @@ fn load_dependency_sites(
             let kind = row.get_ref(1)?.as_str()?;
             let is_web_import = WEB_IMPORT_SITE_KINDS.contains(&kind);
             let is_macro = RUST_MACRO_SITE_KINDS.contains(&kind);
-            if MANIFEST_SITE_KINDS.contains(&kind) {
+            if is_declaration_site_kind(kind) {
                 declarations.push(row.get(0)?);
             } else if (is_web_import || is_macro)
                 && let Some(specifier) = row.get_ref(2)?.as_str_or_null()?

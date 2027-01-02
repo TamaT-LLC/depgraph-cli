@@ -519,3 +519,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - uv、setuptools、Hatch、Poetry、PDM、maturin の設定で決めたソースの置き場所からも、絶対 import とエントリポイントを探します。`python/` や `lib/` に置いたパッケージを、テストやほかのモジュールからたどれます。
 - 名前を付け替える指定や読めない指定があると `unsupported_source_root` を診断し、プロジェクトのディレクトリと `src/` から探します。
 - 読む設定の一覧は [設計 ADR](../40_arch_design/adr-python-static-adapter.md) に記載します。`setup.py` の `package_dir` は、実行しないと決まらないので読みません。
+
+## Python の開発用と optional の依存を読む
+
+- `project.optional-dependencies`、`dependency-groups`、Poetry のグループと `dev-dependencies`、`tool.uv.dev-dependencies`、`setup.cfg` の `options.extras_require` も `depends_on` になります（#822）。テストの `import pytest` などが、未解決ではなく外部パッケージへの import になります。
+- どの extra かグループかは、証拠の `properties` に残します。`demo[cli]` のように自分の extra をまとめる指定は、依存に数えません。
+- これらの依存は、`health` と `cleanup` の `unused-dependency` と `test-only-dependency` の対象にしません。
+- `setup.cfg` の一覧を `a; b` のように1行で書いた場合も、すべての依存を読みます。
+- `project.dynamic` に `dependencies` か `optional-dependencies` があり、Poetry の表や requirements ファイルからも読めないと、`dynamic_dependencies` を診断します。この診断があるスキャンは `syntax-complete` になりません。

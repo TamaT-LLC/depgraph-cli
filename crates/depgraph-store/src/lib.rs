@@ -81,7 +81,7 @@ pub use health_range::{
     HealthInputSelector, HealthLayer, HealthLedgerUnit, HealthRange, HealthRangeInput,
     HealthRangeLimits, HealthRangePlan, HealthTargetStats, HealthTargetlessSiteFlags,
     HealthWorkBudget, HealthWorkError, MANIFEST_SITE_KINDS, RangeSplitReason,
-    health_range_plan_digest, health_work_error,
+    health_range_plan_digest, health_work_error, is_declaration_site_kind,
 };
 pub use health_rows::HealthRangeReader;
 pub use impact_cache::{

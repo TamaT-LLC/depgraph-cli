@@ -238,6 +238,62 @@ def local_sources(value):
             yield None
 
 
+def poetry_names(dependencies, standard):
+    """標準の一覧にもある名前は、同じ依存への追加の指定なので除く。"""
+    declared = {normalized(distribution_name(item) or "") for item in standard
+                if isinstance(item, str)}
+    return [key for key in dependencies
+            if key.lower() != "python" and normalized(key) not in declared]
+
+
+def optional_requirements(data):
+    """extra とグループの依存指定を、((範囲の種類, 名前), 依存指定) で返す。"""
+    for name, items in table(data, "project", "optional-dependencies").items():
+        yield from ((("extra", name), item) for item in list_items(items))
+    uv = table(data, "tool", "uv")
+    groups = {}
+    for name, items in (*table(data, "dependency-groups").items(),
+                        ("dev", uv.get("dev-dependencies", []))):
+        # 取り込むグループの依存は、そのグループの側で読む。
+        items = [item for item in list_items(items)
+                 if not (isinstance(item, dict) and isinstance(item.get("include-group"), str))]
+        groups.setdefault(normalized(name), []).extend(items)
+        yield from ((("group", name), item) for item in items)
+    for name, dependencies in poetry_groups(data):
+        yield from ((("group", name), key) for key in
+                    poetry_names(dependencies, groups.get(normalized(name), [])))
+
+
+def poetry_groups(data):
+    poetry = table(data, "tool", "poetry")
+    yield "dev", table(poetry, "dev-dependencies")
+    for name, group in table(poetry, "group").items():
+        yield name, table(group, "dependencies")
+
+
+def has_dynamic_dependencies(data):
+    """ビルド時に決まる依存のうち、ほかの表や requirements ファイルから読めないものがあるか。"""
+    dynamic = list_items(table(data, "project").get("dynamic", []))
+    poetry = table(data, "tool", "poetry")
+    settings = table(data, "tool", "setuptools", "dynamic")
+
+    def is_readable(setting):
+        files = setting.get("file") if isinstance(setting, dict) else None
+        return all(isinstance(file, str) and "/" not in file and python_input(file)
+                   for file in (files if isinstance(files, list) else [files]))
+
+    extras = table(settings, "optional-dependencies")
+    return ("dependencies" in dynamic and "dependencies" not in poetry
+            and not is_readable(settings.get("dependencies"))
+            or "optional-dependencies" in dynamic and "extras" not in poetry
+            and not (extras and all(map(is_readable, extras.values()))))
+
+
+def setup_cfg_requirements(value):
+    """setuptools と同じく、1行だけで書いた一覧は「;」で区切る。"""
+    return value.splitlines() if "\n" in value else value.split(";")
+
+
 def manifest(filename, text):
     name = None
     entries = []
@@ -245,19 +301,19 @@ def manifest(filename, text):
     is_project = False
     source_roots = set()
     sources = {}
+    optional = []
+    is_dynamic = False
     if filename == "pyproject.toml":
         data = tomllib.loads(text)
         project = data.get("project", {})
         poetry = data.get("tool", {}).get("poetry", {})
         name = project.get("name") or poetry.get("name")
         requirements = project.get("dependencies", [])
-        if not isinstance(requirements, list):
+        if not isinstance(requirements, list) or not all(
+                isinstance(item, str) for item in requirements):
             raise ValueError
         declared = poetry.get("dependencies", {})
-        # project.dependencies にもある名前は、同じ依存への追加の指定。
-        names = {normalized(distribution_name(item) or "") for item in requirements}
-        requirements.extend(key for key in declared.keys()
-                            if key.lower() != "python" and normalized(key) not in names)
+        requirements.extend(poetry_names(declared, requirements))
         uv = table(data, "tool", "uv")
         uv_sources = {normalized(key): list(local_sources(value)) or [None]
                       for key, value in table(uv, "sources").items()}
@@ -265,11 +321,17 @@ def manifest(filename, text):
             workspace = dict(sources=uv_sources, **{key: glob_patterns(uv["workspace"].get(key))
                                                     for key in ("members", "exclude")})
         # Poetry は project.dependencies にある依存の取得元も tool.poetry.dependencies に書く。
-        sources = {normalized(key): found for key, value in declared.items()
-                   if any(found := list(local_sources(value)))}
+        for dependencies in (declared, *(group for _, group in poetry_groups(data))):
+            for key, value in dependencies.items():
+                if any(found := list(local_sources(value))):
+                    known = sources.setdefault(normalized(key), [])
+                    known.extend(source for source in found if source not in known)
         sources.update(uv_sources)
         source_roots = distinct_roots(pyproject_source_roots(data))
-        is_project = bool(project or poetry or workspace or source_roots or "build-system" in data)
+        is_project = bool(project or poetry or workspace or source_roots
+                          or "build-system" in data or "dependency-groups" in data)
+        optional = optional_requirements(data)
+        is_dynamic = has_dynamic_dependencies(data)
         entries = sorted(set(entry_references(data)))
     elif filename == "setup.cfg":
         cfg = configparser.ConfigParser(interpolation=None)
@@ -277,27 +339,33 @@ def manifest(filename, text):
         source_roots = distinct_roots(setup_cfg_source_roots(cfg))
         is_project = cfg.has_section("metadata") or cfg.has_section("options")
         name = cfg.get("metadata", "name", fallback=None)
-        requirements = cfg.get("options", "install_requires", fallback="").splitlines()
+        requirements = setup_cfg_requirements(
+            cfg.get("options", "install_requires", fallback=""))
+        if cfg.has_section("options.extras_require"):
+            optional = [(("extra", name), item)
+                        for name, items in cfg.items("options.extras_require")
+                        for item in setup_cfg_requirements(items)]
     else:
         requirements = text.splitlines()
     dependencies = []
     unsupported = False
-    for item in requirements:
+    for scope, item in (*((None, item) for item in requirements), *optional):
         if not isinstance(item, str):
-            raise ValueError
+            unsupported = True
+            continue
         if not item.strip() or item.lstrip().startswith("#"):
             continue
         dependency = distribution_name(item)
         if dependency:
             path = file_url_path(item)
-            dependencies.append((dependency, [local_path(path)] if path else None))
+            dependencies.append((dependency, [local_path(path)] if path else None, scope))
         else:
             unsupported = True
     if name is not None and (not isinstance(name, str) or distribution_name(name) != name):
         raise ValueError
     return dict(name=name, dependencies=dependencies, entries=entries, unsupported=unsupported,
                 workspace=workspace, is_project=is_project, sources=sources,
-                source_roots=source_roots)
+                source_roots=source_roots, is_dynamic=is_dynamic)
 
 
 def glob_patterns(value):
@@ -426,9 +494,10 @@ class Stream:
         return key
 
     def relation(self, source, targets, kind, path, position, *, status="resolved",
-                 occurrence=None, reason=None):
+                 occurrence=None, reason=None, properties=None):
         evidence = dict(kind="source", extractor="depgraph-python-worker",
-                        extractor_version=VERSION, path=str(path), **position)
+                        extractor_version=VERSION, path=str(path), **position,
+                        **({"properties": properties} if properties else {}))
         common = dict(source=source, profile_id=PROFILE_ID, condition=ALWAYS,
                       resolution_status=status, precision="heuristic" if occurrence else "exact",
                       evidence=[evidence])
@@ -518,7 +587,7 @@ class Graph:
         self.names = {}
         # マニフェストのディレクトリごとの、依存名から (対象, 状態) への表。
         self.dependencies = {}
-        # マニフェストごとの (依存名, 対象, 状態, 見つからない取得元があるか) の一覧。
+        # マニフェストごとの (依存名, 範囲, 対象, 状態, 見つからない取得元があるか) の一覧。
         self.declarations = {}
         self.remaining = MAX_FACTS
         self.remaining_attributes = MAX_FACTS
@@ -589,8 +658,12 @@ class Graph:
                     tables.setdefault(root, workspaces[root]["sources"])
             declared = self.dependencies.setdefault(directory, {})
             self.declarations[path] = []
-            for name, sources in data["dependencies"]:
+            own_name = normalized(self.names.get(directory, ""))
+            for name, sources, scope in data["dependencies"]:
                 key = normalized(name)
+                # 「自分の名前[extra]」は、自分の extra をまとめる書き方。
+                if scope and key == own_name:
+                    continue
                 if sources:
                     found = resolve(directory, key, sources)
                 else:
@@ -598,7 +671,7 @@ class Graph:
                     if (base, key) not in from_table:
                         from_table[base, key] = resolve(base, key, tables[base][key] if base else [None])
                     found = from_table[base, key]
-                self.declarations[path].append((name, *found))
+                self.declarations[path].append((name, scope, *found))
                 local = [directories[target] for target in found[0] if target in directories]
                 outside = next((target for target in found[0] if target not in directories), None)
                 prefer_local(self.outside_sources.setdefault(directory, {}),
@@ -884,7 +957,8 @@ def scan(stream, files):
             except (ValueError, AttributeError, TypeError, RecursionError, configparser.Error):
                 errors[path] = "invalid_manifest"
                 continue
-            names = [data["name"] or "", *(name for name, _ in data["dependencies"])]
+            names = [data["name"] or "", *(name for name, _, _ in data["dependencies"]),
+                     *(scope[1] for _, _, scope in data["dependencies"] if scope)]
             facts = len(data["dependencies"]) + sum(map(len, data["sources"].values()))
             patterns = sum(len(data["workspace"][key]) for key in ("members", "exclude")
                            ) if data["workspace"] else 0
@@ -896,6 +970,9 @@ def scan(stream, files):
                 continue
             if data["unsupported"]:
                 stream.diagnostic("unsupported_requirement", "未対応の依存指定を除外しました。", path)
+            if data["is_dynamic"]:
+                stream.diagnostic("dynamic_dependencies",
+                                  "ビルド時に決まる依存は、宣言から読めません。", path)
             graph.remaining -= facts
             manifests[path] = data
     if files:
@@ -920,13 +997,17 @@ def scan(stream, files):
         error = errors.get(path)
         if path in manifests:
             position = file_span(text)
-            for index, (name, targets, status, missing) in enumerate(graph.declarations[path]):
+            for index, (name, scope, targets, status, missing) in enumerate(
+                    graph.declarations[path]):
                 missing_target = "local_dependency_not_found"
                 if missing:
                     stream.diagnostic(missing_target, "リポジトリ内の依存先を特定できません。", path,
                                       properties={"dependency": name})
+                # 実行時の依存と違う種別にして、使われていない依存の検査から外す。
+                site_kind = f"package_{scope[0]}_dependency" if scope else "package_dependency"
                 stream.relation(graph.packages[path.parent], targets, "depends_on", path, position,
-                                status=status, occurrence=("package_dependency", name, index),
+                                status=status, occurrence=(site_kind, name, index),
+                                properties=scope and {"scope": scope[0], scope[0]: scope[1]},
                                 reason=missing_target if status == "unresolved" else None)
         elif not error:
             graph.emit_source(path, *sources[path])

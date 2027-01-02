@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use depgraph_store::{
     EdgeRecord, GraphSnapshot, HealthInputIdentity, HealthWorkBudget, MANIFEST_SITE_KINDS,
-    NodeRecord, Store, rust_crate_name,
+    NodeRecord, Store, is_declaration_site_kind, rust_crate_name,
 };
 
 use crate::analysis_plan::web_import_package_name;
@@ -117,11 +117,12 @@ pub(super) fn load(
     let mut targets = BTreeSet::new();
     for node in std::mem::take(&mut snapshot.nodes) {
         budget.step()?;
-        retained.insert(node.id.clone());
+        let has_findings = !retained.insert(node.id.clone());
         if is_cargo_node(&node) {
             cargo_nodes.insert(node.id.clone());
         }
-        if is_python_distribution(&node) {
+        // The usage of one that only extras and groups declare is not needed.
+        if has_findings && is_python_distribution(&node) {
             targets.insert(node.id.clone());
         }
         nodes.insert(node.id.clone(), node);
@@ -264,7 +265,7 @@ pub(super) fn load(
     let mut sites = BTreeMap::new();
     for site in snapshot.sites {
         budget.step()?;
-        if MANIFEST_SITE_KINDS.contains(&site.kind.as_str()) || usage_sites.contains(&site.id) {
+        if is_declaration_site_kind(&site.kind) || usage_sites.contains(&site.id) {
             sites.insert(site.id.clone(), site);
         }
     }

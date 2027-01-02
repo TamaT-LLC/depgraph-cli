@@ -62,7 +62,7 @@ class WorkerTest(unittest.TestCase):
         return {(s["evidence"][0]["path"], s["specifier"]):
                 (s["resolution_status"], *sorted(self.nodes[t]["display_name"]
                                                  for t in s["target_ids"]))
-                for s in self.sites if s["kind"] != "package_dependency"}
+                for s in self.sites if not s["kind"].startswith("package_")}
 
     def targets(self):
         return {specifier: target for (_, specifier), target in self.imported_files().items()}
@@ -847,6 +847,127 @@ absent = { path = "../libs/absent" }
         self.assertEqual(self.targets(), {"lib": ("external", "lib")})
         self.assertEqual([self.nodes[s["source"]]["display_name"] for s in self.sites
                           if s["kind"] == "package_dependency"], ["from-cfg", "from-cfg"])
+
+    def scopes(self):
+        """依存宣言を (宣言元, 依存名, サイトの種別, 範囲の区別) の一覧にする。"""
+        return sorted((self.nodes[s["source"]]["properties"]["path"], s["specifier"], s["kind"],
+                       *s["evidence"][0].get("properties", {}).items())
+                      for s in self.sites if s["kind"].startswith("package_"))
+
+    def test_extras_and_groups_are_declarations_with_their_scope(self):
+        extra, group = "package_extra_dependency", "package_group_dependency"
+        self.put("std/pyproject.toml", """[project]
+name = "Demo.Std"
+dependencies = ["requests"]
+[project.optional-dependencies]
+cli = ["click>=8", "requests[socks]"]
+all = ["demo-std[cli]"]
+[dependency-groups]
+test = ["pytest"]
+dev = [{ include-group = "test" }, "rich", "demo_std[all]"]
+[tool.uv]
+dev-dependencies = ["tomlkit"]
+""")
+        self.put("std/src/demo/__init__.py", "import requests, click, pytest, rich, tomlkit, other")
+        self.put("poetry/pyproject.toml", """[tool.poetry.dependencies]
+python = "^3.11"
+requests = "^2"
+[dependency-groups]
+docs = ["sphinx"]
+[tool.poetry.group.Docs.dependencies]
+Sphinx = { version = "*" }
+furo = "*"
+[tool.poetry.group.test]
+optional = true
+[tool.poetry.group.test.dependencies]
+pytest = "*"
+python = "^3.12"
+[tool.poetry.dev-dependencies]
+rich = "*"
+""")
+        self.put("poetry/demo/__init__.py", "import requests, pytest, rich, sphinx, furo")
+        self.put("cfg/setup.cfg", "[metadata]\nname = cfg\n[options]\ninstall_requires = requests; six\n"
+                 "[options.extras_require]\ntest =\n  pytest\n  # note\nall = cfg[test]\n"
+                 "lint = ruff>=1; black")
+        self.put("cfg/use.py", "import pytest")
+        self.scan()
+        self.assertEqual(self.scopes(), [
+            ("cfg", "black", extra, ("extra", "lint"), ("scope", "extra")),
+            ("cfg", "pytest", extra, ("extra", "test"), ("scope", "extra")),
+            ("cfg", "requests", "package_dependency"),
+            ("cfg", "ruff", extra, ("extra", "lint"), ("scope", "extra")),
+            ("cfg", "six", "package_dependency"),
+            ("poetry", "furo", group, ("group", "Docs"), ("scope", "group")),
+            ("poetry", "pytest", group, ("group", "test"), ("scope", "group")),
+            ("poetry", "requests", "package_dependency"),
+            ("poetry", "rich", group, ("group", "dev"), ("scope", "group")),
+            ("poetry", "sphinx", group, ("group", "docs"), ("scope", "group")),
+            ("std", "click", extra, ("extra", "cli"), ("scope", "extra")),
+            ("std", "pytest", group, ("group", "test"), ("scope", "group")),
+            ("std", "requests", "package_dependency"),
+            ("std", "requests", extra, ("extra", "cli"), ("scope", "extra")),
+            ("std", "rich", group, ("group", "dev"), ("scope", "group")),
+            ("std", "tomlkit", group, ("group", "dev"), ("scope", "group")),
+        ])
+        self.assertEqual(self.imported_files(), {
+            **{("std/src/demo/__init__.py", name): ("external", name)
+               for name in ("requests", "click", "pytest", "rich", "tomlkit")},
+            ("std/src/demo/__init__.py", "other"): ("unresolved", "other"),
+            **{("poetry/demo/__init__.py", name): ("external", name)
+               for name in ("requests", "pytest", "rich", "sphinx", "furo")},
+            ("cfg/use.py", "pytest"): ("external", "pytest"),
+        })
+        self.assertEqual(self.diagnostics, [])
+
+    def test_extras_and_groups_use_the_sources_of_the_manifest(self):
+        for name in ("one", "two"):
+            self.put(f"{name}/pyproject.toml", f'[project]\nname = "{name}"')
+            self.put(f"{name}/{name}/__init__.py")
+        self.put("uv/pyproject.toml", '[dependency-groups]\ndev = ["one"]\n'
+                 '[tool.uv.sources]\none = { path = "../one" }')
+        self.put("uv/use.py", "import one")
+        self.put("poetry/pyproject.toml", '[tool.poetry.dependencies]\ntwo = "1"\n'
+                 '[tool.poetry.group.dev.dependencies]\ntwo = { path = "../two", develop = true }')
+        self.put("poetry/use.py", "import two")
+        # グループごとに取得元が違えば、どちらも候補にする。
+        self.put("fork/pyproject.toml", '[project]\nname = "one"')
+        self.put("fork/one/__init__.py")
+        self.put("both/pyproject.toml", '[tool.poetry.dependencies]\none = { path = "../one" }\n'
+                 '[tool.poetry.group.dev.dependencies]\none = { path = "../fork" }')
+        self.put("both/use.py", "import one")
+        self.scan()
+        self.assertEqual(self.imported_files(), {
+            ("uv/use.py", "one"): ("resolved", "one/one/__init__.py"),
+            ("poetry/use.py", "two"): ("resolved", "two/two/__init__.py"),
+            ("both/use.py", "one"): ("candidates", "fork/one/__init__.py", "one/one/__init__.py"),
+        })
+        self.assertEqual({s["resolution_status"] for s in self.sites}, {"resolved", "candidates"})
+
+    def test_unreadable_or_dynamic_declarations_are_diagnosed(self):
+        self.put("bad/pyproject.toml", '[project]\ndependencies = ["kept"]\n'
+                 '[project.optional-dependencies]\na = "text"\n[dependency-groups]\n'
+                 'b = [1, { other = "x" }, "also-kept"]')
+        self.put("dynamic/pyproject.toml", '[project]\ndynamic = ["version", "dependencies"]')
+        self.put("extras/pyproject.toml", '[project]\ndynamic = ["optional-dependencies"]')
+        self.put("file/pyproject.toml", '[project]\ndynamic = ["dependencies"]\n'
+                 '[tool.setuptools.dynamic]\ndependencies = { file = ["deps.txt"] }')
+        # 次の3つは、別の場所から読める。
+        self.put("poetry/pyproject.toml", '[project]\ndynamic = ["dependencies"]\n'
+                 '[tool.poetry.dependencies]\npython = ">=3.11"')
+        self.put("requirements/pyproject.toml", '[project]\ndynamic = ["dependencies"]\n'
+                 '[tool.setuptools.dynamic]\ndependencies = { file = "requirements.txt" }')
+        self.put("requirements/dev/pyproject.toml", '[project]\ndynamic = ["optional-dependencies"]\n'
+                 '[tool.setuptools.dynamic]\n'
+                 'optional-dependencies.dev = { file = ["requirements-dev.txt"] }')
+        self.put("version/pyproject.toml", '[project]\ndynamic = ["version"]')
+        self.scan()
+        self.assertEqual([(d["path"], d["code"]) for d in self.diagnostics], [
+            ("bad/pyproject.toml", "unsupported_requirement"),
+            ("dynamic/pyproject.toml", "dynamic_dependencies"),
+            ("extras/pyproject.toml", "dynamic_dependencies"),
+            ("file/pyproject.toml", "dynamic_dependencies"),
+        ])
+        self.assertEqual([s["specifier"] for s in self.sites], ["kept", "also-kept"])
 
     def test_entry_points_mark_the_module_file_of_each_manifest(self):
         self.put("pyproject.toml", """

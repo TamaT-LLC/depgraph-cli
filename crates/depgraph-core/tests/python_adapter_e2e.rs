@@ -169,19 +169,26 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
     let root = temp.path().join("project");
     fs::create_dir_all(root.join("tests"))?;
     fs::create_dir_all(root.join("libs/core"))?;
+    fs::create_dir_all(root.join("libs/grouped"))?;
     for (path, content) in [
         (
             "pyproject.toml",
-            "[project]\nname='demo'\ndependencies=['Web_Client', 'other-name>=1', 'core @ file:libs/core']\n",
+            // Only the first list can have findings.
+            "[project]\nname='demo'\ndependencies=['Web_Client', 'other-name>=1', 'core @ file:libs/core', 'grouped>=1']\n\
+             [project.optional-dependencies]\nhttp=['unused-extra']\n\
+             [dependency-groups]\ndev=['unused-tool', 'test-runner', 'Web-Client', 'grouped @ file:libs/grouped']\n",
         ),
         ("libs/core/pyproject.toml", "[project]\nname='core'\n"),
+        // The imports of this one follow the source that the group gives.
+        ("libs/grouped/pyproject.toml", "[project]\nname='grouped'\n"),
+        ("libs/grouped/grouped.py", ""),
         ("setup.cfg", "[options]\ninstall_requires =\n    from-cfg\n"),
         ("requirements-dev.txt", "test-runner==1\n"),
         // The graph has no declaration of this one.
         ("requirements-empty.txt", "# None yet.\n"),
         (
             "app.py",
-            "import web_client\nimport from_cfg\nimport other\n",
+            "import web_client\nimport from_cfg\nimport grouped\nimport other\n",
         ),
         ("tests/test_app.py", "import test_runner\n"),
     ] {
@@ -215,7 +222,7 @@ async fn issue_829_dependency_findings_compare_python_manifests() -> Result<()> 
 
     fs::write(
         root.join("pyproject.toml"),
-        "[project]\nname='demo'\ndependencies=['web.client', 'added', 'core @ file:libs/core']\n",
+        "[project]\nname='demo'\ndependencies=['web.client', 'added', 'core @ file:libs/core', 'grouped']\n",
     )?;
     fs::write(root.join("requirements-empty.txt"), "first\n")?;
     let edited = findings()?;
