@@ -3812,12 +3812,15 @@ export async function scan(
     emittedFrameworks.add(framework);
   };
   const nextEntries = outputRouteEntries.filter((entry) => entry.framework === "next");
-  if (nextEntries.length > 0) {
+  const nextPackages = new Set(routeDiscovery.entries.filter((entry) => entry.framework === "next").map((entry) => owningPackage(workspace, entry.absoluteFile).id));
+  const nextComponentFiles = [...nativeTypeScript.semanticSourceFiles.keys()].filter((relativePath) => nextPackages.has(ownerForPath(relativePath).id)).sort(compareUtf8);
+  if (nextEntries.length > 0 || (semanticGraphEmitted && nextComponentFiles.length > 0)) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
         const result = collectNextSemanticDelta({
           entries: nextEntries,
+          componentFiles: nextComponentFiles,
           repositoryEntries: routeDiscovery.entries,
           sources: compilerSources,
           sourceFiles: nativeTypeScript.semanticSourceFiles,

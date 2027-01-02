@@ -490,3 +490,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## Next.js の描画とクライアント境界を、ページ以外の部品からも出す
+
+- Next.js の `renders` と `client_boundary`、`server_boundary` を、`page` や `layout` などの入り口のファイルだけでなく、同じパッケージの `components/` などのファイルからも出します（#760）。これまでは、ページと `"use client"` の部品の間に部品を 1 つ挟むと、どちらの辺も診断なしに抜けていました。
+- `"use client"` のファイルからだけ読み込まれるファイルは、すでにクライアント側なので、そこからの `client_boundary` は出しません。
+- 調べるファイルが増えるので、`web.next_component_import_unresolved` と `web.next_dynamic_import_unresolved` も増えることがあります。相対パスで import した `memo(…)` の部品や `createContext(…)` の `Provider` は行き先を決められないため、ページ以外の部品で使っていても警告になり、`semantic-complete` が付かなくなります。

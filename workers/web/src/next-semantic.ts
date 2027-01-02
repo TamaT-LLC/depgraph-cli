@@ -10,17 +10,13 @@ import {
   isFunctionExpression,
   isIdentifier,
   isImportDeclaration,
-  isJsxOpeningElement,
-  isJsxSelfClosingElement,
   isNamedImports,
   isNoSubstitutionTemplateLiteral,
   isParenthesizedExpression,
-  isPropertyAccessExpression,
   isReturnStatement,
   isStringLiteral,
   isVariableStatement,
   type CallExpression,
-  type JsxTagNameExpression,
   type Node,
   type SourceFile,
 } from "typescript/unstable/ast";
@@ -35,6 +31,8 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
+import { clientOnlyFiles, componentTags, fileComponents, jsxTagRoot, type FileComponent } from "./next-render-sources";
+import { visit } from "./tanstack-ast";
 import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
@@ -78,6 +76,14 @@ interface RouteFile {
   route: GraphNode;
 }
 
+/** A component whose tags and `dynamic()` calls render other components. */
+interface RenderSource extends Omit<FileComponent, "key"> {
+  component: GraphNode;
+  relativePath: string;
+  /** Null for a component that the files of both routers can render. */
+  routerKind: RouteFile["routerKind"] | null;
+}
+
 interface RouteContext extends RouteFile {
   components: GraphNode[];
   metadata: SourceMetadata | null;
@@ -90,6 +96,8 @@ export interface NextSemanticInput {
   repositoryEntries: readonly RouteEntry[];
   sources: ReadonlyMap<string, string>;
   sourceFiles: ReadonlyMap<string, SourceFile>;
+  /** The files of this unit that can have components of a Next.js package. */
+  componentFiles: readonly string[];
   definitions: TypeScriptRawDefinitionDelta;
   dependencies: TypeScriptRawDependencyDelta;
   definitionNode(key: string): GraphNode | null;
@@ -203,16 +211,18 @@ function environmentFor(metadata: SourceMetadata | null): string {
   return preferredWebEnvironment("server");
 }
 
+const routerCondition = (kind: RenderSource["routerKind"]): Condition[] => (kind ? [{ op: "eq", key: "next.router", value: kind }] : []);
+
 function nextCondition(
   environment: string,
   metadata: SourceMetadata | null,
-  kind: RouteContext["routerKind"],
+  kind: RouteContext["routerKind"] | null,
   httpMethod: typeof NEXT_HTTP_METHODS[number] | null = null,
 ): Condition {
   const conditions: Condition[] = [
     { op: "eq", key: "mode", value: "production" },
     { op: "eq", key: "environment", value: environment },
-    { op: "eq", key: "next.router", value: kind },
+    ...routerCondition(kind),
   ];
   if (metadata?.runtime) conditions.push({ op: "eq", key: "next.runtime", value: metadata.runtime.value });
   const boundary = metadata?.directives.find((directive) => directive.value === "use client" || directive.value === "use server");
@@ -432,17 +442,6 @@ function nearestWrapper(child: RouteFile, wrappers: ReadonlyMap<string, RouteFil
   return null;
 }
 
-function jsxTagRoot(node: JsxTagNameExpression): string | null {
-  let current: Node = node;
-  while (isPropertyAccessExpression(current)) current = current.expression;
-  return isIdentifier(current) ? current.text : null;
-}
-
-function visit(node: Node, action: (node: Node) => void): void {
-  action(node);
-  node.forEachChild((child) => visit(child, action));
-}
-
 function directDynamicImport(loader: Node): CallExpression | null {
   if (!isArrowFunction(loader) && !isFunctionExpression(loader)) return null;
   let body: Node = loader.body;
@@ -602,7 +601,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const componentFor = (
     definitionKey: string,
     componentKind: string,
-    sourceKind: RouteContext["routerKind"],
+    sourceKind: RenderSource["routerKind"],
   ): GraphNode | null => {
     const cacheKey = `${definitionKey}\0${componentKind}\0${sourceKind}`;
     const existing = componentByKey.get(cacheKey);
@@ -843,15 +842,20 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const leadsToUnlinkedDefinition = ({ targets }: TypeScriptRawDependencyDelta["sites"][number]): boolean => targets.some((target) => (
     target.kind === "definition" && definitions.has(target.key) && !canBeComponent(target.key)
   ));
+  const entryPaths = new Set(repositoryRoutes.map(({ entry }) => entry.relativeFile));
+  const renderingFiles = new Set([
+    ...contexts.filter(({ components }) => components.length === 1).map(({ entry }) => entry.relativeFile),
+    ...input.componentFiles.filter((file) => !entryPaths.has(file)),
+  ]);
   const renderedNamesByPath = new Map<string, ReadonlySet<string | null>>();
   // The loop below reports a relative import without a target, but no import by alias or package name.
   for (const site of input.dependencies.sites) {
-    const context = routeContextByPath.get(site.evidence.relativePath);
-    if (context?.components.length !== 1 || !context.metadata) continue;
+    const metadataOfSite = renderingFiles.has(site.evidence.relativePath) ? metadataFor(site.evidence.relativePath) : null;
+    if (!metadataOfSite) continue;
     if (site.localName === null || site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
-    const renderedNames = renderedNamesByPath.get(relativePath) ?? renderedComponentNames(context.metadata.sourceFile);
+    const renderedNames = renderedNamesByPath.get(relativePath) ?? new Set(componentTags(metadataOfSite.sourceFile).map(jsxTagRoot));
     renderedNamesByPath.set(relativePath, renderedNames);
     if (!renderedNames.has(site.localName)) continue;
     addDiagnostic({
@@ -864,7 +868,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       properties: { framework_semantic_issue: true },
     });
   }
-  const componentForImportedDefinition = (key: string, sourceKind: RouteContext["routerKind"]): GraphNode | null => {
+  const componentForImportedDefinition = (key: string, sourceKind: RenderSource["routerKind"]): GraphNode | null => {
     const definition = definitions.get(key);
     if (!definition || !canBeComponent(key)) return null;
     const routeContext = routeContextByPath.get(definition.relativePath);
@@ -873,20 +877,35 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       : "next-react-component";
     return componentFor(key, entryKind, routeContext?.routerKind ?? sourceKind);
   };
-  for (const context of contexts.filter((candidate) => candidate.components.length === 1)) {
-    const sourceComponent = context.components[0]!;
-    const source = input.sources.get(context.entry.relativeFile);
-    const sourceMeta = context.metadata;
+  const renderSources = (relativePath: string): RenderSource[] => {
+    const fileMetadata = metadataFor(relativePath);
+    if (!fileMetadata) return [];
+    return fileComponents(fileMetadata.sourceFile, definitionsByPath.get(relativePath) ?? [], exportedDefinitionKeys(relativePath, "default"))
+      .flatMap(({ key, ownsTag, ownsCall }) => {
+        const component = componentFor(key, "next-react-component", null);
+        return component ? [{ component, relativePath, routerKind: null, ownsTag, ownsCall }] : [];
+      });
+  };
+  const entrySources = contexts.filter(({ components }) => components.length === 1).map(({ entry, routerKind, components }): RenderSource => ({
+    component: components[0]!, relativePath: entry.relativeFile, routerKind, ownsTag: () => true, ownsCall: () => true,
+  }));
+  const otherSources = input.componentFiles.filter((file) => !entryPaths.has(file)).flatMap((relativePath) => renderSources(relativePath));
+  const clientFiles = new Set([...input.sourceFiles.keys()].filter((file) => metadataFor(file)?.directives.some(({ value }) => value === "use client")));
+  const onlyOnClient = clientOnlyFiles({
+    sites: input.dependencies.sites,
+    pathOfDefinition: (key) => definitions.get(key)?.relativePath,
+    serverEntries: contexts.map(({ entry }) => entry.relativeFile),
+    clientFiles,
+  });
+  for (const { component: sourceComponent, relativePath, routerKind, ownsTag, ownsCall } of [...entrySources, ...otherSources]) {
+    const source = input.sources.get(relativePath);
+    const sourceMeta = metadataFor(relativePath);
     if (source === undefined || sourceMeta === null) continue;
     const jsxUses = new Map<string, Span[]>();
-    visit(sourceMeta.sourceFile, (node) => {
-      if (!isJsxOpeningElement(node) && !isJsxSelfClosingElement(node)) return;
-      const name = jsxTagRoot(node.tagName);
-      if (!name || /^[a-z]/u.test(name)) return;
-      const spans = jsxUses.get(name) ?? [];
-      spans.push(spanFor(source, node.tagName.getStart(sourceMeta.sourceFile), node.tagName.getEnd()));
-      jsxUses.set(name, spans);
-    });
+    for (const tag of componentTags(sourceMeta.sourceFile).filter(ownsTag)) {
+      const name = jsxTagRoot(tag);
+      if (name) appendGroupedItem(jsxUses, name, spanFor(source, tag.getStart(sourceMeta.sourceFile), tag.getEnd()));
+    }
     const dynamicNames = new Set<string>();
     for (const statement of sourceMeta.sourceFile.statements) {
       if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier)) continue;
@@ -915,7 +934,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         const uses = jsxUses.get(binding.local) ?? [];
         if (uses.length === 0) continue;
         const correlated = dependencySitesByImport.get(importKey(
-          context.entry.relativeFile,
+          relativePath,
           importedModule,
           binding.imported,
         )) ?? [];
@@ -924,7 +943,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         )) ?? correlated[0];
         const targets = raw?.targets
           .filter((target): target is Extract<typeof target, { kind: "definition" }> => target.kind === "definition")
-          .map((target) => componentForImportedDefinition(target.key, context.routerKind))
+          .map((target) => componentForImportedDefinition(target.key, routerKind))
           .filter((target): target is GraphNode => target !== null) ?? [];
         for (const useSpan of uses) {
           if (targets.length === 0) {
@@ -935,9 +954,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
                 [unknown],
                 "renders",
                 importedModule,
-                context.entry.relativeFile,
+                relativePath,
                 useSpan,
-                nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
+                nextCondition(sourceComponent.properties.environment as string, sourceMeta, routerKind),
                 sourceComponent.properties.environment as string,
                 "next_import_render_unresolved",
                 "unresolved",
@@ -948,10 +967,10 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
               addDiagnostic({
                 severity: "warning",
                 code: "web.next_component_import_unresolved",
-                message: `JSX component import ${importedModule} in ${context.entry.relativeFile} has no canonical TypeChecker target`,
-                path: context.entry.relativeFile,
+                message: `JSX component import ${importedModule} in ${relativePath} has no canonical TypeChecker target`,
+                path: relativePath,
                 profile_id: PROFILE_ID,
-                evidence: [evidence(context.entry.relativeFile, useSpan, "next_component_import_unresolved")[1]!],
+                evidence: [evidence(relativePath, useSpan, "next_component_import_unresolved")[1]!],
                 properties: { framework_semantic_issue: true },
               });
             }
@@ -965,9 +984,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             uniqueTargets,
             "renders",
             importedModule,
-            context.entry.relativeFile,
+            relativePath,
             useSpan,
-            nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
+            nextCondition(sourceComponent.properties.environment as string, sourceMeta, routerKind),
             sourceComponent.properties.environment as string,
             "next_import_render",
             status,
@@ -984,7 +1003,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
             const client = targetMeta?.directives.find((directive) => directive.value === "use client");
             const server = targetMeta?.directives.find((directive) => directive.value === "use server");
             const sourceEnvironment = sourceComponent.properties.environment as string;
-            if (client && sourceEnvironment !== preferredWebEnvironment("browser")) {
+            if (client && sourceEnvironment !== preferredWebEnvironment("browser") && !onlyOnClient.has(relativePath)) {
               addRelation(
                 sourceComponent,
                 [target],
@@ -992,7 +1011,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
                 importedModule,
                 targetPath,
                 client.span,
-                nextCondition(target.properties.environment as string, targetMeta, context.routerKind),
+                nextCondition(target.properties.environment as string, targetMeta, routerKind),
                 target.properties.environment as string,
                 "next_client_boundary_import",
                 "resolved",
@@ -1008,7 +1027,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
                 importedModule,
                 targetPath,
                 server.span,
-                nextCondition(target.properties.environment as string, targetMeta, context.routerKind),
+                nextCondition(target.properties.environment as string, targetMeta, routerKind),
                 target.properties.environment as string,
                 "next_server_boundary_import",
                 "resolved",
@@ -1022,7 +1041,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       }
     }
     visit(sourceMeta.sourceFile, (node) => {
-      if (!isCallExpression(node) || !isIdentifier(node.expression) || !dynamicNames.has(node.expression.text)) return;
+      if (!isCallExpression(node) || !isIdentifier(node.expression) || !dynamicNames.has(node.expression.text) || !ownsCall(node)) return;
       const importCall = node.arguments[0] ? directDynamicImport(node.arguments[0]) : null;
       const anchor = spanFor(source, node.getStart(sourceMeta.sourceFile), node.getEnd());
       if (importCall === null) {
@@ -1032,9 +1051,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           [unknown],
           "renders",
           "next/dynamic",
-          context.entry.relativeFile,
+          relativePath,
           anchor,
-          nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
+          nextCondition(sourceComponent.properties.environment as string, sourceMeta, routerKind),
           sourceComponent.properties.environment as string,
           "next_dynamic_render_unresolved",
           "unresolved",
@@ -1043,10 +1062,10 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         addDiagnostic({
           severity: "warning",
           code: "web.next_dynamic_import_unresolved",
-          message: `next/dynamic in ${context.entry.relativeFile} does not use the supported direct () => import("literal") loader shape`,
-          path: context.entry.relativeFile,
+          message: `next/dynamic in ${relativePath} does not use the supported direct () => import("literal") loader shape`,
+          path: relativePath,
           profile_id: PROFILE_ID,
-          evidence: [evidence(context.entry.relativeFile, anchor, "next_dynamic_import_unresolved")[1]!],
+          evidence: [evidence(relativePath, anchor, "next_dynamic_import_unresolved")[1]!],
           properties: { framework_semantic_issue: true },
         });
         return;
@@ -1056,7 +1075,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         ? argument.text
         : null;
       const raw = moduleSpecifier === null ? null : (
-        dependencySitesByImport.get(importKey(context.entry.relativeFile, moduleSpecifier, null))
+        dependencySitesByImport.get(importKey(relativePath, moduleSpecifier, null))
           ?.find((site) => site.evidence.occurrenceKind === "dynamic_import") ?? null
       );
       const definitionKeys: string[] = [];
@@ -1069,7 +1088,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         }
       }
       const targets = [...new Map(definitionKeys
-        .map((key) => componentForImportedDefinition(key, context.routerKind))
+        .map((key) => componentForImportedDefinition(key, routerKind))
         .filter((target): target is GraphNode => target !== null)
         .map((target) => [target.id, target])).values()]
         .sort((left, right) => compareUtf8(left.id, right.id));
@@ -1080,9 +1099,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           [unknown],
           "renders",
           moduleSpecifier ?? "next/dynamic:<computed>",
-          context.entry.relativeFile,
+          relativePath,
           anchor,
-          nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
+          nextCondition(sourceComponent.properties.environment as string, sourceMeta, routerKind),
           sourceComponent.properties.environment as string,
           "next_dynamic_render_unresolved",
           "unresolved",
@@ -1094,11 +1113,11 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           severity: "warning",
           code: "web.next_dynamic_import_unresolved",
           message: moduleSpecifier === null
-            ? `next/dynamic in ${context.entry.relativeFile} uses a computed import specifier`
-            : `next/dynamic target ${moduleSpecifier} in ${context.entry.relativeFile} has no canonical default-export component`,
-          path: context.entry.relativeFile,
+            ? `next/dynamic in ${relativePath} uses a computed import specifier`
+            : `next/dynamic target ${moduleSpecifier} in ${relativePath} has no canonical default-export component`,
+          path: relativePath,
           profile_id: PROFILE_ID,
-          evidence: [evidence(context.entry.relativeFile, anchor, "next_dynamic_import_unresolved")[1]!],
+          evidence: [evidence(relativePath, anchor, "next_dynamic_import_unresolved")[1]!],
           properties: { framework_semantic_issue: true },
         });
         return;
@@ -1109,9 +1128,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         targets,
         "renders",
         moduleSpecifier,
-        context.entry.relativeFile,
+        relativePath,
         anchor,
-        nextCondition(sourceComponent.properties.environment as string, sourceMeta, context.routerKind),
+        nextCondition(sourceComponent.properties.environment as string, sourceMeta, routerKind),
         sourceComponent.properties.environment as string,
         "next_dynamic_render",
         status,
@@ -1123,16 +1142,6 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   }
 
   return frameworkSemanticResult({ nodes, sites, edges }, diagnostics);
-}
-
-/** The names that lead to the components in the JSX tags of the file, such as `ui` for `<ui.Card>`. */
-function renderedComponentNames(sourceFile: SourceFile): ReadonlySet<string | null> {
-  const tagNames: JsxTagNameExpression[] = [];
-  visit(sourceFile, (node) => {
-    if (isJsxOpeningElement(node) || isJsxSelfClosingElement(node)) tagNames.push(node.tagName);
-  });
-  const isHtmlElement = (tagName: JsxTagNameExpression): boolean => isIdentifier(tagName) && /^[a-z]/u.test(tagName.text);
-  return new Set(tagNames.filter((tagName) => !isHtmlElement(tagName)).map(jsxTagRoot));
 }
 
 function positionOffset(source: string, line: number, column: number): number {
