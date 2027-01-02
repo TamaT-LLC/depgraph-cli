@@ -400,6 +400,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - pnpm 12.19 以降の `lockfile.format: v13` で書いた `pnpm-lock.yaml` は、壊れた lockfile とせず、診断 `web.lockfile_unsupported` に版の番号を出します（#724）。v13 は pnpm が実験的としている形式で、今後も形が変わりえます。外部のパッケージの版は読みますが、どのパッケージがどの版を使うかは読みません。
 
+## Yarn 6 の JSON の `yarn.lock` を読む
+
+- Yarn 6（公開候補）が JSON で書く `yarn.lock` から、外部のパッケージの版を決めます（#731）。識別子は、Yarn 4 の `yarn.lock` から作るものと同じ形です。これまでは診断 `web.lockfile_invalid` を出し、宣言した範囲から仮に決めた版を使っていました。解析計画も、この `yarn.lock` のパッケージを外部のものとして扱います。
+- Yarn 6 の `yarn.lock` はワークスペースのパッケージを載せません。範囲で宣言したワークスペース内の依存は、lockfile がないときと同じように決めます。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。

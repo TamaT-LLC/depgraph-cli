@@ -223,3 +223,10 @@ test("a pnpm lockfile in the form of v13 is reported with its version", async (c
   const broken = await detect(context, fields, { "pnpm-lock.yaml": "{\n" });
   assert.deepEqual(broken.issues, [["web.lockfile_invalid", "pnpm-lock.yaml"]]);
 });
+
+test("a yarn.lock in JSON without the structure of a lockfile is reported", async (context) => {
+  for (const lock of ["{", "{}", '{"__metadata": 13}']) {
+    const result = await detect(context, { packageManager: "yarn@6.0.0" }, { "yarn.lock": lock });
+    assert.deepEqual(result.issues, [["web.lockfile_invalid", "yarn.lock"]], lock);
+  }
+});

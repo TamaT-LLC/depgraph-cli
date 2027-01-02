@@ -41,6 +41,9 @@ pub(super) fn add_yarn_and_bun(
 fn reader(file_name: &str) -> Option<PackageReader> {
     match file_name {
         "yarn.lock" => Some(|bytes| {
+            if bytes.trim_ascii_start().starts_with(b"{") {
+                return jsonc(bytes).and_then(|lock| yarn_json_packages(&lock));
+            }
             let text = String::from_utf8_lossy(bytes);
             is_yarn_lockfile(&text).then(|| yarn_packages(&text))
         }),
@@ -101,12 +104,33 @@ fn yarn_entry_packages(line: &str) -> Option<Vec<String>> {
         .or_else(|| line.trim_end().strip_suffix(':'))
         .filter(|key| !key.is_empty())?
         .replace('"', "");
-    let names = key
-        .split(", ")
+    Some(yarn_key_packages(&key))
+}
+
+/// Empty when one of the descriptors names a local directory.
+fn yarn_key_packages(key: &str) -> Vec<String> {
+    key.split(", ")
         .filter_map(name_and_version)
         .map(|(name, range)| (!yarn_local_range(range)).then(|| name.to_owned()))
-        .collect::<Option<Vec<_>>>();
-    Some(names.unwrap_or_default())
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// Yarn 6 writes JSON, and leaves the workspace packages out.
+fn yarn_json_packages(lock: &Value) -> Option<BTreeSet<String>> {
+    lock["__metadata"].as_object()?;
+    let entries = lock["entries"].as_object().into_iter().flatten();
+    let published = entries.filter(|(_, entry)| {
+        entry["resolution"]["resolution"]
+            .as_str()
+            .and_then(name_and_version)
+            .is_some_and(|(_, reference)| !yarn_local_range(reference))
+    });
+    Some(
+        published
+            .flat_map(|(key, _)| yarn_key_packages(key))
+            .collect(),
+    )
 }
 
 /// Whether a field of an entry says that a local directory is installed, which
@@ -119,13 +143,17 @@ fn yarn_installs_directory(line: &str) -> bool {
             .is_some_and(|(_, reference)| yarn_local_range(reference))
 }
 
-/// A patch quotes what it applies to, such as `patch:a@file%3A./a#./a.patch`.
+/// A patch quotes what it applies to, such as `patch:a@file%3A./a#./a.patch`,
+/// where Yarn 6 quotes the `@` too.
 fn yarn_local_range(range: &str) -> bool {
     let quoted = range
         .strip_prefix("patch:")
+        .map(|source| source.replace("%40", "@").replace("%3A", ":"));
+    let source = quoted
+        .as_deref()
         .and_then(name_and_version)
-        .map(|(_, source)| source.replace("%3A", ":"));
-    local_version(quoted.as_deref().unwrap_or(range))
+        .map_or(range, |(_, source)| source);
+    local_version(source)
 }
 
 /// Bun names an entry by its place, such as `owner/name`, and starts it with
@@ -224,6 +252,40 @@ mod tests {
             "? \"long@npm:^1.0.0, long@npm:^1.1.0\"\r\n:\r\n  version: 1.1.0\r\n",
         );
         assert_eq!(read("yarn.lock", berry), ["@scope/a", "long", "ms", "z"]);
+    }
+
+    #[test]
+    fn a_yarn_lockfile_in_json_gives_the_published_packages() {
+        // From Yarn 6.0.0, with shorter checksums.
+        let lock = r##"{
+          "__metadata": {"version": 13},
+          "entries": {
+            "@scope/a@npm:^1.0.0, @scope/a@npm:^1.1.0": {
+              "checksum": "6bbb",
+              "resolution": {"resolution": "@scope/a@npm:1.1.0", "version": "1.1.0", "dependencies": {"ms": "^2.1.0"}}
+            },
+            "archive@file:scripts/archive.tgz::parent=root@workspace:root": {
+              "checksum": "5ac1",
+              "resolution": {"resolution": "archive@file:scripts/archive.tgz#5ac1::parent=root@workspace:root", "version": "0.0.0"}
+            },
+            "resolve@patch:resolve%40npm%3A%5E1.20.0#<builtin>": {
+              "checksum": null,
+              "resolution": {"resolution": "resolve@patch:resolve%40npm%3A1.22.11#<builtin>&checksum=85ea", "version": "1.22.11"}
+            },
+            "patched-local@patch:patched-local%40file%3A./vendor/x#./x.patch": {
+              "checksum": null,
+              "resolution": {"resolution": "patched-local@patch:patched-local%40file%3A./vendor/x#./x.patch", "version": "1.0.0"}
+            }
+          }
+        }"##;
+        assert_eq!(read("yarn.lock", lock), ["@scope/a", "resolve"]);
+        assert_eq!(
+            read("yarn.lock", r#"{"__metadata": {"version": 13}}"#),
+            [""; 0]
+        );
+        for broken in ["{", "{}"] {
+            assert_eq!(reader("yarn.lock").unwrap()(broken.as_bytes()), None);
+        }
     }
 
     #[test]

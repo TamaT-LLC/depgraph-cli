@@ -538,6 +538,34 @@ test("Yarn takes the entry of yarn.lock that the range leads to", async (context
   assert.deepEqual(await selectYarn(context, "is-number", { app: both }), placed("yarn:is-number@7.0.0#resolution:is-number@npm:7.0.0"));
 });
 
+/** In the form of Yarn 6.0.0, which leaves the workspace packages out. */
+const YARN_6_LOCK = JSON.stringify({
+  __metadata: { version: 13 },
+  entries: Object.fromEntries([
+    ["ms@npm:^2.0.0, ms@npm:^2.1.0", "ms@npm:2.1.3", "2.1.3"],
+    ["ms@npm:^1.0.0", "ms@npm:1.0.0", "1.0.0"],
+    ["num6@npm:is-number@^6.0.0", "is-number@npm:6.0.0", "6.0.0"],
+    ["resolve@npm:^1.20.0", "resolve@npm:1.22.11", "1.22.11"],
+    ["resolve@patch:resolve%40npm%3A%5E1.20.0#<builtin>", "resolve@patch:resolve%40npm%3A1.22.11#<builtin>&checksum=85ea", "1.22.11"],
+    ["odd@patch:odd%40npm%3A1.0.0#./odd.patch::parent=root@workspace:root", "odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=root@workspace:root", "1.0.0"],
+    ["archive@file:archive.tgz::parent=root@workspace:root", "archive@file:archive.tgz#5ac1::parent=root@workspace:root", "0.0.0"],
+  ].map(([key, resolution, version]) => [key, { checksum: null, resolution: { resolution, version } }])),
+}, null, 2);
+
+test("Yarn takes the entry of a yarn.lock in JSON that the range leads to", async (context) => {
+  const dependencies = { ms: "^2.1.0", num6: "npm:is-number@^6.0.0", resolve: "^1.20.0", odd: "patch:odd%40npm%3A1.0.0#./odd.patch" };
+  const fixture = { lock: YARN_6_LOCK, root: {}, app: { dependencies } };
+  for (const [name, locator] of [
+    ["ms", "yarn:ms@2.1.3#resolution:ms@npm:2.1.3"],
+    ["num6", "yarn:num6@6.0.0#resolution:is-number@npm:6.0.0"],
+    ["resolve", "yarn:resolve@1.22.11#resolution:resolve@patch:resolve%40npm%3A1.22.11#<builtin>&checksum=85ea"],
+    ["odd", "yarn:odd@1.0.0#resolution:odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=root@workspace:root"],
+  ] as const) assert.deepEqual(await selectYarn(context, name, fixture), placed(locator), name);
+  const workspace = await discoverFixture(context, { lock: ["yarn.lock", YARN_6_LOCK] });
+  assert.deepEqual(workspace.issues, []);
+  assert.equal(workspace.scopes[0]!.lockInstances.has("archive"), false);
+});
+
 test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lack the range", async (context) => {
   const cases: [string, YarnCase][] = [
     ["is-number", { settings: "" }],

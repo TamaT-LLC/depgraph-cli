@@ -126,8 +126,8 @@ function resolutionFor(name: string, pattern: string): Partial<Record<string, st
   return groups?.name === name ? groups : null;
 }
 
-/** What Yarn 2, 3 and 4 write for a patch that they apply by themselves. */
-const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:~|optional!)?builtin<[^>]*>$/u;
+/** What Yarn 2, 3, 4 and 6 write for a patch that they apply by themselves. */
+const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:(?:~|optional!)?builtin<[^>]*>|<builtin>)$/u;
 
 /**
  * By descriptor, such as `lib@npm:^1.0.0`, what the entries of `yarn.lock` hold.

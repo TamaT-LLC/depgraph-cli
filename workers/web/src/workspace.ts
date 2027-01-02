@@ -5,6 +5,8 @@ import { LockfileReadRecorder } from "./lockfile-witness";
 import { detectManager, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
+import { parseYarnLock } from "./yarn-lockfile";
+import { unquoteLockScalar } from "./lock-scalar";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 import { parsePnpmPattern } from "./pnpm-scalar";
@@ -1368,11 +1370,6 @@ function loadBunLock(source: string): LockLoadResult {
   };
 }
 
-/** The key that starts an entry. Yarn writes one of more than 1,024 characters as `? key`, with the `:` on the next line. */
-function yarnEntryKey(line: string): string | undefined {
-  return line.match(/^\? (.+?)\s*$/u)?.[1] ?? line.match(/^(\S.*):\s*$/u)?.[1];
-}
-
 /** Yarn lists every range that it resolved to a workspace package in the header of one entry. */
 function yarnWorkspaceInstalls(descriptor: string, resolution: string): NamedInstall[] {
   const workspacePath = workspaceProtocolPath(resolution);
@@ -1446,20 +1443,6 @@ function collectPnpInstances(data: Record<string, unknown>, result: Map<string, 
       addLockInstance(result, name, version, locator);
     }
   }
-}
-
-function unquoteLockScalar(value: string): string {
-  const trimmed = value.trim();
-  if (
-    trimmed.length >= 2
-    && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) return trimmed.slice(1, -1);
-  return trimmed;
-}
-
-function yarnLockScalar(line: string, key: string): string | null {
-  const match = line.match(new RegExp(`^\\s+${key}(?::\\s*|\\s+)(.+?)\\s*$`, "u"));
-  return match?.[1] === undefined ? null : unquoteLockScalar(match[1]);
 }
 
 function stableYarnIdentity(value: string, root: string): string {
@@ -1889,6 +1872,7 @@ async function loadLockInstances(
   let pnpmLines: readonly string[] = [];
   let linkedPackages: LinkedPackages = new Map();
   let yarnInstalls: YarnInstalls = new Map();
+  let yarnLockVersion = 0;
   if (manager === "pnpm") {
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
@@ -1899,45 +1883,24 @@ async function loadLockInstances(
       if (parsed?.[1] && parsed[2]) addLockInstance(result, parsed[1], parsed[2], `pnpm:${nativeLocator}`);
     }
   } else if (manager === "yarn") {
-    structurallyRecognized ||= /^# yarn lockfile v1\s*$/mu.test(source)
-      || /^__metadata:\s*$/mu.test(source)
-      || /^\S.*:\s*$[\s\S]*?^\s+version(?::\s*|\s+)/mu.test(source);
-    let descriptor = "";
-    let names: string[] = [];
-    let version = "";
-    let resolution = "";
-    let resolved = "";
+    const lock = parseYarnLock(source);
+    structurallyRecognized = lock.isRecognized;
+    yarnLockVersion = lock.formatVersion;
     const linkInstalls: NamedInstall[] = [];
     const yarnEntries: [string, LockInstance][] = [];
-    const flush = (): void => {
-      if (!version) return;
+    for (const { descriptor, version, resolution, resolved } of lock.entries) {
+      if (!version) continue;
       linkInstalls.push(...yarnWorkspaceInstalls(descriptor, resolution));
+      // The manifest-level selector handles local packages using the
+      // owning package's declaration.
+      if (isLocalYarnEntry(descriptor)) continue;
       const nativeIdentity = resolution
         ? `resolution:${stableYarnIdentity(resolution, root)}`
         : resolved ? `resolved:${stableYarnIdentity(resolved, root)}` : `descriptor:${canonicalYarnDescriptor(descriptor, root)}`;
+      const names = [...descriptor.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
       for (const name of names) addLockInstance(result, name, version, yarnLocator(name, version, nativeIdentity));
-      if (!isLocalYarnEntry(descriptor)) yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
-    };
-    for (const line of source.split(/\r?\n/u)) {
-      const entryKey = yarnEntryKey(line);
-      if (entryKey !== undefined) {
-        flush();
-        descriptor = entryKey;
-        version = "";
-        resolution = "";
-        resolved = "";
-        // The manifest-level selector handles local packages using the
-        // owning package's declaration.
-        names = isLocalYarnEntry(entryKey)
-          ? []
-          : [...entryKey.matchAll(/(?:^|,\s*)"?((?:@[^/]+\/)?[^@",\s]+)@/gu)].map((match) => match[1]!).filter(Boolean);
-      } else {
-        version = yarnLockScalar(line, "version") ?? version;
-        resolution = yarnLockScalar(line, "resolution") ?? resolution;
-        resolved = yarnLockScalar(line, "resolved") ?? resolved;
-      }
+      yarnEntries.push(...yarnEntryInstalls(descriptor, version, nativeIdentity));
     }
-    flush();
     linkedPackages = linkedPackagesOf(linkInstalls);
     yarnInstalls = yarnInstallsOf(yarnEntries);
   }
@@ -1946,7 +1909,7 @@ async function loadLockInstances(
     instances: result,
     linkedPackages,
     yarnInstalls,
-    yarnLockVersion: Number(source.match(/^__metadata:\s+version: (\d+)/mu)?.[1] ?? 0),
+    yarnLockVersion,
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
     ...pnpmUnsupportedFormat(pnpmLines),
