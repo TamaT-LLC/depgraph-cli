@@ -755,6 +755,7 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 	}
 	discoveredFiles += assemblyFiles
 	state.addModuleRequirements(ownedModuleList(modules, ownedModules), work, moduleNodes)
+	state.addModuleTools(ownedModuleList(modules, ownedModules), moduleNodes, groups)
 	state.addManifestCompletions(ownedModuleList(modules, ownedModules), work)
 	for _, source := range sources {
 		state.extractFileDependencies(source, groups)
@@ -887,7 +888,7 @@ func (s *scannerState) addManifestCompletions(modules []Module, work WorkFile) {
 			continue
 		}
 		completion := FileCompletion{
-			Path: rel, DiscoveredSites: len(module.Requirements), EmittedSites: len(module.Requirements),
+			Path: rel, DiscoveredSites: len(module.Requirements) + len(module.Tools), EmittedSites: len(module.Requirements) + len(module.Tools),
 		}
 		if s.hasReadDiagnostic("go_mod_read", rel) {
 			// A read failure is one incomplete inventory item regardless of any
@@ -1226,6 +1227,9 @@ func (s *scannerState) addModules(modules []Module, work WorkFile) (map[string]N
 		}
 		if module.ManifestPath != "" {
 			node.Properties["manifest_path"] = relativePath(s.root, module.ManifestPath)
+		}
+		if len(module.IgnoredDirectories) > 0 {
+			node.Properties["ignored_directories"] = module.IgnoredDirectories
 		}
 		if err := addNode(s.nodes, node); err != nil {
 			return nil, err
@@ -2137,6 +2141,40 @@ func (s *scannerState) addModuleRequirements(modules []Module, work WorkFile, mo
 	}
 }
 
+// addModuleTools records the packages that go.mod names in tool directives. They
+// replace blank imports in a tools.go file, so they get the same kind of edge.
+func (s *scannerState) addModuleTools(modules []Module, moduleNodes map[string]Node, groups map[string][]*packageGroup) {
+	for _, module := range modules {
+		manifest := relativePath(s.root, module.ManifestPath)
+		if s.analysisUnit != nil && !s.ownsAuxiliaryPath(manifest) {
+			continue
+		}
+		for _, tool := range module.Tools {
+			site := Site{
+				ID:     s.scopedID("site", manifest, strconv.Itoa(tool.Line), "module_tool", tool.PackagePath),
+				Source: moduleNodes[module.Dir].ID, Kind: "module_tool", Specifier: tool.PackagePath,
+				ResolutionStatus: "resolved", ProfileID: s.profile.ID,
+				Condition: AlwaysCondition(), Precision: "exact", Evidence: sourceEvidence(manifest, tool.Line, 1, tool.Line, 1, "tool "+tool.PackagePath),
+			}
+			for _, target := range resolveLocalGroups(&module, tool.PackagePath, groups, s.moduleResolution) {
+				site.TargetIDs = append(site.TargetIDs, target.PackageNode.ID)
+			}
+			switch {
+			case len(site.TargetIDs) > 1:
+				site.ResolutionStatus = "candidates"
+			case len(site.TargetIDs) == 1:
+			case !importableStandardPackages[tool.PackagePath] && s.isMissingLocalPackage(&module, tool.PackagePath):
+				site.ResolutionStatus, site.Precision, site.Reason = "unresolved", "heuristic", missingLocalPackageReason
+				site.TargetIDs = []string{s.addMissingPackageNode(tool.PackagePath)}
+			default:
+				site.ResolutionStatus = "external"
+				site.TargetIDs = []string{s.addExternalNode("external_system", "go-import:"+tool.PackagePath, tool.PackagePath, externalPackageProperties(tool.PackagePath))}
+			}
+			s.addSiteWithEdges(site, "side_effect_imports")
+		}
+	}
+}
+
 func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[string][]*packageGroup) {
 	discoveredBefore := len(s.sites)
 	if source.AST == nil {
@@ -2184,7 +2222,7 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 			s.addUnresolvedSite(source, importSiteKind(spec), value, "relative or non-canonical imports are not resolved in module mode", bindingEvidence)
 			continue
 		}
-		if targets := resolveLocalGroups(source, value, groups, s.moduleResolution); len(targets) > 0 {
+		if targets := resolveLocalGroups(source.Module, value, groups, s.moduleResolution); len(targets) > 0 {
 			siteID := s.scopedID("site", source.RelPath, strconv.Itoa(position.Offset), "import", value)
 			targetIDs := make([]string, 0, len(targets))
 			for _, target := range targets {
@@ -2203,8 +2241,7 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 		} else if !importableStandardPackages[value] && s.isMissingLocalPackage(source.Module, value) {
 			s.addMissingPackageSite(source, importSiteKind(spec), value, bindingEvidence)
 		} else {
-			properties := map[string]any{"ecosystem": "go", "import_path": value, "standard_library": importableStandardPackages[value]}
-			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, properties)
+			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, externalPackageProperties(value))
 		}
 	}
 
@@ -2299,10 +2336,16 @@ func (s *scannerState) submodules() []string {
 	return s.submoduleDirs
 }
 
+const missingLocalPackageReason = "no Go package was found in the local module that the import path belongs to"
+
 // addMissingPackageSite records an import of a package that a local module
 // should contain. The target keeps the import path, by which health finds the
 // module requirement that the import uses.
 func (s *scannerState) addMissingPackageSite(source *sourceFile, kind, importPath string, evidence []Evidence) {
+	s.addUnresolvedSiteTo(source, s.addMissingPackageNode(importPath), kind, importPath, missingLocalPackageReason, evidence)
+}
+
+func (s *scannerState) addMissingPackageNode(importPath string) string {
 	targetID := s.targetID("unknown_target", "go-import", importPath)
 	if err := addNode(s.nodes, Node{
 		ID: targetID, Kind: "unknown_target", Locator: "unknown:go-import:" + importPath, DisplayName: importPath,
@@ -2310,7 +2353,7 @@ func (s *scannerState) addMissingPackageSite(source *sourceFile, kind, importPat
 	}); err != nil {
 		s.diagnostics = append(s.diagnostics, Diagnostic{Code: "identity_conflict", Severity: "error", Message: err.Error(), Recoverable: false})
 	}
-	s.addUnresolvedSiteTo(source, targetID, kind, importPath, "no Go package was found in the local module that the import path belongs to", evidence)
+	return targetID
 }
 
 func (s *scannerState) addUnresolvedSite(source *sourceFile, kind, specifier, reason string, evidence []Evidence) string {
@@ -2338,12 +2381,7 @@ func (s *scannerState) addExternalSite(source *sourceFile, kind, specifier, edge
 }
 
 func (s *scannerState) addExternalSiteWithCondition(source *sourceFile, kind, specifier, edgeKind, nodeKind, locator, display string, condition Condition, evidence []Evidence, properties map[string]any) string {
-	targetID := s.targetID("external_system", locator)
-	properties["external"] = true
-	properties["target_kind"] = nodeKind
-	if err := addNode(s.nodes, Node{ID: targetID, Kind: "external_system", Locator: locator, DisplayName: display, Properties: properties}); err != nil {
-		s.diagnostics = append(s.diagnostics, Diagnostic{Code: "identity_conflict", Severity: "error", Message: err.Error(), Recoverable: false})
-	}
+	targetID := s.addExternalNode(nodeKind, locator, display, properties)
 	line := 0
 	column := 0
 	if len(evidence) > 0 {
@@ -2357,6 +2395,20 @@ func (s *scannerState) addExternalSiteWithCondition(source *sourceFile, kind, sp
 	}
 	s.addSiteWithEdges(site, edgeKind)
 	return site.ID
+}
+
+func (s *scannerState) addExternalNode(nodeKind, locator, display string, properties map[string]any) string {
+	targetID := s.targetID("external_system", locator)
+	properties["external"] = true
+	properties["target_kind"] = nodeKind
+	if err := addNode(s.nodes, Node{ID: targetID, Kind: "external_system", Locator: locator, DisplayName: display, Properties: properties}); err != nil {
+		s.diagnostics = append(s.diagnostics, Diagnostic{Code: "identity_conflict", Severity: "error", Message: err.Error(), Recoverable: false})
+	}
+	return targetID
+}
+
+func externalPackageProperties(importPath string) map[string]any {
+	return map[string]any{"ecosystem": "go", "import_path": importPath, "standard_library": importableStandardPackages[importPath]}
 }
 
 func goCallGraphBoundaryEvidence(evidence []Evidence, boundary, reason string) []Evidence {
@@ -3188,12 +3240,12 @@ func memoizedModuleForSource(absRoot string, modules []Module) func(string) *Mod
 	}
 }
 
-func resolveLocalGroups(source *sourceFile, importPath string, groups map[string][]*packageGroup, resolution localModuleResolution) []*packageGroup {
-	vendorRoot := filepath.Join(source.Module.Dir, "vendor")
+func resolveLocalGroups(source *Module, importPath string, groups map[string][]*packageGroup, resolution localModuleResolution) []*packageGroup {
+	vendorRoot := filepath.Join(source.Dir, "vendor")
 	var vendor []*packageGroup
 	var ordinary []*packageGroup
 	for _, group := range groups[importPath] {
-		if !resolution.directlyVisible(source.Module.Dir, group.Module.Dir) {
+		if !resolution.directlyVisible(source.Dir, group.Module.Dir) {
 			continue
 		}
 		if isWithinRoot(vendorRoot, group.Dir) {
@@ -3206,7 +3258,7 @@ func resolveLocalGroups(source *sourceFile, importPath string, groups map[string
 		sort.Slice(vendor, func(i, j int) bool { return vendor[i].PackageNode.ID < vendor[j].PackageNode.ID })
 		return vendor
 	}
-	if targetDir, rewritten, replaced := resolution.replacementImport(source.Module.Dir, importPath); replaced {
+	if targetDir, rewritten, replaced := resolution.replacementImport(source.Dir, importPath); replaced {
 		var targets []*packageGroup
 		for _, group := range groups[rewritten] {
 			if group.Module.Dir == targetDir {

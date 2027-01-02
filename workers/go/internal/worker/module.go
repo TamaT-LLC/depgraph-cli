@@ -26,6 +26,12 @@ type Replacement struct {
 	Line       int
 }
 
+// Tool is a package that go.mod names in a tool directive.
+type Tool struct {
+	PackagePath string
+	Line        int
+}
+
 type Module struct {
 	Dir          string
 	RelativeDir  string
@@ -34,8 +40,12 @@ type Module struct {
 	Toolchain    string
 	Requirements []Requirement
 	Replacements []Replacement
-	ManifestPath string
-	ParseIssues  int
+	Tools        []Tool
+	// IgnoredDirectories are left out of patterns such as ./..., but their
+	// packages can still be imported.
+	IgnoredDirectories []string
+	ManifestPath       string
+	ParseIssues        int
 }
 
 type WorkFile struct {
@@ -46,6 +56,10 @@ type WorkFile struct {
 	Replacements []Replacement
 	ParseIssues  int
 }
+
+// impliedGoWorkVersion is what the Go command assumes for a go.work file without
+// a go directive.
+const impliedGoWorkVersion = "1.18"
 
 var errPathConfinement = errors.New("path is outside the canonical scan root")
 
@@ -162,7 +176,7 @@ func parseGoMod(path, root string) (Module, []Diagnostic) {
 			keyword = parts[0]
 			value = strings.TrimSpace(strings.TrimPrefix(raw, keyword))
 		}
-		if inSection && keyword != "require" && keyword != "replace" {
+		if inSection && !isSupportedGoModBlock(keyword) {
 			module.ParseIssues++
 			diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_mod_unsupported_directive", fmt.Sprintf("unsupported go.mod %q section entry", keyword)))
 			continue
@@ -206,6 +220,24 @@ func parseGoMod(path, root string) (Module, []Diagnostic) {
 				continue
 			}
 			module.Replacements = append(module.Replacements, repl)
+		case "tool":
+			packagePath, ok := parseSingleToken(value)
+			if !ok {
+				module.ParseIssues++
+				diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_mod_tool", "could not parse tool directive"))
+				continue
+			}
+			module.Tools = append(module.Tools, Tool{PackagePath: packagePath, Line: lineNo})
+		case "ignore":
+			directory, ok := parseSingleToken(value)
+			if !ok {
+				module.ParseIssues++
+				diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_mod_ignore", "could not parse ignore directive"))
+				continue
+			}
+			module.IgnoredDirectories = append(module.IgnoredDirectories, directory)
+		case "exclude", "retract", "godebug":
+			// These add no dependency. Typed loading checks them with the official parser.
 		default:
 			module.ParseIssues++
 			diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_mod_unsupported_directive", fmt.Sprintf("unsupported go.mod directive %q", keyword)))
@@ -295,7 +327,7 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 			keyword = parts[0]
 			value = strings.TrimSpace(strings.TrimPrefix(raw, keyword))
 		}
-		if inSection && keyword != "use" && keyword != "replace" {
+		if inSection && !isSupportedGoWorkBlock(keyword) {
 			work.ParseIssues++
 			diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_work_unsupported_directive", fmt.Sprintf("unsupported go.work %q section entry", keyword)))
 			continue
@@ -331,6 +363,8 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 				continue
 			}
 			work.Replacements = append(work.Replacements, repl)
+		case "godebug":
+			// It adds no dependency. Typed loading checks it with the official parser.
 		default:
 			work.ParseIssues++
 			diagnostics = append(diagnostics, manifestDiagnostic(root, path, lineNo, "go_work_unsupported_directive", fmt.Sprintf("unsupported go.work directive %q", keyword)))
@@ -342,6 +376,9 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 	if section != "" {
 		work.ParseIssues++
 		diagnostics = append(diagnostics, manifestDiagnostic(root, path, sectionStartLine, "go_work_section", fmt.Sprintf("unterminated go.work %q section", section)))
+	}
+	if work.GoVersion == "" {
+		work.GoVersion = impliedGoWorkVersion
 	}
 	sort.Strings(work.Uses)
 	sort.Slice(work.Replacements, func(i, j int) bool {
@@ -365,11 +402,15 @@ func parseRequirement(line string, lineNo int) (Requirement, bool) {
 }
 
 func isSupportedGoModBlock(section string) bool {
-	return section == "require" || section == "replace"
+	switch section {
+	case "require", "replace", "tool", "ignore", "exclude", "retract", "godebug":
+		return true
+	}
+	return false
 }
 
 func isSupportedGoWorkBlock(section string) bool {
-	return section == "use" || section == "replace"
+	return section == "use" || section == "replace" || section == "godebug"
 }
 
 func parseReplacement(line string, lineNo int) (Replacement, bool) {

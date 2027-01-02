@@ -521,6 +521,88 @@ func TestLinkedDirectoryOutsideTheRootIsNotAMissingPackage(t *testing.T) {
 	assertSiteStatus(t, result.Sites, "side_effect_import", "myapp/linked", "external")
 }
 
+func TestGoModDirectivesKeepTheScanComplete(t *testing.T) {
+	for _, directive := range []string{
+		"tool myapp/cmd/gen", "tool (\n\tmyapp/cmd/gen\n)", "ignore ./node_modules", "ignore (\n\tstatic\n)", "godebug default=go1.21",
+		"exclude example.test/x v1.0.0", "retract v1.0.0", "retract (\n\t[v1.0.0, v1.1.0] // broken\n)",
+	} {
+		t.Run(directive, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\n"+directive+"\n")
+			writeTestFile(t, filepath.Join(root, "cmd", "gen", "main.go"), "package main\n\nfunc main() {}\n")
+			result, err := Scan(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Coverage.Completeness; !slices.Contains(got, "syntax-complete") || !slices.Contains(got, "semantic-complete") {
+				t.Fatalf("completeness = %v, diagnostics = %+v", got, result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestGoModToolsAreModuleDependencies(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\nignore ./web\n\ntool (\n\texample.test/tools/stringer\n\tmyapp/cmd/gen\n\tmyapp/cmd/missing\n)\n\nrequire example.test/tools v1.0.0 // indirect\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nimport _ \"example.test/tools/stringer\"\n\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(root, "cmd", "gen", "main.go"), "package main\n\nfunc main() {}\n")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasDiagnostic(result.Diagnostics, "identity_conflict") {
+		t.Fatalf("unexpected conflict: %+v", result.Diagnostics)
+	}
+	nodes := map[string]Node{}
+	for _, node := range result.Nodes {
+		nodes[node.ID] = node
+	}
+	for specifier, want := range map[string]struct{ status, locator string }{
+		"example.test/tools/stringer": {"external", "go-import:example.test/tools/stringer"},
+		"myapp/cmd/gen":               {"resolved", "go-package:myapp/cmd/gen"},
+		"myapp/cmd/missing":           {"unresolved", "unknown:go-import:myapp/cmd/missing"},
+	} {
+		site := findSite(result.Sites, "module_tool", specifier)
+		if site == nil || site.ResolutionStatus != want.status || len(site.TargetIDs) != 1 || nodes[site.TargetIDs[0]].Locator != want.locator {
+			t.Fatalf("site of %s = %+v, want %+v", specifier, site, want)
+		}
+		if got := nodes[site.Source].Properties["ignored_directories"]; !reflect.DeepEqual(got, []string{"./web"}) {
+			t.Fatalf("source of %s ignores %v", specifier, got)
+		}
+		if !slices.ContainsFunc(result.Edges, func(edge Edge) bool { return edge.SiteID == site.ID && edge.Kind == "side_effect_imports" }) {
+			t.Fatalf("%s has no edge", specifier)
+		}
+	}
+	for _, file := range result.Files {
+		if file.Path == "go.mod" && (file.DiscoveredSites != 4 || file.EmittedSites != 4 || file.Skipped) {
+			t.Fatalf("unexpected go.mod completion: %+v", file)
+		}
+	}
+}
+
+func TestGoWorkWithoutDependencyDirectivesKeepsTypedLoading(t *testing.T) {
+	for name, header := range map[string]string{
+		"godebug": "go 1.26\n\ngodebug default=go1.21\n", "godebug block": "go 1.26\n\ngodebug (\n\tdefault=go1.21\n)\n", "no go directive": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, filepath.Join(root, "go.work"), header+"\nuse (\n\t./a\n\t./b\n)\n")
+			writeTestFile(t, filepath.Join(root, "a", "go.mod"), "module example.test/a\n\ngo 1.18\n")
+			writeTestFile(t, filepath.Join(root, "a", "a.go"), "package a\n\nfunc F() int { return 1 }\n")
+			writeTestFile(t, filepath.Join(root, "b", "go.mod"), "module example.test/b\n\ngo 1.18\n")
+			writeTestFile(t, filepath.Join(root, "b", "main.go"), "package main\n\nimport \"example.test/a\"\n\nfunc main() { println(a.F()) }\n")
+			result, err := Scan(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(result.Coverage.Completeness, "semantic-complete") {
+				t.Fatalf("completeness = %v, diagnostics = %+v", result.Coverage.Completeness, result.Diagnostics)
+			}
+			assertSiteStatus(t, result.Sites, "call", "example.test/a.F", "resolved")
+		})
+	}
+}
+
 func TestMissingLocalPackageKeepsItsImportPath(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n")
@@ -877,11 +959,11 @@ require (
 	example.com/kept v1.0.0
 	example.com/missing-version
 )
-exclude example.com/unmodeled v2.0.0
+future example.com/unmodeled v2.0.0
 `)
 	writeTestFile(t, filepath.Join(root, "go.work"), `go 1.26.1
 use .
-godebug default=go1.26.1
+future default=go1.26.1
 replace example.com/broken =>
 `)
 	writeTestFile(t, filepath.Join(root, "main.go"), "package malformed\n")
@@ -1708,12 +1790,12 @@ func TestScanGivesRepeatedDiagnosticsDistinctIDs(t *testing.T) {
 			source: "//go:generate tool\n//go:generate tool\n",
 			code:   "go_generate_not_executed", lines: []int{3, 4},
 		},
-		"go.mod tool block": {
-			goMod: "\ntool (\n\texample.com/app/a\n\texample.com/app/b\n)\n",
+		"go.mod unknown block": {
+			goMod: "\nfuture (\n\texample.com/app/a\n\texample.com/app/b\n)\n",
 			code:  "go_mod_unsupported_directive", lines: []int{6, 7},
 		},
-		"go.mod retract lines": {
-			goMod: "\nretract v1.0.0\nretract v1.0.1\n",
+		"go.mod unknown lines": {
+			goMod: "\nfuture v1.0.0\nfuture v1.0.1\n",
 			code:  "go_mod_unsupported_directive", lines: []int{5, 6},
 		},
 		"go.mod unmatched parentheses": {
@@ -1724,8 +1806,8 @@ func TestScanGivesRepeatedDiagnosticsDistinctIDs(t *testing.T) {
 			goMod: "\nrequire (\n\texample.com/x\n\texample.com/y\n)\n",
 			code:  "go_mod_require", lines: []int{6, 7},
 		},
-		"go.work godebug block": {
-			goWork: "go 1.26\n\nuse .\n\ngodebug (\n\tpanicnil=1\n\tasynctimerchan=0\n)\n",
+		"go.work unknown block": {
+			goWork: "go 1.26\n\nuse .\n\nfuture (\n\tpanicnil=1\n\tasynctimerchan=0\n)\n",
 			code:   "go_work_unsupported_directive", lines: []int{6, 7},
 		},
 	}

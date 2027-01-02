@@ -1132,7 +1132,11 @@ func lexicalWorkspacePath(root, path string) string {
 }
 
 func workFileMatchesOfficial(work WorkFile, official *modfile.WorkFile) bool {
-	if official.Go == nil || official.Go.Version != work.GoVersion || len(official.Godebug) != 0 {
+	goVersion := impliedGoWorkVersion
+	if official.Go != nil {
+		goVersion = official.Go.Version
+	}
+	if goVersion != work.GoVersion {
 		return false
 	}
 	toolchain := ""

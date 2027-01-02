@@ -121,6 +121,10 @@ complete before the semantic profile can claim `semantic-complete`.
 - `go.work` membership and workspace-level replacements; one member resolves an
   import of another without a `require`, as the Go command does
 - `go.mod` module, require, and local/remote replace directives
+- `go.mod` tool directives, as `module_tool` sites with a `side_effect_imports`
+  edge to the package, which is what a blank import in a `tools.go` file gives
+- `go.mod` ignore directives, as the `ignored_directories` property of the module;
+  files in these directories are still scanned because they can be imported
 - package, normal/internal-test/external-test build units, and files
 - source imports, blank imports, vendored packages, and external imports
 - explicit and filename-derived build constraints as Boolean conditions
@@ -128,6 +132,10 @@ complete before the semantic profile can claim `semantic-complete`.
 - active package/file metadata, test variants, typed syntax, `Types`,
   `TypesInfo`, and `TypesSizes` when the constrained `go/packages` query
   completes
+
+The `exclude`, `retract`, and `godebug` directives of `go.mod` and the `godebug`
+directive of `go.work` are accepted without adding a dependency. A `go.work`
+file without a `go` directive is read as Go 1.18, as the Go command does.
 
 Imports outside the scanned workspace are represented as `external_system`
 nodes. Malformed relative imports, unmatched embed patterns, and imports of a

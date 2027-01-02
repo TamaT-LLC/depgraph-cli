@@ -75,11 +75,11 @@ require (
   example.com/kept v1.2.3
   example.com/missing-version
 )
-exclude (
+future (
   example.com/unsupported-one v1.0.0
   example.com/unsupported-two v2.0.0
 )
-tool (
+other (
 )
 requre example.com/typo v3.0.0
 `
@@ -108,7 +108,7 @@ func TestParseGoWorkReportsEachMalformedOrUnsupportedEntryOnce(t *testing.T) {
 use (
   ./kept
 )
-godebug (
+other (
   default=go1.26
   panicnil=1
 )
