@@ -378,57 +378,60 @@ fn codex_user_configuration() -> Option<PathBuf> {
 /// Codex skips the project configuration of a folder that the user has not
 /// trusted, and says nothing about it. This only reads the user configuration.
 fn codex_trust_hint(user_configuration: &Path, root: &Path) -> Option<String> {
-    let trust = match fs::read_to_string(user_configuration) {
-        Ok(text) => text
-            .parse::<DocumentMut>()
-            .map(|document| codex_trust_level(&document, root))
-            .ok(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
+    let text = match fs::read_to_string(user_configuration) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
     };
-    match trust {
-        Some(Some(level)) if level == "trusted" => None,
-        Some(_) => Some(format!(
-            "{} does not mark this repository as trusted, so Codex skips its project configuration; trust this folder in Codex, then restart Codex",
-            user_configuration.display()
-        )),
-        None => Some(format!(
+    let Some(document) = text.ok().and_then(|text| text.parse::<DocumentMut>().ok()) else {
+        return Some(format!(
             "cannot read {} to check whether Codex trusts this repository; Codex skips the project configuration of an untrusted folder",
             user_configuration.display()
-        )),
+        ));
+    };
+    if codex_trust_level(&document, root) == Some("trusted") {
+        return None;
     }
+    Some(format!(
+        "{} does not mark this repository as trusted, so Codex skips its project configuration; trust this folder in Codex, then restart Codex",
+        user_configuration.display()
+    ))
 }
 
 /// A linked worktree without an entry of its own follows the main worktree.
-fn codex_trust_level(user_configuration: &DocumentMut, root: &Path) -> Option<String> {
+/// Codex does not resolve a symbolic link in an entry, and neither does this.
+fn codex_trust_level<'a>(user_configuration: &'a DocumentMut, root: &Path) -> Option<&'a str> {
     let projects = user_configuration.get("projects")?.as_table_like()?;
     let level_of = |folder: &Path| {
         let folder = comparable_path(&folder.to_string_lossy());
         let (_, project) = projects
             .iter()
             .find(|(path, _)| comparable_path(path) == folder)?;
-        Some(project.get("trust_level")?.as_str()?.to_owned())
+        project.get("trust_level")?.as_str()
     };
     level_of(root).or_else(|| level_of(&main_worktree_root(root)?))
 }
 
 /// Codex writes Windows paths without the verbatim prefix and in lower case.
 fn comparable_path(path: &str) -> String {
-    if cfg!(windows) {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase()
-    } else {
-        path.to_owned()
+    if !cfg!(windows) {
+        return path.to_owned();
+    }
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}").to_lowercase(),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase(),
     }
 }
 
 /// The root of the main worktree, if `root` is a linked one. Its Git directory
 /// is `<main>/.git/worktrees/<name>`.
 fn main_worktree_root(root: &Path) -> Option<PathBuf> {
-    let worktrees = validated_git_directory(root).ok()??.parent()?.to_path_buf();
+    let git_directory = validated_git_directory(root).ok()??;
+    let worktrees = git_directory.parent()?;
     let common = worktrees.parent()?;
-    (worktrees.ends_with("worktrees") && common.ends_with(".git"))
-        .then(|| common.parent().map(Path::to_path_buf))
-        .flatten()
+    if !worktrees.ends_with("worktrees") || !common.ends_with(".git") {
+        return None;
+    }
+    Some(common.parent()?.to_path_buf())
 }
 
 pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutput> {
@@ -3928,6 +3931,10 @@ mod tests {
         for (entries, root) in [
             (vec![], &main),
             (vec![(main.as_path(), "untrusted")], &main),
+            (
+                vec![(main.as_path(), "trusted"), (linked.as_path(), "untrusted")],
+                &linked,
+            ),
             // Trust in a parent folder does not reach the repository.
             (vec![(base.as_path(), "trusted")], &main),
             (vec![(linked.as_path(), "trusted")], &main),
