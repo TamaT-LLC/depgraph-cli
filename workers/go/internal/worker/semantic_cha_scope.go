@@ -1,12 +1,10 @@
 package worker
 
 import (
+	"go/token"
 	"go/types"
-	"maps"
-	"slices"
 
 	"golang.org/x/tools/go/ssa"
-	"golang.org/x/tools/go/ssa/ssautil"
 )
 
 // buildGoCHAIndex finds the CHA candidates of the pending call sites.
@@ -24,23 +22,55 @@ func buildGoCHAIndex(
 }
 
 // goCHAFunctions returns the functions that class hierarchy analysis considers.
-// For a whole program they are the ones cha.CallGraph considers. For a declared
-// package scope the method sets of the dependencies are added.
+// For a whole program they are the ones of ssautil.AllFunctions, which
+// cha.CallGraph considers, but the methods are looked up on several goroutines,
+// which is most of the work. For a declared package scope the method sets of the
+// dependencies are added.
 func goCHAFunctions(facts *goCallFacts, scope goSSAProgramScope) map[*ssa.Function]bool {
-	functions := ssautil.AllFunctions(facts.program)
-	// AllFunctions follows the uses in the bodies. Follow them in the bodies
-	// that were dropped, too.
-	pending := slices.Collect(maps.Keys(functions))
+	functions := map[*ssa.Function]bool{}
+	var pending []*ssa.Function
+	add := func(function *ssa.Function) {
+		if !functions[function] {
+			functions[function] = true
+			pending = append(pending, function)
+		}
+	}
+	addMethods := func(receivers []types.Type) {
+		for _, methods := range mapInParallel(receivers, func(receiver types.Type) []*ssa.Function {
+			return goSSAMethods(facts.program, receiver)
+		}) {
+			for _, method := range methods {
+				add(method)
+			}
+		}
+	}
+
+	var receivers []types.Type
+	for _, pkg := range facts.program.AllPackages() {
+		isSyntactic := facts.isSyntactic(pkg)
+		for name, member := range pkg.Members {
+			switch member := member.(type) {
+			case *ssa.Function:
+				add(member)
+			case *ssa.Type:
+				named, isNamed := member.Type().(*types.Named)
+				if isNamed && isSyntactic && token.IsExported(name) && named.TypeParams() == nil {
+					receivers = append(receivers, named, types.NewPointer(named))
+				}
+			}
+		}
+	}
+	addMethods(receivers)
+	// Building the methods above can have added runtime types.
+	addMethods(facts.program.RuntimeTypes())
+
 	for len(pending) > 0 {
 		last := len(pending) - 1
 		scanned := facts.scan(facts.functionID(pending[last]))
 		pending = pending[:last]
 		for _, used := range [][]int{scanned.statics, scanned.taken} {
 			for _, id := range used {
-				if function := facts.functions[id].function; !functions[function] {
-					functions[function] = true
-					pending = append(pending, function)
-				}
+				add(facts.functions[id].function)
 			}
 		}
 	}
@@ -48,6 +78,21 @@ func goCHAFunctions(facts *goCallFacts, scope goSSAProgramScope) map[*ssa.Functi
 		addGoPackageScopeMethods(facts.program, functions)
 	}
 	return functions
+}
+
+// goSSAMethods returns the functions of the methods of a type that is not an
+// interface. Methods of a generic type that is not instantiated have none.
+func goSSAMethods(program *ssa.Program, receiver types.Type) []*ssa.Function {
+	if types.IsInterface(receiver) {
+		return nil
+	}
+	var methods []*ssa.Function
+	for selection := range program.MethodSets.MethodSet(receiver).Methods() {
+		if selection.Obj().(*types.Func).Signature().TypeParams() == nil {
+			methods = append(methods, program.MethodValue(selection))
+		}
+	}
+	return methods
 }
 
 // addGoPackageScopeMethods adds the methods that a declared
@@ -78,8 +123,11 @@ func addGoPackageScopeMethods(program *ssa.Program, functions map[*ssa.Function]
 			if !ok || named.TypeParams() != nil || named.TypeArgs() != nil {
 				continue
 			}
-			goPackageScopeMethods(program, named, functions)
-			goPackageScopeMethods(program, types.NewPointer(named), functions)
+			for _, receiver := range []types.Type{named, types.NewPointer(named)} {
+				for _, method := range goSSAMethods(program, receiver) {
+					functions[method] = true
+				}
+			}
 		}
 	}
 }
@@ -97,25 +145,6 @@ func goSSAPackageIsSyntactic(pkg *ssa.Package) bool {
 		}
 	}
 	return false
-}
-
-// goPackageScopeMethods adds the concrete methods of one receiver type to the
-// CHA universe. Methods of a non-syntactic package have no bodies; they exist
-// only as callees so that invoke sites enumerate them.
-func goPackageScopeMethods(program *ssa.Program, receiver types.Type, functions map[*ssa.Function]bool) {
-	if types.IsInterface(receiver) {
-		return
-	}
-	methodSet := program.MethodSets.MethodSet(receiver)
-	for selection := range methodSet.Methods() {
-		method, ok := selection.Obj().(*types.Func)
-		if !ok || method.Signature() == nil || method.Signature().TypeParams() != nil {
-			continue
-		}
-		if function := program.MethodValue(selection); function != nil {
-			functions[function] = true
-		}
-	}
 }
 
 // newGoCHA is the class hierarchy analysis over the functions: an interface

@@ -16,9 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type sourceFile struct {
@@ -558,7 +560,13 @@ func scanWithOptions(root string, inventory *repositoryInventory, analysisUnit *
 		if options.loaderMode == goLoaderModePackage {
 			goPackages = loadGoPackagesInventoryPackageScopeWith(absRoot, modules, options.loaderTargets, options.bodyPaths, goPackagesWork, configuredTags, options.buildCacheDir, inventory, progress)
 		} else {
-			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags, inventory, progress)
+			keeps := goDependencyCallFacts
+			if analysisUnitStage(analysisUnit) == AnalysisUnitStageTyped {
+				keeps = goDependencyTypes
+			} else if configuredProfile.CallGraph == "vta" {
+				keeps = goDependencySyntax
+			}
+			goPackages = loadGoPackagesInventoryForModules(absRoot, loadModules, modules, goPackagesWork, configuredTags, keeps, inventory, progress)
 		}
 		if goPackages.typedLoadIncomplete() {
 			if diagnostic := newerGoCommandDiagnostic(goCommandVersion(absRoot), runtime.Version()); diagnostic != nil {
@@ -2360,12 +2368,13 @@ func (s *scannerState) result(discoveredFiles int) Result {
 	}
 	s.recordCallGraphBoundaryProfile()
 	result := Result{Root: s.root, Profile: s.profile, Diagnostics: s.diagnostics, Files: s.files}
-	for _, node := range s.nodes {
-		result.Nodes = append(result.Nodes, node)
-	}
-	for _, site := range s.sites {
-		result.Sites = append(result.Sites, site)
-		switch site.ResolutionStatus {
+	var group sync.WaitGroup
+	group.Go(func() { result.Nodes = valuesByID(s.nodes) })
+	group.Go(func() { result.Sites = valuesByID(s.sites) })
+	group.Go(func() { result.Edges = valuesByID(s.edges) })
+	group.Wait()
+	for index := range result.Sites {
+		switch result.Sites[index].ResolutionStatus {
 		case "resolved":
 			result.Coverage.Resolved++
 		case "candidates":
@@ -2375,9 +2384,6 @@ func (s *scannerState) result(discoveredFiles int) Result {
 		case "unresolved":
 			result.Coverage.Unresolved++
 		}
-	}
-	for _, edge := range s.edges {
-		result.Edges = append(result.Edges, edge)
 	}
 	result.Coverage.Profiles = 1
 	result.Coverage.FilesDiscovered = discoveredFiles
@@ -2426,6 +2432,19 @@ func (s *scannerState) result(discoveredFiles int) Result {
 	}
 	sortResult(&result)
 	return result
+}
+
+// valuesByID returns the values in the order of their ids. The values are large,
+// so only the ids are moved around.
+func valuesByID[Value any](values map[string]Value) []Value {
+	if len(values) == 0 {
+		return nil
+	}
+	ordered := make([]Value, 0, len(values))
+	for _, id := range slices.Sorted(maps.Keys(values)) {
+		ordered = append(ordered, values[id])
+	}
+	return ordered
 }
 
 // diagnosticID includes the evidence positions because one message can apply to

@@ -796,16 +796,7 @@ func (r *goLoaderRun) checkVariant(variant *packages.Package, ignoreBodies bool)
 	}
 	var info *types.Info
 	if !ignoreBodies {
-		info = &types.Info{
-			Types:        map[ast.Expr]types.TypeAndValue{},
-			Defs:         map[*ast.Ident]types.Object{},
-			Uses:         map[*ast.Ident]types.Object{},
-			Implicits:    map[ast.Node]types.Object{},
-			Instances:    map[*ast.Ident]types.Instance{},
-			Scopes:       map[ast.Node]*types.Scope{},
-			Selections:   map[*ast.SelectorExpr]*types.Selection{},
-			FileVersions: map[*ast.File]string{},
-		}
+		info = newGoTypesInfo()
 	}
 	typesPackage := types.NewPackage(variant.PkgPath, variant.Name)
 	checker := types.NewChecker(config, r.fset, typesPackage, info)

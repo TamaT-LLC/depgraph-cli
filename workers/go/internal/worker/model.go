@@ -551,10 +551,8 @@ func jsonAnyEqual(left, right any) bool {
 	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
 }
 
+// sortResult puts the lists that are not sorted yet into their canonical order.
 func sortResult(result *Result) {
-	sort.Slice(result.Nodes, func(i, j int) bool { return result.Nodes[i].ID < result.Nodes[j].ID })
-	sort.Slice(result.Sites, func(i, j int) bool { return result.Sites[i].ID < result.Sites[j].ID })
-	sort.Slice(result.Edges, func(i, j int) bool { return result.Edges[i].ID < result.Edges[j].ID })
 	sort.Slice(result.Diagnostics, func(i, j int) bool {
 		return result.Diagnostics[i].ID < result.Diagnostics[j].ID
 	})

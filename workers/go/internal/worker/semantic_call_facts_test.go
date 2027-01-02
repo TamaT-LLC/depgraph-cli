@@ -180,7 +180,7 @@ func TestGoCallTargetsDoNotNeedTheBodiesOfDependencies(t *testing.T) {
 	isLocal := func(pkg *ssa.Package) bool { return pkg.Pkg.Path() == "example.com/calls/shape" }
 	targets := func(condense bool) (map[string][]string, int) {
 		var facts *goCallFacts
-		program, initial := callProgramSSA(t, func(program *ssa.Program) {
+		_, initial := callProgramSSA(t, func(program *ssa.Program) {
 			callerPkgs := map[*types.Package]struct{}{}
 			for _, pkg := range program.AllPackages() {
 				if isLocal(pkg) {
@@ -194,35 +194,7 @@ func TestGoCallTargetsDoNotNeedTheBodiesOfDependencies(t *testing.T) {
 				program.Build()
 			}
 		})
-		input := &goSSAInput{}
-		pendingKeys := map[goSSACallKey]struct{}{}
-		for _, pkg := range program.AllPackages() {
-			if isLocal(pkg) {
-				for _, function := range goSSADeclaredFunctions(pkg) {
-					addCallSiteKeys(pendingKeys, input, function)
-				}
-			}
-		}
-		chaIndex, err := buildGoCHAIndex(facts, goSSAProgramScopeWholeProgram, input, pendingKeys)
-		if err != nil {
-			t.Fatalf("buildGoCHAIndex() error = %v", err)
-		}
-		rtaIndex, err := buildGoRTAIndex(facts, initial, callProgramTargets(facts.callerPkgs), input, pendingKeys)
-		if err != nil {
-			t.Fatalf("buildGoRTAIndex() error = %v", err)
-		}
-		named := map[string][]string{}
-		for algorithm, index := range map[string]goSSAGraphIndex{"cha": chaIndex, "rta": rtaIndex} {
-			for key, functions := range index.targets {
-				position := program.Fset.Position(key.position)
-				name := fmt.Sprintf("%s %s:%d:%d", algorithm, filepath.Base(position.Filename), position.Line, position.Column)
-				for function := range functions {
-					named[name] = append(named[name], function.String())
-				}
-				// The package and its test variant share the positions.
-				slices.Sort(named[name])
-			}
-		}
+		named := namedCallTargets(t, facts, initial, isLocal)
 		blocks := 0
 		for _, function := range facts.functions {
 			blocks += len(function.function.Blocks)
@@ -247,6 +219,42 @@ func TestGoCallTargetsDoNotNeedTheBodiesOfDependencies(t *testing.T) {
 	if keptBlocks*10 > allBlocks {
 		t.Errorf("%d of %d blocks were kept, want the ones of the calling package and the wrappers", keptBlocks, allBlocks)
 	}
+}
+
+// namedCallTargets lists the CHA and RTA targets of the call sites in the
+// calling packages by position.
+func namedCallTargets(t *testing.T, facts *goCallFacts, initial []*ssa.Package, isCaller func(*ssa.Package) bool) map[string][]string {
+	t.Helper()
+	input := &goSSAInput{}
+	pendingKeys := map[goSSACallKey]struct{}{}
+	for _, pkg := range facts.program.AllPackages() {
+		if isCaller(pkg) {
+			for _, function := range goSSADeclaredFunctions(pkg) {
+				addCallSiteKeys(pendingKeys, input, function)
+			}
+		}
+	}
+	chaIndex, err := buildGoCHAIndex(facts, goSSAProgramScopeWholeProgram, input, pendingKeys)
+	if err != nil {
+		t.Fatalf("buildGoCHAIndex() error = %v", err)
+	}
+	rtaIndex, err := buildGoRTAIndex(facts, initial, callProgramTargets(facts.callerPkgs), input, pendingKeys)
+	if err != nil {
+		t.Fatalf("buildGoRTAIndex() error = %v", err)
+	}
+	named := map[string][]string{}
+	for algorithm, index := range map[string]goSSAGraphIndex{"cha": chaIndex, "rta": rtaIndex} {
+		for key, functions := range index.targets {
+			position := facts.program.Fset.Position(key.position)
+			name := fmt.Sprintf("%s %s:%d:%d", algorithm, filepath.Base(position.Filename), position.Line, position.Column)
+			for function := range functions {
+				named[name] = append(named[name], function.String())
+			}
+			// The package and its test variant share the positions.
+			slices.Sort(named[name])
+		}
+	}
+	return named
 }
 
 // A method that nothing in the package refers to is a caller as well.

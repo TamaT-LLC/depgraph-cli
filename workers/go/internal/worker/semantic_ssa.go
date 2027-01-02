@@ -62,11 +62,6 @@ func (e *goSemanticExtractor) emitSSACalls() {
 		pendingSites: len(e.pendingCalls), algorithms: map[string]bool{}, fallbackReasons: map[string]bool{},
 	}
 	defer e.recordSSAOutcome(outcome)
-	if len(e.pendingCalls) == 0 {
-		e.state.reportProgress("go_ssa_mapping", "completed", 0)
-		return
-	}
-
 	inputs := make([]*goSSAInput, 0)
 	seenInputs := map[*goSSAInput]bool{}
 	pendingKeysByInput := map[*goSSAInput]map[goSSACallKey]struct{}{}
@@ -96,6 +91,11 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			}
 		}
 	}
+	e.releaseGoSSADependenciesExcept(seenInputs)
+	if len(e.pendingCalls) == 0 {
+		e.state.reportProgress("go_ssa_mapping", "completed", 0)
+		return
+	}
 	sort.Slice(inputs, func(left, right int) bool {
 		if inputs[left].ModuleRelativeDir != inputs[right].ModuleRelativeDir {
 			return inputs[left].ModuleRelativeDir < inputs[right].ModuleRelativeDir
@@ -124,7 +124,7 @@ func (e *goSemanticExtractor) emitSSACalls() {
 			// the loader's Syntax and TypesInfo first, so the typed AST does not
 			// stay beside the SSA program.
 			releaseGoSSASyntaxAfterBuild(input, e)
-			facts = newGoCallFacts(program, pendingPkgsByInput[input])
+			facts = input.Dependencies.callFacts(program, pendingPkgsByInput[input])
 			if outcome.requestedVTA {
 				// VTA reads the bodies of all functions.
 				program.Build()
@@ -132,6 +132,7 @@ func (e *goSemanticExtractor) emitSSACalls() {
 				facts.buildAndCondense()
 			}
 		})
+		input.releaseDependencies()
 		if err != nil {
 			buildFailures[input] = true
 			if outcome.requestedVTA {
@@ -292,6 +293,16 @@ func (e *goSemanticExtractor) emitSSACalls() {
 	// syntax graph through its Result.
 	for _, input := range inputs {
 		input.Roots = nil
+	}
+}
+
+// releaseGoSSADependenciesExcept lets go of the SSA functions that were built
+// for modules without a call to resolve.
+func (e *goSemanticExtractor) releaseGoSSADependenciesExcept(used map[*goSSAInput]bool) {
+	for _, context := range e.contexts {
+		if input := context.typed.SSAInput; !used[input] {
+			input.releaseDependencies()
+		}
 	}
 }
 
@@ -480,7 +491,6 @@ func buildGoSSAWith(input *goSSAInput, buildFunctions func(*ssa.Program)) (build
 	if len(initialPackages) == 0 {
 		return goSSABuild{}, fmt.Errorf("SSA input has no non-nil packages")
 	}
-	mode := ssa.InstantiateGenerics | ssa.BuildSerially
 	scope := input.programScope()
 	if scope == goSSAProgramScopePackage {
 		// The loader declared declaration-only dependencies. Verify the
@@ -491,20 +501,22 @@ func buildGoSSAWith(input *goSSAInput, buildFunctions func(*ssa.Program)) (build
 		if reason := goSSAPackageScopeInputCheck(initialPackages); reason != "" {
 			return goSSABuild{}, fmt.Errorf("package-scope SSA input violates its declaration: %s", reason)
 		}
-		program, initial := ssautil.Packages(initialPackages, mode)
+		program, initial := ssautil.Packages(initialPackages, goSSAMode)
 		if program == nil {
 			return goSSABuild{}, fmt.Errorf("SSA program is unavailable")
 		}
 		buildFunctions(program)
 		return goSSABuild{program: program, initial: initial, complete: false, scope: scope}, nil
 	}
-	complete, reason := goSSAInputCompleteness(initialPackages)
+	complete, reason := goSSAProgramCompleteness(initialPackages, input.Dependencies)
 	var program *ssa.Program
 	var initial []*ssa.Package
-	if complete {
-		program, initial = ssautil.AllPackages(initialPackages, mode)
+	if complete && input.Dependencies != nil {
+		program, initial = input.Dependencies.complete(initialPackages)
+	} else if complete {
+		program, initial = ssautil.AllPackages(initialPackages, goSSAMode)
 	} else {
-		program, initial = ssautil.Packages(initialPackages, mode)
+		program, initial = ssautil.Packages(initialPackages, goSSAMode)
 	}
 	if program == nil {
 		return goSSABuild{}, fmt.Errorf("SSA program is unavailable")
@@ -581,7 +593,9 @@ func goSSAPackageScopeInputCheck(roots []*packages.Package) string {
 	return ""
 }
 
-func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
+// goSSAProgramCompleteness reports whether all packages can have bodies: they
+// are built already, or their syntax and type information are there.
+func goSSAProgramCompleteness(roots []*packages.Package, built *goSSADependencies) (bool, string) {
 	queue := append([]*packages.Package(nil), roots...)
 	seen := map[*packages.Package]bool{}
 	for len(queue) > 0 {
@@ -607,6 +621,7 @@ func goSSAInputCompleteness(roots []*packages.Package) (bool, string) {
 			return false, fmt.Sprintf("package %q has no type package", label)
 		case pkg.TypesSizes == nil:
 			return false, fmt.Sprintf("package %q has no type-size information", label)
+		case built.has(pkg):
 		case len(pkg.CompiledGoFiles) > 0 && len(pkg.Syntax) != len(pkg.CompiledGoFiles):
 			return false, fmt.Sprintf(
 				"package %q dependency syntax count %d does not match compiled file count %d",

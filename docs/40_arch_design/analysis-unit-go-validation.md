@@ -90,8 +90,8 @@ packages, and 57 local typed files. A second semantic request for `same-a`
 loaded one more typed file. The measured total was 58 typed-file loads over
 two requests, against 57 unique context files: one duplicate load and zero
 cross-unit typed-object reuse. The worker keeps semantic loading and SSA
-construction atomic because `go/packages` and the SSA builder do not expose a
-safe checkpoint boundary inside either operation.
+construction atomic: SSA functions of dependencies are built while the module is
+still being loaded, and neither operation has a safe checkpoint boundary inside.
 
 ## What the check establishes
 
