@@ -4190,6 +4190,110 @@ test("scanner preserves typeof value targets through module export refinement", 
   }
 });
 
+test("a semantic import stays a candidate when only some projects have its alias", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-project-alias-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const sources = {
+    "package.json": '{"name":"projects-fixture","version":"1.0.0","type":"module","dependencies":{"library":"^1.0.0"}}',
+    "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.client.json"},{"path":"./tsconfig.server.json"}]}',
+    "tsconfig.client.json": '{"compilerOptions":{"paths":{"@/*":["./*"],"library":["./x.ts"]}}}',
+    "tsconfig.server.json": "{}",
+    "main.ts": 'import * as x from "@/x";\nimport { load } from "@/x";\nimport * as library from "library";\nexport const value = x.value + library.value + load();\n',
+    "x.ts": "export const value = 1;\nexport function load(): number { return value; }\n",
+  };
+  const files = [];
+  for (const [relativePath, text] of Object.entries(sources)) {
+    const file = path.join(root, relativePath);
+    await writeFile(file, text);
+    files.push(file);
+  }
+  const model = await scan(root, files);
+  // The other project takes `library` from npm.
+  for (const specifier of ["@/x", "library"]) {
+    const semantic = model.sites.filter((site) => site.specifier === specifier && site.evidence.some(({ kind }) => kind === "semantic"));
+    assert.ok(semantic.length > 0, JSON.stringify(model.diagnostics));
+    assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates path_alias_differs_between_projects"], specifier);
+  }
+  // No package can have the name `@/x`, so the call leads to none in the other project either.
+  const calls = model.sites.filter((site) => site.kind === "call" && site.specifier === "load");
+  assert.deepEqual(calls.map((site) => `${site.resolution_status} ${site.reason}`), ["unresolved path_alias_differs_between_projects"]);
+});
+
+test("a call through an import that needs a module suffix has no certain target", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-module-suffixes-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const sources = {
+    "package.json": '{"name":"suffixes-fixture","version":"1.0.0","type":"module"}',
+    "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.test.json"}]}',
+    "tsconfig.app.json": '{"include":["src"],"compilerOptions":{"moduleSuffixes":[".ios",""],"rootDirs":["src","generated"]}}',
+    "tsconfig.test.json": '{"include":["src"],"compilerOptions":{"moduleSuffixes":[".ios",""]}}',
+    "src/button.ts": "export function press(): void {}\n",
+    "src/button.ios.ts": "export function press(): void {}\n",
+    "src/single.ts": "export function only(): void {}\n",
+    "src/partial.ts": "export function part(): void {}\n",
+    "src/partial.ios.ts": "export const other = 1;\n",
+    "src/shadow.ios.ts": "export function shade(): void {}\n",
+    "src/shadow/index.ts": "export function shade(): void {}\n",
+    "generated/x.ts": "export const x = 1;\n",
+    "src/main.ts": 'import { press } from "./button";\nimport { only } from "./single";\nimport * as x from "./x";\nimport { part } from "./partial";\nimport { shade } from "./shadow";\npress();\nonly();\npart();\nshade();\nexport const y = x.x;\n',
+  };
+  const files = [];
+  for (const [relativePath, text] of Object.entries(sources)) {
+    const file = path.join(root, relativePath);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, text);
+    files.push(file);
+  }
+  const model = await scan(root, files);
+  const callsOf = (specifier: string) => model.sites
+    .filter((site) => site.kind === "call" && site.specifier === specifier)
+    .map(({ resolution_status, reason }) => [resolution_status, reason]);
+  for (const name of ["press", "part", "shade"]) {
+    assert.deepEqual(callsOf(name), [["unresolved", "tsconfig_module_suffix_not_followed"]], name);
+  }
+  assert.deepEqual(callsOf("only"), [["resolved", null]]);
+  // Only one of the projects finds a file for `./x`.
+  for (const specifier of ["./button", "./x"]) {
+    const semantic = model.sites.filter((site) => site.specifier === specifier && site.evidence.some(({ kind }) => kind === "semantic"));
+    assert.ok(semantic.length > 0, specifier);
+    assert.deepEqual([...new Set(semantic.map((site) => `${site.resolution_status} ${site.reason}`))], ["candidates tsconfig_file_lookup_not_unique"], specifier);
+  }
+});
+
+test("a call through an import that names no package leads to no external package", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-invalid-package-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const sources = {
+    "package.json": '{"name":"calls-fixture","version":"1.0.0","type":"module"}',
+    "local.ts": "const config = { list: [1] };\nexport const { list } = config;\n",
+    "package-lock.json": '{"lockfileVersion":3,"packages":{"":{"name":"calls-fixture"},"node_modules/a/node_modules/two-versions":{"version":"2.0.0"},"node_modules/b/node_modules/two-versions":{"version":"2.1.0"}}}',
+    "tsconfig.json": '{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","target":"esnext","baseUrl":"./src"}}',
+    "src/lib/x.ts": "export function based(): number { return 1; }\n",
+    "index.ts": 'import { load } from "@/load";\nimport { based } from "lib/x";\nbased();\nimport { fetch } from "not-installed";\nimport { missing } from "#missing";\nimport { twice } from "two-versions";\ntwice();\nexport const absent = missing();\nlet timer: NodeJS.Timeout;\nimport { list } from "./local";\nlist.map(String);\nconsole.log(1);\nexport const loaded = load();\nexport const fetched = fetch();\n',
+  };
+  const files = [];
+  for (const [relativePath, text] of Object.entries(sources)) {
+    const file = path.join(root, relativePath);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, text);
+    files.push(file);
+  }
+  const model = await scan(root, files);
+  const callOf = (specifier: string) => {
+    const calls = model.sites.filter((site) => site.kind === "call" && site.specifier === specifier);
+    return calls.map(({ resolution_status, reason }) => [resolution_status, reason]);
+  };
+  assert.deepEqual(callOf("load"), [["unresolved", "package_name_invalid"]], JSON.stringify(model.diagnostics));
+  assert.deepEqual(callOf("based"), [["unresolved", "tsconfig_base_url_not_applied"]]);
+  // The library declares these, whatever the types and imports of the file lead to.
+  assert.deepEqual(callOf("console.log").map(([status]) => status), ["external"]);
+  assert.deepEqual(callOf("list.map").map(([status]) => status), ["external"]);
+  assert.deepEqual(callOf("twice").map(([status]) => status), ["external"]);
+  assert.deepEqual(callOf("missing").map(([status]) => status), ["unresolved"]);
+  assert.deepEqual(callOf("fetch"), [["external", "external_package_instance_unavailable"]]);
+  assert.deepEqual(model.nodes.filter(({ locator }) => locator?.includes("@/load") || locator?.includes("#missing")), []);
+});
+
 test("semantic asset imports distinguish file dependencies from missing type declarations", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-semantic-assets-"));
   context.after(async () => await rm(root, { recursive: true, force: true }));

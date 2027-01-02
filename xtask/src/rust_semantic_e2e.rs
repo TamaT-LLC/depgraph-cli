@@ -10,15 +10,15 @@ use serde_json::Value;
 
 use crate::timed;
 
-const RUST_ANALYZER_VERSION: &str = "0.0.330";
-const RUST_ANALYZER_REVISION: &str = "8954b66d43225e62c92e8bbcc8500191b5cceb1e";
-const SALSA_VERSION: &str = "0.26.1";
-const TOOLCHAIN_BASELINE: &str = "1.93.1";
-const RUSTC_BASELINE_COMMIT: &str = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
-const CARGO_BASELINE_COMMIT: &str = "083ac5135f967fd9dc906ab057a2315861c7a80d";
+const RUST_ANALYZER_VERSION: &str = "0.0.373";
+const RUST_ANALYZER_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
+const SALSA_VERSION: &str = "0.28.7";
+const TOOLCHAIN_BASELINE: &str = "1.101.0";
+const RUSTC_BASELINE_COMMIT: &str = "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
+const CARGO_BASELINE_COMMIT: &str = "6b5fa4792519f6f5da5af5cc67d7f00ae8170532";
 const HIR_INTEGRATION_POLICY: &str = "pinned-rust-analyzer-library";
 const SYSROOT_CONTRACT_VERSION: &str = "rust-src-data-tree-v1";
-const SYSROOT_COMPONENT_VERSION: &str = "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
+const SYSROOT_COMPONENT_VERSION: &str = "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
 const SYSROOT_SOURCE_LAYOUT: &str = "rustup-rust-src-library-v1";
 
 #[cfg(test)]

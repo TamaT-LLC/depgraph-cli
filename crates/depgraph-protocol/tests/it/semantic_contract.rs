@@ -170,6 +170,48 @@ fn framework_semantic_contract_rejects_invalid_endpoints_and_provenance() {
 }
 
 #[test]
+fn framework_middleware_can_use_other_middleware() {
+    let validate = |source_kind: &str| {
+        let mut events = framework_semantic_values();
+        let framework = events
+            .iter()
+            .find(|event| event["event"] == "dependency_site")
+            .expect("framework dependency site")["site"]["evidence"][0]["properties"]["framework"]
+            .clone();
+        let auth = insert_middleware_node(&mut events, &framework, "auth");
+        let logger = insert_middleware_node(&mut events, &framework, "logger");
+        let source = if source_kind == "middleware" {
+            auth
+        } else {
+            node_id_by_display_name(&events, "ProductsPage")
+        };
+        for event in &mut events {
+            match code_link_payload(event, "route_entry") {
+                Some("site") => {
+                    event["site"]["kind"] = json!("uses_middleware");
+                    event["site"]["source"] = json!(source);
+                    event["site"]["specifier"] = json!("logger");
+                    event["site"]["target_ids"] = json!([logger]);
+                }
+                Some(_) => {
+                    event["edge"]["kind"] = json!("uses_middleware");
+                    event["edge"]["source"] = json!(source);
+                    event["edge"]["target"] = json!(logger);
+                }
+                None => {}
+            }
+        }
+        rehash_framework_stream(&mut events);
+        let input = values_to_ndjson(events);
+        assert!(semantic_schema_accepts_stream(&input));
+        validate_safe_semantic_ndjson(Cursor::new(input))
+    };
+    validate("middleware").expect("middleware can depend on other middleware");
+    let error = validate("component").expect_err("a component runs no middleware");
+    assert!(error.to_string().contains("incompatible source"), "{error}");
+}
+
+#[test]
 fn framework_implemented_by_links_component_to_its_definition_symbol() {
     let events = framework_implementation_values();
     let input = values_to_ndjson(events);
@@ -2698,6 +2740,32 @@ fn framework_semantic_values() -> Vec<Value> {
         .collect()
 }
 
+fn insert_middleware_node(events: &mut Vec<Value>, framework: &Value, name: &str) -> String {
+    let identity = json!({
+        "framework":framework,
+        "package_locator":"npm:workspace:web-app@1.0.0#.",
+        "middleware_kind":"request",
+        "environment":"server",
+        "resolver_identity":format!("npm:workspace:web-app@1.0.0#.::src/middleware.ts#{name}"),
+        "scope":"function",
+    });
+    let id = stable_id_from_value("middleware", &identity);
+    insert_plain_framework_node(events, &id, "middleware", name);
+    let node = events
+        .iter_mut()
+        .find(|event| event["event"] == "node_upsert" && event["node"]["id"] == id.as_str())
+        .expect("inserted middleware");
+    node["node"]["properties"] = json!({
+        "framework":framework,
+        "package_locator":identity["package_locator"],
+        "middleware_kind":"request",
+        "environment":"server",
+        "profile_id":"profile:web-framework-golden",
+        "canonical_identity":identity,
+    });
+    id
+}
+
 /// Recount dependency-site coverage after a test edits the framework stream.
 fn refresh_framework_coverage(events: &mut [Value]) {
     let statuses: Vec<String> = events
@@ -3434,7 +3502,7 @@ fn promote_rust_profile_to_semantic_complete(events: &mut [Value]) {
                     "rust_hir_sysroot_crate_count": 3,
                     "rust_hir_project_external_count": 0,
                     "rust_hir_sysroot_contract_version": "rust-src-data-tree-v1",
-                    "rust_hir_sysroot_component_version": "1.93.1+rustc.01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+                    "rust_hir_sysroot_component_version": "1.101.0+rustc.4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
                     "rust_hir_sysroot_source_layout": "rustup-rust-src-library-v1",
                     "crate_graph_source": "confined-cargo-metadata",
                     "cargo_metadata_input": "confined-mirror",
@@ -3446,16 +3514,16 @@ fn promote_rust_profile_to_semantic_complete(events: &mut [Value]) {
                         "selection": "installed-verified-baseline",
                         "status": "compatible",
                         "rustc": {
-                            "command": "rustc 1.93.1",
-                            "release": "1.93.1",
-                            "commit_hash": "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf",
+                            "command": "rustc 1.101.0",
+                            "release": "1.101.0",
+                            "commit_hash": "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
                             "host": "test-host",
                             "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         },
                         "cargo": {
-                            "command": "cargo 1.93.1",
-                            "release": "1.93.1",
-                            "commit_hash": "083ac5135f967fd9dc906ab057a2315861c7a80d",
+                            "command": "cargo 1.101.0",
+                            "release": "1.101.0",
+                            "commit_hash": "6b5fa4792519f6f5da5af5cc67d7f00ae8170532",
                             "host": "test-host",
                             "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                         }
