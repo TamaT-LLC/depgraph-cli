@@ -108,7 +108,7 @@ import {
   owningPackage,
   onlyConfiguresDirectory,
   packageProperties,
-  lockfileScopeOf,
+  lockedInstancesOf,
   selectPackageInstallCandidates,
   type DependencySection,
   type PackageRecord,
@@ -2794,9 +2794,10 @@ function projectAnalysisUnitModel(
 
 /** Whether the package reads a manifest, lockfile or TypeScript config that could not be interpreted. */
 function hasUnresolvedMetadata(workspace: Workspace, resolver: ModuleResolver, record: PackageRecord): boolean {
+  const metadataRoots = [record.workspaceRoot, workspace.packageScopes.get(record.relativePath)?.root];
   return resolver.hasUnresolvedConfig(record)
     || workspace.possibleMemberPaths.has(record.relativePath)
-    || workspace.issues.some((issue) => path.posix.dirname(issue.path) === record.workspaceRoot);
+    || workspace.issues.some((issue) => metadataRoots.includes(path.posix.dirname(issue.path)));
 }
 
 /**
@@ -2834,24 +2835,13 @@ async function installedLocalTypeScriptVersion(
   return [{ package: record, version: manifest.version, source: "installed package manifest" }];
 }
 
-function localTypeScriptLockInstances(workspace: Workspace, record: PackageRecord): readonly { version: string }[] {
-  const scope = lockfileScopeOf(workspace, record);
-  // Once a package belongs to a discovered workspace scope, an absent
-  // TypeScript entry means that scope did not prove an installed version.
-  // Falling back to the repository-wide catalog would import a sibling
-  // workspace's version into this package's metadata.
-  return scope === undefined
-    ? workspace.lockInstances.get("typescript") ?? []
-    : scope.lockInstances.get("typescript") ?? [];
-}
-
 function declaredLocalTypeScriptVersions(
   workspace: Workspace,
   record: PackageRecord,
 ): LocalTypeScriptVersion[] {
   const declaration = record.dependencies.get("typescript");
   if (!declaration) return [];
-  const locked = localTypeScriptLockInstances(workspace, record);
+  const locked = lockedInstancesOf(workspace, record, "typescript");
   if (locked.length === 0) {
     return [{ package: record, version: declaration.range, source: `${record.manifestPath} ${declaration.section}` }];
   }

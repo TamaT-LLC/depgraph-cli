@@ -136,6 +136,9 @@ export function pnpmWorkspacePackages(source: string): string[] | null {
 
 /** A setting at the top of `pnpm-workspace.yaml` that is `true` or `false`, or `null` without one. */
 export function pnpmWorkspaceFlag(source: string, name: string): boolean | null {
-  const value = source.match(new RegExp(String.raw`^(["']?)${name}\1[ \t]*:[ \t]+(true|false)[ \t\r]*(?:#.*)?$`, "mu"))?.[2];
-  return value === undefined ? null : value === "true";
+  const text = source.replace(/^\uFEFF/u, "");
+  // The form of JSON has the key inside braces.
+  const line = /^\s*\{/u.test(text) ? String.raw`"${name}"\s*:\s*(true|false)\s*[,}]` : String.raw`^(?:${name}|"${name}"|'${name}')[ \t]*:[ \t]+(true|false|True|False|TRUE|FALSE)[ \t\r]*(?:#.*)?$`;
+  const value = text.match(new RegExp(line, "mu"))?.[1];
+  return value === undefined ? null : value.toLowerCase() === "true";
 }

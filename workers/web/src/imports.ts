@@ -31,7 +31,7 @@ import {
   LOCKFILE_IMPORTER_REASONS,
   UNLISTED_PACKAGE_REASON,
   canNamePackage,
-  lockfileScopeOf,
+  lockedInstancesOf,
   selectPackageInstallCandidates,
   declaredLocalPath,
   isPackageArchive,
@@ -3869,11 +3869,7 @@ export class ModuleResolver {
     }
     const installed = await this.#loadExternalPackages(packageName, lookup);
     const subpath = subpathOf(specifier);
-    const scoped = lockfileScopeOf(this.#workspace, owner);
-    const candidateInstances = selectedInstances
-      ?? (scoped === undefined
-        ? this.#workspace.lockInstances.get(packageName) ?? []
-        : scoped.lockInstances.get(packageName) ?? []);
+    const candidateInstances = selectedInstances ?? lockedInstancesOf(this.#workspace, owner, packageName);
     if (installed.length > 0) {
       const inspected = await Promise.all(installed.map(async (record) => ({
         record,

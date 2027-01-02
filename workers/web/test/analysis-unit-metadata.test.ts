@@ -1,24 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { parseAnalysisUnitRequest } from "../src/analysis-unit";
 import { scan } from "../src/scanner";
+import { writeRepository } from "./support/repository";
 
 const MANIFEST = JSON.stringify({ name: "demo", version: "1.0.0", type: "module" });
-
-async function writeProject(context: TestContext, contents: Readonly<Record<string, string>>): Promise<{ root: string; files: string[] }> {
-  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-unit-metadata-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  const files = await Promise.all(Object.entries(contents).map(async ([relative, source]) => {
-    const file = path.join(root, relative);
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, source);
-    return file;
-  }));
-  return { root, files };
-}
 
 async function scanUnit(
   { root, files }: { root: string; files: string[] },
@@ -49,7 +35,7 @@ async function scanUnit(
 
 test("an unreadable TypeScript config chain is reported and leaves the unit incomplete", async (context) => {
   const scanConfigs = async (configs: Readonly<Record<string, string>>) => scanUnit(
-    await writeProject(context, { "package.json": MANIFEST, "src/main.ts": "export const x = 1;\n", ...configs }),
+    await writeRepository(context, { "package.json": MANIFEST, "src/main.ts": "export const x = 1;\n", ...configs }),
     {
       unitRoot: ".",
       source: "src/main.ts",
@@ -84,7 +70,7 @@ test("an unreadable TypeScript config chain is reported and leaves the unit inco
 });
 
 test("a pnpm workspace file that is not read is reported and leaves the scan incomplete", async (context) => {
-  const { root, files } = await writeProject(context, {
+  const { root, files } = await writeRepository(context, {
     "package.json": MANIFEST,
     "pnpm-workspace.yaml": "packages:\n  - *shared\n",
     "packages/a/package.json": JSON.stringify({ name: "a" }),
@@ -98,8 +84,26 @@ test("a pnpm workspace file that is not read is reported and leaves the scan inc
   assert.equal(model.coverage.completeness.includes("syntax-complete"), false);
 });
 
+test("a package whose own pnpm-lock.yaml is broken is incomplete", async (context) => {
+  const project = await writeRepository(context, {
+    "package.json": JSON.stringify({ name: "root", packageManager: "pnpm@12.0.0" }),
+    "pnpm-workspace.yaml": "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+    "packages/a/package.json": MANIFEST,
+    "packages/a/pnpm-lock.yaml": "<<<<<<< HEAD\n",
+    "packages/a/main.ts": "export const x = 1;\n",
+  });
+  const result = await scanUnit(project, {
+    unitRoot: "packages/a",
+    source: "packages/a/main.ts",
+    auxiliary: ["package.json", "packages/a/package.json", "packages/a/pnpm-lock.yaml", "pnpm-workspace.yaml"],
+  });
+  assert.ok(result.diagnostics.some((line) => line.startsWith("web.lockfile_invalid packages/a/pnpm-lock.yaml:")));
+  assert.deepEqual(result.completeness, []);
+  assert.ok(result.reasons.includes("project_metadata_unresolved"));
+});
+
 test("a package that an ignored workspace pattern may select is incomplete", async (context) => {
-  const project = await writeProject(context, {
+  const project = await writeRepository(context, {
     "pnpm-workspace.yaml": "packages:\n  - 'packages/@(a|b)'\n",
     "packages/a/package.json": MANIFEST,
     "packages/a/main.ts": "export const x = 1;\n",
@@ -115,7 +119,7 @@ test("a package that an ignored workspace pattern may select is incomplete", asy
 });
 
 test("shared metadata problems are reported by their owner and keep every reader incomplete", async (context) => {
-  const project = await writeProject(context, {
+  const project = await writeRepository(context, {
     "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
     "pnpm-lock.yaml": "garbage\n",
     "tsconfig.base.json": '{"extends":"@tsconfig/node24/tsconfig.json"}',

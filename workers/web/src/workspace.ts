@@ -391,9 +391,7 @@ export function selectPackageInstallCandidates(
   }
 
   const scoped = lockfileScopeOf(workspace, owner);
-  const locked = scoped === undefined
-    ? workspace.lockInstances.get(name) ?? []
-    : scoped.lockInstances.get(name) ?? [];
+  const locked = lockedInstancesOf(workspace, owner, name);
   const localMatches = declared === null
     ? local
     : local.filter((record) => semverSatisfies(record.version, declared) !== false);
@@ -1923,7 +1921,8 @@ async function loadLockInstances(
     yarnInstalls,
     yarnLockVersion,
     ...(unsupportedReason === undefined ? {} : { unsupportedReason }),
-    ...(manager === "pnpm" ? { ...parsePnpmImporters(pnpmLines), importers: pnpmImporterDirectories(pnpmLines) } : {}),
+    ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
+    ...(structurallyRecognized ? { importers: pnpmImporterDirectories(pnpmLines) } : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
     ...pnpmUnsupportedFormat(pnpmLines),
   };
@@ -1972,29 +1971,29 @@ interface PackageLockfile {
 
 interface ScopeMembers {
   files: ReadonlySet<string>;
-  /** By the root of a scope, the directories that its lockfile has. */
+  /** By the root of a scope, the directories that its lockfile has, if they can be read. */
   importers: ReadonlyMap<string, ReadonlySet<string> | undefined>;
   members: (scopeRoot: string) => readonly string[];
 }
 
-/** The directories that the lockfile of the workspace locks, none when pnpm does not share it. */
-async function sharedImporters(root: string, scopeRoot: string, { files, importers }: ScopeMembers): Promise<ReadonlySet<string>> {
-  const source = await pnpmWorkspaceSource(root, scopeRoot, files);
-  const isSplit = pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile") === false;
-  return (isSplit ? undefined : importers.get(scopeRoot)) ?? new Set();
+/** The workspace packages that the lockfile of their workspace does not lock. */
+async function separatelyLocked(root: string, scope: WorkspaceScope, { files, importers, members }: ScopeMembers): Promise<string[]> {
+  const source = await pnpmWorkspaceSource(root, scope.root, files);
+  const isSplit = scope.lockfile === null || pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile") === false;
+  const shared = isSplit ? new Set() : importers.get(scope.root);
+  // A lockfile whose importers cannot be read can lock every package.
+  if (shared === undefined) return [];
+  return members(scope.root).filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))));
 }
 
 /** The `pnpm-lock.yaml` of each workspace package that the lockfile of its workspace does not lock. */
 async function packageLockfiles(root: string, scopes: readonly WorkspaceScope[], scopeMembers: ScopeMembers): Promise<PackageLockfile[]> {
-  const found = await Promise.all(scopes.filter(({ manager }) => manager === "pnpm").map(async (scope) => {
-    const shared = await sharedImporters(root, scope.root, scopeMembers);
-    return scopeMembers.members(scope.root)
-      .filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))))
-      .map((member) => ({ member, lockfile: `${member}/pnpm-lock.yaml` }))
-      .filter(({ lockfile }) => scopeMembers.files.has(lockfile));
-  }));
-  const loads = found.flat().map(async (entry) => ({ ...entry, loaded: await loadLockInstances(root, "pnpm", entry.lockfile) }));
-  return Promise.all(loads);
+  const pnpmScopes = scopes.filter(({ manager }) => manager === "pnpm");
+  const found = await Promise.all(pnpmScopes.map((scope) => separatelyLocked(root, scope, scopeMembers)));
+  const entries = found.flat()
+    .map((member) => ({ member, lockfile: `${member}/pnpm-lock.yaml` }))
+    .filter(({ lockfile }) => scopeMembers.files.has(lockfile));
+  return Promise.all(entries.map(async (entry) => ({ ...entry, loaded: await loadLockInstances(root, "pnpm", entry.lockfile) })));
 }
 
 function pnpmPackageScope(member: string, lockfile: string, loaded: LockLoadResult): WorkspaceScope {
@@ -2369,8 +2368,18 @@ function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: strin
 
 const workspaceScopeIndex = new WeakMap<Workspace, Map<string, WorkspaceScope>>();
 
+/**
+ * The locked instances that the package can mean by the name. Node.js finds one
+ * that the package does not declare in the `node_modules` of the workspace.
+ */
+export function lockedInstancesOf(workspace: Workspace, owner: PackageRecord, name: string): readonly LockInstance[] {
+  const scopes = [lockfileScopeOf(workspace, owner)];
+  if (!owner.dependencies.has(name)) scopes.push(workspaceScopeForRoot(workspace, owner.workspaceRoot));
+  return scopes.map((scope) => (scope ?? workspace).lockInstances.get(name)).find((instances) => instances !== undefined) ?? [];
+}
+
 /** The scope of the lockfile that locks what the package declares. */
-export function lockfileScopeOf(workspace: Workspace, owner: PackageRecord): WorkspaceScope | undefined {
+function lockfileScopeOf(workspace: Workspace, owner: PackageRecord): WorkspaceScope | undefined {
   return workspace.packageScopes.get(owner.relativePath) ?? workspaceScopeForRoot(workspace, owner.workspaceRoot);
 }
 

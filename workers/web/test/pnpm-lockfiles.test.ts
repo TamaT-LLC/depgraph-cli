@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { pnpmWorkspaceFlag } from "../src/pnpm-workspace";
 import { selectPackageInstallCandidates } from "../src/workspace";
 import { discoverRepository } from "./support/repository";
 
@@ -56,6 +57,29 @@ test("sharedWorkspaceLockfile decides between two lockfiles that both lock a pac
     assert.deepEqual(await select(context, contents, "packages/app", "ms"), ["pnpm:ms@2.1.1 exact"], setting);
     // The lockfile lists the package, without the dependency.
     assert.deepEqual(await select(context, contents, "packages/lib", "ms"), ["pnpm:ms@2.1.1 exact"], setting);
+  }
+});
+
+test("a package finds what only the root of the workspace declares", async (context) => {
+  const contents = { ...SPLIT, "pnpm-lock.yaml": pnpmLock({ ".": { vitest: ["^3.0.0", "3.2.0"], ms: ["1.0.0", "1.0.0"] } }) };
+  assert.deepEqual(await select(context, contents, "packages/app", "vitest"), ["pnpm:vitest@3.2.0 heuristic"]);
+  assert.deepEqual(await select(context, contents, "packages/app", "ms"), ["pnpm:ms@2.1.3 exact"]);
+});
+
+test("a lockfile of the workspace that cannot be read keeps its packages", async (context) => {
+  const contents = { ...SPLIT, "pnpm-lock.yaml": "<<<<<<< HEAD\n" };
+  assert.equal((await discoverRepository(context, contents)).packageScopes.size, 2);
+  const unset = await discoverRepository(context, { ...contents, "pnpm-workspace.yaml": "packages:\n  - packages/*\n" });
+  assert.equal(unset.packageScopes.size, 0);
+});
+
+test("a setting of pnpm-workspace.yaml is read in each form that YAML gives it", () => {
+  for (const source of [
+    "flag: false", "\uFEFFflag: False # comment\r\n", "packages: []\n'flag' : FALSE", '{"packages": [], "flag": false}', '{\n  "flag":false\n}',
+  ]) assert.equal(pnpmWorkspaceFlag(source, "flag"), false, source);
+  assert.equal(pnpmWorkspaceFlag("flag: true", "flag"), true);
+  for (const source of ["", "  flag: false", "# flag: false", "flag: falsey", "otherflag: false"]) {
+    assert.equal(pnpmWorkspaceFlag(source, "flag"), null, source);
   }
 });
 
