@@ -263,7 +263,7 @@ fn bundled_script_source(attributes: &[(&str, &str)]) -> Option<String> {
 
 fn collect_code(text: &str, found: &mut Found) -> Result<()> {
     let mut tokens = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, found)?;
+    code_tokens(text, &mut 0, false, 0, &mut tokens, found, false)?;
     collect(&tokens, false, &mut found.imports);
     Ok(())
 }
@@ -291,11 +291,16 @@ pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> 
     module_references_in([text])
 }
 
-/// Text between JSX tags can have a quote, as Astro markup can. The search that
-/// makes up for it also finds calls in comments, so it is only for such text.
+/// Text between JSX tags can have a quote or a `//`, as Astro markup can, so it is
+/// read apart from the code. Where that fails, a search of the whole text makes up
+/// for what is hidden, though it also finds calls in comments and strings.
 pub(super) fn extract_jsx_module_references(text: &str) -> Result<ModuleReferences> {
     if !text.contains("</") {
         return extract_module_references(text);
+    }
+    let mut references = ModuleReferences::default();
+    if collect_module_references(text, true, &mut references).is_ok() {
+        return Ok(references);
     }
     let calls = REFERENCE_CALLEES
         .iter()
@@ -310,7 +315,7 @@ pub(super) fn extract_astro_module_references(text: &str) -> Result<ModuleRefere
 fn module_references_in<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<ModuleReferences> {
     let mut references = ModuleReferences::default();
     for part in parts {
-        collect_module_references(part, &mut references)?;
+        collect_module_references(part, false, &mut references)?;
     }
     Ok(references)
 }
@@ -320,14 +325,26 @@ const NEW_URL: [&str; 3] = ["new", "URL", "("];
 const IMPORT_META_RESOLVE: [&str; 6] = ["import", ".", "meta", ".", "resolve", "("];
 const REQUIRE_RESOLVE: [&str; 4] = ["require", ".", "resolve", "("];
 
-fn collect_module_references(text: &str, references: &mut ModuleReferences) -> Result<()> {
+fn collect_module_references(
+    text: &str,
+    has_jsx: bool,
+    references: &mut ModuleReferences,
+) -> Result<()> {
     // Few sources need the second pass.
     let names_url = text.contains("URL") && text.contains("import");
     if !names_url && !text.contains("resolve") {
         return Ok(());
     }
     let mut tokens = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, &mut Found::default())?;
+    code_tokens(
+        text,
+        &mut 0,
+        false,
+        0,
+        &mut tokens,
+        &mut Found::default(),
+        has_jsx,
+    )?;
     let starts = || {
         (0..tokens.len())
             .filter(|&index| !ends_with_member_dot(&tokens[..index]))
@@ -525,6 +542,7 @@ fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
             depth,
             &mut tokens,
             &mut Found::default(),
+            false,
         )?;
         modules.extend(module_after_from(&tokens));
     }
@@ -594,6 +612,7 @@ fn relative_url_path(url: &str) -> Option<String> {
     })
 }
 
+/// With `has_jsx`, fails where the code and the JSX text cannot be told apart.
 fn code_tokens<'a>(
     text: &'a str,
     at: &mut usize,
@@ -601,6 +620,7 @@ fn code_tokens<'a>(
     depth: usize,
     tokens: &mut Vec<Token<'a>>,
     found: &mut Found,
+    has_jsx: bool,
 ) -> Result<()> {
     if depth > 128 {
         bail!("template nesting exceeds the analysis planning limit");
@@ -616,6 +636,10 @@ fn code_tokens<'a>(
         *at += 1;
         match byte {
             b' ' | b'\t' | b'\r' | b'\n' => {}
+            b'<' if has_jsx && bytes.get(*at) == Some(&b'/') => bail!("JSX end tag in code"),
+            b'<' if has_jsx && opens_element(&text[*at..], tokens.last()) => {
+                jsx_element(text, at, depth + 1, tokens, found)?;
+            }
             b'/' if bytes.get(*at) == Some(&b'/') => {
                 while *at < bytes.len() && bytes[*at] != b'\n' {
                     *at += 1;
@@ -638,6 +662,7 @@ fn code_tokens<'a>(
                         depth + 1,
                         &mut comment_tokens,
                         found,
+                        false,
                     )?;
                     collect(&comment_tokens, true, &mut found.imports);
                     let tag_imports = jsdoc_tag_modules(comment, depth + 1)?;
@@ -650,6 +675,7 @@ fn code_tokens<'a>(
                 let multiline = tokens.last().is_some_and(|token| token.punct(b'='));
                 match literal(text, at, byte, multiline) {
                     Some(value) => tokens.push(Token::Literal(value)),
+                    None if has_jsx => bail!("unclosed quote in code beside JSX"),
                     None => {
                         *at = start + 1;
                         text_until = text[start..]
@@ -672,7 +698,7 @@ fn code_tokens<'a>(
                         interpolated = true;
                         tokens.push(Token::Punct(b'`'));
                         *at += 2;
-                        code_tokens(text, at, true, depth + 1, tokens, found)?;
+                        code_tokens(text, at, true, depth + 1, tokens, found, has_jsx)?;
                     } else if bytes[*at] == b'\\' {
                         *at += 1;
                         if let Some(ch) = escaped(text, at) {
@@ -690,6 +716,7 @@ fn code_tokens<'a>(
                     Token::Literal(value)
                 });
             }
+            b'`' if has_jsx => bail!("unclosed template in code beside JSX"),
             b'/' if regex_can_start(tokens.last()) => {
                 let mut class = false;
                 while *at < bytes.len() {
@@ -739,6 +766,106 @@ fn code_tokens<'a>(
             _ => tokens.push(Token::Punct(byte)),
         }
     }
+    Ok(())
+}
+
+/// Whether the `<` before `rest` starts a JSX element. After a value, it compares or
+/// opens type arguments.
+fn opens_element(rest: &str, previous: Option<&Token<'_>>) -> bool {
+    let follows_value = match previous {
+        Some(Token::Word(word)) => !matches!(
+            *word,
+            "return" | "case" | "yield" | "default" | "else" | "do" | "in" | "of" | "await"
+        ),
+        Some(Token::Literal(_)) => true,
+        Some(Token::Punct(byte)) => matches!(byte, b')' | b']' | b'`'),
+        None => false,
+    };
+    let (name, after_name) = split_jsx_name(rest);
+    let after_name = after_name.trim_start();
+    // The type parameters of an arrow function, as in `<T,>() => {}`.
+    let is_generic = after_name.starts_with(',') || after_name.starts_with("extends ");
+    !follows_value && !is_generic && (!name.is_empty() || rest.starts_with('>'))
+}
+
+fn split_jsx_name(text: &str) -> (&str, &str) {
+    let is_name = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | ':' | '-');
+    text.split_at(text.find(|ch| !is_name(ch)).unwrap_or(text.len()))
+}
+
+/// Reads the element whose `<` is before `at`, and keeps only the code in its braces.
+fn jsx_element<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    tokens: &mut Vec<Token<'a>>,
+    found: &mut Found,
+) -> Result<()> {
+    if depth > 128 {
+        bail!("JSX nesting exceeds the analysis planning limit");
+    }
+    let (name, attributes) = split_jsx_name(&text[*at..]);
+    *at = text.len() - attributes.len();
+    loop {
+        let rest = text[*at..].trim_start();
+        *at = text.len() - rest.len();
+        let (attribute, after) = split_jsx_name(rest);
+        if !attribute.is_empty() {
+            *at = text.len() - after.len();
+            continue;
+        }
+        *at += 1;
+        match rest.as_bytes().first() {
+            Some(b'=') => {}
+            Some(b'{') => jsx_expression(text, at, depth, tokens, found)?,
+            Some(quote @ (b'"' | b'\'')) => {
+                let Some(length) = text[*at..].find(char::from(*quote)) else {
+                    bail!("unclosed JSX attribute");
+                };
+                *at += length + 1;
+            }
+            Some(b'/') if rest.starts_with("/>") => {
+                *at += 1;
+                tokens.push(Token::Punct(b')'));
+                return Ok(());
+            }
+            Some(b'>') => break,
+            _ => bail!("unexpected text in a JSX tag"),
+        }
+    }
+    while let Some(length) = text[*at..].find(['<', '{']) {
+        *at += length + 1;
+        let rest = &text[*at..];
+        if text[..*at].ends_with('{') {
+            jsx_expression(text, at, depth, tokens, found)?;
+        } else if let Some(end_tag) = rest.strip_prefix('/') {
+            let Some((end_name, after)) = end_tag.split_once('>') else {
+                bail!("unclosed JSX end tag");
+            };
+            if end_name.trim() != name {
+                bail!("JSX end tag of another element");
+            }
+            *at = text.len() - after.len();
+            tokens.push(Token::Punct(b')'));
+            return Ok(());
+        } else {
+            jsx_element(text, at, depth + 1, tokens, found)?;
+        }
+    }
+    bail!("unclosed JSX element")
+}
+
+/// Reads the code up to the `}` that closes the `{` before `at`.
+fn jsx_expression<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    tokens: &mut Vec<Token<'a>>,
+    found: &mut Found,
+) -> Result<()> {
+    tokens.push(Token::Punct(b'{'));
+    code_tokens(text, at, true, depth + 1, tokens, found, true)?;
+    tokens.push(Token::Punct(b'}'));
     Ok(())
 }
 
@@ -1199,19 +1326,59 @@ mod tests {
         Ok(())
     }
 
+    fn jsx_modules(text: &str) -> Result<Vec<String>> {
+        let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
+        Ok(modules.into_iter().collect())
+    }
+
     #[test]
-    fn a_call_named_in_a_file_without_jsx_text_is_no_reference() -> Result<()> {
+    fn a_call_in_a_comment_or_a_string_is_no_reference_beside_jsx() -> Result<()> {
         for text in [
             r#"// require.resolve("unused-package")"#,
             r#"const example = 'require.resolve("unused-package")';"#,
+            "const view = <p>ok</p>;\n// require.resolve(\"unused-package\")",
+            r#"const view = <p>it's</p>; /* require.resolve("unused-package") */"#,
+            r#"const view = <p>{/* require.resolve("unused-package") */}</p>;"#,
+            r#"const view = <p>{'require.resolve("unused-package")'}</p>;"#,
+            r#"const view = <p title='require.resolve("unused-package")'>ok</p>;"#,
+            r#"const view = <p>Call require.resolve("unused-package")</p>;"#,
+            r#"const id = <T,>(x: T) => <b>{x}</b>; // require.resolve("unused-package")"#,
+            r#"const id = <T extends A>(x: T) => <b>{x}</b>; // require.resolve("unused-package")"#,
+            r#"const less = a <b && c; const view = <p>ok</p>; // require.resolve("unused-package")"#,
         ] {
-            let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
-            assert_eq!(modules, BTreeSet::new(), "{text}");
+            assert_eq!(jsx_modules(text)?, [""; 0], "{text}");
         }
-        // The text around the call hides it from the first reading.
-        let text = r#"const a = <p>https://example.com {require.resolve("lib/after-text")}</p>;"#;
-        let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
-        assert_eq!(modules, BTreeSet::from(["lib/after-text".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn jsx_text_hides_no_reference() -> Result<()> {
+        for text in [
+            r#"const a = <p>https://example.com {require.resolve("lib")}</p>;"#,
+            r#"const a = <p>src/*.ts {require.resolve("lib")}</p>;"#,
+            "const a = <p>it's ` \"</p>;\nconst b = require.resolve('lib');",
+            r#"const a = <>it's <img alt="it's" />{ok && <b.c d:e-f {...g}>'{require.resolve("lib")}</b.c>}</>;"#,
+            r#"const a = <p on={() => <b>it's</b>}>'</p>, b = require.resolve("lib");"#,
+            r#"const a = `${<p>it's {require.resolve("lib")}</p>}`;"#,
+            r#"export default <p>// {require.resolve("lib")}</p>;"#,
+            r#"const a = () => <p>// {require.resolve("lib")}</p >;"#,
+        ] {
+            assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
+        }
+        Ok(())
+    }
+
+    /// What is no JSX to this reader must not hide a reference.
+    #[test]
+    fn a_reference_stays_where_the_jsx_cannot_be_read() -> Result<()> {
+        for text in [
+            r#"type F = <T>(x: T) => void; const a = <p>// {require.resolve("lib")}</p>;"#,
+            r#"const a = <List<Item> x={1}>// {require.resolve("lib")}</List>;"#,
+            r#"const a = <p /* it's */>// {require.resolve("lib")}</p>;"#,
+            r#"if (a) /[`]/.test(b); const c = <p>ok</p>; require.resolve("lib");"#,
+        ] {
+            assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
+        }
         Ok(())
     }
 
