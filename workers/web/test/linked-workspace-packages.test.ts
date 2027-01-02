@@ -547,19 +547,20 @@ const YARN_6_LOCK = JSON.stringify({
     ["num6@npm:is-number@^6.0.0", "is-number@npm:6.0.0", "6.0.0"],
     ["resolve@npm:^1.20.0", "resolve@npm:1.22.11", "1.22.11"],
     ["resolve@patch:resolve%40npm%3A%5E1.20.0#<builtin>", "resolve@patch:resolve%40npm%3A1.22.11#<builtin>&checksum=85ea", "1.22.11"],
-    ["odd@patch:odd%40npm%3A1.0.0#./odd.patch::parent=root@workspace:root", "odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=root@workspace:root", "1.0.0"],
+    ["odd@patch:odd%40npm%3A1.0.0#./odd.patch::parent=@fx/app@workspace:@fx/app", "odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=@fx/app@workspace:@fx/app", "1.0.0"],
+    ["odd@patch:odd%40npm%3A1.0.0#./odd.patch::parent=other@workspace:other", "odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=5678::parent=other@workspace:other", "1.0.0"],
     ["archive@file:archive.tgz::parent=root@workspace:root", "archive@file:archive.tgz#5ac1::parent=root@workspace:root", "0.0.0"],
   ].map(([key, resolution, version]) => [key, { checksum: null, resolution: { resolution, version } }])),
 }, null, 2);
 
 test("Yarn takes the entry of a yarn.lock in JSON that the range leads to", async (context) => {
-  const dependencies = { ms: "^2.1.0", num6: "npm:is-number@^6.0.0", resolve: "^1.20.0", odd: "patch:odd%40npm%3A1.0.0#./odd.patch" };
-  const fixture = { lock: YARN_6_LOCK, root: {}, app: { dependencies } };
+  const dependencies = { ms: "^2.1.0", num6: "npm:is-number@^6.0.0", resolve: "^1.20.0", odd: "patch:odd@npm%3A1.0.0#./odd.patch" };
+  const fixture = { lock: YARN_6_LOCK, root: {}, app: { name: "@fx/app", dependencies } };
   for (const [name, locator] of [
     ["ms", "yarn:ms@2.1.3#resolution:ms@npm:2.1.3"],
     ["num6", "yarn:num6@6.0.0#resolution:is-number@npm:6.0.0"],
     ["resolve", "yarn:resolve@1.22.11#resolution:resolve@patch:resolve%40npm%3A1.22.11#<builtin>&checksum=85ea"],
-    ["odd", "yarn:odd@1.0.0#resolution:odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=root@workspace:root"],
+    ["odd", "yarn:odd@1.0.0#resolution:odd@patch:odd%40npm%3A1.0.0#./odd.patch&checksum=1234::parent=@fx/app@workspace:@fx/app"],
   ] as const) assert.deepEqual(await selectYarn(context, name, fixture), placed(locator), name);
   const workspace = await discoverFixture(context, { lock: ["yarn.lock", YARN_6_LOCK] });
   assert.deepEqual(workspace.issues, []);
@@ -724,6 +725,9 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     // Yarn 4.19.0, with a file of the same name in two packages
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=a%40workspace%3Aa", "a"],
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%20%C3%A9-2bb8c6%40workspace%3Ab%20%C3%A9", "b"],
+    // The form of Yarn 6, with a patch of the package under its own one
+    ["acorn@patch:acorn%40npm%3A8.0.0#~/a.patch", "a.patch"],
+    ["acorn@patch:acorn%40patch%3Aacorn%2540npm%253A8.0.0%23~%2Fa.patch#<builtin>", "patched a.patch"],
   ] as const;
   const installs = yarnInstallsOf(entries.map(([descriptor, locator]) => [descriptor, { locator }]));
   const found = (name: string, range: string, origin: string) => (
@@ -735,6 +739,7 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
   // For every package, Yarn starts the path of a patch below its own one from the root.
   for (const origin of [".", "a"]) assert.equal(found("typescript", "patch:typescript@npm%3A5.4.5#./p.patch", origin), "patched p.patch");
   assert.equal(found("resolve", "patch:resolve@npm%3A1.22.14#./r.patch", "."), "patched r.patch");
+  for (const quoted of ["acorn%40npm%3A8.0.0", "acorn@npm%3A8.0.0"]) assert.equal(found("acorn", `patch:${quoted}#~/a.patch`, "."), "patched a.patch");
   // Yarn 4.19.0 names a package without a name after its directory.
   for (const [origin, locator] of [["a", "a"], ["b \u00E9", "b"], ["c", undefined], [".", undefined]] as const) {
     assert.equal(found("ms", "patch:ms@npm%3A2.1.3#./ms.patch", origin), locator, origin);

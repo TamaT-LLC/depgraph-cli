@@ -61,14 +61,32 @@ export function yarnDescriptors(name: string, range: string): string[] {
  * `origin`. Yarn names there where a relative path, such as one of a patch, starts.
  */
 export function yarnInstallDescriptors(name: string, { range, origin }: ResolvedRange): string[] {
-  return yarnDescriptors(name, range).flatMap((descriptor) => [descriptor, `${descriptor}${ORIGIN}${encodeURIComponent(origin)}`]);
+  return yarnDescriptors(name, range).map(canonicalDescriptor)
+    .flatMap((descriptor) => [descriptor, `${descriptor}${ORIGIN}${encodeURIComponent(origin)}`]);
 }
 
 const ORIGIN = "::locator=workspace:";
 
-/** Leaves the name of the workspace package out of a key, because Yarn makes one up where the manifest has none. */
-function withOrigin(descriptor: string): string {
-  return descriptor.replace(/::locator=[^:]*%40workspace%3A/u, ORIGIN);
+/**
+ * Leaves the name of the workspace package out of a key, because Yarn makes one
+ * up where the manifest has none. Of what a patch quotes, Yarn 2 to 4 encode
+ * less than Yarn 6, which still accepts their spelling in a manifest.
+ */
+function canonicalDescriptor(descriptor: string): string {
+  return descriptor
+    .replace(/::locator=[^:]*%40workspace%3A/u, ORIGIN)
+    .replace(/(?<=^.[^@]*@patch:)[^#]+/u, (source) => encodeURIComponent(decodedPatchSource(source)));
+}
+
+/** Yarn 6 names the workspace package where a relative path starts, as in `::parent=app@workspace:app`, and not its directory. */
+export function withParentDirectories<Install>(installs: ReadonlyMap<string, Install>, directories: ReadonlyMap<string, string>): Map<string, Install> {
+  return new Map([...installs].map(([descriptor, install]) => [
+    descriptor.replace(/::parent=(.+)@workspace:\1$/u, (parent, name: string) => {
+      const directory = directories.get(name);
+      return directory === undefined ? parent : `${ORIGIN}${encodeURIComponent(directory)}`;
+    }),
+    install,
+  ]));
 }
 
 /** What Yarn accepts: `parent/name`, each with an optional `@range` that has no `/`. It warns about any other pattern and ignores it. */
@@ -140,12 +158,12 @@ export function yarnInstallsOf<Install extends { readonly locator: string }>(ent
     const source = descriptor.match(BUILTIN_PATCH)?.groups?.source;
     return source === undefined ? [] : [[patchedDescriptor(source), install] as const];
   });
-  return new Map([...entries.map(([descriptor, install]) => [withOrigin(descriptor), install] as const), ...uniqueInstalls(patched)]);
+  return new Map([...entries.map(([descriptor, install]) => [canonicalDescriptor(descriptor), install] as const), ...uniqueInstalls(patched)]);
 }
 
 /** Two entries can quote the same range in two spellings. */
 function uniqueInstalls<Install extends { readonly locator: string }>(entries: readonly (readonly [string, Install])[]): (readonly [string, Install | undefined])[] {
-  return [...Map.groupBy(entries, ([descriptor]) => withOrigin(descriptor))]
+  return [...Map.groupBy(entries, ([descriptor]) => canonicalDescriptor(descriptor))]
     .map(([descriptor, group]) => [descriptor, new Set(group.map(([, { locator }]) => locator)).size === 1 ? group[0]![1] : undefined]);
 }
 
@@ -156,5 +174,9 @@ function patchedDescriptor(source: string): string {
 }
 
 function decodedPatchSource(source: string): string {
-  return source.replace(/%([\dA-F]{2})/giu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16)));
+  try {
+    return decodeURIComponent(source);
+  } catch {
+    return source;
+  }
 }

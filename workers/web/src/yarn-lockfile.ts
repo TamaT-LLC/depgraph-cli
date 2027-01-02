@@ -62,11 +62,9 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function yarnJsonEntry([key, entry]: [string, unknown]): YarnLockEntry[] {
+function yarnJsonEntry([descriptor, entry]: [string, unknown]): YarnLockEntry[] {
   const install = isJsonObject(entry) ? entry.resolution : null;
   if (!isJsonObject(install)) return [];
-  // Names the workspace package that a relative path starts from.
-  const descriptor = key.replaceAll(/::parent=[^,]*/gu, "");
   return [{ descriptor, version: text(install.version), resolution: text(install.resolution), resolved: "" }];
 }
 

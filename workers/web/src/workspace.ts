@@ -4,7 +4,7 @@ import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
 import { detectManager, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
-import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
+import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, withParentDirectories, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { parseYarnLock } from "./yarn-lockfile";
 import { unquoteLockScalar } from "./lock-scalar";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
@@ -1384,7 +1384,8 @@ function yarnEntryDescriptors(entryKey: string): string[] {
 
 /** An entry of a directory or a local archive holds no published package, whatever else its key lists. */
 function isLocalYarnEntry(entryKey: string): boolean {
-  return /@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey);
+  // Yarn 6 ends a relative path with the workspace package where it starts.
+  return /@(?:(?:file|link|portal|workspace):|\.{0,2}\/)/u.test(entryKey.replaceAll(/::parent=[^,]*/gu, ""));
 }
 
 function yarnEntryInstalls(entryKey: string, version: string, identity: string): [string, LockInstance][] {
@@ -1921,8 +1922,10 @@ async function yarnPlacedInstalls(root: string, settings: string | null, { yarnI
   const catalogs = parseYarnCatalogs(settings === null ? null : await readUtf8(root, path.join(root, settings)));
   // Yarn 4 writes 8 and later.
   const resolutions = { entries: objectEntries(manifests.get(".")?.resolutions), isRangeVerbatim: yarnLockVersion < 8 };
-  const lookup = yarnInstanceLookup(yarnInstalls, catalogs, resolutions);
-  return placedInstalls(lockedImporters(yarnManifests(manifests)), catalogs, lookup);
+  const importers = lockedImporters(yarnManifests(manifests));
+  const directories = new Map([...importers].map(([directory, { name }]) => [name, directory]));
+  const lookup = yarnInstanceLookup(withParentDirectories(yarnInstalls, directories), catalogs, resolutions);
+  return placedInstalls(importers, catalogs, lookup);
 }
 
 function yarnClassicInstalls(installs: YarnInstalls, manifests: ScopeManifests): PlacedInstalls {
