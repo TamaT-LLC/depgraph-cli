@@ -391,9 +391,13 @@ fn node_locations<'a>(
     Ok(locations)
 }
 
-/// The path of a package can name its directory, so only its manifest counts.
+/// The path of a package can name its directory, so only its manifest counts. The
+/// path of the standard library of Rust is not in the repository.
 fn node_location(node: &NodeRecord) -> Option<SourceLocation> {
     let property = |key: &str| node.properties.get(key)?.as_str();
+    if node.properties.get("bundled_sysroot") == Some(&json!(true)) {
+        return None;
+    }
     if matches!(node.kind.as_str(), "package" | "package_instance") {
         return file_location(property("manifest_path")?);
     }
@@ -434,12 +438,8 @@ fn evidence_location(
     })
 }
 
-/// How little a place says about the change. A build can name a file that it
+/// Where the evidence of a violation is. A build can name a file that it
 /// generated, so observations come after what was read from the source.
-fn evidence_rank(is_observed: bool, path: &str, changed_paths: &BTreeSet<&str>) -> (bool, bool) {
-    (is_observed, !changed_paths.contains(path))
-}
-
 fn boundary_location(
     evidence: &[PolicyEvidenceSpan],
     changed_paths: &BTreeSet<&str>,
@@ -454,7 +454,7 @@ fn boundary_location(
                 (span.end_line.into(), span.end_column.into()),
             )?;
             Some((
-                evidence_rank(is_observed, &span.path, changed_paths),
+                (is_observed, !changed_paths.contains(span.path.as_str())),
                 location,
             ))
         })
@@ -499,7 +499,8 @@ fn changed_location<'a>(
 }
 
 /// Where a dependency of each subject is written. `subjects_of` gives the
-/// subjects that an edge belongs to, each with the order of the edge in it.
+/// subjects that an edge belongs to, each with the order of the edge in it. What
+/// a build or a run observed does not count, because it can name generated files.
 fn evidence_locations<'a, Subject: Copy + Ord>(
     snapshot: &'a GraphSnapshot,
     changed_paths: &BTreeSet<&str>,
@@ -517,9 +518,10 @@ fn evidence_locations<'a, Subject: Copy + Ord>(
     let mut written = BTreeMap::new();
     for evidence in &snapshot.evidence {
         check_cancelled(is_cancelled)?;
+        let is_observed = matches!(evidence.kind.as_str(), "build" | "runtime");
         let Some(subjects) = edges
             .get(evidence.owner_id.as_str())
-            .filter(|_| evidence.owner_type == "edge")
+            .filter(|_| evidence.owner_type == "edge" && !is_observed)
         else {
             continue;
         };
@@ -530,10 +532,9 @@ fn evidence_locations<'a, Subject: Copy + Ord>(
         ) else {
             continue;
         };
-        let is_observed = matches!(evidence.kind.as_str(), "build" | "runtime");
         for &(subject, place) in subjects {
             let order = (
-                evidence_rank(is_observed, &evidence.path, changed_paths),
+                !changed_paths.contains(evidence.path.as_str()),
                 place,
                 evidence.path.as_str(),
                 evidence.start_line,
@@ -1138,12 +1139,15 @@ mod tests {
             json!({"target_kind": "bin", "src_path": "src/bin/tool.rs"}),
         ));
         after.nodes.push(node(
-            "external:Println",
-            "external_system",
-            json!({"exported": true, "external": true}),
+            "external:std",
+            "crate",
+            json!({
+                "exported": true, "bundled_sysroot": true,
+                "source_path": "rust-sysroot/library/std/src/lib.rs"
+            }),
         ));
         after.edges.extend([
-            edge("file:a", "external:Println"),
+            edge("file:a", "external:std"),
             edge("file:a", "file:b"),
             edge("package_instance:p", "package_instance:q"),
             edge("package_instance:q", "package_instance:p"),
@@ -1151,7 +1155,7 @@ mod tests {
         after.evidence = vec![
             evidence("file:a", "file:b", "src/a.js", 3),
             evidence("file:b", "file:a", "src/b.js", 1),
-            evidence("file:a", "external:Println", "src/a.js", 7),
+            evidence("file:a", "external:std", "src/a.js", 7),
         ];
         // A run has no place in the repository, and a build names its output.
         for (kind, path) in [("runtime", ""), ("build", "dist/a.js")] {
@@ -1195,7 +1199,7 @@ mod tests {
             locate("file:a", "src/a.js", &after),
             expect(&[
                 ("build_unit:added", "src/bin/tool.rs", None),
-                ("external:Println", "src/a.js", Some(7)),
+                ("external:std", "src/a.js", Some(7)),
                 ("file:a", "src/a.js", None),
                 ("file:a->file:b", "src/a.js", Some(3)),
                 (packages, "pkg/p/package.json", None),
@@ -1216,7 +1220,7 @@ mod tests {
         assert!(located.contains(&expect(&[("file:a", "go.mod", None)])[0]));
         after
             .evidence
-            .retain(|evidence| evidence.owner_id.ends_with("Println"));
+            .retain(|evidence| evidence.kind != "source" || evidence.owner_id.ends_with("std"));
         let located = locate("file:b", "src/b.js", &after);
         assert!(located.contains(&expect(&[("file:a->file:b", "src/b.js", None)])[0]));
     }
