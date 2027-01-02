@@ -8,6 +8,7 @@ import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFa
 import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
 import { globbedFiles, globCallOpenIndex, locateGlob, readGlobImport } from "./glob-imports";
 import { compareById } from "./ids";
+import { memoize } from "./memoize";
 import { NODE_BUILTIN_SPECIFIERS, nodeBuiltinLocator } from "./node-builtins";
 import { sourceSpan } from "./source-positions";
 import { parseStaticJsonc } from "./static-jsonc";
@@ -31,6 +32,7 @@ import {
   canNamePackage,
   selectPackageInstallCandidates,
   declaredLocalPath,
+  isPackageArchive,
   hasPackageName,
   owningPackage,
   packageAt,
@@ -2303,7 +2305,8 @@ function extensionlessFileCandidates(clean: string, includeDirectoryIndex: boole
   ];
 }
 
-function fileBaseCandidates(
+/** The files that a module path can name, the preferred one first. */
+export function fileBaseCandidates(
   base: string,
   includeDirectoryIndex = true,
   stripSpecifierSuffix = true,
@@ -2415,18 +2418,6 @@ async function probePackageAtNodeModules(
   const resolvedDir = await resolveConfinedPackageDir(root, packageDirectory);
   if (resolvedDir === null) return { lexicalBoundary: true, record: null };
   return { lexicalBoundary: true, record: await loadExternalPackageManifestAt(root, resolvedDir) };
-}
-
-function memoizeTarget<T>(
-  targetCache: Map<string, T>,
-  target: string,
-  compute: () => T,
-): T {
-  const existing = targetCache.get(target);
-  if (existing !== undefined) return existing;
-  const computed = compute();
-  targetCache.set(target, computed);
-  return computed;
 }
 
 function missingExternalTargetReason(exportsDefined: boolean): string {
@@ -2938,17 +2929,21 @@ export class ModuleResolver {
     const aliasPatterns = new Set([...new Set(projects.map(({ rules }) => rules))].flat().map(({ pattern }) => pattern));
     if (aliasPatterns.size > 0 && requests.length > 0) {
       const requestsBySpecifier = new Map<string, Set<string>>();
+      const inventoryFiles = new Map<string, { readonly file: string; readonly known: boolean }>();
+      const inventoryFile = (requested: string): { readonly file: string; readonly known: boolean } => {
+        const file = path.resolve(requested);
+        return { file, known: this.#fileSet.has(file) && isWithinRoot(this.#root, file) };
+      };
       for (const request of requests) {
-        const sourceFile = path.resolve(request.sourceFile);
+        const { file: sourceFile, known } = memoize(inventoryFiles, request.sourceFile, () => inventoryFile(request.sourceFile));
         if (
-          request.specifier === ""
+          !known
+          || request.specifier === ""
           || request.specifier.includes("*")
           || request.specifier.startsWith(".")
           || request.specifier.startsWith("/")
           || request.specifier.startsWith("node:")
           || nodeBuiltinLocator(request.specifier) !== null
-          || !this.#fileSet.has(sourceFile)
-          || !isWithinRoot(this.#root, sourceFile)
         ) continue;
         const sources = requestsBySpecifier.get(request.specifier) ?? new Set<string>();
         sources.add(sourceFile);
@@ -3390,7 +3385,7 @@ export class ModuleResolver {
     const subpath = subpathOf(specifier);
     const lookups = new Map<string, FileLookup>();
     const findFiles = (target: string): string[] => (
-      memoizeTarget(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
+      memoize(lookups, target, () => this.#packageFiles(record, target, typeOnly)).files
     );
     const selection = await packageEntrySelection(
       record.manifest,
@@ -3413,13 +3408,13 @@ export class ModuleResolver {
 
   /**
    * A local dependency can declare a package of the repository that the scan does
-   * not know, for example `link:../lib/dist` before a build. `workspace:` always
-   * does; a path can lead out of the repository or to an archive.
+   * not know, for example `link:../lib/dist` before a build. A name after
+   * `workspace:` always does; a path can lead out of the repository or to an archive.
    */
   #declaresRepositoryPackage(owner: PackageRecord, declared: string): boolean {
-    if (declared.startsWith("workspace:")) return true;
     const target = declaredLocalPath(owner, declared);
-    return target !== undefined && (isWithinRoot(this.#root, target) && !/\.(?:tgz|tar|tar\.gz)$/iu.test(target));
+    if (target === undefined) return declared.startsWith("workspace:");
+    return isWithinRoot(this.#root, target) && !isPackageArchive(target);
   }
 
   /** Where the targets of a resolution lead when all of them are dropped. */
@@ -3735,7 +3730,7 @@ export class ModuleResolver {
       return null;
     };
     const resolveRootTarget = (target: string): Promise<string | null> => (
-      memoizeTarget(targetCache, target, () => resolveTarget(target))
+      memoize(targetCache, target, () => resolveTarget(target))
     );
     const selection = await packageEntrySelection(
       record.manifest,
@@ -3891,7 +3886,7 @@ export class ModuleResolver {
             }];
         for (const instance of instances) {
           byLocator.set(instance.locator, {
-            target: { kind: "external_package", name: packageName, version: instance.version, locator: instance.locator },
+            target: { kind: "external_package", name: instance.name ?? packageName, version: instance.version, locator: instance.locator },
             condition: entry.files.condition ?? WEB_CONDITION,
             reason: entry.files.reason ?? (entry.record.version === null ? "external_package_version_unproven" : null),
             conditionNames: entry.files.conditionNames,
@@ -3950,7 +3945,7 @@ export class ModuleResolver {
       precision: instances.length === 1 ? "heuristic" : "overapprox",
       targets: instances.map((instance) => ({
         kind: "external_package" as const,
-        name: packageName,
+        name: instance.name ?? packageName,
         version: instance.version,
         locator: instance.locator,
       })),
@@ -3992,7 +3987,7 @@ export class ModuleResolver {
         };
     };
     const targetCache = new Map<string, Promise<Resolution>>();
-    const resolveTarget = (target: string): Promise<Resolution> => memoizeTarget(targetCache, target, async () => (
+    const resolveTarget = (target: string): Promise<Resolution> => memoize(targetCache, target, async () => (
       target.startsWith("./")
         ? resolveOwnFile(target)
         : await this.#resolve(
@@ -4326,7 +4321,7 @@ export class ModuleResolver {
         precision: "heuristic",
         targets: [],
         reason: unresolvedReason(selectionReason),
-        unlocated: this.#declaresRepositoryPackage(owner, declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
+        unlocated: this.#declaresRepositoryPackage(owner, selection.lockedLink ?? declared ?? "") ? UNKNOWN_TARGETS : NO_UNLOCATED_TARGETS,
       };
     }
     const resolutions: Resolution[] = [];

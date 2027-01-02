@@ -8,7 +8,7 @@
 use crate::{
     ADAPTER_VERSION, EXTRACTOR as SOURCE_EXTRACTOR, RUST_ANALYZER_CRATE_VERSION,
     RUST_ANALYZER_REVISION, RUST_SYSROOT_COMPONENT_VERSION,
-    hir_project::SafeProjectModel,
+    hir_project::{ExternalCrateKind, SafeProjectModel},
     scanner::OccurrenceIndex,
     source::{
         CallOccurrenceKey, CallSyntaxKind, Occurrence, SourceSpan, TypeUseContext,
@@ -18,7 +18,9 @@ use crate::{
 use anyhow::{Result, bail};
 use depgraph_protocol::{
     Condition, DependencySite, Evidence, EvidenceKind, EvidencePropertyDefaults, GraphEdge,
-    GraphNode, Phase, Precision, Properties, ResolutionStatus, stable_id_from_value,
+    GraphNode, Phase, Precision, Properties, ResolutionStatus, SourceSpan as IdentitySpan,
+    parallel::both, semantic_definition_relation_id, semantic_edge_id, semantic_site_id,
+    stable_id_from_value,
 };
 use ra_ap_hir::{
     Adt, AsAssocItem, AssocItem, AssocItemContainer, CallableKind, Crate, GenericDef, GenericParam,
@@ -40,6 +42,7 @@ const EXTRACTOR: &str = "rust-analyzer-hir";
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticCrateContext {
     pub package_locator: String,
+    pub is_in_primary_workspace: bool,
     pub module_nodes: BTreeMap<Vec<String>, String>,
     pub ambiguous_module_paths: BTreeSet<Vec<String>>,
     pub cfg: Vec<String>,
@@ -389,6 +392,15 @@ impl SourceLocation {
         }
     }
 
+    fn span(&self) -> IdentitySpan {
+        IdentitySpan {
+            start_line: self.start_line,
+            start_column: self.start_column,
+            end_line: self.end_line,
+            end_column: self.end_column,
+        }
+    }
+
     fn as_value(&self) -> Value {
         json!({
             "start_line": self.start_line,
@@ -409,19 +421,19 @@ struct Extractor<'a> {
     paths_by_file: BTreeMap<u32, String>,
     crate_keys_by_base: HashMap<ra_ap_ide_db::base_db::Crate, String>,
     sysroot_crates_by_base: HashMap<ra_ap_ide_db::base_db::Crate, String>,
-    nodes: BTreeMap<String, GraphNode>,
-    edges: BTreeMap<String, GraphEdge>,
-    sites: BTreeMap<String, DependencySite>,
+    nodes: HashMap<String, GraphNode>,
+    edges: HashMap<String, GraphEdge>,
+    sites: HashMap<String, DependencySite>,
     refined_use_keys: BTreeSet<UseOccurrenceKey>,
     refined_type_use_keys: BTreeSet<TypeUseOccurrenceKey>,
     refined_call_keys: BTreeSet<CallOccurrenceKey>,
-    node_ids: HashMap<Definition, String>,
+    node_ids: HashMap<Definition<'a>, String>,
     /// Lazily materialized bundled sysroot definitions are kept separate from
     /// `node_ids`/`resolvers` so merging definition extraction and dependency
     /// emission into a single pass per file never leaks sysroot entries into
     /// local type/generic-instance resolution.
-    sysroot_node_ids: HashMap<Definition, String>,
-    resolvers: HashMap<Definition, String>,
+    sysroot_node_ids: HashMap<Definition<'a>, String>,
+    resolvers: HashMap<Definition<'a>, String>,
     impl_ids: HashMap<Impl, String>,
     impl_resolvers: HashMap<Impl, String>,
     has_local_generic_defs: bool,
@@ -433,7 +445,7 @@ struct Extractor<'a> {
     closure_nodes_by_callable: BTreeMap<String, String>,
     deferred_closure_calls: Vec<DeferredClosureCall>,
     generic_instances_by_range: HashMap<(u32, TextRange), String>,
-    fn_pointer_targets: HashMap<ra_ap_hir::Local, CallCandidateSet>,
+    fn_pointer_targets: HashMap<ra_ap_hir::Local<'a>, CallCandidateSet>,
     closed_trait_cache: HashMap<(ra_ap_hir::Trait, ra_ap_hir::Function), ClosedTraitOutcome>,
     issues: BTreeMap<(String, Option<String>, String), SemanticIssue>,
 }
@@ -539,6 +551,9 @@ pub(crate) fn extract_semantic_delta(
         .collect();
     let mut external_crates: HashMap<String, HashMap<String, String>> = HashMap::new();
     for external in &model.snapshot().externals {
+        if external.kind == ExternalCrateKind::LeftOutPackage {
+            continue;
+        }
         let kind = serde_json::to_value(external.kind)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -577,9 +592,9 @@ pub(crate) fn extract_semantic_delta(
         paths_by_file,
         crate_keys_by_base,
         sysroot_crates_by_base,
-        nodes: BTreeMap::new(),
-        edges: BTreeMap::new(),
-        sites: BTreeMap::new(),
+        nodes: HashMap::new(),
+        edges: HashMap::new(),
+        sites: HashMap::new(),
         refined_use_keys: BTreeSet::new(),
         refined_type_use_keys: BTreeSet::new(),
         refined_call_keys: BTreeSet::new(),
@@ -602,10 +617,22 @@ pub(crate) fn extract_semantic_delta(
         issues: BTreeMap::new(),
     };
     attach_db(db, || extractor.extract())?;
+    let object_count = extractor.nodes.len() + extractor.edges.len() + extractor.sites.len();
+    let (nodes, (edges, sites)) = both(
+        object_count,
+        || in_id_order(extractor.nodes),
+        || {
+            both(
+                object_count,
+                || in_id_order(extractor.edges),
+                || in_id_order(extractor.sites),
+            )
+        },
+    );
     Ok(SemanticDelta {
-        nodes: extractor.nodes.into_values().collect(),
-        edges: extractor.edges.into_values().collect(),
-        sites: extractor.sites.into_values().collect(),
+        nodes,
+        edges,
+        sites,
         refined_use_keys: extractor.refined_use_keys,
         refined_type_use_keys: extractor.refined_type_use_keys,
         refined_call_keys: extractor.refined_call_keys,
@@ -613,7 +640,13 @@ pub(crate) fn extract_semantic_delta(
     })
 }
 
-impl Extractor<'_> {
+fn in_id_order<T>(objects: HashMap<String, T>) -> Vec<T> {
+    let mut objects = objects.into_iter().collect::<Vec<_>>();
+    objects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    objects.into_iter().map(|(_, object)| object).collect()
+}
+
+impl<'db> Extractor<'db> {
     fn extract(&mut self) -> Result<()> {
         let ambiguous_modules: Vec<_> = self
             .contexts
@@ -1264,7 +1297,7 @@ impl Extractor<'_> {
         let mut unambiguous_files = Vec::new();
         for (raw_file_id, path) in files {
             let file_id = FileId::from_raw(raw_file_id);
-            let modules: Vec<_> = self
+            let mut modules: Vec<_> = self
                 .sema
                 .file_to_module_defs(file_id)
                 .filter(|module| {
@@ -1272,15 +1305,27 @@ impl Extractor<'_> {
                         .contains_key(&module.krate(self.db).base())
                 })
                 .collect();
+            if modules.len() > 1 {
+                // A `#[path]` in another workspace must not change what is
+                // known of the primary one.
+                modules.retain(|module| {
+                    self.crate_keys_by_base
+                        .get(&module.krate(self.db).base())
+                        .and_then(|key| self.contexts.get(key))
+                        .is_some_and(|context| context.is_in_primary_workspace)
+                });
+                let reason = if modules.len() == 1 {
+                    "local/reference HIR identity was only emitted for the primary workspace because other workspaces also include the file"
+                } else {
+                    "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
+                };
+                self.issue(
+                    "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS",
+                    Some(path.clone()),
+                    reason.into(),
+                );
+            }
             if modules.len() != 1 {
-                if modules.len() > 1 {
-                    self.issue(
-                        "RUST_HIR_SOURCE_CONTEXT_AMBIGUOUS",
-                        Some(path),
-                        "local/reference HIR identity was not emitted because the file belongs to multiple module or crate instances"
-                            .into(),
-                    );
-                }
                 continue;
             }
             let module = modules.into_iter().next().expect("one module");
@@ -3014,7 +3059,7 @@ impl Extractor<'_> {
         Some(node_id)
     }
 
-    fn enclosing_semantic_definition(&self, node: &SyntaxNode) -> Option<Definition> {
+    fn enclosing_semantic_definition(&self, node: &SyntaxNode) -> Option<Definition<'db>> {
         for ancestor in node.ancestors().skip(1) {
             if let Some(parameter) = ast::TypeParam::cast(ancestor.clone()) {
                 return self
@@ -3077,7 +3122,7 @@ impl Extractor<'_> {
         site_kind: &str,
         specifier: &str,
         location: &SourceLocation,
-        per_namespace: Option<PathResolutionPerNs>,
+        per_namespace: Option<PathResolutionPerNs<'db>>,
     ) -> Result<(SemanticResolution, Vec<String>)> {
         let Some(per_namespace) = per_namespace else {
             return Ok((
@@ -3169,7 +3214,7 @@ impl Extractor<'_> {
         &mut self,
         crate_key: &str,
         specifier: &str,
-        resolution: PathResolution,
+        resolution: PathResolution<'db>,
     ) -> Result<ClassifiedTarget> {
         match resolution {
             PathResolution::Def(ModuleDef::BuiltinType(builtin)) => {
@@ -3223,7 +3268,7 @@ impl Extractor<'_> {
         crate_key: &str,
         specifier: &str,
         target_kind: &str,
-        definition: Definition,
+        definition: Definition<'db>,
     ) -> Result<ClassifiedTarget> {
         if let Some(node_id) = self
             .node_ids
@@ -3275,7 +3320,7 @@ impl Extractor<'_> {
     fn ensure_sysroot_target(
         &mut self,
         sysroot_name: &str,
-        definition: Definition,
+        definition: Definition<'db>,
     ) -> Result<ClassifiedTarget> {
         let location = self.definition_location(definition).or_else(|| {
             matches!(
@@ -3949,16 +3994,13 @@ impl Extractor<'_> {
             properties: Properties::new(),
         };
         let evidence = vec![primary, supporting];
-        let site_id = stable_id_from_value(
-            "site",
-            &json!({
-                "condition": condition,
-                "kind": site_kind,
-                "path": location.path,
-                "profile_id": self.profile_id,
-                "source": source,
-                "span": location.as_value(),
-            }),
+        let site_id = semantic_site_id(
+            &condition,
+            site_kind,
+            &location.path,
+            self.profile_id,
+            source,
+            location.span(),
         );
         let site = DependencySite {
             id: site_id.clone(),
@@ -3981,14 +4023,7 @@ impl Extractor<'_> {
 
         let mut edges = Vec::with_capacity(resolution.target_ids.len());
         for target in &resolution.target_ids {
-            let edge_id = stable_id_from_value(
-                "edge",
-                &json!({
-                    "kind": edge_kind,
-                    "site_id": site_id,
-                    "target": target,
-                }),
-            );
+            let edge_id = semantic_edge_id(edge_kind, &site_id, target);
             let edge = GraphEdge {
                 id: edge_id.clone(),
                 source: source.into(),
@@ -4024,7 +4059,7 @@ impl Extractor<'_> {
         &mut self,
         crate_key: &str,
         file_id: FileId,
-        local: ra_ap_hir::Local,
+        local: ra_ap_hir::Local<'db>,
     ) -> Result<()> {
         let primary_source = local.primary_source(self.db).source;
         let range = primary_source
@@ -4117,6 +4152,10 @@ impl Extractor<'_> {
             // declarations and must not become synthetic function instances.
             return Ok(());
         };
+        let types = substitution.types(self.db);
+        if self.dispatches_through_trait_object(origin, &types) {
+            return Ok(());
+        }
         if self.generic_has_const_parameters(generic_origin) {
             // GenericSubstitution::types intentionally omits const arguments;
             // emitting an exact instance would therefore collapse identities.
@@ -4156,8 +4195,7 @@ impl Extractor<'_> {
             };
             owner_id
         };
-        let type_arguments: Vec<_> = substitution
-            .types(self.db)
+        let type_arguments: Vec<_> = types
             .into_iter()
             .map(|(name, ty)| {
                 let canonical = self.canonical_type(ty);
@@ -4290,7 +4328,35 @@ impl Extractor<'_> {
         self.add_relation(crate_key, "instantiates", &owner_id, &node_id, evidence)
     }
 
-    fn enclosing_item(&self, name_ref: &ast::NameRef) -> Option<Definition> {
+    /// A method called on `dyn Trait` is chosen at run time. Its substitution
+    /// has the trait object as the implicit `Self`, but the call does not
+    /// instantiate the trait method.
+    fn dispatches_through_trait_object(
+        &self,
+        origin: Definition<'db>,
+        types: &[(ra_ap_hir::Symbol, Type<'db>)],
+    ) -> bool {
+        let Definition::Function(function) = origin else {
+            return false;
+        };
+        let Some(declaring_trait) = function
+            .as_assoc_item(self.db)
+            .and_then(|item| item.container_trait(self.db))
+        else {
+            return false;
+        };
+        types
+            .iter()
+            .find(|(name, _)| name.as_str() == "Self")
+            .and_then(|(_, self_type)| self_type.as_dyn_trait())
+            .is_some_and(|object_trait| {
+                object_trait
+                    .all_supertraits(self.db)
+                    .contains(&declaring_trait)
+            })
+    }
+
+    fn enclosing_item(&self, name_ref: &ast::NameRef) -> Option<Definition<'db>> {
         for node in name_ref.syntax().ancestors().skip(1) {
             if let Some(function) = ast::Fn::cast(node.clone()) {
                 return self.sema.to_fn_def(&function).map(Definition::Function);
@@ -4354,7 +4420,7 @@ impl Extractor<'_> {
     fn emit_named_symbol(
         &mut self,
         crate_key: &str,
-        definition: Definition,
+        definition: Definition<'db>,
         owner_id: &str,
         symbol_kind: &str,
         resolver: String,
@@ -4413,7 +4479,7 @@ impl Extractor<'_> {
     fn emit_named_type(
         &mut self,
         crate_key: &str,
-        definition: Definition,
+        definition: Definition<'db>,
         owner_id: &str,
         type_kind: &str,
         resolver: String,
@@ -4480,24 +4546,16 @@ impl Extractor<'_> {
             value: Value::String(crate_key.into()),
         }
         .canonicalize();
-        let span = json!({
-            "start_line": evidence.start_line.expect("semantic evidence start line"),
-            "start_column": evidence.start_column.expect("semantic evidence start column"),
-            "end_line": evidence.end_line.expect("semantic evidence end line"),
-            "end_column": evidence.end_column.expect("semantic evidence end column"),
-        });
+        let span = IdentitySpan::of_evidence(&evidence).expect("semantic evidence span");
         let path = evidence.path.as_deref().expect("semantic evidence path");
-        let id = stable_id_from_value(
-            "edge",
-            &json!({
-                "condition": condition,
-                "kind": kind,
-                "profile_id": self.profile_id,
-                "source": source,
-                "target": target,
-                "path": path,
-                "span": span,
-            }),
+        let id = semantic_definition_relation_id(
+            &condition,
+            kind,
+            path,
+            self.profile_id,
+            source,
+            span,
+            target,
         );
         let edge = GraphEdge {
             id: id.clone(),
@@ -4853,11 +4911,9 @@ pub(crate) fn hir_evidence_property_defaults() -> EvidencePropertyDefaults {
     }
 }
 
-fn properties(value: Value) -> Properties {
-    value
-        .as_object()
-        .expect("properties must be a JSON object")
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
+pub(crate) fn properties(value: Value) -> Properties {
+    let Value::Object(properties) = value else {
+        panic!("properties must be a JSON object");
+    };
+    properties.into_iter().collect()
 }

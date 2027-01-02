@@ -1,9 +1,12 @@
 //! Normalize validated source-batch streams before joining their graph records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Context, Result, ensure};
-use depgraph_protocol::stable_id_from_value;
+use depgraph_protocol::{JsonKind, JsonRef, JsonTape, stable_id_from_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,7 +32,6 @@ const TYPESCRIPT_PROJECT_METADATA_KEYS: [&str; 8] = [
 /// logical unit and stage, independently of batching and execution order.
 /// Worker-provided aliases are checked against the adapter's identity contract.
 /// Ingestion applies [`SourceBatchAliases`] pass by pass instead.
-#[cfg(test)]
 pub(crate) fn normalize_source_batch_profiles(events: &mut [Value]) -> Result<()> {
     let Some(aliases) = SourceBatchAliases::collect(events.iter())? else {
         return Ok(());
@@ -110,6 +112,36 @@ impl SourceBatchAliases {
             aliases,
             web_profiles,
         }))
+    }
+
+    /// The JSON text that [`Self::normalize`] turns a graph event into, without
+    /// building its value. `None` when only `normalize` can tell: for nodes
+    /// that may be shared, and for text that `tape` refuses.
+    pub(crate) fn normalized_graph_event<'a>(
+        &self,
+        event_json: &'a str,
+        is_node: bool,
+        tape: &mut JsonTape,
+    ) -> Option<Cow<'a, str>> {
+        if is_node && !self.web_profiles.is_empty() {
+            return None;
+        }
+        let mut normalized = String::new();
+        let mut copied = 0;
+        visit_profile_references(tape.parse(event_json)?, &mut |reference| {
+            let logical = reference.as_str().and_then(|wire| self.aliases.get(&*wire));
+            if let Some(logical) = logical {
+                let range = reference.range();
+                normalized.push_str(&event_json[copied..range.start]);
+                normalized.push_str(&json!(logical).to_string());
+                copied = range.end;
+            }
+        });
+        if copied == 0 {
+            return Some(Cow::Borrowed(event_json));
+        }
+        normalized.push_str(&event_json[copied..]);
+        Some(Cow::Owned(normalized))
     }
 
     pub(crate) fn normalize(&self, event: &mut Value) -> Result<()> {
@@ -546,29 +578,39 @@ fn adopt_known_profile_metadata(previous: &Value, incoming: &mut Value, key: &st
     Ok(())
 }
 
+/// What the member of an object with a certain key refers to.
+#[derive(Clone, Copy)]
+enum ProfileReference {
+    One,
+    Many,
+}
+
+fn profile_reference(key: &str) -> Option<ProfileReference> {
+    match key {
+        "profile_id" | "parent_profile_id" => Some(ProfileReference::One),
+        "profile_ids" | "participating_profile_ids" => Some(ProfileReference::Many),
+        _ => None,
+    }
+}
+
 fn rewrite_profile_references(value: &mut Value, aliases: &BTreeMap<String, String>) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                rewrite_profile_references(value, aliases);
-            }
+    let rewrite = |id: &mut Value| {
+        if let Some(logical) = id.as_str().and_then(|wire| aliases.get(wire)) {
+            *id = json!(logical);
         }
+    };
+    match value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| rewrite_profile_references(value, aliases)),
         Value::Object(values) => {
             for (key, value) in values {
-                if matches!(key.as_str(), "profile_id" | "parent_profile_id") {
-                    if let Some(logical) = value.as_str().and_then(|wire| aliases.get(wire)) {
-                        *value = json!(logical);
+                match profile_reference(key) {
+                    Some(ProfileReference::One) => rewrite(value),
+                    Some(ProfileReference::Many) => {
+                        value.as_array_mut().into_iter().flatten().for_each(rewrite);
                     }
-                } else if matches!(key.as_str(), "profile_ids" | "participating_profile_ids") {
-                    if let Some(ids) = value.as_array_mut() {
-                        for id in ids {
-                            if let Some(logical) = id.as_str().and_then(|wire| aliases.get(wire)) {
-                                *id = json!(logical);
-                            }
-                        }
-                    }
-                } else {
-                    rewrite_profile_references(value, aliases);
+                    None => rewrite_profile_references(value, aliases),
                 }
             }
         }
@@ -576,10 +618,28 @@ fn rewrite_profile_references(value: &mut Value, aliases: &BTreeMap<String, Stri
     }
 }
 
+/// Visits, in text order, the strings that [`rewrite_profile_references`]
+/// looks up.
+fn visit_profile_references(value: JsonRef<'_, '_>, visit: &mut impl FnMut(JsonRef<'_, '_>)) {
+    for child in value.children() {
+        // The key of an array item is empty, which names no profile.
+        match profile_reference(child.key()) {
+            Some(ProfileReference::One) => visit(child),
+            Some(ProfileReference::Many) => {
+                if child.kind() == JsonKind::Array {
+                    child.children().for_each(&mut *visit);
+                }
+            }
+            None => visit_profile_references(child, visit),
+        }
+    }
+}
+
 /// Merge attestations carried by different slices of one logical profile. All
-/// known configuration and identity fields must remain identical. Bounded
-/// failure fallbacks are treated as unknown, while incomplete attestations in
-/// either slice remain incomplete after joining.
+/// known configuration and identity fields must remain identical, except that
+/// Web slices contribute the frameworks they detected. Bounded failure
+/// fallbacks are treated as unknown, while incomplete attestations in either
+/// slice remain incomplete after joining.
 pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> Result<()> {
     ensure!(
         previous["properties"]["analysis_unit_contract"] == V2
@@ -622,6 +682,10 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
         "typescript_path_mappings",
         "typescript_standard_library_files",
     ];
+    // Each Web slice names only the frameworks of its own ledger, so a slice
+    // without routes lists fewer than its siblings.
+    let has_ledger = |profile: &Value| profile["properties"].get(OBSERVATIONS[2]).is_some();
+    let joins_framework_features = has_ledger(previous) && has_ledger(incoming);
     let mut left_axes = previous.clone();
     let mut right_axes = incoming.clone();
     for profile in [&mut left_axes, &mut right_axes] {
@@ -641,6 +705,9 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
             properties.remove(key);
         }
         properties.remove(TYPESCRIPT_PROJECT_METADATA_AVAILABLE);
+        if joins_framework_features {
+            remove_profile_field(profile, "features");
+        }
     }
     for key in ["features", "package_manager", "lockfile"] {
         if failed_project_metadata_fallback(previous, key, &previous_metadata)
@@ -671,6 +738,15 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
             properties.insert(key.into(), value);
         }
         return Ok(());
+    }
+    if joins_framework_features {
+        let features = [&previous["features"], &incoming["features"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        incoming["features"] = json!(features);
     }
     let left = &previous["properties"];
     let right = &incoming["properties"];
@@ -920,15 +996,17 @@ pub(crate) fn merge_logical_profile(previous: &Value, incoming: &mut Value) -> R
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FrameworkLedgerEntry {
+pub(crate) struct FrameworkLedgerEntry {
     framework: String,
     required_capabilities: BTreeSet<String>,
     emitted_capabilities: BTreeSet<String>,
     status: String,
-    reasons: BTreeSet<String>,
+    pub(crate) reasons: BTreeSet<String>,
 }
 
-fn parse_framework_ledger(value: &Value) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
+pub(crate) fn parse_framework_ledger(
+    value: &Value,
+) -> Result<BTreeMap<String, FrameworkLedgerEntry>> {
     let text = value.as_str().context("framework ledger is missing")?;
     let entries: Vec<FrameworkLedgerEntry> = serde_json::from_str(text)?;
     let mut result = BTreeMap::new();
@@ -1028,6 +1106,69 @@ fn merge_coverage(target: &mut Value, incoming: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_event_text_is_normalized_like_its_value() -> Result<()> {
+        let aliases = SourceBatchAliases {
+            aliases: BTreeMap::from([
+                ("wire".to_owned(), "logical".to_owned()),
+                (
+                    "wire \"two\"".to_owned(),
+                    "logical \"two\" \u{3042}".to_owned(),
+                ),
+            ]),
+            web_profiles: BTreeSet::from(["logical".to_owned()]),
+        };
+        let mut tape = JsonTape::default();
+        let ids = [
+            json!("wire"),
+            json!("wire \"two\""),
+            json!("other"),
+            json!(null),
+            json!(["wire", "other", 3, ["wire"], {"profile_id":"wire"}]),
+            json!({"profile_id":"wire"}),
+        ];
+        let mut normalized = 0;
+        for key in [
+            "profile_id",
+            "parent_profile_id",
+            "profile_ids",
+            "participating_profile_ids",
+            "profile",
+        ] {
+            assert_eq!(profile_reference(key).is_some(), key != "profile");
+            for id in &ids {
+                for event in [
+                    json!({"event":"dependency_site","site":{"id":"s",key:id,"z":[{key:id}, 1]}}),
+                    json!({"event":"edge_upsert",key:id,"edge":{"condition":{"any":[[{key:id}]]}}}),
+                    json!({"event":"diagnostic","diagnostic":{"message":"\u{1}wire","a":{},key:id}}),
+                ] {
+                    let text = event.to_string();
+                    let found = aliases
+                        .normalized_graph_event(&text, false, &mut tape)
+                        .expect("text written by serde_json");
+                    let mut expected = event.clone();
+                    aliases.normalize(&mut expected)?;
+                    assert_eq!(found, expected.to_string());
+                    normalized += usize::from(expected != event);
+                }
+            }
+        }
+        assert!(normalized > 20, "{normalized}");
+        // Shared nodes also gain memberships, and other text has to be parsed.
+        let node = json!({"event":"node_upsert","node":{"id":"n"}}).to_string();
+        assert!(
+            aliases
+                .normalized_graph_event(&node, true, &mut tape)
+                .is_none()
+        );
+        assert!(
+            aliases
+                .normalized_graph_event("{ }", false, &mut tape)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn syntax_parser_sizes_do_not_change_logical_profiles() -> Result<()> {
@@ -1229,6 +1370,64 @@ mod tests {
         assert_eq!(
             joined["properties"]["web_framework_completeness_status"],
             "complete"
+        );
+        let slice = |frameworks: &[&str]| {
+            let ledger = frameworks
+                .iter()
+                .map(|framework| {
+                    json!({
+                        "framework":framework, "required_capabilities":[framework],
+                        "emitted_capabilities":[framework], "status":"complete", "reasons":[],
+                    })
+                })
+                .collect::<Vec<_>>();
+            let (status, completeness) = if frameworks.is_empty() {
+                ("not-emitted", "not-detected")
+            } else {
+                ("emitted", "complete")
+            };
+            let mut slice = profile(status, completeness, json!(ledger));
+            slice["features"] = json!(frameworks);
+            slice
+        };
+        let expected = slice(&["astro", "next"]);
+        let (astro, next, plain) = (slice(&["astro"]), slice(&["next"]), slice(&[]));
+        for order in [
+            [&next, &plain, &astro],
+            [&astro, &next, &plain],
+            [&plain, &astro, &next],
+        ] {
+            let mut joined = order[0].clone();
+            for incoming in &order[1..] {
+                let mut incoming = (*incoming).clone();
+                merge_logical_profile(&joined, &mut incoming)?;
+                joined = incoming;
+            }
+            assert_eq!(joined["features"], expected["features"]);
+            for key in [
+                "web_framework_semantic_status",
+                "web_framework_completeness_status",
+                "web_framework_completeness_ledger",
+            ] {
+                assert_eq!(
+                    joined["properties"][key], expected["properties"][key],
+                    "{key}"
+                );
+            }
+        }
+        let without_ledger = |frameworks: &[&str]| {
+            let mut slice = slice(frameworks);
+            slice["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("web_framework_completeness_ledger");
+            slice
+        };
+        let error = merge_logical_profile(&without_ledger(&["next"]), &mut without_ledger(&[]))
+            .expect_err("features without a ledger are configuration");
+        assert!(
+            error.to_string().contains("configuration changed"),
+            "{error}"
         );
         let mut forward = incomplete.clone();
         merge_logical_profile(&complete, &mut forward)?;

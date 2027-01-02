@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ops::Range,
+};
 
-use depgraph_store::{GraphSnapshot, NodeRecord};
+use depgraph_protocol::parallel::map_ahead;
+use depgraph_store::{EdgeEndpoints, GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use super::contract::{
@@ -198,9 +202,10 @@ pub fn score_hotspots_cancellable(
     availability: HotspotLayerAvailability,
     maximum_subjects: usize,
     maximum_work: usize,
-    is_cancelled: impl FnMut() -> bool,
+    mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
-    score_hotspots_filtered_cancellable(
+    let ranked = rank_hotspots(
+        &snapshot.nodes,
         snapshot,
         weights,
         churn,
@@ -209,13 +214,56 @@ pub fn score_hotspots_cancellable(
         maximum_subjects,
         maximum_work,
         |_, _| true,
-        is_cancelled,
-    )
+        &mut is_cancelled,
+    )?;
+    let ids = ranked.ids(&mut is_cancelled)?;
+    ranked.findings(&ids, 0..ranked.len(), is_cancelled)
 }
 
+/// The edges that decide the fan, reverse-impact and runtime layers.
+pub(crate) trait HotspotEdges {
+    /// The source and the target of every edge, and whether its phase is
+    /// `runtime`. They come by their IDs, because the order decides how much
+    /// work they count.
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)>;
+}
+
+impl HotspotEdges for GraphSnapshot {
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
+        self.edges
+            .iter()
+            .map(|edge| (&*edge.source, &*edge.target, edge.phase == "runtime"))
+    }
+}
+
+impl HotspotEdges for EdgeEndpoints {
+    fn endpoints(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
+        self.iter()
+    }
+}
+
+/// Subjects by descending score, which become findings only on demand.
+pub(crate) struct RankedHotspots<'a> {
+    subjects: Vec<ScoredSubject<'a>>,
+    weights: HotspotWeights,
+    availability: HotspotLayerAvailability,
+    blockers: Vec<FindingBlocker>,
+    pub(crate) confidence: Confidence,
+}
+
+struct ScoredSubject<'a> {
+    node: &'a NodeRecord,
+    scores: HotspotLayerScores,
+    raw: [u64; 5],
+    path: Option<String>,
+}
+
+/// Scores the nodes of the [`HOTSPOT_SUBJECT_KINDS`] among `nodes`, and ranks
+/// those that `keep_subject` accepts.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_hotspots_filtered_cancellable(
-    snapshot: &GraphSnapshot,
+pub(crate) fn rank_hotspots<'a>(
+    nodes: &'a [NodeRecord],
+    edges: &impl HotspotEdges,
     weights: HotspotWeights,
     churn: &BTreeMap<String, u64>,
     runtime: &BTreeMap<String, u64>,
@@ -224,14 +272,14 @@ pub(crate) fn score_hotspots_filtered_cancellable(
     maximum_work: usize,
     mut keep_subject: impl FnMut(&str, Option<&str>) -> bool,
     mut is_cancelled: impl FnMut() -> bool,
-) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
+) -> Result<RankedHotspots<'a>, HotspotAnalysisError> {
     weights
         .validate()
         .map_err(|_| HotspotAnalysisError::InvalidInput)?;
     let mut work = HotspotWork::new(maximum_work);
     let mut subjects = Vec::new();
     let mut go_package_churn = GoPackageChurn::default();
-    for node in &snapshot.nodes {
+    for node in nodes {
         work.step(&mut is_cancelled)?;
         if is_hotspot_subject_kind(&node.kind) {
             if subjects.len() >= maximum_subjects {
@@ -243,7 +291,7 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             }
         }
     }
-    let graph = HotspotGraph::build(snapshot, &subjects, &mut work, &mut is_cancelled)?;
+    let graph = HotspotGraph::build(edges, &subjects, &mut work, &mut is_cancelled)?;
     let reverse = graph.reverse_impact_sizes(&subjects, &mut work, &mut is_cancelled)?;
     let mut fan_in = Vec::with_capacity(subjects.len());
     let mut fan_out = Vec::with_capacity(subjects.len());
@@ -267,9 +315,6 @@ pub(crate) fn score_hotspots_filtered_cancellable(
         } else {
             0
         });
-    }
-    if subjects.is_empty() {
-        return Ok(Vec::new());
     }
     let fan_in_n = rank_normalize_basis_points(&fan_in);
     let fan_out_n = rank_normalize_basis_points(&fan_out);
@@ -314,34 +359,88 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             .cmp(&left.1.total)
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
-    let mut blockers_template = Vec::new();
+    let mut blockers = Vec::new();
     if !availability.churn {
-        blockers_template.push(FindingBlocker {
+        blockers.push(FindingBlocker {
             kind: BlockerKind::ChurnUnavailable,
             detail: "git churn was not available; layer contributed 0".to_owned(),
         });
     }
     if !availability.runtime {
-        blockers_template.push(FindingBlocker {
+        blockers.push(FindingBlocker {
             kind: BlockerKind::RuntimeNotObserved,
             detail: "runtime observation was not available; layer contributed 0".to_owned(),
         });
     }
-    let confidence =
-        apply_confidence_guards(false, false, &blockers_template).min(Confidence::Probable);
-    let weights_value = json!(weights.as_map());
-    let remediation_template = Remediation {
-        kind: "use-health-hotspots".to_owned(),
-        detail: "inspect layer evidence before treating rank as a deletion signal".to_owned(),
-    };
-    let mut findings = Vec::new();
+    let mut kept = Vec::with_capacity(scored.len());
     for (node, scores, raw) in scored {
         work.step(&mut is_cancelled)?;
         let path = node_path(node);
-        if !keep_subject(node.kind.as_str(), path.as_deref()) {
-            continue;
+        if keep_subject(node.kind.as_str(), path.as_deref()) {
+            kept.push(ScoredSubject {
+                node,
+                scores,
+                raw,
+                path,
+            });
         }
-        let location = path.map(|path| SourceLocation {
+    }
+    Ok(RankedHotspots {
+        subjects: kept,
+        weights,
+        availability,
+        confidence: apply_confidence_guards(false, false, &blockers).min(Confidence::Probable),
+        blockers,
+    })
+}
+
+impl RankedHotspots<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.subjects.len()
+    }
+
+    /// The IDs of the findings, by rank.
+    pub(crate) fn ids(
+        &self,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<String>, HotspotAnalysisError> {
+        let weights = json!(self.weights.as_map());
+        let id = |subject: &ScoredSubject<'_>| {
+            finding_id(&FindingIdentity {
+                kind: FindingKind::Hotspot,
+                subject_id: subject.node.id.clone(),
+                profile_scope: None,
+                witness_key: json!({
+                    "subject_id": subject.node.id,
+                    "weights": weights,
+                }),
+            })
+        };
+        map_unless_cancelled(&self.subjects, id, is_cancelled)
+    }
+
+    /// The findings with these ranks. `ids` are those of all findings.
+    pub(crate) fn findings(
+        &self,
+        ids: &[String],
+        ranks: Range<usize>,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<HealthFinding>, HotspotAnalysisError> {
+        let subjects = self.subjects[ranks.clone()].iter().zip(&ids[ranks]);
+        let subjects = subjects.collect::<Vec<_>>();
+        let finding = |&(subject, id): &(_, &String)| self.finding(subject, id.clone());
+        map_unless_cancelled(&subjects, finding, is_cancelled)
+    }
+
+    fn finding(&self, subject: &ScoredSubject<'_>, id: String) -> HealthFinding {
+        let (weights, availability) = (&self.weights, &self.availability);
+        let ScoredSubject {
+            node,
+            scores,
+            raw,
+            path,
+        } = subject;
+        let location = path.clone().map(|path| SourceLocation {
             path,
             start_line: super::unused::span_position(node, "start_line"),
             start_column: super::unused::span_position(node, "start_column"),
@@ -381,21 +480,12 @@ pub(crate) fn score_hotspots_filtered_cancellable(
             },
             total: scores.total,
         };
-        let identity = FindingIdentity {
-            kind: FindingKind::Hotspot,
-            subject_id: node.id.clone(),
-            profile_scope: None,
-            witness_key: json!({
-                "subject_id": node.id,
-                "weights": weights_value,
-            }),
-        };
         let mut finding = HealthFinding {
-            id: finding_id(&identity),
+            id,
             kind: FindingKind::Hotspot,
             severity: FindingKind::Hotspot.default_severity(),
-            confidence,
-            subject_id: identity.subject_id,
+            confidence: self.confidence,
+            subject_id: node.id.clone(),
             subject_kind: node.kind.clone(),
             location,
             profile_scope: None,
@@ -414,17 +504,42 @@ pub(crate) fn score_hotspots_filtered_cancellable(
                 raw[4],
             ),
             hotspot_scores: Some(hotspot_scores),
-            blockers: blockers_template.clone(),
+            blockers: self.blockers.clone(),
             evidence: Vec::new(),
-            remediations: vec![remediation_template.clone()],
+            remediations: vec![Remediation {
+                kind: "use-health-hotspots".to_owned(),
+                detail: "inspect layer evidence before treating rank as a deletion signal"
+                    .to_owned(),
+            }],
             suppressions: Vec::new(),
             analyzer_version: HEALTH_ANALYZER_VERSION.to_owned(),
             fingerprint: String::new(),
         };
         finding.fingerprint = super::finding_fingerprint(&finding);
-        findings.push(finding);
+        finding
     }
-    Ok(findings)
+}
+
+fn map_unless_cancelled<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    map: impl Fn(&'a T) -> R + Sync,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<Vec<R>, HotspotAnalysisError> {
+    map_ahead(
+        items,
+        || (),
+        |(), item| map(item),
+        |results| {
+            results
+                .map(|result| {
+                    if is_cancelled() {
+                        return Err(HotspotAnalysisError::Cancelled);
+                    }
+                    Ok(result)
+                })
+                .collect()
+        },
+    )
 }
 
 fn churn_value(node: &NodeRecord, churn: &BTreeMap<String, u64>) -> u64 {
@@ -578,7 +693,7 @@ struct HotspotGraph {
 
 impl HotspotGraph {
     fn build(
-        snapshot: &GraphSnapshot,
+        edges: &impl HotspotEdges,
         subjects: &[&NodeRecord],
         work: &mut HotspotWork,
         is_cancelled: &mut impl FnMut() -> bool,
@@ -593,13 +708,14 @@ impl HotspotGraph {
         let distinct_subjects = vertices.len();
         let mut fan_in = vec![0_u64; distinct_subjects];
         let mut fan_out = vec![0_u64; distinct_subjects];
-        let mut pairs = Vec::with_capacity(snapshot.edges.len());
-        for edge in &snapshot.edges {
+        let edges = edges.endpoints();
+        let mut pairs = Vec::with_capacity(edges.len());
+        for (source, target, _) in edges {
             work.step(is_cancelled)?;
             let next = vertices.len();
-            let target = *vertices.entry(edge.target.as_str()).or_insert(next);
+            let target = *vertices.entry(target).or_insert(next);
             let next = vertices.len();
-            let source = *vertices.entry(edge.source.as_str()).or_insert(next);
+            let source = *vertices.entry(source).or_insert(next);
             if let Some(count) = fan_in.get_mut(target) {
                 *count = count.saturating_add(1);
             }
@@ -1530,9 +1646,20 @@ mod tests {
         snapshot(nodes, edges)
     }
 
+    /// The expected digests were taken with analyzer 1.0.4. A version bump
+    /// alone must not look like a changed ranking.
     fn issue_562_findings_digest(findings: &[HealthFinding]) -> String {
         use sha2::{Digest as _, Sha256};
-        let canonical = serde_json::to_string(findings).expect("findings serialize");
+        let mut findings = findings.to_vec();
+        for finding in &mut findings {
+            assert_eq!(
+                finding.fingerprint,
+                crate::health::finding_fingerprint(finding)
+            );
+            finding.analyzer_version = "1.0.4".to_owned();
+            finding.fingerprint = crate::health::finding_fingerprint(finding);
+        }
+        let canonical = serde_json::to_string(&findings).expect("findings serialize");
         hex::encode(Sha256::digest(canonical.as_bytes()))
     }
 

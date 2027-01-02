@@ -1,9 +1,9 @@
 use crate::{
-    cargo_mirror::CargoInputMirror,
+    cargo_mirror::{CargoInputMirror, DocumentIndex},
     manifest::{
         Dependency, DependencyKind, ManifestDocument, Package, Target, dependency_condition,
-        normalize_feature_map, normalize_path, package_feature_resolver, parse_packages,
-        slash_path, workspace_cfg_profile_overrides_at, workspace_feature_resolver_at,
+        is_library_kind, non_member_packages, normalize_feature_map, normalize_path,
+        package_feature_resolver, slash_path, workspace_build_settings,
     },
     toolchain::RustToolchainCommands,
 };
@@ -196,7 +196,36 @@ impl LockIndex {
         }
     }
 
+    /// Reads the closest lockfile at or above a directory of the scan root.
+    pub fn read_nearest(root: &Path, directory: &Path) -> Self {
+        directory
+            .ancestors()
+            .take_while(|directory| directory.starts_with(root))
+            .map(|directory| Self::read(root, directory))
+            .find(Self::is_present)
+            .unwrap_or_default()
+    }
+
+    /// Whether there is a lockfile, readable or not.
+    pub fn is_present(&self) -> bool {
+        self.path.is_some() || self.failure.is_some()
+    }
+
+    /// The version that the lockfile gives to a dependency of one of its own
+    /// packages, or else the only version it has of that name.
     pub fn resolve(&self, owner: &str, owner_version: &str, dependency: &str) -> Option<&str> {
+        self.resolve_listed(owner, owner_version, dependency)
+            .or_else(|| {
+                self.versions_by_name
+                    .get(dependency)
+                    .filter(|versions| versions.len() == 1)
+                    .and_then(|versions| versions.first().map(String::as_str))
+            })
+    }
+
+    /// Like `resolve`, but only when the lockfile lists the dependency for the
+    /// owner.
+    fn resolve_listed(&self, owner: &str, owner_version: &str, dependency: &str) -> Option<&str> {
         self.owner_dependencies
             .get(&(
                 owner.to_owned(),
@@ -204,12 +233,6 @@ impl LockIndex {
                 dependency.to_owned(),
             ))
             .map(String::as_str)
-            .or_else(|| {
-                self.versions_by_name
-                    .get(dependency)
-                    .filter(|versions| versions.len() == 1)
-                    .and_then(|versions| versions.first().map(String::as_str))
-            })
     }
 
     pub(crate) fn source(&self) -> Option<&[u8]> {
@@ -351,23 +374,21 @@ impl CargoMetadata {
     pub fn into_packages(
         self,
         root: &Path,
-        lock: &LockIndex,
         documents: &[ManifestDocument],
+        static_packages: &BTreeMap<PathBuf, Package>,
     ) -> Result<(Vec<Package>, Vec<ManifestDocument>)> {
-        let workspace_resolver = workspace_feature_resolver_at(documents, &self.workspace_root);
-        let cfg_profile_overrides =
-            workspace_cfg_profile_overrides_at(documents, &self.workspace_root);
         let members: BTreeSet<_> = self.workspace_members.into_iter().collect();
         let documents_by_path: BTreeMap<_, _> = documents
             .iter()
-            .map(|document| (normalize_path(&document.abs_path), document.clone()))
+            .map(|document| (normalize_path(&document.abs_path), document))
             .collect();
-        let mut active_documents = Vec::new();
-        if let Some(workspace_document) =
-            documents_by_path.get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
-        {
-            active_documents.push(workspace_document.clone());
-        }
+        let workspace_document = documents_by_path
+            .get(&normalize_path(&self.workspace_root.join("Cargo.toml")))
+            .copied();
+        let settings = workspace_document
+            .map(workspace_build_settings)
+            .unwrap_or_default();
+        let mut active_documents: Vec<_> = workspace_document.into_iter().cloned().collect();
         let mut packages = Vec::new();
         for package in self
             .packages
@@ -391,7 +412,7 @@ impl CargoMetadata {
                 .iter()
                 .any(|active| active.rel_path == document.rel_path)
             {
-                active_documents.push(document.clone());
+                active_documents.push((*document).clone());
             }
             let mut targets = Vec::new();
             let package_edition = package.edition.clone();
@@ -406,7 +427,8 @@ impl CargoMetadata {
                 let proc_macro = target.kind.iter().any(|kind| kind == "proc-macro")
                     || target.crate_types.iter().any(|kind| kind == "proc-macro");
                 let kind = canonical_target_kind(&target.kind, &target.crate_types);
-                let mut required_features = if kind == "lib" {
+                // Cargo does not apply `required-features` to library targets.
+                let mut required_features = if is_library_kind(&kind) {
                     Vec::new()
                 } else {
                     target.required_features
@@ -415,7 +437,7 @@ impl CargoMetadata {
                 required_features.dedup();
                 let test = target
                     .test
-                    .unwrap_or(matches!(kind.as_str(), "lib" | "bin" | "test"));
+                    .unwrap_or(is_library_kind(&kind) || matches!(kind.as_str(), "bin" | "test"));
                 targets.push(Target {
                     name: target.name,
                     kind,
@@ -449,8 +471,6 @@ impl CargoMetadata {
                         _ => DependencyKind::Normal,
                     };
                     let alias = dependency.rename.unwrap_or_else(|| dependency.name.clone());
-                    let locked_version =
-                        lock.resolve(&package.name, &package.version, &dependency.name);
                     let path = dependency.path.map(|path| normalize_path(&path));
                     if path.as_ref().is_some_and(|path| !path.starts_with(root)) {
                         bail!(
@@ -464,7 +484,7 @@ impl CargoMetadata {
                     Ok(Dependency {
                         alias: alias.clone(),
                         package: dependency.name,
-                        version: Some(locked_version.map(str::to_owned).unwrap_or(dependency.req)),
+                        version: Some(dependency.req),
                         path,
                         optional: dependency.optional,
                         features: dependency_features,
@@ -479,7 +499,7 @@ impl CargoMetadata {
                         ),
                         target: dependency.target,
                         source: dependency.source,
-                        locked: locked_version.is_some(),
+                        locked: false,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -489,7 +509,7 @@ impl CargoMetadata {
                 feature_resolver: package_feature_resolver(
                     document,
                     &package.edition,
-                    workspace_resolver,
+                    settings.feature_resolver,
                 ),
                 edition: package.edition,
                 manifest_path: document.rel_path.clone(),
@@ -500,66 +520,36 @@ impl CargoMetadata {
                 targets,
                 build_script,
                 proc_macro,
-                cfg_profile_overrides: cfg_profile_overrides.clone(),
+                cfg_profile_overrides: settings.cfg_profile_overrides.clone(),
                 workspace_member: true,
+                user_workspaces: Vec::new(),
+                workspace_index: 0,
+                is_shared: false,
+                is_analysis_root: true,
+                is_in_primary_workspace: false,
                 from_metadata: true,
             });
         }
         // `cargo metadata --no-deps` omits path packages that are not workspace
         // members. Complete only the transitive, root-confined path closure
         // from manifests that passed the same admitted inventory preflight.
-        let static_packages = parse_packages(documents);
-        let static_by_dir: BTreeMap<_, _> = static_packages
-            .into_iter()
-            .map(|package| (normalize_path(&package.dir), package))
-            .collect();
-        loop {
-            let included_dirs: BTreeSet<_> = packages
-                .iter()
-                .map(|package| normalize_path(&package.dir))
-                .collect();
-            let required_paths: BTreeSet<_> = packages
-                .iter()
-                .flat_map(|package| package.dependencies.iter())
-                .filter_map(|dependency| dependency.path.as_ref())
-                .map(|path| normalize_path(path))
-                .filter(|path| !included_dirs.contains(path))
-                .collect();
-            if required_paths.is_empty() {
-                break;
-            }
-            let mut added = false;
-            for path in required_paths {
-                let mut package = static_by_dir.get(&path).cloned().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "admitted path dependency has no readable confined package manifest"
-                    )
-                })?;
-                if !path.starts_with(root) {
-                    bail!("admitted path dependency is outside the scan root");
-                }
-                package.from_metadata = false;
-                package.workspace_member = false;
-                if let Some(workspace_resolver) = workspace_resolver {
-                    package.feature_resolver = workspace_resolver;
-                }
-                if let Some(document) = documents
-                    .iter()
-                    .find(|document| document.rel_path == package.manifest_path)
-                    && !active_documents
-                        .iter()
-                        .any(|active| active.rel_path == document.rel_path)
-                {
-                    active_documents.push(document.clone());
-                }
-                packages.push(package);
-                added = true;
-            }
-            if !added {
-                break;
-            }
+        let (non_members, missing) = non_member_packages(
+            &packages,
+            packages.iter().flat_map(Package::path_dependency_dirs),
+            static_packages,
+            &settings,
+        );
+        if !missing.is_empty() {
+            bail!("admitted path dependency has no readable confined package manifest");
         }
-        apply_lock_versions(&mut packages, lock);
+        for package in &non_members {
+            active_documents.extend(
+                documents_by_path
+                    .get(&normalize_path(&root.join(&package.manifest_path)))
+                    .map(|document| (*document).clone()),
+            );
+        }
+        packages.extend(non_members);
         packages.sort_by(|left, right| left.rel_dir.cmp(&right.rel_dir));
         active_documents.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
         active_documents.dedup_by(|left, right| left.rel_path == right.rel_path);
@@ -583,18 +573,21 @@ pub(crate) fn run_cargo_metadata(
     root: &Path,
     manifest_path: &Path,
     documents: &[ManifestDocument],
+    index: &DocumentIndex,
     selected_toolchain: Option<&RustToolchainCommands>,
 ) -> Result<(CargoMetadata, LockIndex)> {
-    let workspace_directory = CargoInputMirror::workspace_directory(root, manifest_path, documents)
-        .context("resolve confined Cargo workspace inventory")?;
+    let workspace_directory =
+        CargoInputMirror::workspace_directory(root, manifest_path, documents, index)
+            .context("resolve confined Cargo workspace inventory")?;
     let lock = LockIndex::read(root, &workspace_directory);
     if lock.failure.is_some() {
         bail!("Cargo.lock failed safe metadata preflight");
     }
     // The mirror is materialized before tool resolution or process launch, so
     // rejected path-bearing input cannot reach `cargo metadata`.
-    let mirror = CargoInputMirror::materialize(root, manifest_path, documents, lock.source())
-        .context("preflight and materialize confined Cargo input")?;
+    let mirror =
+        CargoInputMirror::materialize(root, manifest_path, documents, index, lock.source())
+            .context("preflight and materialize confined Cargo input")?;
     let fallback_cargo;
     let fallback_rustc;
     let (cargo, rustc) = if let Some(toolchain) = selected_toolchain {
@@ -802,15 +795,18 @@ fn resolve_safe_tool_on_path(name: &str, root: &Path, path: &OsStr) -> Result<Pa
     bail!("{name} is unavailable on the sanitized PATH")
 }
 
-pub(crate) fn apply_lock_versions(packages: &mut [Package], lock: &LockIndex) {
-    for package in packages {
-        for dependency in &mut package.dependencies {
-            if let Some(version) =
-                lock.resolve(&package.name, &package.version, &dependency.package)
-            {
-                dependency.version = Some(version.into());
-                dependency.locked = true;
-            }
+/// Takes the dependency versions from a lockfile. One that is borrowed from a
+/// dependent has no versions for the development dependencies of the package.
+pub(crate) fn apply_lock_versions(package: &mut Package, lock: &LockIndex, is_borrowed: bool) {
+    let resolve = if is_borrowed {
+        LockIndex::resolve_listed
+    } else {
+        LockIndex::resolve
+    };
+    for dependency in &mut package.dependencies {
+        if let Some(version) = resolve(lock, &package.name, &package.version, &dependency.package) {
+            dependency.version = Some(version.into());
+            dependency.locked = true;
         }
     }
 }
@@ -849,7 +845,7 @@ mod tests {
     }
     #[cfg(unix)]
     use super::{resolve_safe_tool_on_path, sanitized_path_from};
-    use crate::manifest::{ManifestDocument, parse_packages};
+    use crate::manifest::{ManifestDocument, parse_packages, parse_packages_by_dir};
     use depgraph_protocol::Condition;
     use serde_json::{Value, json};
     use std::{
@@ -1201,7 +1197,7 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, active_documents) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("confined path closure");
 
         assert_eq!(
@@ -1282,7 +1278,7 @@ source = "git+file:///outside/repository#deadbeef"
             let fallback_resolver = parse_packages(&documents)[0].feature_resolver;
 
             let (packages, _) = metadata
-                .into_packages(&root, &LockIndex::default(), &documents)
+                .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
                 .expect("metadata conversion succeeds");
 
             assert_eq!(fallback_resolver, expected);
@@ -1363,7 +1359,7 @@ source = "git+file:///outside/repository#deadbeef"
         .expect("valid metadata DTO");
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
 
         assert_eq!(
@@ -1427,7 +1423,7 @@ source = "git+file:///outside/repository#deadbeef"
         .unwrap();
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
 
         assert_eq!(packages[0].feature_resolver, 3);
@@ -1556,7 +1552,7 @@ source = "git+file:///outside/repository#deadbeef"
         }];
 
         let (packages, _) = metadata
-            .into_packages(&root, &LockIndex::default(), &documents)
+            .into_packages(&root, &documents, &parse_packages_by_dir(&documents))
             .expect("metadata conversion succeeds");
         assert_eq!(packages[0].features["json"], ["dep:serde"]);
         assert!(packages[0].dependencies[0].optional);

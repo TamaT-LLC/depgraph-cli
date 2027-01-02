@@ -18,6 +18,19 @@ import {
   type FrameworkBuildDescriptor,
 } from "./framework-build-contract";
 import {
+  boundedModuleId,
+  buildModules,
+  chunkImports,
+  isVirtualModuleId,
+  observedOutputs,
+  observerIndexAfter,
+  pluginNames,
+  portableVirtualModuleId,
+  statedPluginNames,
+  withFirstFailure,
+} from "./vite-build-hooks";
+import {
+  conditionStates,
   compareUtf8,
   type Condition,
   type DependencySite,
@@ -209,6 +222,9 @@ export class TanStackStartBuildObserverError extends Error {
   }
 }
 
+/** Start 1.169 needs Vite 8, and the versions before it Vite 7. */
+const VITE_MAJORS: ReadonlySet<number> = new Set([7, 8]);
+
 function fail(code: string): never {
   throw new TanStackStartBuildObserverError(code);
 }
@@ -231,12 +247,6 @@ function boundedString(value: unknown, max = MAX_SAFE_STRING): string | null {
   if (typeof value !== "string" || value.length === 0 || value.length > max) return null;
   if ([...value].some((character) => character.charCodeAt(0) < 0x20 || character.charCodeAt(0) === 0x7f)) return null;
   return value;
-}
-
-function boundedModuleString(value: unknown): string | null {
-  if (typeof value !== "string" || value.length === 0 || value.length > MAX_SAFE_STRING) return null;
-  const checked = value.startsWith("\0") ? value.slice(1) : value;
-  return boundedString(checked) === null ? null : value;
 }
 
 function stableVersion(value: unknown, allowedMajors: ReadonlySet<number>, code: string): string {
@@ -262,19 +272,9 @@ function outputPath(value: unknown): string {
   return result;
 }
 
-function pluginName(value: unknown, code: string): string {
-  const name = boundedString(record(value)?.name);
-  if (name === null) fail(code);
-  return name;
-}
-
 function validatePluginNames(values: readonly unknown[]): string[] {
-  if (values.length > MAX_PLUGINS) fail("web.tanstack_start_build_plugin_chain_invalid");
-  const names = values.map((value) => pluginName(value, "web.tanstack_start_build_plugin_chain_invalid"));
-  if (new Set(names).size !== names.length || names.includes(TANSTACK_START_BUILD_OBSERVER)) {
-    fail("web.tanstack_start_build_plugin_chain_invalid");
-  }
-  return names;
+  return statedPluginNames(values, TANSTACK_START_BUILD_OBSERVER, MAX_PLUGINS)
+    ?? fail("web.tanstack_start_build_plugin_chain_invalid");
 }
 
 function providerEnvironmentName(value: string | undefined): string {
@@ -292,12 +292,12 @@ export function detectTanStackStartBuildCapability(
 ): TanStackStartCapability {
   const version = stableVersion(startVersion, new Set([1]), "web.tanstack_start_build_version_unsupported");
   const provider = providerEnvironmentName(providerEnvironment);
-  validatePluginNames(existingVitePlugins);
+  const plugins = validatePluginNames(existingVitePlugins);
   return {
     capability: TANSTACK_START_BUILD_CAPABILITY,
     start_version: version,
     provider_environment_name: provider,
-    existing_vite_plugin_count: existingVitePlugins.length,
+    existing_vite_plugin_count: plugins.length,
   };
 }
 
@@ -315,11 +315,11 @@ function moduleRole(raw: string, viteEnvironment: string, providerEnvironment: s
 }
 
 function logicalModule(rawValue: unknown, repoRoot: string, viteEnvironment: string, providerEnvironment: string): LogicalModule {
-  const raw = boundedModuleString(rawValue);
+  const raw = boundedModuleId(rawValue);
   if (raw === null) fail("web.tanstack_start_build_module_id_unsafe");
   const role = moduleRole(raw, viteEnvironment, providerEnvironment);
-  if (raw.startsWith("\0") || raw.startsWith("virtual:")) {
-    return { module_id: `virtual:${sha256(raw)}`, source_path: null, module_kind: "virtual", environment: role };
+  if (isVirtualModuleId(raw)) {
+    return { module_id: `virtual:${sha256(portableVirtualModuleId(raw, repoRoot))}`, source_path: null, module_kind: "virtual", environment: role };
   }
   const [rawPath, rawQuery = ""] = raw.split(/[?#]/u, 2);
   let absolute = rawPath!;
@@ -543,18 +543,9 @@ function validateFinalPluginChain(config: UnknownRecord, state: MutableState): T
   if (!Array.isArray(plugins) || plugins.length > MAX_PLUGINS) {
     fail("web.tanstack_start_build_plugin_chain_invalid");
   }
-  const names = plugins.map((value) => pluginName(value, "web.tanstack_start_build_plugin_chain_invalid"));
-  const ownIndexes = names.flatMap((name, index) => name === TANSTACK_START_BUILD_OBSERVER ? [index] : []);
-  if (ownIndexes.length !== 1) fail("web.tanstack_start_build_plugin_chain_invalid");
-  const observerIndex = ownIndexes[0]!;
-  let previous = -1;
-  for (const expected of state.expectedPluginNames) {
-    const indexes = names.flatMap((name, index) => name === expected ? [index] : []);
-    if (indexes.length !== 1 || indexes[0]! <= previous || indexes[0]! >= observerIndex) {
-      fail("web.tanstack_start_build_plugin_chain_invalid");
-    }
-    previous = indexes[0]!;
-  }
+  const names = pluginNames(plugins) ?? [];
+  const observerIndex = observerIndexAfter(state.expectedPluginNames, names, TANSTACK_START_BUILD_OBSERVER)
+    ?? fail("web.tanstack_start_build_plugin_chain_invalid");
   const tanstackIndexes = names.flatMap((name, index) => name === "tanstack-start-core:config" ? [index] : []);
   if (tanstackIndexes.length !== 1 || tanstackIndexes[0]! >= observerIndex) {
     fail("web.tanstack_start_build_internal_contract_unavailable");
@@ -630,6 +621,7 @@ function observedOutput(
   moduleById: ReadonlyMap<string, TanStackObservedModule>,
   state: MutableState,
   viteEnvironment: string,
+  isFile: (name: unknown) => boolean,
 ): TanStackObservedOutput {
   const output = record(value);
   if (output === null) fail("web.tanstack_start_build_output_contract_invalid");
@@ -673,7 +665,7 @@ function observedOutput(
     entry: output.isEntry === true,
     module_ids: [...new Set(moduleIds)],
     imported_outputs: stringArray(
-      [...(Array.isArray(output.imports) ? output.imports : []), ...(Array.isArray(output.dynamicImports) ? output.dynamicImports : [])],
+      chunkImports(output).filter(isFile),
       outputPath,
       "web.tanstack_start_build_chunk_imports_invalid",
     ),
@@ -737,8 +729,7 @@ function requiredViteEnvironments(state: MutableState): Set<string> {
 function finalObservation(state: MutableState): TanStackStartBuildObservation {
   const required = requiredViteEnvironments(state);
   for (const environment of required) {
-    if (!state.completedViteEnvironments.has(environment) || state.failedViteEnvironments.has(environment)
-      || !state.builds.has(environment)) {
+    if (!state.builds.has(environment)) {
       fail("web.tanstack_start_build_environment_observation_incomplete");
     }
   }
@@ -927,7 +918,7 @@ function validateObservedBuild(value: unknown): TanStackObservedBuild {
   }
   return {
     vite_environment: viteEnvironment,
-    vite_version: stableVersion(item.vite_version, new Set([7]), "web.tanstack_start_build_vite_version_unsupported"),
+    vite_version: stableVersion(item.vite_version, VITE_MAJORS, "web.tanstack_start_build_vite_version_unsupported"),
     config: validateObservedConfig(item.config),
     modules,
     outputs,
@@ -1145,7 +1136,7 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
   };
   const configs = new Map<string, TanStackObservedConfig>();
   const versions = new Map<string, string>();
-  return {
+  return withFirstFailure<TanStackVitePluginLike>({
     name: TANSTACK_START_BUILD_OBSERVER,
     apply: "build",
     enforce: "post",
@@ -1166,7 +1157,7 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
       normalizedHook("web.tanstack_start_build_start_hook_failed", () => {
         const environment = environmentName(this);
         if (!requiredViteEnvironments(state).has(environment)) return;
-        const version = stableVersion(record(this.meta)?.viteVersion, new Set([7]), "web.tanstack_start_build_vite_version_unsupported");
+        const version = stableVersion(record(this.meta)?.viteVersion, VITE_MAJORS, "web.tanstack_start_build_vite_version_unsupported");
         versions.set(environment, version);
       });
     },
@@ -1174,7 +1165,7 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
       return normalizedHook("web.tanstack_start_build_transform_hook_failed", () => {
         const environment = environmentName(this);
         if (!requiredViteEnvironments(state).has(environment)) return null;
-        if (typeof code !== "string" || code.length > 64 * 1024 * 1024 || boundedModuleString(id) === null) {
+        if (typeof code !== "string" || code.length > 64 * 1024 * 1024 || boundedModuleId(id) === null) {
           fail("web.tanstack_start_build_transform_contract_invalid");
         }
         const module = logicalModule(id, state.repoRoot, environment, capability.provider_environment_name);
@@ -1217,13 +1208,11 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
         const infoMethod = contextMethod(this, "getModuleInfo");
         if (idsMethod === null || infoMethod === null) fail("web.tanstack_start_build_module_graph_unavailable");
         const ids = [...idsMethod() as Iterable<unknown>];
-        if (ids.length > MAX_MODULES) fail("web.tanstack_start_build_module_limit_exceeded");
-        const modules = mergeModules(ids.map((id) => observedModule(id, infoMethod(id), state, environment)));
+        if (Object.keys(bundle).length > MAX_OUTPUTS) fail("web.tanstack_start_build_output_limit_exceeded");
+        const rawModules = buildModules(ids, infoMethod, bundle, MAX_MODULES) ?? fail("web.tanstack_start_build_module_limit_exceeded");
+        const modules = mergeModules(rawModules.map(([id, info]) => observedModule(id, info, state, environment)));
         const moduleById = new Map(modules.map((module) => [module.module_id, module]));
-        const rawOutputs = Object.values(bundle);
-        if (rawOutputs.length > MAX_OUTPUTS) fail("web.tanstack_start_build_output_limit_exceeded");
-        const outputs = rawOutputs.map((value) => observedOutput(value, moduleById, state, environment))
-          .sort((left, right) => compareUtf8(left.file_name, right.file_name));
+        const outputs = observedOutputs(bundle, (value, isFile) => observedOutput(value, moduleById, state, environment, isFile));
         const config = configs.get(environment) ?? configs.get("shared");
         const version = versions.get(environment);
         if (config === undefined || version === undefined) fail("web.tanstack_start_build_hook_order_invalid");
@@ -1238,12 +1227,13 @@ export function createTanStackStartBuildObserverPlugin(options: TanStackStartObs
     async closeBundle() {
       await bounded("web.tanstack_start_build_close_hook_failed", state.timeoutMs, async () => {
         const environment = environmentName(this);
-        if (!requiredViteEnvironments(state).has(environment)) return;
+        // The build shows its own error.
+        if (!requiredViteEnvironments(state).has(environment) || state.failedViteEnvironments.has(environment)) return;
         state.completedViteEnvironments.add(environment);
         await maybeWrite(state);
       });
     },
-  };
+  });
 }
 
 export function preflightTanStackStartBuildObserver(options: TanStackStartObserverOptions): {
@@ -1338,6 +1328,11 @@ function buildNode(
 
 function observedCondition(environment: TanStackBuildEnvironment, properties: Record<string, string> = {}): Condition {
   return frameworkBuildCondition(environment, properties);
+}
+
+/** Whether only the start file loads the middleware. No output tells the routes and the functions that it runs for. */
+function isGlobalMiddleware({ condition }: GraphEdge): boolean {
+  return conditionStates(condition, "tanstack.start.middleware_scope", ["global-request", "global-function"]);
 }
 
 function addObservedRelation(
@@ -1707,7 +1702,7 @@ export function buildTanStackStartObservedGraph(
     return false;
   };
   for (const edge of input.baseEdges ?? []) {
-    if (edge.kind !== "uses_middleware") continue;
+    if (edge.kind !== "uses_middleware" || isGlobalMiddleware(edge)) continue;
     const sourceOutputs = outputIdsByBaseNode.get(edge.source);
     const targetOutputs = outputIdsByBaseNode.get(edge.target);
     if (sourceOutputs === undefined) continue;
@@ -1735,7 +1730,8 @@ export function buildTanStackStartObservedGraph(
       "uses_middleware",
       target.display_name,
       "server",
-      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated" }),
+      // Files can declare middleware of the same name.
+      observedCondition("server", { "tanstack.start.middleware_chain": "build-correlated", "tanstack.start.middleware": target.locator }),
       commonEvidence,
       input.provenance.profile_id,
     );
