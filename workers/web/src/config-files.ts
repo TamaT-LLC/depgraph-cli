@@ -16,10 +16,10 @@ const CONFIG_EXTENSIONS: ReadonlyMap<string, readonly string[]> = new Map([
 /** Leaves out the configs of a directory that their tool does not load. */
 export function loadedConfigs(files: readonly string[]): string[] {
   const names = new Set(files.map((file) => path.basename(file)));
-  return [...CONFIG_EXTENSIONS].reduce((kept: readonly string[], [tool, extensions]) => {
+  return files.filter((file) => [...CONFIG_EXTENSIONS].every(([tool, extensions]) => {
     const loaded = extensions.map((extension) => `${tool}.config.${extension}`).find((name) => names.has(name));
-    return kept.filter((file) => loaded === undefined || path.basename(file) === loaded || !isConfigOf(file, [tool]));
-  }, files).slice();
+    return loaded === undefined || path.basename(file) === loaded || !isConfigOf(file, [tool]);
+  }));
 }
 
 /** The tools whose config is metadata of a package, and no source. */

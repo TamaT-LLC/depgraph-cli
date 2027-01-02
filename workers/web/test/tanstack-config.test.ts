@@ -1,12 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { isConfigOf, isMetadataConfig, loadedConfigs } from "../src/config-files";
-import { walkFiles } from "../src/fs";
-import { scan } from "../src/scanner";
 import type { ScanModel } from "../src/types";
+import { scanFiles } from "./support/scan-files";
 
 type Files = Readonly<Record<string, string>>;
 
@@ -23,16 +19,6 @@ const routerPlugin = (options = ""): string => (
 const startPlugin = (options: string): string => (
   `import { tanstackStart } from "@tanstack/react-start/plugin/vite"; export default { plugins: [tanstackStart(${options})] };`
 );
-
-async function scanFiles(context: TestContext, files: Files): Promise<ScanModel> {
-  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-tanstack-config-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  for (const [relative, source] of Object.entries(files)) {
-    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
-    await writeFile(path.join(root, relative), source);
-  }
-  return scan(root, await walkFiles(root));
-}
 
 /** The files that the scan reads as routes. */
 function routeFiles(model: ScanModel): string[] {

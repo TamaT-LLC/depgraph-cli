@@ -495,5 +495,5 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - Next.js の `basePath` と `pageExtensions` を、`{ basePath }` の省略記法、`"basePath": "/docs"` のような引用符つきのキー、`config.basePath = "/docs"` のようなあとからの代入でも読みます（#759）。同じファイルの `const` の文字列と配列、スプレッド、`defineConfig(…)` や `withMDX(config)` のように設定を包む関数、設定を返す関数もたどります。これまでは診断もなく読み落とし、ルートが 0 件になったり、`basePath` の抜けた URL になったりしていました。
 - 読むのは、エクスポートした設定そのもののプロパティだけです。`webpack` の中など、別のオブジェクトにある同じ名前の値は使いません。
-- 環境変数や条件で変わる値のように、実行しないと決まらない設定には `web.static_config_unresolved` を出します。設定の一部が別のファイルにあるときも出すので、これまで付いていた `semantic-complete` が付かなくなることがあります。
+- 環境変数や条件で変わる値のように、実行しないと決まらない設定には `web.static_config_unresolved` を出します。`basePath` か `pageExtensions` を別のファイルの設定が決めうるとき（`{ ...base }` の `base` が import のときなど）も出すので、これまで付いていた `semantic-complete` が付かなくなることがあります。
 - `next.config.js` と `next.config.ts` のように 2 つ以上あるときは、Next.js が読み込む 1 つだけを読みます（順番は `.js`、`.mjs`、`.ts`、`.mts`）。

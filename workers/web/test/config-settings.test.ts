@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { readConfigSettings, type ConfigSetting } from "../src/config-settings";
+import { configReader, type ConfigSetting } from "../src/config-settings";
 import { scanFiles } from "./support/scan-files";
 
 const docs: ConfigSetting = { kind: "string", value: "/docs" };
 const unread: ConfigSetting = { kind: "unread" };
 const absent: ConfigSetting = { kind: "absent" };
 
-const basePathOf = (source: string): ConfigSetting => readConfigSettings(source).settingOf("basePath");
+const basePathOf = (source: string): ConfigSetting => configReader(source)("basePath").setting;
 
 const stated = {
   "a literal": 'export default { basePath: "/docs" };',
@@ -47,9 +47,7 @@ const stated = {
 
 for (const [name, source] of Object.entries(stated)) {
   test(`reads a setting through ${name}`, () => {
-    const config = readConfigSettings(source);
-    assert.deepEqual(config.settingOf("basePath"), docs);
-    assert.equal(config.hasUnreadPart, false);
+    assert.deepEqual(configReader(source)("basePath"), { setting: docs, canBeSetElsewhere: false });
   });
 }
 
@@ -80,15 +78,13 @@ test("a setting of something else is absent", () => {
     'export default { images: { matches: /\\{/ } }; // basePath: "/no"',
     'const other = { basePath: "/no" }; export default { other };',
   ]) {
-    const config = readConfigSettings(source);
-    assert.deepEqual(config.settingOf("basePath"), absent, source);
-    assert.equal(config.hasUnreadPart, false, source);
+    assert.deepEqual(configReader(source)("basePath"), { setting: absent, canBeSetElsewhere: false }, source);
   }
 });
 
 test("tells constants and lists from strings", () => {
-  const config = readConfigSettings('const more = ["mdx"]; export default { a: null, b: false, c: undefined, d: ["tsx", ...more], e: ["tsx", name] };');
-  assert.deepEqual(["a", "b", "c", "d", "e"].map(config.settingOf), [
+  const read = configReader('const more = ["mdx"]; export default { a: null, b: false, c: undefined, d: ["tsx", ...more], e: ["tsx", name] };');
+  assert.deepEqual(["a", "b", "c", "d", "e"].map((name) => read(name).setting), [
     { kind: "constant", value: null }, { kind: "constant", value: false }, { kind: "constant", value: undefined },
     { kind: "strings", value: ["tsx", "mdx"] }, unread,
   ]);
@@ -103,14 +99,17 @@ test("says when a part of the config is in another file", () => {
     'import base from "./base"; export default deepmerge(base, { output: "export" });',
     'export default { [key]: "/docs" };',
     "export const config = {};",
-  ]) assert.equal(readConfigSettings(source).hasUnreadPart, true, source);
+      'import base from "./base"; export default { basePath: "/docs", ...base };',
+  ]) assert.equal(configReader(source)("basePath").canBeSetElsewhere, true, source);
+  // What follows the imported part wins.
+  assert.deepEqual(configReader('import base from "./base"; export default { ...base, basePath: "/docs" };')("basePath"), { setting: docs, canBeSetElsewhere: false });
 });
 
 test("stops at objects that name themselves or double the work", () => {
   const chain = Array.from({ length: 60 }, (_, index) => `const a${index + 1} = { ...a${index}, ...a${index} };`).join("\n");
   assert.deepEqual(basePathOf("const a = { ...a, ...a }; export default a;"), absent);
   assert.deepEqual(basePathOf('const basePath = [...basePath, ...basePath]; export default { basePath };'), unread);
-  assert.equal(readConfigSettings(`const a0 = {};\n${chain}\nexport default a60;`).hasUnreadPart, true);
+  assert.equal(configReader(`const a0 = {};\n${chain}\nexport default a60;`)("basePath").canBeSetElsewhere, true);
 });
 
 /** The Next.js routes and the unread settings for one config file. The pages have the extension `page.jsx`. */
@@ -138,12 +137,11 @@ test("Next.js routes follow the settings of every form of config", async (contex
 });
 
 test("Next.js settings that are not known have a diagnostic", async (context) => {
-  assert.deepEqual(await scanConfig(context, "next.config.mjs", 'import base, { basePath } from "./base.mjs"; export default { ...base, basePath, pageExtensions: extensions() };'), {
+  assert.deepEqual(await scanConfig(context, "next.config.mjs", 'import base, { basePath } from "./base.mjs"; export default { ...base, basePath, output: "export" };'), {
     routes: [],
     unresolved: [
-      "A part of the Next.js config is not in this file, so it can have settings that are not known",
       "Next.js basePath is not a static string literal",
-      "Next.js pageExtensions is not a static string array",
+      "Next.js pageExtensions can be set by a part of the config that is not in this file",
     ],
   });
 });

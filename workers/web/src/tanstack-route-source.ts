@@ -28,7 +28,7 @@ const ROUTE_FACTORIES: ReadonlySet<string> = new Set([
   // The first releases have classes: `new FileRoute("/posts").createRoute({})`.
   "FileRoute", "RootRoute", "rootRouteWithContext",
 ]);
-const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
+export const DECLARATION_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 const VALUE_ENDS: Kinds = new Set([SyntaxKind.CommaToken, SyntaxKind.CloseBraceToken]);
 export const PROPERTY_SEPARATORS: Kinds = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.CommaToken]);
 const BRACKET_DEPTH: ReadonlyMap<SyntaxKind | undefined, 1 | -1> = new Map([
@@ -182,7 +182,7 @@ function onlyToken(tokens: Tokens, start: number): number | null {
 }
 
 /** The indexes of the brackets that open around a token, from the inside out. */
-function enclosingIndexes(tokens: Tokens, index: number): number[] {
+export function enclosingIndexes(tokens: Tokens, index: number): number[] {
   const openers: number[] = [];
   let depth = 0;
   for (let position = index - 1; position >= 0; position -= 1) {

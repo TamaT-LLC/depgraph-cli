@@ -6,6 +6,7 @@ import {
   functionBody,
   hasMatchingBrackets,
   isDynamicMember,
+  isEnclosed,
   MAX_DEPTH,
   MEMBER_ACCESS,
   namedFunction,
@@ -21,8 +22,8 @@ import {
   withPlainKey,
   type ValueLookup,
 } from "./config-expressions";
-import { scanTypeScriptSyntaxTokens, type TypeScriptSyntaxToken } from "./imports";
-import { declarationIndexOf, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
+import { scanTypeScriptSyntaxTokens } from "./imports";
+import { DECLARATION_KEYWORDS, declarationIndexOf, enclosingIndexes, kindAt, literalOf, type Kinds, type Tokens } from "./tanstack-route-source";
 
 /** What a config module says about one setting. */
 export type ConfigSetting =
@@ -34,21 +35,20 @@ export type ConfigSetting =
   /** A value such as `false`, which a tool takes as its default or as a switch. */
   | { kind: "constant"; value: boolean | null | undefined };
 
-export interface ConfigSettings {
-  settingOf: (name: string) => ConfigSetting;
-  /** Whether a part of the config is not in the file, such as an imported object. It can hold any setting. */
-  hasUnreadPart: boolean;
+/** What an expression says about one setting. */
+export interface SettingReading {
+  setting: ConfigSetting;
+  /** Whether a part of the config that is not in the file, such as an imported object, can set it too. */
+  canBeSetElsewhere: boolean;
 }
 
-/** What an expression says about one setting. */
-interface Reading {
-  setting: ConfigSetting;
-  hasUnreadPart: boolean;
-}
+/** Reads one setting of the config by its name. */
+export type ConfigReader = (name: string) => SettingReading;
 
 interface ConfigModule {
   tokens: Tokens;
   lookup: ValueLookup;
+  updatesOf: (name: string) => readonly Update[];
   /** The setting to read. */
   name: string;
   /** The variables around the expression, which can name themselves. */
@@ -59,17 +59,16 @@ interface ConfigModule {
 
 const ABSENT: ConfigSetting = { kind: "absent" };
 const UNREAD: ConfigSetting = { kind: "unread" };
-const NOTHING: Reading = { setting: ABSENT, hasUnreadPart: false };
-const ELSEWHERE: Reading = { setting: ABSENT, hasUnreadPart: true };
+const NOTHING: SettingReading = { setting: ABSENT, canBeSetElsewhere: false };
+const ELSEWHERE: SettingReading = { setting: ABSENT, canBeSetElsewhere: true };
 
 const MAX_READS = 2_000;
 /** `module.exports` as one name. Assignments fill it like a variable. */
 const MODULE_EXPORTS = "module.exports";
-const VARIABLE_KEYWORDS: Kinds = new Set([SyntaxKind.ConstKeyword, SyntaxKind.LetKeyword, SyntaxKind.VarKeyword]);
 /** The tokens before a name that is no variable of its own, as in `config.name` and `const name`, and before the one of a parameter. */
-const NAME_PREFIXES: Kinds = new Set([...MEMBER_ACCESS, ...VARIABLE_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken]);
+const NAME_PREFIXES: Kinds = new Set([...MEMBER_ACCESS, ...DECLARATION_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken]);
 /** The tokens before the brace of an object or a pattern. A block has other ones. */
-const OBJECT_PREFIXES: Kinds = new Set([...VARIABLE_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken, SyntaxKind.ColonToken, SyntaxKind.EqualsToken]);
+const OBJECT_PREFIXES: Kinds = new Set([...DECLARATION_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken, SyntaxKind.ColonToken, SyntaxKind.EqualsToken]);
 const ASSIGNMENTS: Kinds = new Set([SyntaxKind.EqualsToken, SyntaxKind.BarBarEqualsToken, SyntaxKind.AmpersandAmpersandEqualsToken, SyntaxKind.QuestionQuestionEqualsToken, SyntaxKind.PlusEqualsToken]);
 const CONDITION_PARTS: Kinds = new Set([SyntaxKind.QuestionToken, SyntaxKind.ColonToken]);
 const FALLBACKS: Kinds = new Set([SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken]);
@@ -84,22 +83,20 @@ const CONSTANTS: ReadonlyMap<string, boolean | null | undefined> = new Map([["tr
 
 const isSameSetting = (left: ConfigSetting, right: ConfigSetting): boolean => JSON.stringify(left) === JSON.stringify(right);
 
-const certain = (setting: ConfigSetting): Reading => ({ setting, hasUnreadPart: false });
+const certain = (setting: ConfigSetting): SettingReading => ({ setting, canBeSetElsewhere: false });
 
 /** What a later part of an object leaves of an earlier one. */
-function followedBy(earlier: Reading, later: Reading): Reading {
-  return {
-    setting: later.setting.kind === "absent" ? earlier.setting : later.setting,
-    hasUnreadPart: earlier.hasUnreadPart || later.hasUnreadPart,
-  };
+function followedBy(earlier: SettingReading, later: SettingReading): SettingReading {
+  if (later.setting.kind !== "absent") return later;
+  return { setting: earlier.setting, canBeSetElsewhere: earlier.canBeSetElsewhere || later.canBeSetElsewhere };
 }
 
 /** What is known when one of some expressions gives the config, and only running it tells which one. */
-function oneOf(readings: readonly Reading[]): Reading {
+function oneOf(readings: readonly SettingReading[]): SettingReading {
   const [first = ELSEWHERE, ...others] = readings;
   return {
     setting: others.every(({ setting }) => isSameSetting(first.setting, setting)) ? first.setting : UNREAD,
-    hasUnreadPart: readings.length === 0 || readings.some(({ hasUnreadPart }) => hasUnreadPart),
+    canBeSetElsewhere: [first, ...others].some(({ canBeSetElsewhere }) => canBeSetElsewhere),
   };
 }
 
@@ -124,15 +121,8 @@ function operatorResults(expression: Tokens): Tokens[] | null {
   return last === undefined ? null : [[], expression.slice(last + 1)];
 }
 
-/** The index of the parenthesis that one at an index closes. */
-function openerOf(tokens: Tokens, closer: number): number {
-  let depth = 0;
-  return tokens.findLastIndex(({ kind }, index) => {
-    if (index > closer) return false;
-    depth += Number(kind === SyntaxKind.CloseParenToken) - Number(kind === SyntaxKind.OpenParenToken);
-    return depth === 0;
-  });
-}
+/** The index of the bracket that one at an index closes. */
+const openerOf = (tokens: Tokens, closer: number): number => enclosingIndexes(tokens, closer)[0] ?? -1;
 
 const isReturnType = (type: Tokens): boolean => type.length > 0 && !type.some(({ kind }) => NO_TYPE.has(kind));
 
@@ -242,8 +232,14 @@ function mergeAt(tokens: Tokens, index: number, name: string): Update[] {
   return [{ index: index - 4, property: null, values, isMerge: true, isPlain: true }];
 }
 
-function updatesOf(tokens: Tokens, name: string): Update[] {
-  return tokens.flatMap((_, index) => [...assignmentAt(tokens, index, name), ...mergeAt(tokens, index, name)]);
+/** Finds the updates of the variables of a file, and searches the file only once for each name. */
+function updateLookup(tokens: Tokens): ConfigModule["updatesOf"] {
+  const known = new Map<string, readonly Update[]>();
+  return (name) => {
+    const updates = known.get(name) ?? tokens.flatMap((_, index) => [...assignmentAt(tokens, index, name), ...mergeAt(tokens, index, name)]);
+    known.set(name, updates);
+    return updates;
+  };
 }
 
 /** Whether a statement without braces belongs to the `if`, `else` or loop in front of it. */
@@ -262,13 +258,13 @@ function isCertainUpdate(tokens: Tokens, name: string, { index }: Update): boole
 }
 
 /** What a variable holds after an update. */
-function afterUpdate({ tokens }: ConfigModule, name: string, earlier: Reading, update: Update, later: Reading): Reading {
+function afterUpdate({ tokens }: ConfigModule, name: string, earlier: SettingReading, update: Update, later: SettingReading): SettingReading {
   const result = update.isMerge || update.property !== null ? followedBy(earlier, later) : later;
   return isCertainUpdate(tokens, name, update) ? result : oneOf([earlier, result]);
 }
 
 /** What a variable holds before its first update. An import and a parameter are not known. */
-function initialReading(module: ConfigModule, name: string, read: (value: Tokens) => Reading, empty: Reading): Reading | null {
+function initialReading(module: ConfigModule, name: string, read: (value: Tokens) => SettingReading, empty: SettingReading): SettingReading | null {
   const declared = module.lookup(name);
   if (declared) return read(declared);
   return name === MODULE_EXPORTS || declarationIndexOf(module.tokens, name) !== null ? empty : null;
@@ -276,16 +272,16 @@ function initialReading(module: ConfigModule, name: string, read: (value: Tokens
 
 interface VariableReader {
   /** What `let name;` holds. */
-  empty: Reading;
+  empty: SettingReading;
   isRelevant: (update: Update) => boolean;
-  read: (module: ConfigModule, update: Pick<Update, "values" | "property" | "isPlain">) => Reading;
+  read: (module: ConfigModule, update: Pick<Update, "values" | "property" | "isPlain">) => SettingReading;
 }
 
 /** Follows a variable from its declaration through its updates. Null for a variable that the file does not declare. */
-function readVariable(outer: ConfigModule, name: string, { empty, isRelevant, read }: VariableReader): Reading | null {
+function readVariable(outer: ConfigModule, name: string, { empty, isRelevant, read }: VariableReader): SettingReading | null {
   const module = { ...outer, resolving: new Set([...outer.resolving, name]) };
   const initial = initialReading(module, name, (value) => read(module, { values: [value], property: null, isPlain: true }), empty);
-  return initial && updatesOf(module.tokens, name)
+  return initial && module.updatesOf(name)
     .filter(isRelevant)
     .reduce((earlier, update) => afterUpdate(module, name, earlier, update, read(module, update)), initial);
 }
@@ -298,7 +294,7 @@ function hasWorkLeft({ work }: ConfigModule, depth: number): boolean {
 
 function constantOf(expression: Tokens): ConfigSetting | null {
   const [token] = expression;
-  const isConstant = expression.length === 1 && CONSTANTS.has(token!.text) && literalOf(token) === null;
+  const isConstant = expression.length === 1 && CONSTANTS.has(token!.text);
   return isConstant ? { kind: "constant", value: CONSTANTS.get(token!.text) } : null;
 }
 
@@ -314,8 +310,7 @@ function readStrings(module: ConfigModule, list: Tokens, depth: number): string[
 }
 
 function readList(module: ConfigModule, list: Tokens, depth: number): ConfigSetting {
-  const isWhole = argumentTokens(list, 0).length + 2 === list.length;
-  const value = isWhole ? readStrings(module, list, depth) : null;
+  const value = isEnclosed(list) ? readStrings(module, list, depth) : null;
   return value ? { kind: "strings", value } : UNREAD;
 }
 
@@ -347,18 +342,23 @@ function readValue(module: ConfigModule, source: Tokens, depth: number): ConfigS
   return isList ? readList(module, expression, depth + 1) : readToken(module, expression, depth + 1);
 }
 
-function readProperty(module: ConfigModule, member: Tokens, depth: number): Reading {
+function readProperty(module: ConfigModule, member: Tokens, depth: number): SettingReading {
   const value = textOf(member[0]!) === module.name ? valueOfMember(member) : null;
   return value ? certain(readValue(module, value, depth)) : NOTHING;
 }
 
-function readMember(module: ConfigModule, member: Tokens, depth: number): Reading {
+function readMember(module: ConfigModule, member: Tokens, depth: number): SettingReading {
   if (kindAt(member, 0) === SyntaxKind.DotDotDotToken) return readConfig(module, member.slice(1), depth);
   return isDynamicMember(member) ? ELSEWHERE : readProperty(module, member, depth);
 }
 
+/** Reads parts of which a later one overrides the earlier ones, as `Object.assign` does. */
+function readMerged(module: ConfigModule, parts: readonly Tokens[], depth: number): SettingReading {
+  return parts.map((part) => readConfig(module, part, depth)).reduce(followedBy, NOTHING);
+}
+
 /** Reads the config that a variable holds, with the properties that it gets later. */
-function readConfigVariable(module: ConfigModule, name: string, depth: number): Reading {
+function readConfigVariable(module: ConfigModule, name: string, depth: number): SettingReading {
   // An object that names itself adds nothing.
   if (module.resolving.has(name)) return NOTHING;
   const reading = readVariable(module, name, {
@@ -367,7 +367,7 @@ function readConfigVariable(module: ConfigModule, name: string, depth: number): 
     read: (inner, { values, property, isPlain }) => {
       if (!isPlain) return certain(property === null ? ABSENT : UNREAD);
       return property === null
-        ? values.map((value) => readConfig(inner, value, depth)).reduce(followedBy, NOTHING)
+        ? readMerged(inner, values, depth)
         : certain(readValue(inner, values[0]!, depth));
     },
   });
@@ -392,26 +392,23 @@ function canBeConfig(module: ConfigModule, part: Tokens, { length }: readonly To
 }
 
 /** Reads the config out of the arguments of a function that gives it back, such as `defineConfig` or a plugin. */
-function readArguments(module: ConfigModule, parts: readonly Tokens[], depth: number): Reading {
+function readArguments(module: ConfigModule, parts: readonly Tokens[], depth: number): SettingReading {
   const readings = parts.filter((part) => canBeConfig(module, part, parts)).map((part) => readConfig(module, part, depth));
   const stated = readings.filter(({ setting }) => setting.kind !== "absent");
-  return {
-    setting: stated.length > 0 ? oneOf(stated).setting : ABSENT,
-    hasUnreadPart: readings.length === 0 || readings.some(({ hasUnreadPart }) => hasUnreadPart),
-  };
+  return { ...oneOf(readings), setting: stated.length > 0 ? oneOf(stated).setting : ABSENT };
 }
 
 /** Reads the config that a function of the file makes out of its arguments. It can state the setting too. */
-function readLocalCall(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number): Reading {
+function readLocalCall(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number): SettingReading {
   if (parts.length === 0) return readConfig(module, called, depth);
   const reading = readArguments(module, parts, depth);
   return called.some((token) => textOf(token) === module.name) ? { ...reading, setting: UNREAD } : reading;
 }
 
 /** Reads the config that the call at the end of an expression gives. */
-function readCall(module: ConfigModule, expression: Tokens, opener: number, depth: number): Reading {
+function readCall(module: ConfigModule, expression: Tokens, opener: number, depth: number): SettingReading {
   const parts = commaParts(argumentTokens(expression, opener));
-  if (isObjectAssign(expression, opener)) return parts.map((part) => readConfig(module, part, depth)).reduce(followedBy, NOTHING);
+  if (isObjectAssign(expression, opener)) return readMerged(module, parts, depth);
   const called = localFunction(module, expression.slice(0, opener));
   return called ? readLocalCall(module, called, parts, depth) : readArguments(module, parts, depth);
 }
@@ -423,7 +420,7 @@ function possibleResults(module: ConfigModule, expression: Tokens): Tokens[] | n
 }
 
 /** Reads an expression without alternatives. */
-function readSingleConfig(module: ConfigModule, expression: Tokens, depth: number): Reading {
+function readSingleConfig(module: ConfigModule, expression: Tokens, depth: number): SettingReading {
   const object = objectAtStart(expression);
   if (object) return commaParts(argumentTokens(object, 0)).map((member) => readMember(module, withPlainKey(member), depth)).reduce(followedBy, NOTHING);
   if (expression.length === 1) return readConfigVariable(module, expression[0]!.text, depth);
@@ -434,9 +431,9 @@ function readSingleConfig(module: ConfigModule, expression: Tokens, depth: numbe
 const hasNoSettings = (expression: Tokens): boolean => expression.length === 0 || constantOf(expression) !== null;
 
 /** Reads what an expression that gives a config, or a part of one, says about the setting. */
-function readConfig(module: ConfigModule, source: Tokens, startDepth: number): Reading {
+function readConfig(module: ConfigModule, source: Tokens, startDepth: number): SettingReading {
   const depth = startDepth + 1;
-  if (!hasWorkLeft(module, depth)) return { setting: UNREAD, hasUnreadPart: true };
+  if (!hasWorkLeft(module, depth)) return { setting: UNREAD, canBeSetElsewhere: true };
   const expression = plainExpression(source.slice(Number(kindAt(source, 0) === SyntaxKind.AwaitKeyword)));
   if (hasNoSettings(expression)) return NOTHING;
   const results = possibleResults(module, expression);
@@ -471,19 +468,18 @@ function exportedConfig(tokens: Tokens): Tokens {
 }
 
 /** What a file without a readable structure says: a setting that it names has an unknown value. */
-function settingsByName(tokens: Tokens): ConfigSettings {
-  return {
-    settingOf: (name) => (tokens.some((token) => textOf(token) === name) ? UNREAD : ABSENT),
-    hasUnreadPart: tokens.length > 0,
-  };
+function readByName(tokens: Tokens): ConfigReader {
+  return (name) => ({
+    setting: tokens.some((token) => textOf(token) === name) ? UNREAD : ABSENT,
+    canBeSetElsewhere: tokens.length > 0,
+  });
 }
 
 /** Reads the settings that the tokens of a config module state, without running it. */
-export function readConfigSettings(source: string): ConfigSettings {
+export function configReader(source: string): ConfigReader {
   const tokens = withModuleExports(scanTypeScriptSyntaxTokens(source));
   const config = exportedConfig(tokens);
-  if (config.length === 0 || !hasMatchingBrackets(tokens)) return settingsByName(tokens);
-  const lookup = valueLookup(tokens);
-  const read = (name: string): Reading => readConfig({ tokens, lookup, name, resolving: new Set(), work: { left: MAX_READS } }, config, 0);
-  return { settingOf: (name) => read(name).setting, hasUnreadPart: read("").hasUnreadPart };
+  if (config.length === 0 || !hasMatchingBrackets(tokens)) return readByName(tokens);
+  const module = { tokens, lookup: valueLookup(tokens), updatesOf: updateLookup(tokens), resolving: new Set<string>() };
+  return (name) => readConfig({ ...module, name, work: { left: MAX_READS } }, config, 0);
 }

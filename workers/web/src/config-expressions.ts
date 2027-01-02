@@ -119,7 +119,7 @@ export function commaParts(tokens: Tokens): Tokens[] {
 }
 
 /** Whether the brackets that open an expression also end it. */
-const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0).length + 2 === expression.length;
+export const isEnclosed = (expression: Tokens): boolean => argumentTokens(expression, 0).length + 2 === expression.length;
 
 /** The index behind `<Options>` in front of an expression. */
 export function indexAfterAssertion(expression: Tokens): number {
