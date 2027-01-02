@@ -1177,11 +1177,12 @@ function rawDefinitionKey(
   return `definition:${JSON.stringify([graphKind, semanticKind, identityKind, resolverIdentity, location])}`;
 }
 
+const singleCandidateKey = (candidate: Candidate): string => `candidate:${candidate.index}`;
+
 function candidateGroupKey(candidate: Candidate): string {
-  // The TypeChecker can know that `[key]` is a member with a name. It does not take that name here, so it must not join that member.
-  if (candidate.symbol !== null && !candidate.hasComputedName) return `symbol:${candidate.symbol.id}:${candidate.graphKind}`;
+  if (candidate.symbol !== null) return `symbol:${candidate.symbol.id}:${candidate.graphKind}`;
   if (candidate.node.kind === SyntaxKind.Constructor && candidate.owner !== null) return `constructor:${candidate.owner.index}`;
-  return `candidate:${candidate.index}`;
+  return singleCandidateKey(candidate);
 }
 
 function ownedSymbol(
@@ -1336,7 +1337,8 @@ function createGroups(
       ));
       continue;
     }
-    const key = candidateGroupKey(candidate);
+    // The TypeChecker can know the name of `[key]`. The definition does not take it, so it must not join the member with that name.
+    const key = candidate.hasComputedName ? singleCandidateKey(candidate) : candidateGroupKey(candidate);
     grouped.set(key, [...(grouped.get(key) ?? []), candidate]);
   }
 
@@ -2303,8 +2305,14 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     "definition",
   );
   for (const [index, candidate] of collection.candidates.entries()) candidate.type = types[index] ?? null;
+  const sourceByCompilerPath = new Map<string, TypeScriptSemanticSource>();
+  for (const source of sources) {
+    sourceByCompilerPath.set(compilerInternalPathKey(String(source.sourceFile.path)), source);
+    sourceByCompilerPath.set(compilerInternalPathKey(source.sourceFile.fileName), source);
+  }
+  await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter, issueCollector);
 
-  for (const candidate of namedCandidates) {
+  for (const candidate of namedCandidates.filter(({ hasComputedName }) => !hasComputedName)) {
     if (
       (
         candidate.initialSemanticKind === "function_variable"
@@ -2326,7 +2334,8 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
       beginTypeCheckerQuery(counter);
       typeSymbol = await candidate.type.getSymbol();
     }
-    if (typeSymbol !== undefined && typeSymbol.id !== candidate.symbol.id) {
+    // The symbol of a member changes when the TypeChecker learns that `[key]` is the same member.
+    if (typeSymbol !== undefined && typeSymbol.id !== candidate.symbol.id && !await symbolDeclaresCandidate(typeSymbol, candidate, counter)) {
       throw new TypeCheckerContractError(
         `definition type did not correlate with its requested ${candidate.semanticKind} symbol`,
         counter.value,
@@ -2360,12 +2369,6 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     else if (candidate.owner?.type !== null && candidate.owner?.type !== undefined) candidate.type = candidate.owner.type;
   }
 
-  const sourceByCompilerPath = new Map<string, TypeScriptSemanticSource>();
-  for (const source of sources) {
-    sourceByCompilerPath.set(compilerInternalPathKey(String(source.sourceFile.path)), source);
-    sourceByCompilerPath.set(compilerInternalPathKey(source.sourceFile.fileName), source);
-  }
-  await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter, issueCollector);
   for (const candidate of collection.candidates) {
     candidate.resolverIdentity = candidateResolver(candidate);
     candidate.identityKind = candidateIdentityKind(candidate, candidate.resolverIdentity);

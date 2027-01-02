@@ -4565,8 +4565,9 @@ export class Resource {
   [1]() { close() }
 }
 export interface Box { [Symbol.iterator](): void; ["named"](): void }
+export interface Merged { [Symbol.iterator](): void } export class Merged { [Symbol.iterator]() { close() } }
 `), {
-    callers: ["lit", "template", "1", "[Symbol.dispose]", "[Symbol.hasInstance]"].map((name) => `method ${name}: resolved`).sort(),
+    callers: ["lit", "template", "1", "[Symbol.dispose]", "[Symbol.hasInstance]", "[Symbol.iterator]"].map((name) => `method ${name}: resolved`).sort(),
     issues: [],
   });
 });
