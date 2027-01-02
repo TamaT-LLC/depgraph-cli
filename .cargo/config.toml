@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --locked -p xtask --"
+
+[env]
+# All connections would share one page cache with this option, and threads that
+# read or write over connections of their own would wait for each other.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"

@@ -5,8 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 
-use crate::read::{
-    EdgeValidationRecord, SiteValidationRecord, ValidationTargetKind, visit_site_validation_groups,
+use crate::{
+    graph_check::count_valid_sites,
+    read::{
+        EdgeValidationRecord, SiteValidationRecord, ValidationTargetKind,
+        visit_site_validation_groups,
+    },
 };
 
 // Each arm uses a covering endpoint index. Only invalid edge rowids enter
@@ -31,10 +35,38 @@ pub(crate) struct ScanValidationCounts {
     pub(crate) sites_by_profile: BTreeMap<String, [u64; 5]>,
 }
 
+impl ScanValidationCounts {
+    /// Adds up what is counted for each profile: all sites, and those of each
+    /// status.
+    pub(crate) fn of_profiles(sites_by_profile: BTreeMap<String, [u64; 5]>) -> Self {
+        let total = |index: usize| {
+            (sites_by_profile.values())
+                .map(|counts| counts[index] as i64)
+                .sum()
+        };
+        Self {
+            sites: total(0),
+            resolved: total(1),
+            candidates: total(2),
+            external: total(3),
+            unresolved: total(4),
+            sites_by_profile,
+        }
+    }
+}
+
 pub(crate) fn validate_scan_graph(
     connection: &Connection,
     scan_id: &str,
 ) -> Result<ScanValidationCounts> {
+    let valid = crate::profiling::run("store-validate-graph", || {
+        Ok(count_valid_sites(connection, scan_id))
+    })?;
+    valid.map_or_else(|| find_graph_error(connection, scan_id), Ok)
+}
+
+/// Checks the graph in the order that decides which of several errors is told.
+fn find_graph_error(connection: &Connection, scan_id: &str) -> Result<ScanValidationCounts> {
     let missing_nodes: i64 = crate::profiling::run("store-validate-endpoints", || {
         Ok(connection.query_row(MISSING_NODE_EDGES_SQL, [scan_id], |row| row.get(0))?)
     })?;
@@ -79,26 +111,7 @@ pub(crate) fn validate_scan_graph(
     if let Some(error) = first_site_error {
         return Err(error);
     }
-    let mut site_count = 0_i64;
-    let mut resolved = 0_i64;
-    let mut candidates = 0_i64;
-    let mut external = 0_i64;
-    let mut unresolved = 0_i64;
-    for counts in sites_by_profile.values() {
-        site_count += counts[0] as i64;
-        resolved += counts[1] as i64;
-        candidates += counts[2] as i64;
-        external += counts[3] as i64;
-        unresolved += counts[4] as i64;
-    }
-    Ok(ScanValidationCounts {
-        sites: site_count,
-        resolved,
-        candidates,
-        external,
-        unresolved,
-        sites_by_profile,
-    })
+    Ok(ScanValidationCounts::of_profiles(sites_by_profile))
 }
 
 fn validate_site_contract(

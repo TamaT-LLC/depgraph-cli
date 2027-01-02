@@ -25,6 +25,7 @@ mod build;
 mod cache;
 mod diff;
 mod foreign_keys;
+mod graph_check;
 mod graph_copy;
 mod graph_rows;
 mod health_dependency;
