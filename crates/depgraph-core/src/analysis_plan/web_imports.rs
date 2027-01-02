@@ -4,7 +4,11 @@
 //! comments out of the dependency plan while retaining multiline declarations,
 //! literal loader calls, template expressions, and JSDoc import types.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, bail};
+
+use crate::compiler_precise::percent_decode;
 
 #[derive(Debug)]
 enum Token<'a> {
@@ -18,7 +22,13 @@ impl Token<'_> {
         matches!(self, Self::Word(word) if *word == value)
     }
     fn punct(&self, value: u8) -> bool {
-        matches!(self, Self::Punct(punct) if *punct == value)
+        self.punctuation() == Some(value)
+    }
+    fn punctuation(&self) -> Option<u8> {
+        match self {
+            Self::Punct(punct) => Some(*punct),
+            _ => None,
+        }
     }
 }
 
@@ -48,29 +58,72 @@ fn without_prologue(text: &str) -> &str {
     text.split_once('\n').map_or("", |(_, code)| code)
 }
 
-/// What an Astro file may load. An apostrophe in the text of the page hides what
-/// follows from a scan of the whole file, so the scripts and the loader calls of
-/// the template are also read on their own.
+/// What an Astro file may load.
 pub(super) fn extract_astro(text: &str) -> Result<Vec<String>> {
+    let template = astro_template(text);
     let mut found = Found::default();
-    collect_code(text, &mut found)?;
+    for code in astro_code(text, &template, &LOADER_CALLEES) {
+        collect_code(code, &mut found)?;
+    }
+    let sources = template.script_tags.iter();
+    found
+        .imports
+        .extend(sources.filter_map(|tag| bundled_script_source(&attributes(tag))));
+    finish(found.imports)
+}
+
+#[derive(Default)]
+struct AstroTemplate<'a> {
+    /// The page around the scripts, with its expressions.
+    markup: Vec<&'a str>,
+    script_tags: Vec<&'a str>,
+    script_bodies: Vec<&'a str>,
+}
+
+fn astro_template(text: &str) -> AstroTemplate<'_> {
+    let mut template = AstroTemplate::default();
     for part in template_of(text).split("</script") {
         let (markup, scripts) = part.split_once("<script").unwrap_or((part, ""));
-        collect_loader_calls(markup, &mut found)?;
+        template.markup.push(markup);
         for script in scripts.split("<script") {
             let (tag, body) = script.split_once('>').unwrap_or((script, ""));
-            found
-                .imports
-                .extend(bundled_script_source(&attributes(tag)));
+            template.script_tags.push(tag);
             if tag.ends_with('/') {
-                collect_loader_calls(body, &mut found)?;
+                template.markup.push(body);
             } else {
-                collect_code(body, &mut found)?;
+                template.script_bodies.push(body);
             }
         }
     }
-    finish(found.imports)
+    template
 }
+
+/// The parts of an Astro file to scan for the calls. A quote in the text of the page
+/// can hide what follows from a scan of the whole file, so the scripts and the calls
+/// in the markup are also parts on their own.
+fn astro_code<'a>(
+    text: &'a str,
+    template: &AstroTemplate<'a>,
+    callees: &[&[&str]],
+) -> Vec<&'a str> {
+    let calls = template
+        .markup
+        .iter()
+        .flat_map(|markup| callees.iter().flat_map(|callee| calls(markup, callee)));
+    std::iter::once(text)
+        .chain(template.script_bodies.iter().copied())
+        .chain(calls)
+        .collect()
+}
+
+/// Type arguments can precede the `(` of `import.meta.glob`.
+const LOADER_CALLEES: [&[&str]; 5] = [
+    &["import", "("],
+    &["import", ".", "defer", "("],
+    &["import", ".", "source", "("],
+    &["import", ".", "meta", ".", "glob"],
+    &["require", "("],
+];
 
 /// The text after the frontmatter.
 fn template_of(text: &str) -> &str {
@@ -80,25 +133,22 @@ fn template_of(text: &str) -> &str {
         .map_or(text, |(_, template)| template)
 }
 
-/// Reads each call such as `import("./a")` on its own, up to the next one.
-fn collect_loader_calls(markup: &str, found: &mut Found) -> Result<()> {
-    for loader in [
-        "import.meta.glob",
-        "import",
-        "import.defer",
-        "import.source",
-        "require",
-    ] {
-        let mut end = markup.len();
-        for (start, _) in markup.rmatch_indices(loader) {
-            let arguments = markup[start + loader.len()..].trim_start();
-            if arguments.starts_with(['(', '<']) && !continues_name(&markup[..start]) {
-                collect_code(&markup[start..end], found)?;
-                end = start;
-            }
+/// Each call such as `import("./a")`, up to the next one. The callee is given as
+/// the words and the punctuation that can have spaces in between.
+fn calls<'a>(markup: &'a str, callee: &[&str]) -> Vec<&'a str> {
+    let mut end = markup.len();
+    let mut calls = Vec::new();
+    for (start, _) in markup.rmatch_indices(callee[0]) {
+        let (before, from_callee) = markup.split_at(start);
+        let arguments = callee.iter().try_fold(from_callee, |rest, part| {
+            rest.trim_start().strip_prefix(part)
+        });
+        if arguments.is_some() && !continues_name(before) {
+            calls.push(&markup[start..end]);
+            end = start;
         }
     }
-    Ok(())
+    calls
 }
 
 /// Whether what follows is a member, as in `api.import(...)`, or the rest of a longer name.
@@ -213,7 +263,7 @@ fn bundled_script_source(attributes: &[(&str, &str)]) -> Option<String> {
 
 fn collect_code(text: &str, found: &mut Found) -> Result<()> {
     let mut tokens = Vec::new();
-    code_tokens(text, &mut 0, false, 0, &mut tokens, found)?;
+    code_tokens(text, &mut 0, false, 0, &mut tokens, found, false)?;
     collect(&tokens, false, &mut found.imports);
     Ok(())
 }
@@ -225,6 +275,86 @@ fn finish(mut imports: Vec<String>) -> Result<Vec<String>> {
         bail!("source import count exceeds the analysis planning limit");
     }
     Ok(imports)
+}
+
+/// The targets of the expressions that name a module or a file without loading
+/// it. `extractModuleReferences` in the Web worker gives these an edge.
+#[derive(Debug, Default)]
+pub(super) struct ModuleReferences {
+    /// From `require.resolve(x)` and `import.meta.resolve(x)`.
+    pub(super) modules: BTreeSet<String>,
+    /// From `new URL(x, import.meta.url)`, as relative paths.
+    pub(super) urls: BTreeSet<String>,
+}
+
+pub(super) fn extract_module_references(text: &str) -> Result<ModuleReferences> {
+    module_references_in([text])
+}
+
+/// Text between JSX tags can have a quote or a `//`, as Astro markup can, so it is
+/// read apart from the code. Where that fails, a search of the whole text makes up
+/// for what is hidden, though it also finds calls in comments and strings.
+pub(super) fn extract_jsx_module_references(text: &str) -> Result<ModuleReferences> {
+    if !text.contains("</") {
+        return extract_module_references(text);
+    }
+    let mut references = ModuleReferences::default();
+    if collect_module_references(text, true, &mut references).is_ok() {
+        return Ok(references);
+    }
+    let calls = REFERENCE_CALLEES
+        .iter()
+        .flat_map(|callee| calls(text, callee));
+    module_references_in(std::iter::once(text).chain(calls))
+}
+
+pub(super) fn extract_astro_module_references(text: &str) -> Result<ModuleReferences> {
+    module_references_in(astro_code(text, &astro_template(text), &REFERENCE_CALLEES))
+}
+
+fn module_references_in<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<ModuleReferences> {
+    let mut references = ModuleReferences::default();
+    for part in parts {
+        collect_module_references(part, false, &mut references)?;
+    }
+    Ok(references)
+}
+
+const REFERENCE_CALLEES: [&[&str]; 3] = [&NEW_URL, &IMPORT_META_RESOLVE, &REQUIRE_RESOLVE];
+const NEW_URL: [&str; 3] = ["new", "URL", "("];
+const IMPORT_META_RESOLVE: [&str; 6] = ["import", ".", "meta", ".", "resolve", "("];
+const REQUIRE_RESOLVE: [&str; 4] = ["require", ".", "resolve", "("];
+
+fn collect_module_references(
+    text: &str,
+    has_jsx: bool,
+    references: &mut ModuleReferences,
+) -> Result<()> {
+    // Few sources need the second pass.
+    let names_url = text.contains("URL") && text.contains("import");
+    if !names_url && !text.contains("resolve") {
+        return Ok(());
+    }
+    let mut tokens = Vec::new();
+    code_tokens(
+        text,
+        &mut 0,
+        false,
+        0,
+        &mut tokens,
+        &mut Found::default(),
+        has_jsx,
+    )?;
+    let starts = || {
+        (0..tokens.len())
+            .filter(|&index| !ends_with_member_dot(&tokens[..index]))
+            .map(|index| &tokens[index..])
+    };
+    references
+        .modules
+        .extend(starts().filter_map(resolved_module));
+    references.urls.extend(starts().filter_map(module_url));
+    Ok(())
 }
 
 fn collect(tokens: &[Token<'_>], jsdoc: bool, imports: &mut Vec<String>) {
@@ -412,12 +542,77 @@ fn jsdoc_tag_modules(comment: &str, depth: usize) -> Result<Vec<String>> {
             depth,
             &mut tokens,
             &mut Found::default(),
+            false,
         )?;
         modules.extend(module_after_from(&tokens));
     }
     Ok(modules)
 }
 
+/// The module that `require.resolve` or `import.meta.resolve` names.
+fn resolved_module(tokens: &[Token<'_>]) -> Option<String> {
+    if let Some(arguments) = after(tokens, &REQUIRE_RESOLVE) {
+        return only_literal(arguments).map(str::to_owned);
+    }
+    let arguments = after(tokens, &IMPORT_META_RESOLVE)?;
+    let specifier = only_literal(arguments)?;
+    if specifier.starts_with('.') {
+        return relative_url_path(specifier);
+    }
+    let is_url = specifier.starts_with("data:") || specifier.starts_with("blob:");
+    (!is_url && specifier != "/").then(|| specifier.to_owned())
+}
+
+/// The only argument of a call. A second one changes where the search starts.
+fn only_literal<'t>(arguments: &'t [Token<'_>]) -> Option<&'t str> {
+    let [Token::Literal(specifier), end @ ..] = arguments else {
+        return None;
+    };
+    ends_arguments(end).then_some(specifier)
+}
+
+fn ends_arguments(tokens: &[Token<'_>]) -> bool {
+    after(tokens, &[")"]).is_some() || after(tokens, &[",", ")"]).is_some()
+}
+
+fn names_directory(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+}
+
+fn module_url(tokens: &[Token<'_>]) -> Option<String> {
+    let [Token::Literal(url), base @ ..] = after(tokens, &NEW_URL)? else {
+        return None;
+    };
+    let end = after(base, &[",", "import", ".", "meta", ".", "url"])?;
+    ends_arguments(end).then(|| relative_url_path(url))?
+}
+
+/// The tokens that follow the given words and punctuation.
+fn after<'t, 'a>(tokens: &'t [Token<'a>], expected: &[&str]) -> Option<&'t [Token<'a>]> {
+    let (head, rest) = tokens.split_at_checked(expected.len())?;
+    let matches = head
+        .iter()
+        .zip(expected)
+        .all(|(token, text)| token.word(text) || text.bytes().eq(token.punctuation()));
+    matches.then_some(rest)
+}
+
+/// The specifier that leads to the same file as a URL relative to the module. No
+/// file has the name that a URL with a scheme gives.
+fn relative_url_path(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    if path.starts_with('/') || names_directory(path) {
+        return None;
+    }
+    let path = percent_decode(path).unwrap_or_else(|_| path.to_owned());
+    Some(if path.starts_with('.') {
+        path
+    } else {
+        format!("./{path}")
+    })
+}
+
+/// With `has_jsx`, fails where the code and the JSX text cannot be told apart.
 fn code_tokens<'a>(
     text: &'a str,
     at: &mut usize,
@@ -425,18 +620,26 @@ fn code_tokens<'a>(
     depth: usize,
     tokens: &mut Vec<Token<'a>>,
     found: &mut Found,
+    has_jsx: bool,
 ) -> Result<()> {
     if depth > 128 {
         bail!("template nesting exceeds the analysis planning limit");
     }
     let bytes = text.as_bytes();
     let mut braces = 0_usize;
+    // An apostrophe in JSX text closes nowhere. In the rest of such a line, `src/*.ts`
+    // can also be text, and a comment from there would hide the rest of the file.
+    let mut text_until = 0_usize;
     while *at < bytes.len() {
         let start = *at;
         let byte = bytes[*at];
         *at += 1;
         match byte {
             b' ' | b'\t' | b'\r' | b'\n' => {}
+            b'<' if has_jsx && bytes.get(*at) == Some(&b'/') => bail!("JSX end tag in code"),
+            b'<' if has_jsx && opens_element(&text[*at..], tokens.last()) => {
+                jsx_element(text, at, depth + 1, tokens, found)?;
+            }
             b'/' if bytes.get(*at) == Some(&b'/') => {
                 while *at < bytes.len() && bytes[*at] != b'\n' {
                     *at += 1;
@@ -446,9 +649,13 @@ fn code_tokens<'a>(
                     found.imports.extend(referenced_path(&text[start..*at]));
                 }
             }
-            b'/' if bytes.get(*at) == Some(&b'*') => {
+            b'/' if bytes.get(*at) == Some(&b'*') && start >= text_until => {
                 *at += 1;
-                let end = text[*at..].find("*/").map_or(bytes.len(), |end| *at + end);
+                let end = match text[*at..].find("*/") {
+                    Some(length) => *at + length,
+                    None if has_jsx => bail!("unclosed comment in code beside JSX"),
+                    None => bytes.len(),
+                };
                 if bytes.get(*at) == Some(&b'*') {
                     let mut comment_tokens = Vec::new();
                     let comment = &text[*at..end];
@@ -459,6 +666,7 @@ fn code_tokens<'a>(
                         depth + 1,
                         &mut comment_tokens,
                         found,
+                        false,
                     )?;
                     collect(&comment_tokens, true, &mut found.imports);
                     let tag_imports = jsdoc_tag_modules(comment, depth + 1)?;
@@ -469,11 +677,20 @@ fn code_tokens<'a>(
             b'\'' | b'"' => {
                 // Only the value of a JSX attribute goes past a line break.
                 let multiline = tokens.last().is_some_and(|token| token.punct(b'='));
-                if let Some(value) = literal(text, at, byte, multiline) {
-                    tokens.push(Token::Literal(value));
+                match literal(text, at, byte, multiline) {
+                    Some(value) => tokens.push(Token::Literal(value)),
+                    None if has_jsx => bail!("unclosed quote in code beside JSX"),
+                    None => {
+                        *at = start + 1;
+                        text_until = text[start..]
+                            .find('\n')
+                            .map_or(text.len(), |length| start + length);
+                    }
                 }
             }
-            b'`' => {
+            // A backtick with no partner is JSX text or part of a misread regex, not a
+            // template that hides the rest of the file.
+            b'`' if text[*at..].contains('`') => {
                 let mut value = String::new();
                 let mut interpolated = false;
                 while *at < bytes.len() {
@@ -485,7 +702,11 @@ fn code_tokens<'a>(
                         interpolated = true;
                         tokens.push(Token::Punct(b'`'));
                         *at += 2;
-                        code_tokens(text, at, true, depth + 1, tokens, found)?;
+                        if has_jsx {
+                            // No value comes before the code in the braces.
+                            tokens.push(Token::Punct(b'{'));
+                        }
+                        code_tokens(text, at, true, depth + 1, tokens, found, has_jsx)?;
                     } else if bytes[*at] == b'\\' {
                         *at += 1;
                         if let Some(ch) = escaped(text, at) {
@@ -497,13 +718,21 @@ fn code_tokens<'a>(
                         value.push(ch);
                     }
                 }
+                if has_jsx && !text[..*at].ends_with('`') {
+                    bail!("unclosed template in code beside JSX");
+                }
                 tokens.push(if interpolated {
                     Token::Punct(b'`')
                 } else {
                     Token::Literal(value)
                 });
             }
-            b'/' if regex_can_start(tokens.last()) => {
+            b'`' if has_jsx => bail!("unclosed template in code beside JSX"),
+            b'/' if has_jsx && !has_slash(&text[*at..]) => tokens.push(Token::Punct(byte)),
+            b'/' if has_jsx && !starts_only_regex(tokens) => {
+                bail!("a regex or a division in code beside JSX");
+            }
+            b'/' if has_jsx || regex_can_start(tokens.last()) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -552,6 +781,124 @@ fn code_tokens<'a>(
             _ => tokens.push(Token::Punct(byte)),
         }
     }
+    if has_jsx && stop_at_brace {
+        bail!("unclosed brace in code beside JSX");
+    }
+    Ok(())
+}
+
+/// Whether the line goes on to another `/`, without which the last one starts no regex.
+fn has_slash(rest: &str) -> bool {
+    rest.find(['/', '\n'])
+        .is_some_and(|index| rest[index..].starts_with('/'))
+}
+
+/// Whether a `/` after these tokens cannot divide. Others, such as a `)`, a `!` or a
+/// word, can also come after a value.
+fn starts_only_regex(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [.., Token::Punct(b'='), Token::Punct(b'>')] => true,
+        [.., Token::Punct(byte)] => b"=([{,:;?&|*".contains(byte),
+        [] => true,
+        _ => false,
+    }
+}
+
+/// Whether the `<` before `rest` starts a JSX element. After a value, it compares or
+/// opens type arguments.
+fn opens_element(rest: &str, previous: Option<&Token<'_>>) -> bool {
+    let can_start = match previous {
+        Some(Token::Word(word)) => matches!(
+            *word,
+            "return" | "case" | "yield" | "default" | "else" | "do" | "in" | "of" | "await"
+        ),
+        Some(Token::Literal(_)) => false,
+        Some(Token::Punct(byte)) => !matches!(byte, b')' | b']' | b'`'),
+        None => true,
+    };
+    let (_, after_name) = split_jsx_name(rest);
+    let after_name = after_name.trim_start();
+    // The type parameters of an arrow function, as in `<T,>() => {}`.
+    let is_generic = after_name.starts_with(',') || after_name.starts_with("extends ");
+    can_start && !is_generic
+}
+
+fn split_jsx_name(text: &str) -> (&str, &str) {
+    text.split_at(text.find(|ch| !in_jsx_name(ch)).unwrap_or(text.len()))
+}
+
+fn in_jsx_name(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | ':' | '-')
+}
+
+/// Reads the element whose `<` is before `at`, and keeps only the code in its braces.
+fn jsx_element<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    tokens: &mut Vec<Token<'a>>,
+    found: &mut Found,
+) -> Result<()> {
+    if depth > 128 {
+        bail!("JSX nesting exceeds the analysis planning limit");
+    }
+    let (name, attributes) = split_jsx_name(&text[*at..]);
+    *at = text.len() - attributes.len();
+    loop {
+        // The names of the attributes say nothing about the code.
+        let rest = text[*at..]
+            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '=' || in_jsx_name(ch));
+        *at = text.len() - rest.len() + 1;
+        match rest.as_bytes().first() {
+            Some(b'{') => jsx_expression(text, at, depth, tokens, found)?,
+            Some(quote @ (b'"' | b'\'')) => {
+                let Some(length) = text[*at..].find(char::from(*quote)) else {
+                    bail!("unclosed JSX attribute");
+                };
+                *at += length + 1;
+            }
+            Some(b'/') if rest.starts_with("/>") => {
+                *at += 1;
+                tokens.push(Token::Punct(b')'));
+                return Ok(());
+            }
+            Some(b'>') => break,
+            _ => bail!("unexpected text in a JSX tag"),
+        }
+    }
+    while let Some(length) = text[*at..].find(['<', '{']) {
+        *at += length + 1;
+        let rest = &text[*at..];
+        if text[..*at].ends_with('{') {
+            jsx_expression(text, at, depth, tokens, found)?;
+        } else if let Some(end_tag) = rest.strip_prefix('/') {
+            let Some((end_name, after)) = end_tag.split_once('>') else {
+                bail!("unclosed JSX end tag");
+            };
+            if end_name.trim() != name {
+                bail!("JSX end tag of another element");
+            }
+            *at = text.len() - after.len();
+            tokens.push(Token::Punct(b')'));
+            return Ok(());
+        } else {
+            jsx_element(text, at, depth + 1, tokens, found)?;
+        }
+    }
+    bail!("unclosed JSX element")
+}
+
+/// Reads the code up to the `}` that closes the `{` before `at`.
+fn jsx_expression<'a>(
+    text: &'a str,
+    at: &mut usize,
+    depth: usize,
+    tokens: &mut Vec<Token<'a>>,
+    found: &mut Found,
+) -> Result<()> {
+    tokens.push(Token::Punct(b'{'));
+    code_tokens(text, at, true, depth + 1, tokens, found, true)?;
+    tokens.push(Token::Punct(b'}'));
     Ok(())
 }
 
@@ -955,6 +1302,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_quote_or_backtick_hides_no_later_import() -> Result<()> {
+        for line in [
+            r#"const quoted = (s) => /["'`]/.test(s);"#,
+            "const a = <p>Don't type ` here</p>;",
+            // The template after the apostrophe is a real one.
+            "const a = ok ? <p>Don't</p> : <style>{`\n  .a {}\n`}</style>;",
+            "const a = <><p>Don't</p><input accept=\"image/png,\n  video/*\" /></>;",
+            r#"const a = <p>Don't type =" here</p>;"#,
+        ] {
+            let source = format!("{line}\n/** @import {{ T }} from './a' */\nimport './b';");
+            assert_eq!(extract(&source, true)?, ["./a", "./b"], "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_quote_in_jsx_hides_no_later_import() -> Result<()> {
         for text in [
             "const a = <p>Don't</p>;\nconst b = () => import('./a');",
@@ -996,16 +1359,84 @@ mod tests {
         Ok(())
     }
 
+    fn jsx_modules(text: &str) -> Result<Vec<String>> {
+        let ModuleReferences { modules, .. } = extract_jsx_module_references(text)?;
+        Ok(modules.into_iter().collect())
+    }
+
     #[test]
-    fn finds_what_an_astro_file_loads_after_an_apostrophe() -> Result<()> {
+    fn a_call_in_a_comment_or_a_string_is_no_reference_beside_jsx() -> Result<()> {
+        for text in [
+            r#"// require.resolve("unused-package")"#,
+            r#"const example = 'require.resolve("unused-package")';"#,
+            "const view = <p>ok</p>;\n// require.resolve(\"unused-package\")",
+            r#"const view = <p>it's</p>; /* require.resolve("unused-package") */"#,
+            r#"const view = <p>{/* require.resolve("unused-package") */}</p>;"#,
+            r#"const view = <p>{'require.resolve("unused-package")'}</p>;"#,
+            r#"const view = <p title='require.resolve("unused-package")'>ok</p>;"#,
+            r#"const view = <p>Call require.resolve("unused-package")</p>;"#,
+            r#"const id = <T,>(x: T) => <b>{x}</b>; // require.resolve("unused-package")"#,
+            r#"const id = <T extends A>(x: T) => <b>{x}</b>; // require.resolve("unused-package")"#,
+            r#"const less = a <b && c; const view = <p>ok</p>; // require.resolve("unused-package")"#,
+        ] {
+            assert_eq!(jsx_modules(text)?, [""; 0], "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jsx_text_hides_no_reference() -> Result<()> {
+        for text in [
+            r#"const a = <p>https://example.com {require.resolve("lib")}</p>;"#,
+            r#"const a = <p>src/*.ts {require.resolve("lib")}</p>;"#,
+            "const a = <p>it's ` \"</p>;\nconst b = require.resolve('lib');",
+            r#"const a = <>it's <img alt="it's" />{ok && <b.c d:e-f {...g}>'{require.resolve("lib")}</b.c>}</>;"#,
+            r#"const a = <p on={() => <b>it's</b>}>'</p>, b = require.resolve("lib");"#,
+            r#"const a = `${<p>it's {require.resolve("lib")}</p>}`;"#,
+            r#"const a = `${<p>// {require.resolve("lib")}</p>}`;"#,
+            r#"const a = < p>// {require.resolve("lib")}</p>;"#,
+            r#"export default <p>// {require.resolve("lib")}</p>;"#,
+            r#"const a = () => <p>// {require.resolve("lib")}</p >;"#,
+            r#"const a = <p>ok</p>, b = (c) => /\/\//.test(c) ? require.resolve("lib") : d;"#,
+            "const a = <p>ok</p>, b = (c) => /\\/*$/.test(c);\nrequire.resolve('lib');",
+            r#"const a = <p>ok</p>, b = c! / 2, d = require.resolve("lib");"#,
+            r#"const a = <p>ok</p>, b = (c + d) / 2, e = require.resolve("lib");"#,
+        ] {
+            assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
+        }
+        Ok(())
+    }
+
+    /// What is no JSX to this reader must not hide a reference.
+    #[test]
+    fn a_reference_stays_where_the_jsx_cannot_be_read() -> Result<()> {
+        for text in [
+            r#"type F = <T>(x: T) => void; const a = <p>// {require.resolve("lib")}</p>;"#,
+            r#"const a = <List<Item> x={1}>// {require.resolve("lib")}</List>;"#,
+            r#"const a = <p /* it's */>// {require.resolve("lib")}</p>;"#,
+            r#"if (a) /[`]/.test(b); const c = <p>ok</p>; require.resolve("lib");"#,
+            r#"const a = <p>ok</p>; if (b) /\/\//.test(c) ? require.resolve("lib") : d;"#,
+            "const a = <p>ok</p>; if (b) /\\/*$/.test(c);\nrequire.resolve('lib');",
+            r#"const a = <p>ok</p>; const b = c! / 2, d = require.resolve("lib") / 2;"#,
+            r#"const a = <p>ok</p>; if (b) c(); else /\/\//.test(d) ? require.resolve("lib") : e;"#,
+            r#"const a = <p>ok</p>; const b = `${/\/\//.test(c) ? require.resolve("lib") : d}`;"#,
+            r#"const a = <p>ok</p>; const b = c.yield / 100, d = require.resolve("lib"); // e"#,
+        ] {
+            assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finds_what_an_astro_file_loads_after_a_quote_in_the_text() -> Result<()> {
         let imports = extract_astro(
             r#"---
 import Card from "./Card.astro";
 // Don't use import("./in-comment").
 ---
-<p>it's</p>
+<p>it's `</p>
 {ready && import("./lazy")}{i<n && import( './compared' )}{import(/* the page's */ "./after-comment")}{import("./import-map")}{import.meta.glob<{ default: import("./glob-types").Page }>("./globbed/*.astro")}
-<script src="./self-closing.ts" /><p>it's</p>{import("./after-script")}
+<script src="./self-closing.ts" /><p>it's `</p>{import("./after-script")}
 <script>import { track } from "./track"; import "./effect";</script>
 <script src="./double.ts"></script><script src='./single.ts' /><script src=./unquoted.ts></script><script hoist defer src="./hoisted.ts"></script>
 <script src="/src/root.ts?a=1&amp;b=2"></script>
@@ -1039,6 +1470,48 @@ import Card from "./Card.astro";
                 "/src/root.ts?a=1&b=2"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finds_what_an_astro_file_names_without_loading_it() -> Result<()> {
+        let ModuleReferences { modules, urls } = extract_astro_module_references(
+            r#"---
+const worker = new URL("./frontmatter.ts", import.meta.url);
+---
+<p>it's `</p>
+{loader.require.resolve("member")}{[...require.resolve("spread")]}
+<img src={new URL("./new URL.png", import.meta.url).href} alt={new URL("/x", Astro.url)} />
+{import.meta.resolve("./import.ts")}{require . resolve("required")}{import.meta
+  .resolve("resolved")}
+<script src="./self-closing.ts" />{new
+  URL("./after-script.ts", import.meta.url)}
+<script>const text = "don't"; new Worker(new URL("./worker.ts", import.meta.url));</script>
+"#,
+        )?;
+        assert_eq!(
+            modules.iter().collect::<Vec<_>>(),
+            ["./import.ts", "required", "resolved", "spread"]
+        );
+        assert_eq!(
+            urls.iter().collect::<Vec<_>>(),
+            [
+                "./after-script.ts",
+                "./frontmatter.ts",
+                "./new URL.png",
+                "./worker.ts"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_glob_after_an_apostrophe_in_jsx_text_opens_no_comment() -> Result<()> {
+        let imports = extract(
+            "const a = <p>Don't edit src/*.ts</p>;\nconst b = <p>it's generated</p>;\nimport('./lazy');\n/* import('./old'); */",
+            true,
+        )?;
+        assert_eq!(imports, ["./lazy"]);
         Ok(())
     }
 

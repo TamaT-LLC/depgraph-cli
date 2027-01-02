@@ -755,7 +755,7 @@ fn confined_logical_path(
     Ok((root_name, relative.to_string_lossy().replace('\\', "/")))
 }
 
-fn percent_decode(value: &str) -> Result<String> {
+pub(crate) fn percent_decode(value: &str) -> Result<String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

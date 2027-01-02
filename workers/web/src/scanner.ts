@@ -20,6 +20,7 @@ import {
   type TypeScriptSyntaxToken,
   type UnlocatedTargets,
 } from "./imports";
+import { createModuleReferenceResolver, extractModuleReferences, isModuleReference } from "./module-references";
 import { nodeBuiltinCliFlag } from "./node-builtins";
 import { NO_SCAN_CACHE, type ScanCache } from "./scan-cache";
 import { analysisContentHash } from "./source-fingerprint";
@@ -116,6 +117,8 @@ import {
 } from "./analysis-unit";
 
 const PARSED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro"]);
+/** The declarations that bind or export names of another module. */
+const STATIC_MODULE_KINDS: ReadonlySet<string> = new Set(["import", "reexport"]);
 const SOURCE_READ_CONCURRENCY = 64;
 const MAX_SEMANTIC_OWNERSHIP_DEPTH = 512;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_DEPTH = 64;
@@ -152,8 +155,9 @@ function withNodeCliFlag(evidence: Evidence, target: ResolvedTarget): Evidence {
   return flag === null ? evidence : { ...evidence, properties: { ...evidence.properties, node_cli_flag: flag } };
 }
 
-function defaultDependencyEnvironment(edgeKind: RawDependency["edgeKind"]): string {
-  return edgeKind === "imports" || edgeKind === "reexports" ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
+function defaultDependencyEnvironment(raw: Pick<RawDependency, "kind" | "edgeKind">): string {
+  const isUniversal = raw.edgeKind === "imports" || raw.edgeKind === "reexports" || isModuleReference(raw);
+  return isUniversal ? WEB_UNIVERSAL_ENVIRONMENT : preferredWebEnvironment("browser");
 }
 
 function appendTargetCondition(map: Map<string, Condition[]>, key: string, condition: Condition): void {
@@ -1409,7 +1413,7 @@ class GraphBuilder {
         kind: raw.edgeKind,
         site_id: siteId,
         phase: "source",
-        environment: raw.environment ?? defaultDependencyEnvironment(raw.edgeKind),
+        environment: raw.environment ?? defaultDependencyEnvironment(raw),
         profile_id: PROFILE_ID,
         condition: target.condition,
         resolution_status: resolution.status,
@@ -3553,6 +3557,7 @@ export async function scan(
   }
   /** By importing file and module specifier. */
   const tanStackModuleFiles = new Map<string, string | null>();
+  const resolveReference = createModuleReferenceResolver(allFiles);
   progress.start("syntax_dependency_resolution", { source_files: scanFiles.length });
   for (const file of scanFiles) {
     const relative = normalizeRelative(path.relative(root, file));
@@ -3652,14 +3657,22 @@ export async function scan(
       });
     }
     const isTanStackFile = tanStackDependency(owner) !== null;
-    const sites = await Promise.all(extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)));
+    const references = extractModuleReferences(file, relative, source, scannedCodeTokensByPath.get(relative));
+    const sites = await Promise.all([
+      ...extraction.dependencies.map((dependency) => resolver.resolveSites(dependency, file, owner)),
+      ...references.map(async (dependency) => {
+        const resolution = await resolveReference(dependency, file, (specifier) => resolver.resolve({ ...dependency, specifier }, file, owner));
+        return resolution === null ? [] : [{ dependency, resolution }];
+      }),
+    ]);
     for (const { dependency, resolution: resolved } of sites.flat()) {
       const resolution = dependency.precisionHint && resolved.precision === "exact"
         ? { ...resolved, precision: "heuristic" as const, reason: resolved.reason ?? "astro_compiler_tokenizer_fallback" }
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
-      if (isTanStackFile && !dependency.typeOnly) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
+      // A `require` of the same specifier can lead to another file.
+      if (isTanStackFile && STATIC_MODULE_KINDS.has(dependency.kind)) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
