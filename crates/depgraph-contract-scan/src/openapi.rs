@@ -1495,7 +1495,6 @@ impl OpenApiGraphBuilder {
                 ReferenceResolution::Resolved {
                     locator: target_locator,
                     pointer: target_pointer,
-                    ..
                 } => {
                     let (target_id, _) = self.ensure_message(&target_locator, &target_pointer)?;
                     let site_id = self.add_relation(RelationInput {
@@ -1577,14 +1576,14 @@ impl OpenApiGraphBuilder {
                 });
             }
             match self.resolve_reference(&current_locator, reference) {
-                ReferenceResolution::Resolved {
-                    locator,
-                    pointer,
-                    value,
-                } => {
+                ReferenceResolution::Resolved { locator, pointer } => {
+                    current_value = self.documents[&locator]
+                        .root
+                        .pointer(&pointer)
+                        .cloned()
+                        .context("resolved OpenAPI reference target disappeared")?;
                     current_locator = locator;
                     current_pointer = pointer;
-                    current_value = value;
                 }
                 ReferenceResolution::External { identity } => {
                     return Ok(ObjectResolution::External { identity });
@@ -1658,16 +1657,12 @@ impl OpenApiGraphBuilder {
                 reason: "reference-fragment-is-not-json-pointer".to_owned(),
             };
         };
-        let Some(value) = document.root.pointer(&pointer).cloned() else {
+        if document.root.pointer(&pointer).is_none() {
             return ReferenceResolution::Unresolved {
                 reason: "reference-target-is-missing".to_owned(),
             };
-        };
-        ReferenceResolution::Resolved {
-            locator,
-            pointer,
-            value,
         }
+        ReferenceResolution::Resolved { locator, pointer }
     }
 
     fn unknown_node(&mut self, locator: &str, pointer: &str, reason: &str) -> Result<String> {
@@ -1923,17 +1918,9 @@ enum ObjectResolution {
 }
 
 enum ReferenceResolution {
-    Resolved {
-        locator: String,
-        pointer: String,
-        value: Value,
-    },
-    External {
-        identity: String,
-    },
-    Unresolved {
-        reason: String,
-    },
+    Resolved { locator: String, pointer: String },
+    External { identity: String },
+    Unresolved { reason: String },
 }
 
 const HTTP_METHODS: [&str; 8] = [
@@ -2052,8 +2039,12 @@ fn collect_schema_references(
     depth: usize,
     output: &mut Vec<(String, String)>,
 ) -> Result<()> {
-    if depth > MAX_OPENAPI_DEPTH || output.len() > MAX_OPENAPI_REFERENCES {
+    if depth > MAX_OPENAPI_DEPTH {
         bail!("OpenAPI schema reference traversal exceeded its bound");
+    }
+    // One reference past the limit lets the caller record that it was reached.
+    if output.len() > MAX_OPENAPI_REFERENCES {
+        return Ok(());
     }
     let Some(object) = schema.as_object() else {
         return Ok(());
@@ -2853,6 +2844,30 @@ paths:
             assert!(entry.reasons.is_empty(), "{style}: {:?}", entry.reasons);
             assert_eq!(operation_coordinates(&delta), ["get /pets"], "{style}");
         }
+    }
+
+    #[test]
+    fn too_many_references_are_ledgered_without_failing_the_scan() {
+        let reference = "{$ref: '#/components/schemas/Pet'}";
+        let mut source = format!(
+            "openapi: 3.1.1\npaths: {{/pets: {{get: {{}}}}}}\nx-0: &x0 {{allOf: [{}]}}\n",
+            vec![reference; 10].join(", ")
+        );
+        for level in 1..=3 {
+            let alias = format!("*x{}", level - 1);
+            source.push_str(&format!(
+                "x-{level}: &x{level} {{allOf: [{}]}}\n",
+                vec![alias; 10].join(", ")
+            ));
+        }
+        source.push_str("components: {schemas: {Pet: {allOf: [*x3, *x0]}}}\n");
+        let delta = scan_single_file("api.yaml", &source).unwrap();
+        assert!(
+            ledger(&delta).entries[0]
+                .reasons
+                .contains(&"reference-fanout-limit-exceeded".to_owned())
+        );
+        assert_eq!(operation_coordinates(&delta), ["get /pets"]);
     }
 
     #[test]
