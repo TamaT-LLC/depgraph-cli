@@ -1,16 +1,21 @@
 import {
   isCallExpression,
   isIdentifier,
+  isJsxAttribute,
+  isJsxElement,
+  isJsxFragment,
   isJsxOpeningElement,
   isJsxSelfClosingElement,
   isPropertyAccessExpression,
+  isPropertyAssignment,
   isVariableDeclaration,
   isVariableStatement,
+  type Identifier,
   type JsxTagNameExpression,
   type Node,
   type SourceFile,
 } from "typescript/unstable/ast";
-import { visit } from "./tanstack-ast";
+import { visit, withoutTypes } from "./tanstack-ast";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 
 type RawDefinition = TypeScriptRawDefinitionDelta["definitions"][number];
@@ -49,43 +54,83 @@ function variableAround(node: Node | undefined): string | null {
 const isComponentName = (name: string): boolean => /^\p{Lu}/u.test(name);
 
 /** The definitions that can be a component. */
-const COMPONENT_KINDS: ReadonlySet<string> = new Set(["anonymous_function", "function", "function_variable", "class"]);
+const COMPONENT_KINDS: ReadonlySet<string> = new Set(["anonymous_function", "function", "function_variable", "local_function", "class"]);
 
-/** The parts of a file that each declare something: its statements, and the single variables of `const a = 1, b = 2`. */
+/** A statement, or a single variable of `const a = 1, b = 2`, with what it declares. */
+interface FilePart {
+  node: Node;
+  tags: readonly JsxTagNameExpression[];
+  component: RawDefinition | undefined;
+}
+
 const declaringNodes = (sourceFile: SourceFile): Node[] => sourceFile.statements.flatMap((statement): Node[] => (
   isVariableStatement(statement) ? [...statement.declarationList.declarations] : [statement]
 ));
 
-/** Whether a part declares a component that has no definition, such as `const Brand = memo(...)`. */
-const isOtherComponent = (part: Node): boolean => (
-  isVariableDeclaration(part) && isComponentName(String(variableAround(part))) && isCallExpression(part.initializer ?? part)
+/** Whether a node declares a component out of a function without a name, as in `const Brand = memo(() => <b />)`. */
+function wrapsComponent(node: Node): boolean {
+  if (!isVariableDeclaration(node) || !node.initializer) return false;
+  return isComponentName(String(variableAround(node))) && isCallExpression(withoutTypes(node.initializer));
+}
+
+const isInside = (offset: number, node: Node): boolean => node.pos <= offset && offset < node.end;
+
+/** The variable that gets the wrapped function, or else that function. */
+function wrappedComponent(definitions: readonly RawDefinition[], tags: readonly Node[]): RawDefinition | undefined {
+  return definitions.find(({ semanticKind }) => semanticKind === "variable")
+    ?? definitions.find(({ startOffset, endOffset }) => tags.some(({ pos }) => startOffset <= pos && pos < endOffset));
+}
+
+function filePart(node: Node, allTags: readonly JsxTagNameExpression[], definitions: readonly RawDefinition[], defaultKeys: readonly string[]): FilePart {
+  const tags = allTags.filter((tag) => isInside(tag.pos, node));
+  const own = definitions.filter(({ endOffset }) => isInside(endOffset - 1, node));
+  const named = own.find(({ key, displayName, semanticKind }) => COMPONENT_KINDS.has(semanticKind) && (isComponentName(displayName) || defaultKeys.includes(key)));
+  return { node, tags, component: named ?? (wrapsComponent(node) ? wrappedComponent(own, tags) : undefined) };
+}
+
+const isJsx = (node: Node): boolean => isJsxElement(node) || isJsxSelfClosingElement(node) || isJsxFragment(node);
+
+function hasJsx(node: Node): boolean {
+  let isFound = false;
+  visit(node, (child) => { isFound ||= isJsx(child); });
+  return isFound;
+}
+
+/** The parts with a component. Classes and functions without JSX count only when no other part has one. */
+function componentParts(parts: readonly FilePart[]): FilePart[] {
+  const declared = parts.filter(({ component }) => component !== undefined);
+  const drawing = declared.filter(({ node }) => hasJsx(node));
+  return drawing.length > 0 ? drawing : declared;
+}
+
+const KEYED_NODES = [isPropertyAssignment, isJsxAttribute, isVariableDeclaration, isPropertyAccessExpression] as const;
+
+/** Whether a name stands for a value, and not for a member, a key or a new variable. */
+const isReference = (node: Node): boolean => (
+  isIdentifier(node) && !KEYED_NODES.some((isKeyed) => isKeyed(node.parent) && node.parent.name === node)
 );
 
-function namesIn(part: Node | undefined): ReadonlySet<string | null> {
+function referencesIn(nodes: readonly Node[]): ReadonlySet<string | null> {
   const names = new Set<string>();
-  if (part) visit(part, (node) => { if (isIdentifier(node)) names.add(node.text); });
+  for (const part of nodes) visit(part, (node) => { if (isReference(node)) names.add((node as Identifier).text); });
   return names;
 }
 
 /** Splits the tags of a file between its components. The definitions are those at the outside of the file. */
 export function fileComponents(sourceFile: SourceFile, definitions: readonly RawDefinition[], defaultKeys: readonly string[]): FileComponent[] {
-  const parts = declaringNodes(sourceFile);
-  const partAt = (offset: number): Node | undefined => parts.find((part) => part.pos <= offset && offset < part.end);
-  const tags = Map.groupBy(componentTags(sourceFile), (tag) => partAt(tag.pos));
-  if (tags.size === 0) return [];
-  const components = definitions.filter(({ key, displayName, semanticKind }) => (
-    COMPONENT_KINDS.has(semanticKind) && (isComponentName(displayName) || defaultKeys.includes(key))
-  ));
-  // A helper function outside of the components can only work for the single one.
-  const helpers = components.length === 1 ? parts.filter((part) => !isOtherComponent(part)) : [];
-  return components.map(({ key, endOffset }) => {
-    const own = partAt(endOffset - 1);
-    const ownParts = new Set([own, ...helpers]);
-    const names = namesIn(own);
+  const allTags = componentTags(sourceFile);
+  if (allTags.length === 0) return [];
+  const parts = declaringNodes(sourceFile).map((node) => filePart(node, allTags, definitions, defaultKeys));
+  const components = componentParts(parts);
+  // A helper outside of the components can only work for the single one.
+  const helpers = components.length === 1 ? parts.filter(({ component }) => component === undefined) : [];
+  return components.map((part) => {
+    const own = [part, ...helpers];
+    const names = referencesIn(own.map(({ node }) => node));
     return {
-      key,
-      tags: [...ownParts].flatMap((part) => tags.get(part) ?? []),
-      ownsCall: (call: Node) => ownParts.has(partAt(call.pos)) || names.has(variableAround(call)),
+      key: part.component!.key,
+      tags: own.flatMap(({ tags }) => tags),
+      ownsCall: (call: Node) => isInside(call.pos, part.node) || names.has(variableAround(call)),
     };
-  }).filter((component) => component.tags.length > 0);
+  }).filter(({ tags }) => tags.length > 0);
 }

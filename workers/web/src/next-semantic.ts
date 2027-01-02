@@ -17,6 +17,7 @@ import {
   isStringLiteral,
   isVariableStatement,
   type CallExpression,
+  type JsxTagNameExpression,
   type Node,
   type SourceFile,
 } from "typescript/unstable/ast";
@@ -629,7 +630,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
 
   const contexts: RouteContext[] = [];
   /** The components of the routes by their definition, which another file than the entry can have. */
-  const entryComponents = new Map<string, GraphNode>();
+  const entryComponents = new Map<string, GraphNode[]>();
   const repositoryRoutes = claimRoutes(input.repositoryEntries, input.owner);
   const unitEntries = new Set(input.entries);
   for (const routeFile of repositoryRoutes.filter((candidate) => unitEntries.has(candidate.entry))) {
@@ -648,7 +649,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
         const component = componentFor(key, componentEntryKind(entry, kind, exportName), kind);
         if (component) {
           components.push(component);
-          entryComponents.set(key, component);
+          appendGroupedItem(entryComponents, key, component);
         }
       }
     }
@@ -880,13 +881,39 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       : "next-react-component";
     return componentFor(key, entryKind, routeContext?.routerKind ?? sourceKind);
   };
+  const importedKeys = new Set(input.dependencies.sites
+    .filter(({ localName }) => localName !== null)
+    .flatMap(({ targets }) => targets.flatMap((target) => (target.kind === "definition" ? [target.key] : []))));
+  /** The nodes of a component: one for each route that has it, and one for the files that import it. */
+  const sourceComponents = (key: string): GraphNode[] => {
+    const ofRoutes = entryComponents.get(key) ?? [];
+    const imported = ofRoutes.length === 0 || importedKeys.has(key) ? componentFor(key, "next-react-component", null) : null;
+    return imported ? [...ofRoutes, imported] : ofRoutes;
+  };
+  /** A function without a name, such as that in `memo(() => <Menu />)`, has no identity that a node could have. */
+  const reportUnlinkedComponent = (relativePath: string, { sourceFile }: SourceMetadata, tags: readonly JsxTagNameExpression[]): void => {
+    const importedNames = new Set(input.dependencies.sites.filter(({ evidence: { relativePath: file } }) => file === relativePath).map(({ localName }) => localName));
+    const tag = tags.find((candidate) => importedNames.has(jsxTagRoot(candidate)));
+    if (!tag) return;
+    const span = spanFor(input.sources.get(relativePath) ?? "", tag.getStart(sourceFile), tag.getEnd());
+    addDiagnostic({
+      severity: "warning",
+      code: "web.next_component_source_unresolved",
+      message: `The component that renders ${jsxTagRoot(tag)} in ${relativePath} is a function without a name, such as that of memo or forwardRef, which the graph cannot link`,
+      path: relativePath,
+      profile_id: PROFILE_ID,
+      evidence: [evidence(relativePath, span, "next_component_source_unresolved")[1]!],
+      properties: { framework_semantic_issue: true },
+    });
+  };
   const renderSources = (relativePath: string): RenderSource[] => {
     const fileMetadata = metadataFor(relativePath);
     if (!fileMetadata) return [];
     return fileComponents(fileMetadata.sourceFile, definitionsByPath.get(relativePath) ?? [], exportedDefinitionKeys(relativePath, "default"))
       .flatMap(({ key, tags, ownsCall }) => {
-        const component = entryComponents.get(key) ?? componentFor(key, "next-react-component", null);
-        return component ? [{ component, relativePath, routerKind: null, tags, ownsCall }] : [];
+        const sources = sourceComponents(key);
+        if (sources.length === 0) reportUnlinkedComponent(relativePath, fileMetadata, tags);
+        return sources.map((component) => ({ component, relativePath, routerKind: null, tags, ownsCall }));
       });
   };
   const entrySources = contexts.filter(({ components }) => components.length === 1).flatMap(({ entry, routerKind, components, metadata }): RenderSource[] => (metadata ? [{
@@ -901,7 +928,8 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     const jsxUses = new Map<string, Span[]>();
     for (const tag of tags) {
       const name = jsxTagRoot(tag);
-      if (name) appendGroupedItem(jsxUses, name, spanFor(source, tag.getStart(sourceMeta.sourceFile), tag.getEnd()));
+      // The root of `<ui.Card>` is an object, and no component.
+      if (name && !/^[a-z]/u.test(name)) appendGroupedItem(jsxUses, name, spanFor(source, tag.getStart(sourceMeta.sourceFile), tag.getEnd()));
     }
     const dynamicNames = new Set<string>();
     for (const statement of sourceMeta.sourceFile.statements) {

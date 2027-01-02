@@ -2665,12 +2665,14 @@ function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySe
 }
 
 /** Exports that the framework calls, so no import in the project has to name them. */
-function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+function routeExportPaths(entries: readonly RouteEntry[], repositoryEntries: readonly RouteEntry[]): readonly (readonly string[])[] {
   const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
   const nextExportNames = entries
     .filter((entry) => entry.framework === "next")
     .flatMap(nextEntryExportNames);
-  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
+  // `next/dynamic` loads the default export, also in a unit without routes.
+  const dynamicExportNames = repositoryEntries.some((entry) => entry.framework === "next") ? ["default"] : [];
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames, ...dynamicExportNames])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -3485,7 +3487,7 @@ export async function scan(
     progress,
     {
       externalDeclarations: externalDeclarations.files,
-      moduleExportPaths: routeExportPaths(outputRouteEntries),
+      moduleExportPaths: routeExportPaths(outputRouteEntries, routeDiscovery.entries),
       frameworkContextPaths,
       deferDependencyValidation: true,
       scanCache,

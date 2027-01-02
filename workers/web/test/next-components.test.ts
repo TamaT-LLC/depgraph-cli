@@ -75,9 +75,50 @@ test("a dynamic component belongs to the components that render it", async (cont
   }), ["renders FAQ -> Menu", "renders Header -> Menu", "renders Page -> Header"]);
 });
 
-test("a tag in a component without a definition belongs to no other one", async (context) => {
+test("a wrapped function without an identity has a diagnostic", async (context) => {
+  const { diagnostics, edges, nodes } = await scanFiles(context, {
+    "package.json": manifest,
+    "app/page.jsx": page("Header"),
+    "components/menu.jsx": menu,
+    "components/header.jsx": [
+      'import { forwardRef } from "react";', 'import Menu from "./menu";',
+      "export const Brand = forwardRef(function Brand() { return <Menu />; });",
+      "export const Plain = forwardRef(() => <svg />);",
+      "export default function Header() { return <header />; }", "",
+    ].join("\n"),
+    "components/card.tsx": 'import { memo } from "react";\nimport Menu from "./menu";\nexport const Card = memo(() => <Menu />) as unknown;\n',
+  });
+  assert.deepEqual(diagnostics.filter(({ code }) => code === "web.next_component_source_unresolved").map(({ path }) => path), ["components/header.jsx"]);
+  const card = nodes.find(({ kind, display_name }) => kind === "component" && display_name === "Card");
+  assert.equal(edges.filter(({ kind, source }) => kind === "client_boundary" && source === card?.id).length, 1);
+});
+
+test("a helper belongs to the only component that has JSX", async (context) => {
   assert.deepEqual(await componentEdges(context, {
     "app/page.jsx": page("Header"),
-    "components/header.jsx": 'import { memo } from "react";\nimport Menu from "./menu";\nexport const Brand = memo(() => <Menu />);\nexport default function Header() { return <header />; }\n',
-  }), ["renders Page -> Header"]);
+    "components/header.jsx": [
+      'import dynamic from "next/dynamic";', 'const Menu = dynamic(() => import("./menu"));',
+      "class LoadError extends Error {}", "const views = { menu: Menu };", "const row = (name) => { const View = views[name]; return <View />; };",
+      "export default function Header() { return <div>{row()}</div>; }", "",
+    ].join("\n"),
+  }), ["renders Header -> Menu", "renders Page -> Header"]);
+});
+
+test("a member with the name of a dynamic component is not that component", async (context) => {
+  assert.deepEqual(await componentEdges(context, {
+    "app/page.jsx": page("Header"),
+    "components/header.jsx": [
+      'import dynamic from "next/dynamic";', 'const Menu = dynamic(() => import("./menu"));', "function A() { return <Menu />; }",
+      "export default function Header(props) { return <p>{props.Menu}<A /></p>; }", "",
+    ].join("\n"),
+  }), ["renders A -> Menu", "renders Page -> Header"]);
+});
+
+test("a component of two routes that a file imports too has its renders at every node", async (context) => {
+  assert.deepEqual(await componentEdges(context, {
+    "app/page.jsx": 'export { default } from "../components/home";\n',
+    "pages/old.jsx": 'export { default } from "../components/home";\n',
+    "app/b/page.jsx": 'import Home from "../../components/home";\nexport default function B() { return <Home />; }\n',
+    "components/home.jsx": 'import Menu from "./menu";\nexport default function Home() { return <Menu />; }\n',
+  }), ["client_boundary Home -> Menu", "client_boundary Home -> Menu", "client_boundary Home -> Menu", "renders B -> Home", "renders Home -> Menu", "renders Home -> Menu", "renders Home -> Menu"]);
 });

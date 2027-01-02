@@ -495,4 +495,4 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - Next.js の `renders` と `client_boundary`、`server_boundary` を、`page` や `layout` などの入り口のファイルだけでなく、同じパッケージの `components/` などのファイルからも出します（#760）。これまでは、ページと `"use client"` の部品の間に部品を 1 つ挟むと、どちらの辺も診断なしに抜けていました。
 - 境界はファイルの先頭のディレクティブだけで決めます。ディレクティブのないファイルがクライアント側からだけ読み込まれるときも、そこから `"use client"` の部品を使えば `client_boundary` を出します。
-- 調べるファイルが増えるので、`web.next_component_import_unresolved` と `web.next_dynamic_import_unresolved` も増えることがあります。相対パスで import した `memo(…)` の部品や `createContext(…)` の `Provider` は行き先を決められないため、ページ以外の部品で使っていても警告になり、`semantic-complete` が付かなくなります。
+- 調べるファイルが増えるので、`web.next_component_import_unresolved` と `web.next_dynamic_import_unresolved` も増えることがあります。相対パスで import した `memo(…)` の部品や `createContext(…)` の `Provider` は行き先を決められないため、ページ以外の部品で使っていても警告になり、`semantic-complete` が付かなくなります。`memo(() => …)` や `forwardRef(function …)` の中で import した部品を描画するときも、描画する側を特定できないことがあり、そのときは新しい `web.next_component_source_unresolved` を出します。
