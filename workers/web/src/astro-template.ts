@@ -45,7 +45,7 @@ const ATTRIBUTE_CODE: Partial<Record<AttributeNode["kind"], "name" | "value">> =
  * characters such as U+2028 as line breaks, so only the offsets are used.
  * Reading them in document order decodes the source once.
  */
-function createByteOffsetReader(source: string): (byteOffset: number) => number {
+export function createByteOffsetReader(source: string): (byteOffset: number) => number {
   const bytes = Buffer.from(source, "utf8");
   if (bytes.length === source.length) return (byteOffset) => byteOffset;
   let last = { byteOffset: 0, offset: 0 };
@@ -65,12 +65,23 @@ export function frontmatterStart(source: string, frontmatter: FrontmatterNode): 
   return source.indexOf(frontmatter.value, createByteOffsetReader(source)(startByteOffset(frontmatter)));
 }
 
-function attributesOf(node: AstroNode): readonly AttributeNode[] {
+export function attributesOf(node: AstroNode): readonly AttributeNode[] {
   return "attributes" in node ? node.attributes : [];
 }
 
-function childrenOf(node: AstroNode): readonly AstroNode[] {
+export function childrenOf(node: AstroNode): readonly AstroNode[] {
   return "children" in node ? node.children : [];
+}
+
+/** The code in the braces of the attributes of a node, and where it starts in `source`. */
+export function attributeCode(node: AstroNode, source: string): Array<{ text: string; start: number }> {
+  const sourceOffset = createByteOffsetReader(source);
+  return attributesOf(node).flatMap((attribute) => {
+    const property = ATTRIBUTE_CODE[attribute.kind];
+    const text = property ? attribute[property] : "";
+    const start = source.indexOf(text, sourceOffset(startByteOffset(attribute)));
+    return text === "" || start < 0 ? [] : [{ text, start }];
+  });
 }
 
 interface CodeText {

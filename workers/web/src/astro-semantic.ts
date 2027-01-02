@@ -9,7 +9,7 @@ import type {
 import { SyntaxKind } from "typescript/unstable/ast";
 import { contentCalls, contentSpecifier, loadedContentFiles, templateCode, type ContentCall, type LoadedFiles, type PlacedCode } from "./astro-content-calls";
 import type { CollectionFiles } from "./astro-content-config";
-import { frontmatterStart } from "./astro-template";
+import { attributeCode, childrenOf, frontmatterStart } from "./astro-template";
 import { dottedName, isNameToken, splitItems, topLevelToken, trimParentheses, type SyntaxToken } from "./astro-tokens";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
@@ -25,6 +25,7 @@ import {
   ASTRO_COMPILER_VERSION,
   isStringToken,
   parseAstroCached,
+  parseAstroUncached,
   scanTypeScriptSyntaxTokens,
   type RawDependency,
   type Resolution,
@@ -32,6 +33,7 @@ import {
 } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
+import { memoize } from "./memoize";
 import type { RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
 import type { TypeScriptRawDependencyDelta, TypeScriptRawDependencySite } from "./typescript-dependencies";
@@ -554,10 +556,34 @@ function contentLoad(
   return { ...contentOutcome(files, reason, unknownTarget), condition, evidence };
 }
 
-function collectAstroComponents(node: AstroNode, result: AstroComponentNode[]): void {
-  if (node.type === "component") result.push(node);
-  if ("children" in node) for (const child of node.children) collectAstroComponents(child, result);
+const TAG_START = /<[\w$>]/u;
+
+/**
+ * The elements in the code of an attribute, as in `icon={<Icon />}`, which the
+ * compiler leaves as text. Spaces stand for the rest, which keeps the positions.
+ */
+function attributeRoots(node: AstroNode, source: string): RootNode[] {
+  const codes = attributeCode(node, source).filter(({ text }) => TAG_START.test(text));
+  return codes.map(({ text, start }) => parseAstroUncached(`${source.slice(0, start - 1).replace(/[^\r\n]/g, " ")}{${text}}`).ast);
 }
+
+function componentsBelow(node: AstroNode, source: string): AstroComponentNode[] {
+  return [
+    ...(node.type === "component" ? [node] : []),
+    ...attributeRoots(node, source).flatMap((root) => componentsBelow(root, source)),
+    ...childrenOf(node).flatMap((child) => componentsBelow(child, source)),
+  ];
+}
+
+function incompleteTemplateMessage(isMisread: boolean, hasNoOccurrences: boolean): string | null {
+  if (isMisread) return "The Astro template parser lost its place in an expression, so components can be missing";
+  return hasNoOccurrences ? "Astro template parser errors prevented component occurrence collection" : null;
+}
+
+const componentsByRoot = new WeakMap<RootNode, AstroComponentNode[]>();
+
+/** The tags of components in a template. */
+const astroComponents = (root: RootNode, source: string): AstroComponentNode[] => memoize(componentsByRoot, root, () => componentsBelow(root, source));
 
 interface ImportedReference {
   binding: ImportBinding;
@@ -587,10 +613,8 @@ export function astroComponentExportNames(source: string): string[] {
   let root: RootNode;
   // The scan reports a file that the compiler cannot read when it collects the graph.
   try { root = parseAstroCached(source).ast; } catch { return []; }
-  const components: AstroComponentNode[] = [];
-  collectAstroComponents(root, components);
   const parsed = parseFrontmatter(source, frontmatterOf(root));
-  const references = components.flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []]);
+  const references = astroComponents(root, source).flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []]);
   return references
     .flatMap((reference) => importedReference(parsed, reference) ?? [])
     .filter(({ record }) => !COMPONENT_KIND_BY_EXTENSION.has(path.posix.extname(record.moduleSpecifier).toLowerCase()))
@@ -1005,9 +1029,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       }
     }
     const parsed = parseFrontmatter(source, frontmatterOf(parsedAstro.ast));
-    const occurrences: AstroComponentNode[] = [];
-    collectAstroComponents(parsedAstro.ast, occurrences);
-    occurrences.sort((left, right) => {
+    const occurrences = [...astroComponents(parsedAstro.ast, source)].sort((left, right) => {
       const leftSpan = tagSpan(source, left);
       const rightSpan = tagSpan(source, right);
       return leftSpan.start_line - rightSpan.start_line
@@ -1127,10 +1149,11 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     const isContentPage = parsed.imports.some(({ moduleSpecifier }) => moduleSpecifier === CONTENT_MODULE);
     if (isContentPage) addContentLoads(sourceComponent, relativePath, source, parsed, templateCode(parsedAstro.ast, source));
 
-    if (errors.length > 0 && occurrences.length === 0) {
+    const incompleteMessage = incompleteTemplateMessage(parsedAstro.isMisread, errors.length > 0 && occurrences.length === 0);
+    if (incompleteMessage !== null) {
       addDiagnostic({
         severity: "warning", code: "web.astro_template_graph_incomplete",
-        message: "Astro template parser errors prevented component occurrence collection",
+        message: incompleteMessage,
         path: relativePath, profile_id: PROFILE_ID,
         properties: { framework_semantic_issue: true },
       });

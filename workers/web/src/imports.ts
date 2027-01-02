@@ -3,6 +3,7 @@ import { lstat, stat } from "node:fs/promises";
 import { parse as parseAstro } from "@astrojs/compiler/sync";
 import type { RootNode } from "@astrojs/compiler/types";
 import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { parseWithRegexes, type AstroParse } from "./astro-regex-repair";
 import { collectAstroTemplateSources, frontmatterStart, type AstroScriptSource, type AstroTemplateCode } from "./astro-template";
 import { isFile, isTypeScriptConfigPath, isWithinRoot, normalizeRelative, noteFailure, portableRelativePath, readJson, readUtf8, recordProbe, resolvePortableRepositoryPath, resolveWithinRoot, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { frameworkEnvironmentCondition, type ExecutionEnvironment } from "./framework-semantic";
@@ -283,12 +284,12 @@ function maskOutside(source: string, start: number, end: number): string {
   return `${source.slice(0, start).replace(/[^\r\n]/gu, " ")}${source.slice(start, end)}${source.slice(end).replace(/[^\r\n]/gu, " ")}`;
 }
 
-type AstroParseOutcome = { ok: true; value: ReturnType<typeof parseAstro> } | { ok: false; error: unknown };
+type AstroParseOutcome = { ok: true; value: AstroParse } | { ok: false; error: unknown };
 
 const ASTRO_PARSE_CACHE_LIMIT = 256;
 const astroParseCache = new Map<string, AstroParseOutcome>();
 
-function unwrapAstroParseOutcome(outcome: AstroParseOutcome): ReturnType<typeof parseAstro> {
+function unwrapAstroParseOutcome(outcome: AstroParseOutcome): AstroParse {
   if (outcome.ok) return outcome.value;
   throw outcome.error;
 }
@@ -299,15 +300,27 @@ function storeAstroParseOutcome(source: string, outcome: AstroParseOutcome): Ast
   return outcome;
 }
 
+const ASTRO_READER = {
+  parse: (source: string) => parseAstro(source, { position: true }),
+  // Only a slash starts a regular expression.
+  expressionsOf: (source: string, root: RootNode) => tokenizeAstroTemplate(source, root, /\//u).code
+    .filter(({ kind, tokens }) => kind === "expression" && tokens.length > 0)
+    .map(({ tokens }) => ({ tokens, start: tokens[0]!.start })),
+  tokensFrom: (source: string, start: number) => scanTokens(source.slice(start), LanguageVariant.JSX),
+};
+
 function computeAstroParseOutcome(source: string): AstroParseOutcome {
   try {
-    return { ok: true, value: parseAstro(source, { position: true }) };
+    return { ok: true, value: parseWithRegexes(source, ASTRO_READER) };
   } catch (error) {
     return { ok: false, error };
   }
 }
 
-export function parseAstroCached(source: string): ReturnType<typeof parseAstro> {
+/** For code that is derived from a file, so the cache keeps the files. */
+export const parseAstroUncached = (source: string): AstroParse => parseWithRegexes(source, ASTRO_READER);
+
+export function parseAstroCached(source: string): AstroParse {
   const cached = astroParseCache.get(source);
   if (cached !== undefined) return unwrapAstroParseOutcome(cached);
   return unwrapAstroParseOutcome(storeAstroParseOutcome(source, computeAstroParseOutcome(source)));

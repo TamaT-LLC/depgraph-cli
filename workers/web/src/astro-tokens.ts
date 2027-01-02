@@ -1,4 +1,5 @@
 import { SyntaxKind } from "typescript/unstable/ast";
+import { BRACKET_DEPTHS } from "./astro-regex-repair";
 import { matchingParen, type TypeScriptSyntaxToken } from "./imports";
 
 export type SyntaxToken = TypeScriptSyntaxToken;
@@ -12,21 +13,12 @@ export function trimParentheses(tokens: readonly SyntaxToken[]): readonly Syntax
   return isWrapped ? trimParentheses(tokens.slice(1, -1)) : tokens;
 }
 
-const DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
-  [SyntaxKind.OpenParenToken, 1],
-  [SyntaxKind.CloseParenToken, -1],
-  [SyntaxKind.OpenBracketToken, 1],
-  [SyntaxKind.CloseBracketToken, -1],
-  [SyntaxKind.OpenBraceToken, 1],
-  [SyntaxKind.CloseBraceToken, -1],
-]);
-
 /** The index of the first token of one of the kinds that is in no brackets. */
 export function topLevelToken(tokens: readonly SyntaxToken[], kinds: ReadonlySet<SyntaxKind>): number | null {
   let depth = 0;
   const index = tokens.findIndex(({ kind }) => {
     const isFound = depth === 0 && kinds.has(kind);
-    depth += DEPTHS.get(kind) ?? 0;
+    depth += BRACKET_DEPTHS.get(kind) ?? 0;
     return isFound;
   });
   return index < 0 ? null : index;

@@ -163,3 +163,48 @@ test("loads every kind of asset that Astro declares", async (context) => {
   assert.deepEqual(loads.map(({ target }) => paths.get(target)).sort(), declared);
   assert.ok(loads.every(({ resolution_status: status }) => status === "resolved"));
 });
+
+test("finds the components in the attributes of a tag", async (context) => {
+  const model = await scanSite(context, {
+    ...Object.fromEntries(["Card", "Icon", "Menu", "Panel"].map((name) => [`src/components/${name}.astro`, "<i />\n"])),
+    "src/components/Counter.tsx": "export default function Counter() { return <b>count</b>; }\n",
+    "src/pages/index.astro": `---
+import Card from "../components/Card.astro";
+import Counter from "../components/Counter";
+import Icon from "../components/Icon.astro";
+import Menu from "../components/Menu.astro";
+import Panel from "../components/Panel.astro";
+const { isOpen, size, Max } = Astro.props;
+---
+<p>あ</p><Panel icon={<Icon />} title="<Card />" wide={size <Max}
+  action={isOpen ? <Counter client:load /> : null} {...{ menu: <Menu><Card slot={<Icon />} /></Menu> }} />
+`,
+  });
+  assert.deepEqual(componentUses(model), [
+    "client_boundary Counter -> Counter",
+    "hydrates Counter -> Counter",
+    "renders Card -> Card.astro",
+    "renders Counter -> Counter",
+    "renders Icon -> Icon.astro",
+    "renders Icon -> Icon.astro",
+    "renders Menu -> Menu.astro",
+    "renders Panel -> Panel.astro",
+  ]);
+  const places = model.sites.filter(({ kind, specifier }) => kind === "renders" && specifier === "Icon").flatMap(({ evidence }) => evidence.slice(0, 1));
+  assert.deepEqual(places.map(({ start_line, start_column }) => `${start_line}:${start_column}`).sort(), ["10:83", "9:23"]);
+});
+
+test("finds the components after a regular expression with a quote or a brace", async (context) => {
+  const regexes = ["/`/g", "/'/g", '/"/g', "/[{]/g", "/}/g", "/\\/'`{}/g"];
+  const scanTemplate = (template: string): Promise<ScanModel> => scanSite(context, {
+    "src/components/Card.astro": "<i />\n",
+    "src/pages/index.astro": `---\nimport Card from "../components/Card.astro";\nconst name = "it's";\n---\n${template}\n`,
+  });
+  for (const regex of regexes) {
+    const model = await scanTemplate(`<p title={name.replace(${regex}, "")}>{name.replace(${regex}, "")} don't {name.replace(${regex}, "")}</p>\n<Card /><Card />`);
+    assert.deepEqual(componentUses(model), ["renders Card -> Card.astro", "renders Card -> Card.astro"], regex);
+    assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.astro_template_graph_incomplete"), [], regex);
+  }
+  const broken = await scanTemplate("<p>{name / (2}</p>\n<Card />");
+  assert.deepEqual(broken.diagnostics.filter(({ code }) => code === "web.astro_template_graph_incomplete").map(({ path: file }) => file), ["src/pages/index.astro"]);
+});

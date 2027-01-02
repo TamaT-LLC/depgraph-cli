@@ -460,6 +460,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `.astro` が `.apng`、`.otf`、`.eot`、`.jfif`、`.pcss`、`.styl`、`.mp4`、`.mp3`、`.pdf`、`.webmanifest`、`.txt` などを import しても `loads` が出なかった誤りを直しました（#778）。対象は、Astro 7.5.3 の `client.d.ts` がアセットとして宣言する拡張子です。
 
+## Astro の属性の中と正規表現の後のコンポーネントを見落とさない
+
+- `<Panel icon={<Icon />} />` のように、属性の式の中に書いたコンポーネントの `renders` と `hydrates` が、診断もなく出ていなかった誤りを直しました（#774）。Astro 7 で使えるようになった書き方です。条件式、スプレッド、入れ子の属性の中も対象です。
+- `{name.replace(/`/g, "")}` のように、引用符や波かっこを含む正規表現が式にあると、その後のコンポーネント、import、`import()` が消えることがあった誤りを直しました。パーサーが正規表現の中の文字を文字列や括弧の始まりと取り違えていました。
+- 式の括弧が対応せず、読み違えたおそれが残るファイルには `web.astro_template_graph_incomplete` の診断を出し、フレームワークの解析を `incomplete` にします。
+- パーサーは、これまでどおり `@astrojs/compiler` 4.0.0 です。
+
 ## Astro のコンテンツコレクションを設定どおりのファイルへつなぐ
 
 - `getCollection("blog")` などの `loads` を、いつも `src/content/blog/` のファイルへ `resolved` でつないでいた誤りを直しました（#772）。`src/content.config.*` を実行せずに読み、`glob` の `pattern` と `base`、`file` のパスに合うファイルへつなぎます。
