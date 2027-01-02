@@ -21,6 +21,7 @@ use depgraph_protocol::{
     ProtocolError, ProtocolEvent, ProtocolValidator, ResolutionStatus, ValidatedDelta,
     ValidatedProtocol, WorkerDeltaRequest, validate_delta_ndjson, validate_semantic_contract,
 };
+use depgraph_store::is_python_manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -447,7 +448,9 @@ pub(crate) fn detect_adapters_from_paths(paths: &[String]) -> Vec<RepositoryAdap
             "package.json" => {
                 detected.insert(RepositoryAdapter::Scheduled(AdapterKind::Web));
             }
-            _ if is_python_input(relative) => {
+            // Any project can keep prose in `requirements/`, so a place alone does not
+            // tell that the project uses Python.
+            _ if is_python_input(relative) && is_python_input(name) => {
                 detected.insert(RepositoryAdapter::Python);
             }
             _ => {}
@@ -458,10 +461,7 @@ pub(crate) fn detect_adapters_from_paths(paths: &[String]) -> Vec<RepositoryAdap
 
 fn is_python_input(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
-    (name.ends_with(".py")
-        || name.ends_with(".pyi")
-        || matches!(name, "pyproject.toml" | "setup.cfg")
-        || (name.starts_with("requirements") && name.ends_with(".txt")))
+    (name.ends_with(".py") || name.ends_with(".pyi") || is_python_manifest(relative))
         && !relative.split('/').any(|part| {
             matches!(
                 part,

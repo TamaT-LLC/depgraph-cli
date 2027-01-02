@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -303,7 +303,7 @@ absent = { path = "../libs/absent" }
         self.put("requirements.txt", "b @ file:./libs/b")
         self.put("app/requirements.txt", "commented==1  # fork @ file:../libs/b\n"
                  "extra [one,two] @ file:../libs/b\nhashed @ file:../libs/b \\\n"
-                 "itself @ file:.\ninner @ file:../libs#subdirectory=b\n"
+                 "  --hash=sha256:0\nitself @ file:.\ninner @ file:../libs#subdirectory=b\n"
                  "packed @ file:b.tar.gz#subdirectory=b\nlegacy @ file:../legacy")
         self.put("legacy/setup.py")
         self.scan()
@@ -968,6 +968,60 @@ rich = "*"
             ("file/pyproject.toml", "dynamic_dependencies"),
         ])
         self.assertEqual([s["specifier"] for s in self.sites], ["kept", "also-kept"])
+
+    def test_requirements_files_follow_the_line_rules_of_pip(self):
+        self.put("good/requirements.txt", """# uv export
+--index-url https://example.test/simple
+--pre --no-index
+packaging==26.4 \\
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2 \\
+    --hash=sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a
+    # via demo
+rich --config-settings="--a=b"
+al\\
+pha # note
+beta \\
+  # a comment ends the line
+gamma\\""")
+        self.put("good/use.py", "import packaging, rich, alpha, beta, gamma")
+        for name, line in {"include": "-r other.txt", "constraint": "--constraint=c.txt",
+                           "editable": "--pre -e .", "url": "https://example.test/a.whl",
+                           "path": "./local", "option": "--unknown", "text": "some words"}.items():
+            self.put(f"{name}/requirements.txt", f"known\n{line}\n")
+        self.scan()
+        self.assertEqual([s["specifier"] for s in self.sites if s["kind"] == "package_dependency"],
+                         [*["known"] * 2, "packaging", "rich", "alpha", "beta", "gamma",
+                          *["known"] * 5])
+        self.assertEqual({status for status, _ in self.targets().values()}, {"external"})
+        self.assertEqual([(d["path"].partition("/")[0], d["code"]) for d in self.diagnostics],
+                         [(name, "unsupported_requirement") for name in
+                          ("constraint", "editable", "include", "option", "path", "text", "url")])
+
+    def test_requirements_files_have_many_names(self):
+        for path in ("requirements/base.txt", "requirements/dev.in", "requirements.in",
+                     "dev-requirements.txt", "test_requirements.txt", "api/requirements/prod.txt"):
+            self.put(path, PurePosixPath(path).parts[-1].replace(".", "-"))
+        for path in ("requirements/constraints.txt", "constraints.txt", "notes.txt",
+                     "requirements/deep/notes.txt", "requirements/README.md", "myrequirements.txt"):
+            self.put(path, "unread")
+        self.put("use.py", "import dev_in")
+        self.put("dynamic/pyproject.toml", '[project]\ndynamic = ["dependencies"]\n'
+                 '[tool.setuptools.dynamic]\ndependencies = { file = "requirements/base.txt" }')
+        self.put("dynamic/requirements/base.txt", "base-txt")
+        self.scan()
+        self.assertEqual(self.declared(), {
+            # requirements/ の中のファイルは、その親のパッケージの宣言になる。
+            **{(".", name): ("external", f"pypi://{name.replace('_', '-')}") for name in (
+                "base-txt", "dev-in", "requirements-in", "dev-requirements-txt",
+                "test_requirements-txt")},
+            ("api", "prod-txt"): ("external", "pypi://prod-txt"),
+            ("dynamic", "base-txt"): ("external", "pypi://base-txt"),
+        })
+        self.assertEqual(self.targets(), {"dev_in": ("external", "dev-in")})
+        self.assertEqual(len(self.files), 9)
+        self.assertEqual(self.diagnostics, [])
+        self.assertEqual({n["properties"]["path"] for n in self.nodes.values()
+                          if n["kind"] == "package_instance"}, {".", "api", "dynamic"})
 
     def test_entry_points_mark_the_module_file_of_each_manifest(self):
         self.put("pyproject.toml", """

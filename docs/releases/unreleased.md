@@ -527,3 +527,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - これらの依存は、`health` と `cleanup` の `unused-dependency` と `test-only-dependency` の対象にしません。
 - `setup.cfg` の一覧を `a; b` のように1行で書いた場合も、すべての依存を読みます。
 - `project.dynamic` に `dependencies` か `optional-dependencies` があり、Poetry の表や requirements ファイルからも読めないと、`dynamic_dependencies` を診断します。この診断があるスキャンは `syntax-complete` になりません。
+
+## Python の requirements ファイルを pip と同じ決まりで読む
+
+- 行末の `\` でつないだ行と、依存ごとの `--hash` を読みます（#824）。`uv export` や `pip-compile --generate-hashes` の出力に `unsupported_requirement` を出しません。`--index-url` や `--no-index` など、依存を表さない指定の行も診断しません。
+- `requirements/base.txt`、`requirements.in`、`dev-requirements.txt`、`test_requirements.txt` のような名前のファイルも読みます。`requirements/` の中のファイルは、その親のパッケージの依存です。`constraints` で始まるファイルは読みません。
+- `some words` のように依存指定の形でない行は、先頭の語を依存とせず、`unsupported_requirement` を診断します。
+- Python を使うかどうかは、`requirements/` にある文書だけでは決めません。

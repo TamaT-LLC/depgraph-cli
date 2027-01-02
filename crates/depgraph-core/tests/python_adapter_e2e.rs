@@ -300,6 +300,8 @@ fn python_detection_accepts_each_marker_and_excludes_environment_directories() -
         "setup.cfg",
         "requirements.txt",
         "requirements-dev.txt",
+        "requirements.in",
+        "dev-requirements.txt",
     ] {
         let path = root.join("nested").join(name);
         fs::write(&path, "")?;
@@ -307,6 +309,11 @@ fn python_detection_accepts_each_marker_and_excludes_environment_directories() -
         assert_eq!(adapters, [AdapterKind::Python], "{name}");
         fs::remove_file(path)?;
     }
+    // 要件を書いた文書だけのプロジェクトを、Python とみなさない。
+    let documents = root.join("requirements");
+    fs::create_dir(&documents)?;
+    fs::write(documents.join("login.txt"), "Users can log in.")?;
+    assert!(detect_adapters(root, false)?.is_empty());
     Ok(())
 }
 

@@ -2240,9 +2240,7 @@ fn is_manifest_lock_or_config(path: &str) -> bool {
             | "pnpm-lock.yaml"
             | "yarn.lock"
             | ".depgraph.toml"
-            | "pyproject.toml"
-            | "setup.cfg"
-    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+    ) || depgraph_store::is_python_manifest(path)
         || name.starts_with("tsconfig")
         || name.starts_with("next.config.")
         || name.starts_with("astro.config.")

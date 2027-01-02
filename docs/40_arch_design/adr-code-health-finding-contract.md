@@ -231,7 +231,7 @@ Hard blockers: `public-surface`, `entry-point`, `dynamic-loading`,
 `incomparable-policy`, `incomparable-contract`.
 
 `entry-point` covers what runs or is read without an import. For Python these are
-`pyproject.toml`, `setup.cfg`, and `requirements*.txt`; `__init__.py`,
+`pyproject.toml`, `setup.cfg`, and requirements files; `__init__.py`,
 `__init__.pyi`, `__main__.py`, and `setup.py`; and the files that a manifest declares in
 `project.scripts`, `project.gui-scripts`, `project.entry-points`,
 `tool.poetry.scripts`, or `tool.poetry.plugins`, which the worker marks with
@@ -318,7 +318,7 @@ import has. The analyzer knows neither the modules nor the commands that a
 distribution provides, so `unused-dependency` and `test-only-dependency` of Python
 always carry `incomplete-coverage`. Projects share the node of a distribution, so one
 that a project uses is not reported for another that declares it. An entry of
-`requirements*.txt` is never reported as `test-only-dependency`, because the file does
+a requirements file is never reported as `test-only-dependency`, because the file does
 not say what is only for development. Extras and dependency groups have site kinds of
 their own and get neither finding, because an extra can be there only for users of the
 package and a group often holds tools that no code imports. A declaration that resolves to a package of the
@@ -463,7 +463,7 @@ fail closed. The digest enters the collection digest and pagination cursor.
 
 The manifest of a declaration is the `manifest_path` of its package node. A
 Python directory can hold `pyproject.toml`, `setup.cfg`, and several
-`requirements*.txt` files, so its package node has none and the evidence path of
+requirements files, so its package node has none and the evidence path of
 the site names the manifest. A Python manifest that declared nothing at scan time has
 no such site, so its file node names it. It is compared only when its content has
 changed since the scan: the worker has read or rejected the recorded content. These

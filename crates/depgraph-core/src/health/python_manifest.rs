@@ -46,7 +46,7 @@ pub(crate) fn parse_declared_dependencies(path: &str, text: &str) -> Option<BTre
     let requirements = match path.rsplit('/').next() {
         Some("pyproject.toml") => pyproject_requirements(&text)?,
         Some("setup.cfg") => setup_cfg_requirements(&text),
-        _ => text.lines().map(str::to_owned).collect(),
+        _ => requirements_lines(&text),
     };
     Some(
         requirements
@@ -55,6 +55,34 @@ pub(crate) fn parse_declared_dependencies(path: &str, text: &str) -> Option<BTre
             .map(normalize_distribution_name)
             .collect(),
     )
+}
+
+/// The lines of a requirements file, joined as pip does where one ends with `\`. A
+/// comment ends the line that it continues.
+fn requirements_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut joined = String::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            lines.push(std::mem::take(&mut joined));
+        } else if line.ends_with('\\') {
+            joined.push_str(line.trim_matches('\\'));
+        } else {
+            lines.push(std::mem::take(&mut joined) + line);
+        }
+    }
+    lines.push(joined);
+    for line in &mut lines {
+        // Options of a requirement, such as `--hash`, follow its name.
+        if let Some(end) = [" --", "\t--", " -C", "\t-C"]
+            .iter()
+            .filter_map(|option| line.find(option))
+            .min()
+        {
+            line.truncate(end);
+        }
+    }
+    lines
 }
 
 fn pyproject_requirements(text: &str) -> Option<Vec<String>> {
@@ -141,7 +169,12 @@ fn distribution_name(requirement: &str) -> Option<&str> {
     let is_separated = rest
         .chars()
         .next()
-        .is_none_or(|next| " \t[(@=<>!~;".contains(next));
+        .is_none_or(|next| " \t[(@=<>!~;".contains(next))
+        && rest
+            .trim_start()
+            .chars()
+            .next()
+            .is_none_or(|next| "[(@=<>!~;#".contains(next));
     let is_edge = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
     (is_separated && is_edge(name.as_bytes().first()) && is_edge(name.as_bytes().last()))
         .then_some(name)
@@ -233,6 +266,17 @@ gamma = "1"
     }
 
     #[test]
+    fn issue_824_requirements_join_continued_lines() {
+        assert_eq!(
+            declared(
+                "requirements/base.txt",
+                "alpha==1 \\\n    --hash=sha256:0 \\\n    --hash=sha256:1\nbe\\\nta\ngamma \\\n  # ends here \\\ndelta\nsome words\nepsilon # a \\\nnot-read\nlast --hash=sha256:2\\"
+            ),
+            ["alpha", "beta", "delta", "epsilon", "gamma", "last"]
+        );
+    }
+
+    #[test]
     fn issue_829_manifests_may_start_with_a_byte_order_mark_and_use_any_line_end() {
         for (path, text) in [
             ("requirements.txt", "\u{feff}alpha==1\r\nbeta\rgamma\r\n"),
@@ -255,11 +299,12 @@ gamma = "1"
             "pyproject.toml",
             "api/setup.cfg",
             "requirements/x/requirements-dev.txt",
+            "requirements/dev.txt",
         ] {
             assert!(is_python_manifest(path), "{path}");
         }
         for path in [
-            "requirements/dev.txt",
+            "requirements/constraints.txt",
             "setup.py",
             "package.json",
             "Cargo.toml",

@@ -1,4 +1,4 @@
-use depgraph_store::NodeRecord;
+use depgraph_store::{NodeRecord, is_python_manifest};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,11 +175,9 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "tsr.config.json"
             | "jsconfig.json"
             | "tsconfig.json"
-            | "pyproject.toml"
-            | "setup.cfg"
     ) || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("jsconfig.") && file_name.ends_with(".json")
-        || file_name.starts_with("requirements") && file_name.ends_with(".txt")
+        || is_python_manifest(path)
 }
 
 fn is_public_surface(node: &NodeRecord, language: Option<&str>, reasons: &mut Vec<String>) -> bool {
@@ -349,6 +347,7 @@ mod tests {
             "pyproject.toml",
             "api/setup.cfg",
             "requirements-dev.txt",
+            "requirements/base.txt",
         ] {
             let metadata = node("file", "data", json!({"path": path}));
             assert_eq!(

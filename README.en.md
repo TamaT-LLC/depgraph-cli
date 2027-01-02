@@ -151,7 +151,7 @@ repository, or run project code. Privileged profiles, manual configuration with
 | Rust | Cargo workspace/package/target, module, import, re-export, symbol, type, type-use, exact call, candidate call |
 | Go | workspace, module, package variant, build constraint, import, symbol, type, generic instance, direct call, candidate call, cgo boundary |
 | TypeScript and JavaScript | npm/pnpm/Yarn/Bun workspace, package, file, TypeScript/JavaScript symbol/type/import/re-export/type-use, exact call, candidate call |
-| Python | package dependency declarations (`pyproject.toml`, `setup.cfg`, `requirements*.txt`), file, top-level functions and classes, statically analyzed imports (uses `python3` 3.11 or later; does not execute or import project code; Windows is not supported) |
+| Python | package dependency declarations (`pyproject.toml`, `setup.cfg`, requirements files), file, top-level functions and classes, statically analyzed imports (uses `python3` 3.11 or later; does not execute or import project code; Windows is not supported) |
 | Next.js | App Router and Pages Router, route component, render relation, parent route, client/server boundary, statically resolvable dynamic component |
 | Astro | page, endpoint, component, hydration boundary, frontmatter import, content collection, asset |
 | TanStack Router | file route, code route, virtual route, generated route tree, loader, `beforeLoad`, lazy route, context, route mask |

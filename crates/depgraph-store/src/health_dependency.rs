@@ -228,14 +228,25 @@ pub(crate) struct HealthNodeFacts {
     observers: FirstObservers,
 }
 
-/// Whether the Python worker takes a file of this name for a list of requirements.
+/// Whether the Python worker takes the file at this path for a list of requirements:
+/// by its name, or by being directly in a directory `requirements`.
 #[must_use]
 pub fn is_requirements_file(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    file_name.starts_with("requirements") && file_name.ends_with(".txt")
+    let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    let Some(stem) = [".txt", ".in"]
+        .iter()
+        .find_map(|extension| file_name.strip_suffix(extension))
+        .filter(|stem| !stem.is_empty())
+    else {
+        return false;
+    };
+    stem.starts_with("requirements")
+        || stem.ends_with("-requirements")
+        || stem.ends_with("_requirements")
+        || directory.rsplit('/').next() == Some("requirements") && !stem.starts_with("constraints")
 }
 
-/// Whether the Python worker takes a file of this name for a manifest.
+/// Whether the Python worker takes the file at this path for a manifest.
 #[must_use]
 pub fn is_python_manifest(path: &str) -> bool {
     matches!(
@@ -808,11 +819,16 @@ mod tests {
     use super::is_python_manifest;
 
     #[test]
-    fn only_the_file_name_tells_a_python_manifest() {
+    fn issue_824_the_file_name_or_its_directory_tells_a_python_manifest() {
         for path in [
             "setup.cfg",
             "tools/pyproject.toml",
             "a/requirements-dev.txt",
+            "requirements.in",
+            "dev-requirements.txt",
+            "a/test_requirements.in",
+            "requirements/base.txt",
+            "a/requirements/dev.in",
         ] {
             assert!(is_python_manifest(path), "{path}");
         }
@@ -820,11 +836,14 @@ mod tests {
             "",
             ".txt",
             "Pyproject.toml",
-            "dev-requirements.txt",
+            "constraints.txt",
             "my-pyproject.toml",
-            "requirements.in",
+            "myrequirements.txt",
             "requirements.txt/a",
-            "requirements/notes.txt",
+            "requirements/.txt",
+            "requirements/README.md",
+            "requirements/constraints-dev.txt",
+            "requirements/deep/notes.txt",
             "setup.cfg/a",
         ] {
             assert!(!is_python_manifest(path), "{path}");

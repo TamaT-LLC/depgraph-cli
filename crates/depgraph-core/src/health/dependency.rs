@@ -3244,7 +3244,7 @@ mod tests {
                 file("a-web", "docs/requirements.txt", "web"),
                 file("b-python", "docs/requirements.txt", "python"),
                 file("c-python", "docs/requirements.txt", "python"),
-                file("notes", "requirements/notes.txt", "python"),
+                file("notes", "requirements/deep/notes.txt", "python"),
                 file("web", "requirements.txt", "web"),
             ],
             Vec::new(),

@@ -23,6 +23,11 @@ ARCHIVES = (".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar
 # 配布物に入らないのが普通の、プロジェクト直下のディレクトリとファイル。
 NOT_DISTRIBUTED = {"benchmarks", "conftest", "docs", "examples", "noxfile", "scripts", "setup",
                    "test", "tests", "tools"}
+# 依存を表さない、requirements ファイル全体への指定。
+REQUIREMENTS_OPTIONS = {"-i", "--index-url", "--extra-index-url", "--no-index", "-f",
+                        "--find-links", "--no-binary", "--only-binary", "--prefer-binary",
+                        "--require-hashes", "--pre", "--all-releases", "--only-final",
+                        "--trusted-host", "--use-feature"}
 PROJECT_MANIFESTS = ("pyproject.toml", "setup.cfg")
 # repository_inventory::GENERATED_DIRECTORIES と Python 固有の生成物・仮想環境。
 EXCLUDED = {".cache", ".depgraph", ".git", ".hg", ".next", ".output", ".svn",
@@ -75,6 +80,8 @@ def distribution_name(value):
     for i, char in enumerate(value):
         if not (char.isascii() and (char.isalnum() or char in "._-")):
             if char not in " \t[(@=<>!~;":
+                return None
+            if value[i:].lstrip()[:1] not in tuple("[(@=<>!~;#"):
                 return None
             value = value[:i]
             break
@@ -202,8 +209,8 @@ def file_url_path(requirement):
     if not rest.startswith("@"):
         return None
     url = rest.removeprefix("@").replace("\t", " ")
-    # 環境マーカー、コメント、pip の指定、行の継続を除く。
-    for end in (";", " #", " --", " \\"):
+    # 環境マーカーとコメントを除く。
+    for end in (";", " #"):
         url = url.partition(end)[0]
     url, _, fragment = url.strip().partition("#")
     if not url.startswith("file:"):
@@ -279,7 +286,8 @@ def has_dynamic_dependencies(data):
 
     def is_readable(setting):
         files = setting.get("file") if isinstance(setting, dict) else None
-        return all(isinstance(file, str) and "/" not in file and python_input(file)
+        return all(isinstance(file, str) and is_requirements_file(path := PurePosixPath(file))
+                   and manifest_directory(path) == PurePosixPath(".")
                    for file in (files if isinstance(files, list) else [files]))
 
     extras = table(settings, "optional-dependencies")
@@ -287,6 +295,32 @@ def has_dynamic_dependencies(data):
             and not is_readable(settings.get("dependencies"))
             or "optional-dependencies" in dynamic and "extras" not in poetry
             and not (extras and all(map(is_readable, extras.values()))))
+
+
+def requirements_lines(text):
+    """pip と同じく継続行をつなぎ、コメントと、依存を表さない指定を除く。"""
+    joined = ""
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            # コメントの行は、「\\」で終わっていても次の行に続かない。
+            line = ""
+        elif line.endswith("\\"):
+            joined += line.strip("\\")
+            continue
+        yield from requirement_line(joined + line)
+        joined = ""
+    yield from requirement_line(joined)
+
+
+def requirement_line(line):
+    line = line.replace("\t", " ").partition(" #")[0].strip()
+    if line.startswith("-"):
+        options = {word.partition("=")[0] for word in line.split() if word.startswith("-")}
+        if not options <= REQUIREMENTS_OPTIONS:
+            yield line
+    elif line:
+        # 依存ごとの指定は名前の後に続く。
+        yield line.partition(" --")[0].partition(" -C")[0]
 
 
 def setup_cfg_requirements(value):
@@ -346,7 +380,7 @@ def manifest(filename, text):
                         for name, items in cfg.items("options.extras_require")
                         for item in setup_cfg_requirements(items)]
     else:
-        requirements = text.splitlines()
+        requirements = requirements_lines(text)
     dependencies = []
     unsupported = False
     for scope, item in (*((None, item) for item in requirements), *optional):
@@ -647,7 +681,7 @@ class Graph:
         directories = {package: directory for directory, package in self.packages.items()}
         rank = {"unresolved": 0, "external": 1}
         for path, data in sorted(manifests.items()):
-            directory = path.parent
+            directory = manifest_directory(path)
             # 同じ名前の指定は、workspace のルートより同じディレクトリのものを使う。
             tables = {}
             if path.name in PROJECT_MANIFESTS:
@@ -710,7 +744,7 @@ class Graph:
         self.dependencies[root] = {}
         for path in sorted(files):
             if path in manifests:
-                anchors.setdefault(path.parent, path)
+                anchors.setdefault(manifest_directory(path), path)
                 if manifests[path]["name"]:
                     names.setdefault(path.parent, manifests[path]["name"])
                 self.configure_roots(path, manifests[path]["source_roots"])
@@ -1005,7 +1039,8 @@ def scan(stream, files):
                                       properties={"dependency": name})
                 # 実行時の依存と違う種別にして、使われていない依存の検査から外す。
                 site_kind = f"package_{scope[0]}_dependency" if scope else "package_dependency"
-                stream.relation(graph.packages[path.parent], targets, "depends_on", path, position,
+                stream.relation(graph.packages[manifest_directory(path)], targets, "depends_on",
+                                path, position,
                                 status=status, occurrence=(site_kind, name, index),
                                 properties=scope and {"scope": scope[0], scope[0]: scope[1]},
                                 reason=missing_target if status == "unresolved" else None)
@@ -1017,9 +1052,21 @@ def scan(stream, files):
     stream.finish()
 
 
-def python_input(name):
-    return (name.endswith(SOURCE) or name in PROJECT_MANIFESTS
-            or (name.startswith("requirements") and name.endswith(".txt")))
+def is_requirements_file(path):
+    return path.suffix in (".txt", ".in") and (
+        path.stem.startswith("requirements") or path.stem.endswith(("-requirements", "_requirements"))
+        or path.parent.name == "requirements" and not path.stem.startswith("constraints"))
+
+
+def manifest_directory(path):
+    """requirements/ の中のファイルは、そのディレクトリを持つパッケージの依存を書く。"""
+    return path.parent.parent if (path.parent.name == "requirements"
+                                  and is_requirements_file(path)) else path.parent
+
+
+def python_input(path):
+    return (path.name.endswith(SOURCE) or path.name in PROJECT_MANIFESTS
+            or is_requirements_file(path))
 
 
 def inventory_tree(filename):
@@ -1040,7 +1087,7 @@ def inventory_tree(filename):
         parts = path.split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise ValueError
-        if not python_input(parts[-1]) or EXCLUDED.intersection(parts):
+        if not python_input(PurePosixPath(path)) or EXCLUDED.intersection(parts):
             continue
         branch = tree
         for part in parts[:MAX_DEPTH + 1]:
@@ -1124,7 +1171,7 @@ def inventory(stream, root_fd, tree=None):
                         walk(child, path, None if branch is None else branch[name])
                     finally:
                         os.close(child)
-                elif python_input(name) and (branch is None or not branch[name]):
+                elif python_input(path) and (branch is None or not branch[name]):
                     if mode == regular:
                         files[path] = read_file(fd, path)
                     else:
