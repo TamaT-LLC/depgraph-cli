@@ -147,7 +147,7 @@ class WorkerTest(unittest.TestCase):
             ".types": ("resolved", "src/pkg/sub/types.pyi"),
             "..util": ("resolved", "src/pkg/util.py"),
             "..sub.types": ("resolved", "src/pkg/sub/types.pyi"),
-            "...pkg.util": ("unresolved", "...pkg.util"),
+            "...pkg.util": ("resolved", "src/pkg/util.py"),
             "pkg.util": ("resolved", "src/pkg/util.py"),
             "pkg.sub.types": ("resolved", "src/pkg/sub/types.pyi"),
             "pkg.util.run": ("resolved", "src/pkg/util.py"),
@@ -155,6 +155,53 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual({n["display_name"] for n in self.nodes.values()
                           if n["kind"] == "package_instance"}, {".", "pkg", "sub"})
         self.assertEqual(len([e for e in self.edges if e["kind"] == "contains"]), 10)
+
+    def test_relative_imports_ignore_the_names_of_outer_directories(self):
+        for package in ("plugins/my-plugin/core", "plugins/my_plugin/core"):
+            self.put(f"{package}/__init__.py")
+            self.put(f"{package}/b.py", "x = 1")
+            self.put(f"{package}/a.py", "from .b import x")
+        self.put("__init__.py", "version = 1")
+        self.put("nodes.py")
+        self.put("loader.py", "from .nodes import N\nfrom . import version\nfrom . import *\n"
+                 "from .. import above\nfrom ..nodes import above")
+        self.put("src/__init__.py")
+        self.put("src/config.py")
+        self.put("src/app.py", "from .config import v")
+        self.put("foo-stubs/types.pyi")
+        self.put("foo-stubs/__init__.pyi", "from .types import T")
+        self.scan()
+        self.assertEqual(
+            {(s["evidence"][0]["path"], s["specifier"]):
+             self.nodes[s["target_ids"][0]]["display_name"] for s in self.sites},
+            {("plugins/my-plugin/core/a.py", ".b.x"): "plugins/my-plugin/core/b.py",
+             ("plugins/my_plugin/core/a.py", ".b.x"): "plugins/my_plugin/core/b.py",
+             ("loader.py", ".nodes.N"): "nodes.py",
+             ("loader.py", ".version"): "__init__.py",
+             ("loader.py", ".*"): "__init__.py",
+             ("loader.py", "..above"): "..above",
+             ("loader.py", "..nodes.above"): "..nodes.above",
+             ("src/app.py", ".config.v"): "src/config.py",
+             ("foo-stubs/__init__.pyi", ".types.T"): "foo-stubs/types.pyi"})
+        self.assertEqual(self.coverage["unresolved"], 2)
+
+    def test_relative_imports_stay_beside_the_importing_file(self):
+        # src/ を外した名前が同じでも、隣のファイルへ結ぶ。
+        for root in ("pkg", "src/pkg"):
+            self.put(f"{root}/__init__.py")
+            self.put(f"{root}/util.py")
+        self.put("src/pkg/app.py", "from .util import run\nfrom . import util")
+        # パッケージ、.py、.pyi の順に選ぶ。
+        for path in ("one/__init__.pyi", "one.py", "two.py", "two.pyi"):
+            self.put("src/pkg/" + path)
+        self.put("src/pkg/order.py", "from .one import a\nfrom .two import b\n"
+                 "from .__init__ import c")
+        self.scan()
+        self.assertEqual(self.targets(), {
+            ".util.run": ("resolved", "src/pkg/util.py"), ".util": ("resolved", "src/pkg/util.py"),
+            ".one.a": ("resolved", "src/pkg/one/__init__.pyi"), ".two.b": ("resolved", "src/pkg/two.py"),
+            ".__init__.c": ("resolved", "src/pkg/__init__.py"),
+        })
 
     def test_manifests_and_external(self):
         self.put("pyproject.toml", '[project]\nname="demo"\ndependencies=["Foo-Bar[cli]>=1", "Foo-Bar"]')

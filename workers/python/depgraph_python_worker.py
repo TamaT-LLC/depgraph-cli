@@ -189,27 +189,18 @@ def dynamic_module(call, library):
     return name if all(part.isidentifier() for part in name.split(".")) else None
 
 
-def imports(tree, path):
-    """(種別, 表記, モジュール名, from の対象, 位置) を出現ごとに返す。"""
-    package = module_parts(path)
-    if path.stem != "__init__":
-        package = package[:-1]
+def imports(tree):
+    """(種別, 表記, 相対 import の階層, モジュール名, from の対象, 位置) を出現ごとに返す。"""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield "import", alias.name, alias.name, None, span(alias)
+                yield "import", alias.name, 0, alias.name, None, span(alias)
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             prefix = "." * node.level + base
-            if node.level:
-                if node.level > len(package):
-                    base = None
-                else:
-                    parent = package[:len(package) - node.level + 1]
-                    base = ".".join((*parent, base)) if base else ".".join(parent)
             for alias in node.names:
                 spec = prefix + ("." if node.module else "") + alias.name
-                yield "from_import", spec, base, alias.name, span(alias)
+                yield "from_import", spec, node.level, base, alias.name, span(alias)
         elif isinstance(node, ast.Call):
             fn = node.func
             builtin = isinstance(fn, ast.Name) and fn.id == "__import__"
@@ -218,7 +209,7 @@ def imports(tree, path):
             if not (builtin or library):
                 continue
             name = dynamic_module(node, library)
-            yield "dynamic_import", name or "<dynamic>", name, None, span(node)
+            yield "dynamic_import", name or "<dynamic>", 0, name, None, span(node)
 
 
 class Stream:
@@ -323,6 +314,8 @@ class Graph:
         self.stream = stream
         self.files = {}
         self.modules = {}
+        # 拡張子を除いたパスの要素から引く。パッケージはディレクトリからも引ける。
+        self.locations = {}
         self.attributes = {}
         self.packages = {}
         self.dependencies = {}
@@ -382,23 +375,43 @@ class Graph:
                 parts = module_parts(path)
                 if parts and all(part.isidentifier() for part in parts):
                     self.modules.setdefault(".".join(parts), key)
+        # 同じ場所を表すファイルは、パッケージ、.py、.pyi の順に選ぶ。
+        for path in sorted(self.files, key=lambda p: (p.stem != "__init__", p.suffix)):
+            if path.name.endswith(SOURCE):
+                parts = (*path.parts[:-1], path.stem)
+                self.locations.setdefault(parts, self.files[path])
+                if path.stem == "__init__":
+                    self.locations.setdefault(parts[:-1], self.files[path])
 
-    def resolve(self, path, spec, base, member):
-        if base:
+    def resolve_relative(self, directory, base, member):
+        """import したファイルからの位置で決まるので、上のディレクトリの名前は関係しない。"""
+        module = (*directory.parts, *(base.split(".") if base else ()))
+        if (*module, member) in self.locations:
+            return self.locations[*module, member]
+        target = self.locations.get(module)
+        # 「from . import 名前」は、初期化ファイルにその名前があるときだけ結ぶ。
+        if base or member == "*" or member in self.attributes.get(target, ()):
+            return target
+        return None
+
+    def resolve(self, path, spec, level, base, member):
+        if level:
+            # parents の末尾はスキャンのルートを表す「.」。それより上は探さない。
+            target = (self.resolve_relative(path.parents[level - 1], base, member)
+                      if level <= len(path.parents) else None)
+            if target:
+                return target, "resolved"
+        elif base:
             if member and f"{base}.{member}" in self.modules:
                 return self.modules[f"{base}.{member}"], "resolved"
             if base in self.modules:
-                target = self.modules[base]
-                implicit_base = member not in (None, "*") and spec.lstrip(".") == member
-                if not implicit_base or member in self.attributes.get(target, ()):
-                    return target, "resolved"
-            if not spec.startswith("."):
-                top = base.partition(".")[0]
-                if top in self.stream.stdlib:
-                    return self.external(top, "stdlib"), "external"
-                declared = self.dependencies[nearest(path, self.dependencies)]
-                if normalized(top) in declared:
-                    return declared[normalized(top)], "external"
+                return self.modules[base], "resolved"
+            top = base.partition(".")[0]
+            if top in self.stream.stdlib:
+                return self.external(top, "stdlib"), "external"
+            declared = self.dependencies[nearest(path, self.dependencies)]
+            if normalized(top) in declared:
+                return declared[normalized(top)], "external"
         return self.stream.node("unknown_target", "unknown://python/" + spec, spec), "unresolved"
 
     def collect(self, path, tree):
@@ -411,7 +424,7 @@ class Graph:
                 kind = "class" if isinstance(item, ast.ClassDef) else "function"
                 symbols.append((item.name, kind, span(item)))
         occurrences = []
-        for item in imports(tree, path):
+        for item in imports(tree):
             if len(item[1]) > 1024 or len(occurrences) + len(symbols) >= self.remaining:
                 return None
             occurrences.append(item)
@@ -441,11 +454,11 @@ class Graph:
                                       package_locator=locator, path=str(path), **position)
             self.stream.relation(source, symbol, "contains", path, position)
         duplicates = {}
-        for kind, spec, base, member, position in occurrences:
+        for kind, spec, level, base, member, position in occurrences:
             anchor = (kind, spec, tuple(position.values()))
             ordinal = duplicates.get(anchor, 0)
             duplicates[anchor] = ordinal + 1
-            target, status = self.resolve(path, spec, base, member)
+            target, status = self.resolve(path, spec, level, base, member)
             reason = None
             if status == "unresolved":
                 reason = "module_not_found"
