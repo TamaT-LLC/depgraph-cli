@@ -8,6 +8,9 @@ const REPOSITORY_INVENTORY_CONTRACT_VERSION = "depgraph-repository-file-inventor
 const MAX_REPOSITORY_INVENTORY_BYTES = 64 * 1024 * 1024;
 const MAX_REPOSITORY_INVENTORY_FILES = 1_000_000;
 
+/** Yarn writes this loader beside `.pnp.cjs`. */
+const YARN_PNP_LOADER = ".pnp.loader.mjs";
+
 const IGNORED_ENTRY_NAMES = new Set([
   ".git",
   ".hg",
@@ -22,8 +25,7 @@ const IGNORED_ENTRY_NAMES = new Set([
   "build",
   "node_modules",
   "target",
-  // Yarn writes this loader beside `.pnp.cjs`.
-  ".pnp.loader.mjs",
+  YARN_PNP_LOADER,
 ]);
 
 const INVENTORY_FORBIDDEN_DIRECTORIES = new Set([
@@ -480,7 +482,7 @@ export async function inventoryFilesFromManifest(
       throw new Error("repository inventory contains a non-canonical or duplicate path");
     }
     seen.add(value);
-    relativePaths.push(value);
+    if (path.posix.basename(value) !== YARN_PNP_LOADER) relativePaths.push(value);
   }
   relativePaths.sort(compareUtf8);
 

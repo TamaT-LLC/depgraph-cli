@@ -138,3 +138,15 @@ test("a scan without a core inventory skips the files that Yarn generates", asyn
   const inventory = await inventoryFiles(root);
   assert.deepEqual(inventory.files.map((file) => path.relative(root, file)), ["app.ts"]);
 });
+
+test("a core inventory that lists the Yarn loaders keeps them out of the scan", async (context) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "depgraph-web-yarn-")));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "packages", "app"), { recursive: true });
+  const paths = [".pnp.cjs", ".pnp.loader.mjs", "app.ts", "packages/app/.pnp.loader.mjs"];
+  for (const relative of paths) await writeFile(path.join(root, relative), "");
+  const manifest = path.join(root, "inventory.json");
+  await writeFile(manifest, JSON.stringify({ contract_version: "depgraph-repository-file-inventory-v1", paths }));
+  const inventory = await inventoryFilesFromManifest(root, manifest);
+  assert.deepEqual(inventory.files.map((file) => path.relative(root, file)), [".pnp.cjs", "app.ts"]);
+});
