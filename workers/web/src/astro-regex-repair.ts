@@ -25,8 +25,11 @@ export interface AstroParse extends ParseResult {
   isMisread: boolean;
 }
 
+/** What comes before a name, which can be the one of a keyword as in `item.case`. */
+const PROPERTY_ACCESS: ReadonlySet<SyntaxKind | undefined> = new Set([SyntaxKind.DotToken, SyntaxKind.QuestionDotToken]);
+
 /** What can come before a regular expression or a tag in code, and never before a division or a comparison. */
-export const EXPRESSION_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
+const VALUE_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
   undefined,
   SyntaxKind.AmpersandAmpersandToken,
   SyntaxKind.AsteriskToken,
@@ -63,8 +66,8 @@ const MISLEADING = /["'`{}]/gu;
 
 const REGEX_BODY = /\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n[])+\/[a-z]*/u.source;
 
-/** A regular expression that is the first argument of a method, or whose `test` or `exec` is called. Text has hardly any of these. */
-const CLEAR_REGEX = new RegExp(`(?<=\\.[\\w$]+\\(\\s*)${REGEX_BODY}(?=\\s*[,)])|(?<=[{(=!&|?:]\\s*)${REGEX_BODY}(?=\\.(?:exec|test)\\()`, "gu");
+/** A regular expression that is the first argument of a call, or whose `test` or `exec` is called. Text has hardly any of these. */
+const CLEAR_REGEX = new RegExp(`(?<=[\\w$]\\(\\s*)${REGEX_BODY}(?=\\s*[,)])|(?<=(?:[{(=!&|?:]|=>)\\s*)${REGEX_BODY}(?=\\.(?:exec|test)\\()`, "gu");
 
 /** How each bracket changes the depth of the code after it. */
 export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
@@ -78,16 +81,18 @@ export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
 
 const isRegex = ({ kind }: Token): boolean => kind === SyntaxKind.RegularExpressionLiteral;
 
-/** Whether the token before the one at an index lets a regular expression start there. The scanner also takes `a! / 2` for the start of one. */
-function hasExpressionPrefix(tokens: readonly Token[], index: number): boolean {
-  const previous = tokens[index - 1]?.kind;
+/** Whether a value can start at an index, so that `/` opens a regular expression and `<` opens a tag. The scanner also takes `a! / 2` for the start of one. */
+export function canStartValue(kinds: readonly SyntaxKind[], index: number): boolean {
+  const previous = kinds[index - 1];
   // `!` comes before a value in `!/a/.test(name)`, and after one in `a! / 2`.
-  return previous === SyntaxKind.ExclamationToken ? hasExpressionPrefix(tokens, index - 1) : EXPRESSION_PREFIXES.has(previous);
+  if (previous === SyntaxKind.ExclamationToken) return canStartValue(kinds, index - 1);
+  return VALUE_PREFIXES.has(previous) && !PROPERTY_ACCESS.has(kinds[index - 2]);
 }
 
 /** Whether the brackets of the code say that the expression ends too early or too late. */
 function isMisread({ tokens }: ExpressionCode): boolean {
-  if (tokens.some((token, index) => isRegex(token) && !hasExpressionPrefix(tokens, index))) return false;
+  const kinds = tokens.map(({ kind }) => kind);
+  if (tokens.some((token, index) => isRegex(token) && !canStartValue(kinds, index))) return false;
   let depth = 0;
   const closesMore = tokens.some(({ kind }) => {
     depth += BRACKET_DEPTHS.get(kind) ?? 0;
@@ -98,7 +103,8 @@ function isMisread({ tokens }: ExpressionCode): boolean {
 
 /** Replaces the misleading characters of the first regular expression after an offset, and of all that are clear without the tokens. */
 function withoutMisleadingRegex(source: string, tokens: readonly Token[], offset: number): string {
-  const regex = tokens.find((token, index) => isRegex(token) && hasExpressionPrefix(tokens, index) && token.text.search(MISLEADING) >= 0);
+  const kinds = tokens.map(({ kind }) => kind);
+  const regex = tokens.find((token, index) => isRegex(token) && canStartValue(kinds, index) && token.text.search(MISLEADING) >= 0);
   if (!regex) return source;
   const start = offset + regex.start;
   const rest = source.slice(start + regex.text.length).replace(CLEAR_REGEX, (text) => text.replace(MISLEADING, "_"));

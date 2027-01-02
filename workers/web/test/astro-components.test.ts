@@ -176,7 +176,7 @@ import Menu from "../components/Menu.astro";
 import Panel from "../components/Panel.astro";
 const { isOpen, size, Max } = Astro.props;
 ---
-<p>あああああああああああああああああああああああああああああああああああああああ</p><Panel icon={<Icon />} title="<Card />" wide={size <Max && Max > 2} posts={posts as Array<Card>} high={size! <Max} each={<T,>(x: T) => <Card />}
+<p>あああああああああああああああああああああああああああああああああああああああ</p><Panel icon={<Icon />} title="<Card />" wide={size <Max && Max > 2} posts={posts as Array<Card>} high={size! <Max} low={size.case <Max && Max > 2} each={<T,>(x: T) => <Card />}
   action={isOpen ? <Counter client:load /> : null} {...{ menu: <Menu>
     <Card slot={<Icon />} />
   </Menu> }} />
@@ -208,7 +208,7 @@ test("finds the components after a regular expression with a quote or a brace", 
     assert.deepEqual(componentUses(model), ["renders Card -> Card.astro", "renders Card -> Card.astro"], regex);
     assert.deepEqual(model.diagnostics.filter(({ code }) => code === "web.astro_template_graph_incomplete"), [], regex);
   }
-  const divided = await scanTemplate("<p>{a! / 2 + (b! / 2)}</p><Card w={w! / 2} client:load h={h! / 2} />");
+  const divided = await scanTemplate("<p>{a! / 2 + (b! / 2)}{item.case / 2 + (other.case / 2)}</p><Card w={w! / 2} client:load h={h! / 2} />");
   assert.deepEqual(componentUses(divided), ["client_boundary Card -> Card.astro", "hydrates Card -> Card.astro", "renders Card -> Card.astro"]);
   assert.deepEqual(divided.diagnostics.filter(({ code }) => code === "web.astro_template_graph_incomplete"), []);
   const negated = await scanTemplate(`<p>{!/"/.test(name) && <b>x</b>}</p>\n${"<p>{name && /'/u.exec(name) && <b />}</p>\n".repeat(70)}<Card />`);
