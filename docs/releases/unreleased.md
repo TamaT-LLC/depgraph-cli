@@ -490,3 +490,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## `mcp setup` がフォルダーの信頼を案内する
+
+- Codex、Grok、Antigravity は、信頼していないフォルダーのプロジェクト用の設定を読み飛ばします。`mcp setup` と `mcp update` の最後の案内に、先にフォルダーを信頼することを書きました（#837）。
+- `mcp status --host codex` は、Codex のユーザー設定でこのリポジトリが `trusted` になっていなければ、`hint:` で知らせます。設定は読むだけで、終了コードは変わりません。Grok と Antigravity の信頼の状態は調べません。

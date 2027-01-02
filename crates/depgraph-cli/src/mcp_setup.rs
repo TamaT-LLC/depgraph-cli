@@ -119,7 +119,7 @@ impl McpHost {
     pub(crate) const fn activation_hint(self, scope: McpScope) -> &'static str {
         match (self, scope) {
             (Self::Codex, McpScope::Project) => {
-                "restart Codex to connect the project-scoped depgraph server"
+                "trust this folder in Codex, then restart Codex to connect the project-scoped depgraph server"
             }
             (Self::Codex, McpScope::User) => {
                 "restart Codex to connect the user-scoped depgraph server"
@@ -137,13 +137,13 @@ impl McpHost {
                 "restart Cursor to connect the user-scoped depgraph server"
             }
             (Self::Grok, McpScope::Project) => {
-                "refresh Grok MCP servers to connect the project-scoped depgraph server"
+                "trust this folder in Grok, then refresh Grok MCP servers to connect the project-scoped depgraph server"
             }
             (Self::Grok, McpScope::User) => {
                 "refresh Grok MCP servers to connect the user-scoped depgraph server"
             }
             (Self::Antigravity, McpScope::Project) => {
-                "restart or reload Antigravity MCP servers to connect the project-scoped depgraph server"
+                "trust this workspace in Antigravity, then restart or reload Antigravity MCP servers to connect the project-scoped depgraph server"
             }
             (Self::Antigravity, McpScope::User) => {
                 "restart or reload Antigravity MCP servers to connect the user-scoped depgraph server"
@@ -213,6 +213,7 @@ pub(crate) struct McpStatusOutput {
     pub(crate) server_name: String,
     pub(crate) snapshot_id: String,
     pub(crate) tool_count: usize,
+    pub(crate) trust_hint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -348,6 +349,11 @@ pub(crate) fn status(request: &McpWorkflowRequest) -> Result<McpStatusOutput> {
         &config_path,
         &configuration,
     )?;
+    let trust_hint = match (request.host, request.scope) {
+        (McpHost::Codex, McpScope::Project) => codex_user_configuration()
+            .and_then(|path| codex_trust_hint(&path, &generated.canonical_root)),
+        _ => None,
+    };
     Ok(McpStatusOutput {
         root: generated.canonical_root,
         store: generated.canonical_store,
@@ -357,7 +363,72 @@ pub(crate) fn status(request: &McpWorkflowRequest) -> Result<McpStatusOutput> {
         server_name,
         snapshot_id: generated.current_snapshot_id,
         tool_count: generated.tool_count,
+        trust_hint,
     })
+}
+
+fn codex_user_configuration() -> Option<PathBuf> {
+    let home = match std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => BaseDirs::new()?.home_dir().join(".codex"),
+    };
+    Some(home.join("config.toml"))
+}
+
+/// Codex skips the project configuration of a folder that the user has not
+/// trusted, and says nothing about it. This only reads the user configuration.
+fn codex_trust_hint(user_configuration: &Path, root: &Path) -> Option<String> {
+    let trust = match fs::read_to_string(user_configuration) {
+        Ok(text) => text
+            .parse::<DocumentMut>()
+            .map(|document| codex_trust_level(&document, root))
+            .ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    match trust {
+        Some(Some(level)) if level == "trusted" => None,
+        Some(_) => Some(format!(
+            "{} does not mark this repository as trusted, so Codex skips its project configuration; trust this folder in Codex, then restart Codex",
+            user_configuration.display()
+        )),
+        None => Some(format!(
+            "cannot read {} to check whether Codex trusts this repository; Codex skips the project configuration of an untrusted folder",
+            user_configuration.display()
+        )),
+    }
+}
+
+/// A linked worktree without an entry of its own follows the main worktree.
+fn codex_trust_level(user_configuration: &DocumentMut, root: &Path) -> Option<String> {
+    let projects = user_configuration.get("projects")?.as_table_like()?;
+    let level_of = |folder: &Path| {
+        let folder = comparable_path(&folder.to_string_lossy());
+        let (_, project) = projects
+            .iter()
+            .find(|(path, _)| comparable_path(path) == folder)?;
+        Some(project.get("trust_level")?.as_str()?.to_owned())
+    };
+    level_of(root).or_else(|| level_of(&main_worktree_root(root)?))
+}
+
+/// Codex writes Windows paths without the verbatim prefix and in lower case.
+fn comparable_path(path: &str) -> String {
+    if cfg!(windows) {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// The root of the main worktree, if `root` is a linked one. Its Git directory
+/// is `<main>/.git/worktrees/<name>`.
+fn main_worktree_root(root: &Path) -> Option<PathBuf> {
+    let worktrees = validated_git_directory(root).ok()??.parent()?.to_path_buf();
+    let common = worktrees.parent()?;
+    (worktrees.ends_with("worktrees") && common.ends_with(".git"))
+        .then(|| common.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 pub(crate) fn uninstall(request: &McpWorkflowRequest) -> Result<McpUninstallOutput> {
@@ -3816,6 +3887,61 @@ mod tests {
 
         fs::write(checkout.path().join(".git"), "gitdir: ../missing\n").unwrap();
         assert!(!valid_git_marker(checkout.path()).unwrap());
+    }
+
+    #[test]
+    fn project_hints_name_the_trust_that_the_host_requires() {
+        for host in [McpHost::Codex, McpHost::Grok, McpHost::Antigravity] {
+            let project = host.activation_hint(McpScope::Project);
+            assert!(project.starts_with("trust this "), "{project}");
+            let user = host.activation_hint(McpScope::User);
+            assert!(!user.contains("trust"), "{user}");
+        }
+    }
+
+    #[test]
+    fn codex_trust_is_read_from_the_user_configuration() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let (main, linked) = (base.join("main"), base.join("linked"));
+        let git = main.join(".git/worktrees/linked");
+        fs::create_dir_all(&git).unwrap();
+        fs::create_dir(&linked).unwrap();
+        for directory in [&git, &main.join(".git")] {
+            fs::write(directory.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        }
+        fs::write(linked.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        let configuration = base.join("config.toml");
+        let hint = |entries: &[(&Path, &str)], root: &Path| {
+            let mut document = DocumentMut::new();
+            for (folder, level) in entries {
+                let folder = folder.to_str().unwrap();
+                document["projects"][folder]["trust_level"] = toml_edit::value(*level);
+            }
+            fs::write(&configuration, document.to_string()).unwrap();
+            codex_trust_hint(&configuration, root)
+        };
+
+        assert_eq!(hint(&[(&main, "trusted")], &main), None);
+        assert_eq!(hint(&[(&main, "trusted")], &linked), None);
+        assert_eq!(hint(&[(&linked, "trusted")], &linked), None);
+        for (entries, root) in [
+            (vec![], &main),
+            (vec![(main.as_path(), "untrusted")], &main),
+            // Trust in a parent folder does not reach the repository.
+            (vec![(base.as_path(), "trusted")], &main),
+            (vec![(linked.as_path(), "trusted")], &main),
+        ] {
+            let hint = hint(&entries, root).expect("the repository is not trusted");
+            assert!(hint.contains("does not mark this repository as trusted"));
+        }
+
+        fs::write(&configuration, "not toml").unwrap();
+        let unreadable = codex_trust_hint(&configuration, &main).expect("trust is unknown");
+        assert!(unreadable.starts_with("cannot read "), "{unreadable}");
+        fs::remove_file(&configuration).unwrap();
+        let absent = codex_trust_hint(&configuration, &main).expect("nothing is trusted");
+        assert!(absent.contains("does not mark this repository as trusted"));
     }
 
     #[test]

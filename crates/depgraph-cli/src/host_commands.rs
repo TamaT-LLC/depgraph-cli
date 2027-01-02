@@ -42,6 +42,9 @@ pub(crate) fn mcp(command: McpCommands, store: Option<PathBuf>) -> Result<u8> {
                 host.display_name(),
                 output.config.display()
             );
+            if let Some(hint) = output.trust_hint {
+                println!("hint: {hint}");
+            }
         }
         McpCommands::Uninstall { host, scope, root } => {
             let host = McpHost::from(host);
