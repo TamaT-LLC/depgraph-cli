@@ -1,32 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { symlink } from "node:fs/promises";
 import path from "node:path";
-import { test, type TestContext } from "node:test";
-import { parseAnalysisUnitRequest, validateAnalysisUnitForRoot } from "../src/analysis-unit";
+import { test } from "node:test";
 import { walkFiles } from "../src/fs";
-import { scan } from "../src/scanner";
 import type { ScanModel } from "../src/types";
-
-type Files = Readonly<Record<string, string>>;
+import { scanBatch, scanSite, writeSite } from "./astro-site";
 
 const COMPONENT_KINDS: ReadonlySet<string> = new Set(["renders", "hydrates", "client_boundary"]);
-
-async function writeSite(context: TestContext, files: Files): Promise<string> {
-  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-components-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
-  const siteFiles = { "package.json": '{"name":"site","private":true,"dependencies":{"astro":"7.5.3"}}', ...files };
-  for (const [relative, source] of Object.entries(siteFiles)) {
-    await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
-    await writeFile(path.join(root, relative), source);
-  }
-  return root;
-}
-
-async function scanSite(context: TestContext, files: Files): Promise<ScanModel> {
-  const root = await writeSite(context, files);
-  return scan(root, await walkFiles(root));
-}
 
 /** `kind tag -> component` of each component in a template, with the reason for one that is not known. */
 function componentUses(model: ScanModel): string[] {
@@ -93,15 +73,7 @@ import Tabs from "../components/Tabs.svelte";
   });
   const files = [...await walkFiles(root), ...sources.slice(0, 2).map((file) => path.join(root, file))];
   await symlink("logo.svg", path.join(root, "src/components/linked.svg"));
-  const scanUnit = async (ownedImages: string[]): Promise<ScanModel> => {
-    const request = parseAnalysisUnitRequest({
-      contract_version: "depgraph-analysis-unit-v2", unit_id: "web:site", adapter: "web", unit_root: ".",
-      source_paths: sources, context_paths: sources, auxiliary_paths: ownedImages,
-      stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "d".repeat(64),
-    });
-    await validateAnalysisUnitForRoot(root, files, request);
-    return await scan(root, files, [], undefined, request);
-  };
+  const scanUnit = (ownedImages: string[]): Promise<ScanModel> => scanBatch(root, files, { source_paths: sources, context_paths: sources, auxiliary_paths: ownedImages });
   const model = await scanUnit(["src/components/linked.svg", ...images]);
   const withoutLogo = [
     "client_boundary Counter -> Counter.vue",

@@ -45,6 +45,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { ASTRO_HTTP_METHODS, astroComponentExportNames, collectAstroSemanticDelta } from "./astro-semantic";
+import { collectionFiles, contentProjects } from "./astro-content-config";
 import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
@@ -3358,7 +3359,18 @@ export async function scan(
       .map((entry) => routeTree.parentOf(entry).entry?.relativeFile)
       .filter((relativePath): relativePath is string => relativePath !== undefined && analysisSourcePaths?.has(relativePath) === false)
     : []);
-  const frameworkContextPaths = new Set([...frameworkConfigPaths, ...parentRoutePaths]);
+  const astroEntries = outputRouteEntries.filter((entry) => entry.framework === "astro");
+  const hasAstroSemantics = astroEntries.length > 0 && (analysisUnit === null || analysisUnit.stage === "semantic");
+  const contentProjectOf = contentProjects({
+    entries: routeDiscovery.entries.filter((entry) => entry.framework === "astro"),
+    files: hasAstroSemantics ? allFiles.map((file) => normalizeRelative(path.relative(root, file))).sort(compareUtf8) : [],
+    owner: (entry) => owningPackage(workspace, entry.absoluteFile),
+    packageVersions: (owner, name) => installedVersions(workspace, owner, name),
+  });
+  const contentConfigPaths = hasAstroSemantics
+    ? astroEntries.flatMap((entry) => contentProjectOf(owningPackage(workspace, entry.absoluteFile)).configPath ?? [])
+    : [];
+  const frameworkContextPaths = new Set([...frameworkConfigPaths, ...parentRoutePaths, ...contentConfigPaths]);
   // Parse repository-owned JSON/JSONC without executing it, retain only
   // repository-relative TypeScript 7 `paths` mappings, and feed the normalized
   // allowlist into the worker-owned compiler config. Deprecated `baseUrl` is
@@ -3511,7 +3523,7 @@ export async function scan(
       workspace,
       compilerSources,
       new Set([...analysisUnit.source_paths, ...frameworkConfigPaths]),
-      parentRoutePaths,
+      new Set([...parentRoutePaths, ...contentConfigPaths]),
       resolver,
       precompilerExtractions,
       progress,
@@ -3549,8 +3561,6 @@ export async function scan(
     typeScriptPathRequests,
     analysisUnit?.stage === "syntax" ? [] : compilerModuleRequests(root, compilerSources, precompilerExtractions),
   );
-  const astroEntries = outputRouteEntries.filter((entry) => entry.framework === "astro");
-  const hasAstroSemantics = astroEntries.length > 0 && (analysisUnit === null || analysisUnit.stage === "semantic");
   const astroSources = new Map<string, string>();
   if (hasAstroSemantics) {
     await readSources(root, scanFiles.filter((file) => path.extname(file).toLowerCase() === ".astro"), sourceCache, astroSources);
@@ -3947,7 +3957,6 @@ export async function scan(
         entries: astroEntries,
         sources: astroSources,
         scriptSources: compilerSources,
-        inventoryFiles: allFiles.map((file) => normalizeRelative(path.relative(root, file))).sort(compareUtf8),
         definitions: nativeTypeScript.definitionGraph,
         dependencies: nativeTypeScript.dependencyGraph,
         definitionNode: (key) => graph.typeScriptDefinitionNode(key),
@@ -3959,7 +3968,8 @@ export async function scan(
           return graph.files.has(relativePath);
         },
         owner: (entry) => owningPackage(workspace, entry.absoluteFile),
-        ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
+        ownerForPath,
+        collectionFiles: (relativePath) => collectionFiles(contentProjectOf(ownerForPath(relativePath)), nativeTypeScript.frameworkContextSourceFiles),
         resolveImport: async (relativePath, dependency) => {
           const absoluteFile = path.resolve(root, relativePath);
           return await resolver.resolve(dependency, absoluteFile, owningPackage(workspace, absoluteFile));

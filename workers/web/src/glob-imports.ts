@@ -157,12 +157,17 @@ function alternativesOf(pattern: string): number {
   return last.outer === null ? last.currentBranch : Infinity;
 }
 
+/** Whether `matchesGlob` can expand the braces. In braces, `..` is a range or leaves the directory. */
+export function canExpand(pattern: string): boolean {
+  return !/\{.*\.\./u.test(pattern) && alternativesOf(pattern) <= MAX_ALTERNATIVES;
+}
+
 /**
  * Whether Vite and `matchesGlob` agree on it. They read `[…]` and `(…)` differently,
- * unless escaped as in `\[id\]`. In braces, `..` is a range or leaves the directory.
+ * unless escaped as in `\[id\]`.
  */
 function isReadablePattern(pattern: string): boolean {
-  return /^(?:\\[[\]()]|[^\\[(])*$/u.test(pattern) && !/\{.*\.\./u.test(pattern) && alternativesOf(pattern) <= MAX_ALTERNATIVES;
+  return /^(?:\\[[\]()]|[^\\[(])*$/u.test(pattern) && canExpand(pattern);
 }
 
 /** `matchesGlob` has no escapes with a backslash. */
@@ -224,10 +229,14 @@ function withoutCase(text: string): string {
   return text.replace(/[A-Z]/gu, (letter) => String.fromCodePoint(0xe000 + letter.codePointAt(0)!));
 }
 
+export function matchesGlobWithCase(relative: string, pattern: string): boolean {
+  return path.posix.matchesGlob(withoutCase(relative), withoutCase(pattern));
+}
+
 function matchesPattern({ directory, pattern, prefix }: LocatedPattern, file: string): boolean {
   if (!file.startsWith(`${directory}${path.sep}`)) return false;
   const relative = normalizeRelative(path.relative(directory, file));
-  return relative.startsWith(prefix) && path.posix.matchesGlob(withoutCase(relative), withoutCase(pattern));
+  return relative.startsWith(prefix) && matchesGlobWithCase(relative, pattern);
 }
 
 /** The path and the directories around it, up to the base. */

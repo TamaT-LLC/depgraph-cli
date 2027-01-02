@@ -460,6 +460,14 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `.astro` が `.apng`、`.otf`、`.eot`、`.jfif`、`.pcss`、`.styl`、`.mp4`、`.mp3`、`.pdf`、`.webmanifest`、`.txt` などを import しても `loads` が出なかった誤りを直しました（#778）。対象は、Astro 7.5.3 の `client.d.ts` がアセットとして宣言する拡張子です。
 
+## Astro のコンテンツコレクションを設定どおりのファイルへつなぐ
+
+- `getCollection("blog")` などの `loads` を、いつも `src/content/blog/` のファイルへ `resolved` でつないでいた誤りを直しました（#772）。`src/content.config.*` を実行せずに読み、`glob` の `pattern` と `base`、`file` のパスに合うファイルへつなぎます。
+- `src/content/<名前>/` へつなぐのは、Astro 6 より前を使うパッケージで、`loader` のないコレクションだけです。Astro 6 以降で設定がなければ `astro_content_config_not_found`、コレクションが設定になければ `astro_content_collection_not_defined` の未解決になります。
+- `getEntry({ collection, id })`、`getEntries()`、`getCollection({ name })` の形も読みます。`.astro` の frontmatter に加えて、テンプレートの式とエンドポイントの `.ts` や `.js` の中の呼び出しも対象です。これまで出ていなかった `loads` が増えます。
+- 独自の loader、計算した値、`generateId` を使うコレクションの `getEntry`、`getLiveCollection()` と `getLiveEntry()` は、理由を付けて未解決にします。これまで記録のなかった呼び出しの未解決も増えるので、`scan --strict` が新しく失敗することがあります。
+- エントリの ID はファイルのパスから決めます。frontmatter の `slug` で ID を変えたエントリは未解決になります。ページでもエンドポイントでもないスクリプトの中の呼び出しは、まだ記録しません。
+
 ## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
 
 - `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。

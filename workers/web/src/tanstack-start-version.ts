@@ -52,10 +52,19 @@ function rangeMajors(range: string): Majors {
   return [Math.max(...majors.map(([first]) => first)), Math.min(...majors.map(([, last]) => last))];
 }
 
-function rangeSupport(declared: string): StartVersion["support"] {
+function alternativeMajors(declared: string): Majors[] {
   // `npm:@tanstack/react-start@^1.170.0`, `npm:^1.170.0` and `workspace:^1.170.0` state a range too.
   const range = declared.replace(/^(?:npm|workspace):(?:@?[^@]+@)?/u, "");
-  const alternatives = range.split("||").map((alternative) => rangeMajors(alternative.trim()));
+  return range.split("||").map((alternative) => rangeMajors(alternative.trim()));
+}
+
+/** The last major version that a range takes: `Infinity` where the range leaves it open. */
+export function lastMajor(declared: string): number {
+  return Math.max(...alternativeMajors(declared).map(([, last]) => last));
+}
+
+function rangeSupport(declared: string): StartVersion["support"] {
+  const alternatives = alternativeMajors(declared);
   if (alternatives.every(([first, last]) => first === 1 && last === 1)) return "supported";
   return alternatives.some(([first, last]) => first <= 1 && last >= 1) ? "assumed" : "unsupported";
 }

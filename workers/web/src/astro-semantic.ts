@@ -7,7 +7,10 @@ import type {
   RootNode,
 } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
+import { contentCalls, contentSpecifier, loadedContentFiles, templateCode, type ContentCall, type LoadedFiles, type PlacedCode } from "./astro-content-calls";
+import type { CollectionFiles } from "./astro-content-config";
 import { frontmatterStart } from "./astro-template";
+import { dottedName, isNameToken, splitItems, topLevelToken, trimParentheses, type SyntaxToken } from "./astro-tokens";
 import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
   WEB_FRAMEWORK_SEMANTIC_EXTRACTOR_VERSION,
@@ -20,12 +23,12 @@ import {
 } from "./framework-semantic";
 import {
   ASTRO_COMPILER_VERSION,
+  isStringToken,
   parseAstroCached,
   scanTypeScriptSyntaxTokens,
   type RawDependency,
   type Resolution,
   type ResolvedTarget,
-  type TypeScriptSyntaxToken,
 } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
@@ -71,7 +74,8 @@ const ASTRO_ASSET_EXTENSIONS = new Set([
   ".scss", ".sss", ".styl", ".stylus", ".svg", ".tiff", ".ttf", ".txt", ".wav", ".webm", ".webmanifest",
   ".webp", ".woff", ".woff2",
 ]);
-const ASTRO_CONTENT_EXTENSIONS = new Set([".json", ".md", ".mdx", ".yaml", ".yml"]);
+
+const CONTENT_MODULE = "astro:content";
 
 type Span = {
   start_line: number;
@@ -92,18 +96,14 @@ interface ImportRecord {
   bindings: ImportBinding[];
 }
 
-interface ContentCall {
-  kind: "getCollection" | "getEntry";
-  collection: string | null;
-  entry: string | null;
-  span: Span;
-}
-
-interface ParsedFrontmatter {
+/** What the code of a file imports and declares: the frontmatter of a page, or a script. */
+interface ParsedCode {
   imports: ImportRecord[];
   bindings: Map<string, { binding: ImportBinding; record: ImportRecord }>;
   flows: Map<string, string[]>;
-  contentCalls: ContentCall[];
+  tokens: readonly SyntaxToken[];
+  /** Where the code starts in the file. */
+  start: number;
 }
 
 interface AstroDirective {
@@ -126,7 +126,6 @@ export interface AstroSemanticInput {
   entries: readonly RouteEntry[];
   sources: ReadonlyMap<string, string>;
   scriptSources: ReadonlyMap<string, string>;
-  inventoryFiles: readonly string[];
   definitions: TypeScriptRawDefinitionDelta;
   dependencies: TypeScriptRawDependencyDelta;
   definitionNode(key: string): GraphNode | null;
@@ -135,6 +134,8 @@ export interface AstroSemanticInput {
   ensureFileCoverage(relativePath: string): boolean;
   owner(entry: RouteEntry): PackageRecord;
   ownerForPath(relativePath: string): PackageRecord;
+  /** The content collections of the package that a file is in. */
+  collectionFiles(relativePath: string): CollectionFiles;
   resolveImport(relativePath: string, dependency: RawDependency): Promise<Resolution>;
   targetNode(target: ResolvedTarget): GraphNode;
   unknownTarget(): GraphNode;
@@ -388,71 +389,6 @@ function reexportedNames(sites: readonly TypeScriptRawDependencySite[], sources:
   }));
 }
 
-type SyntaxToken = TypeScriptSyntaxToken;
-
-function isNameToken(token: SyntaxToken | undefined): token is SyntaxToken {
-  return token?.kind === SyntaxKind.Identifier;
-}
-
-function isStringToken(token: SyntaxToken | undefined): token is SyntaxToken {
-  return token?.kind === SyntaxKind.StringLiteral || token?.kind === SyntaxKind.NoSubstitutionTemplateLiteral;
-}
-
-function matchingToken(
-  tokens: readonly SyntaxToken[],
-  openIndex: number,
-  opening: SyntaxKind,
-  closing: SyntaxKind,
-): number | null {
-  let depth = 0;
-  for (let index = openIndex; index < tokens.length; index += 1) {
-    if (tokens[index]?.kind === opening) depth += 1;
-    else if (tokens[index]?.kind === closing) {
-      depth -= 1;
-      if (depth === 0) return index;
-    }
-  }
-  return null;
-}
-
-function trimParentheses(tokens: readonly SyntaxToken[]): readonly SyntaxToken[] {
-  let result = tokens;
-  while (result[0]?.kind === SyntaxKind.OpenParenToken) {
-    const closing = matchingToken(result, 0, SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken);
-    if (closing !== result.length - 1) break;
-    result = result.slice(1, -1);
-  }
-  return result;
-}
-
-function topLevelToken(tokens: readonly SyntaxToken[], kinds: ReadonlySet<SyntaxKind>): number | null {
-  let paren = 0;
-  let bracket = 0;
-  let brace = 0;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const kind = tokens[index]!.kind;
-    if (kind === SyntaxKind.OpenParenToken) paren += 1;
-    else if (kind === SyntaxKind.CloseParenToken) paren -= 1;
-    else if (kind === SyntaxKind.OpenBracketToken) bracket += 1;
-    else if (kind === SyntaxKind.CloseBracketToken) bracket -= 1;
-    else if (kind === SyntaxKind.OpenBraceToken) brace += 1;
-    else if (kind === SyntaxKind.CloseBraceToken) brace -= 1;
-    else if (paren === 0 && bracket === 0 && brace === 0 && kinds.has(kind)) return index;
-  }
-  return null;
-}
-
-function dottedName(tokensValue: readonly SyntaxToken[]): string | null {
-  const tokens = trimParentheses(tokensValue);
-  if (tokens.length === 0 || !isNameToken(tokens[0])) return null;
-  const parts = [tokens[0].value || tokens[0].text];
-  for (let index = 1; index < tokens.length; index += 2) {
-    if (tokens[index]?.kind !== SyntaxKind.DotToken || !isNameToken(tokens[index + 1])) return null;
-    parts.push(tokens[index + 1]!.value || tokens[index + 1]!.text);
-  }
-  return parts.join(".");
-}
-
 function flowReferences(tokensValue: readonly SyntaxToken[]): string[] | null {
   const tokens = trimParentheses(tokensValue);
   const question = topLevelToken(tokens, new Set([SyntaxKind.QuestionToken]));
@@ -514,116 +450,105 @@ function statementEnd(tokens: readonly SyntaxToken[], start: number, source: str
   return tokens.length - 1;
 }
 
-function parseFrontmatter(source: string, frontmatter: FrontmatterNode | null): ParsedFrontmatter {
-  const result: ParsedFrontmatter = {
-    imports: [],
-    bindings: new Map(),
-    flows: new Map(),
-    contentCalls: [],
-  };
-  if (!frontmatter) return result;
-  const valueStart = frontmatterStart(source, frontmatter);
-  if (valueStart < 0) return result;
-  const tokens = scanTypeScriptSyntaxTokens(frontmatter.value, true);
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (token.kind === SyntaxKind.ImportKeyword) {
-      const end = statementEnd(tokens, index, frontmatter.value);
-      const from = tokens.slice(index + 1, end + 1).findIndex((candidate) => candidate.kind === SyntaxKind.FromKeyword);
-      const moduleIndex = from >= 0 ? index + 2 + from : index + 1;
-      const moduleToken = tokens[moduleIndex];
-      if (!isStringToken(moduleToken)) continue;
-      const record: ImportRecord = {
-        moduleSpecifier: moduleToken.value,
-        span: spanFor(source, valueStart + token.start, valueStart + (tokens[end]?.end ?? moduleToken.end)),
-        bindings: [],
-      };
-      const clauseEnd = from >= 0 ? index + 1 + from : index + 1;
-      let cursor = index + 1;
-      if (isNameToken(tokens[cursor])) {
-        record.bindings.push({ localName: tokens[cursor]!.value, importedName: "default", namespace: false });
-        cursor += tokens[cursor + 1]?.kind === SyntaxKind.CommaToken ? 2 : 1;
-      }
-      if (tokens[cursor]?.kind === SyntaxKind.OpenBraceToken) {
-        cursor += 1;
-        while (cursor < clauseEnd && tokens[cursor]?.kind !== SyntaxKind.CloseBraceToken) {
-          if (tokens[cursor]?.kind === SyntaxKind.TypeKeyword) cursor += 1;
-          const imported = tokens[cursor];
-          if (!isNameToken(imported)) {
-            cursor += 1;
-            continue;
-          }
-          let local = imported;
-          if (tokens[cursor + 1]?.kind === SyntaxKind.AsKeyword && isNameToken(tokens[cursor + 2])) {
-            local = tokens[cursor + 2]!;
-            cursor += 2;
-          }
-          record.bindings.push({
-            localName: local.value,
-            importedName: imported.value,
-            namespace: false,
-          });
-          cursor += 1;
-          if (tokens[cursor]?.kind === SyntaxKind.CommaToken) cursor += 1;
-        }
-      } else if (tokens[cursor]?.kind === SyntaxKind.AsteriskToken
-        && tokens[cursor + 1]?.kind === SyntaxKind.AsKeyword
-        && isNameToken(tokens[cursor + 2])) {
-        record.bindings.push({ localName: tokens[cursor + 2]!.value, importedName: "*", namespace: true });
-      }
-      result.imports.push(record);
-      for (const binding of record.bindings) result.bindings.set(binding.localName, { binding, record });
-      index = end;
-      continue;
-    }
-    if (token.kind !== SyntaxKind.ConstKeyword || !isNameToken(tokens[index + 1])
-      || tokens[index + 2]?.kind !== SyntaxKind.EqualsToken) continue;
-    const end = statementEnd(tokens, index, frontmatter.value);
-    const references = flowReferences(tokens.slice(index + 3, tokens[end]?.kind === SyntaxKind.SemicolonToken ? end : end + 1));
-    if (references !== null && references.length > 0) {
-      result.flows.set(tokens[index + 1]!.value, references);
-    }
-  }
+function parseFrontmatter(source: string, frontmatter: FrontmatterNode | null): ParsedCode {
+  const start = frontmatter ? frontmatterStart(source, frontmatter) : -1;
+  return start < 0 ? parseCode(source, "", 0) : parseCode(source, frontmatter!.value, start);
+}
 
-  const contentBinding = (expression: readonly SyntaxToken[]): "getCollection" | "getEntry" | null => {
-    const name = dottedName(expression);
-    if (name === null) return null;
-    const imported = importedReference(result, name);
-    if (imported?.record.moduleSpecifier !== "astro:content") return null;
-    const candidate = imported.importedName;
-    return candidate === "getCollection" || candidate === "getEntry" ? candidate : null;
+const nameOf = ({ value, text }: SyntaxToken): string => value || text;
+
+/** What an item such as `type List as Items` of an import binds. */
+function namedBinding(item: readonly SyntaxToken[]): ImportBinding[] {
+  const [imported, ...renamed] = item.filter(({ kind }) => kind !== SyntaxKind.TypeKeyword);
+  return imported ? [{ localName: nameOf(renamed.at(-1) ?? imported), importedName: nameOf(imported), namespace: false }] : [];
+}
+
+/** What a part of an import binds, by the kind of its first token. */
+const BINDINGS_BY_KIND: ReadonlyMap<SyntaxKind, (part: readonly SyntaxToken[]) => ImportBinding[]> = new Map([
+  [SyntaxKind.Identifier, ([name]) => [{ localName: nameOf(name!), importedName: "default", namespace: false }]],
+  [SyntaxKind.AsteriskToken, (part) => part.slice(2, 3).map((name) => ({ localName: nameOf(name), importedName: "*", namespace: true }))],
+  [SyntaxKind.OpenBraceToken, (part) => splitItems(part.slice(1, -1)).flatMap(namedBinding)],
+]);
+
+/** What the code between `import` and `from` binds. */
+function importBindings(clause: readonly SyntaxToken[]): ImportBinding[] {
+  const parts = clause[0]?.kind === SyntaxKind.TypeKeyword ? clause.slice(1) : clause;
+  return splitItems(parts).flatMap((part) => BINDINGS_BY_KIND.get(part[0]!.kind)?.(part) ?? []);
+}
+
+/** Reads an import from the tokens of its statement. */
+function importRecord(statement: readonly SyntaxToken[], spanOf: (first: SyntaxToken, last: SyntaxToken) => Span): ImportRecord | null {
+  const from = statement.findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
+  const moduleName = statement[from < 0 ? 1 : from + 1];
+  if (!isStringToken(moduleName)) return null;
+  return {
+    moduleSpecifier: moduleName.value,
+    span: spanOf(statement[0]!, statement.at(-1)!),
+    bindings: importBindings(statement.slice(1, Math.max(1, from))),
   };
-  for (let index = 0; index < tokens.length; index += 1) {
-    if (!isNameToken(tokens[index])) continue;
-    let cursor = index + 1;
-    while (tokens[cursor]?.kind === SyntaxKind.DotToken && isNameToken(tokens[cursor + 1])) cursor += 2;
-    if (tokens[cursor]?.kind !== SyntaxKind.OpenParenToken) continue;
-    const closing = matchingToken(tokens, cursor, SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken);
-    if (closing === null) continue;
-    const kind = contentBinding(tokens.slice(index, cursor));
-    if (!kind) continue;
-    const argumentTokens = tokens.slice(cursor + 1, closing);
-    const comma = topLevelToken(argumentTokens, new Set([SyntaxKind.CommaToken]));
-    const first = trimParentheses(argumentTokens.slice(0, comma ?? argumentTokens.length));
-    const second = comma === null ? [] : trimParentheses(argumentTokens.slice(comma + 1));
-    result.contentCalls.push({
-      kind,
-      collection: first.length === 1 && isStringToken(first[0]) ? first[0].value : null,
-      entry: kind === "getEntry" && second.length === 1 && isStringToken(second[0]) ? second[0].value : null,
-      span: spanFor(source, valueStart + tokens[index]!.start, valueStart + tokens[closing]!.end),
-    });
-    index = closing;
-  }
-  result.imports.sort((left, right) => (
-    left.span.start_line - right.span.start_line
-    || left.span.start_column - right.span.start_column
-    || compareUtf8(left.moduleSpecifier, right.moduleSpecifier)
+}
+
+const withoutSemicolon = (tokens: readonly SyntaxToken[]): readonly SyntaxToken[] => (tokens.at(-1)?.kind === SyntaxKind.SemicolonToken ? tokens.slice(0, -1) : tokens);
+
+/** The references of `const Chosen = isMenu ? Menu : Card`. */
+function constantFlow([, name, equals, ...value]: readonly SyntaxToken[]): Array<[string, string[]]> {
+  const references = equals?.kind === SyntaxKind.EqualsToken ? flowReferences(withoutSemicolon(value)) : null;
+  return isNameToken(name) && references ? [[name.value, references]] : [];
+}
+
+/** Reads the code that a file has at `valueStart`. */
+function parseCode(source: string, code: string, valueStart: number, jsx = true): ParsedCode {
+  const tokens = scanTypeScriptSyntaxTokens(code, jsx);
+  const spanOf = (first: SyntaxToken, last: SyntaxToken): Span => spanFor(source, valueStart + first.start, valueStart + last.end);
+  const statementsOf = (keyword: SyntaxKind): Array<readonly SyntaxToken[]> => tokens.flatMap(({ kind }, index) => (
+    kind === keyword ? [tokens.slice(index, statementEnd(tokens, index, code) + 1)] : []
   ));
-  result.contentCalls.sort((left, right) => (
-    left.span.start_line - right.span.start_line
-    || left.span.start_column - right.span.start_column
-  ));
-  return result;
+  const imports = statementsOf(SyntaxKind.ImportKeyword).flatMap((statement) => importRecord(statement, spanOf) ?? []);
+  return {
+    imports,
+    bindings: new Map(imports.flatMap((record) => record.bindings.map((binding) => [binding.localName, { binding, record }] as const))),
+    flows: new Map(statementsOf(SyntaxKind.ConstKeyword).flatMap(constantFlow)),
+    tokens,
+    start: valueStart,
+  };
+}
+
+/** The function of `astro:content` that a name stands for. */
+function contentApi(parsed: ParsedCode, name: string): string | null {
+  const imported = importedReference(parsed, name);
+  return imported?.record.moduleSpecifier === CONTENT_MODULE ? imported.importedName : null;
+}
+
+interface ContentLoad {
+  targets: GraphNode[];
+  status: ResolutionStatus;
+  reason: string | null;
+  algorithm: string | null;
+  occurrenceKind: string;
+  condition: Record<string, string>;
+  evidence: Record<string, JsonValue>;
+}
+
+function contentOutcome(files: GraphNode[], reason: string | null, unknownTarget: () => GraphNode): Omit<ContentLoad, "condition" | "evidence"> {
+  const known = { targets: files, occurrenceKind: "astro_content_load" };
+  if (files.length > 1) return { ...known, status: "candidates", reason: "astro_content_collection_entries", algorithm: "astro-static-content-collection-v1" };
+  if (files.length === 1) return { ...known, status: "resolved", reason: null, algorithm: null };
+  return {
+    targets: [unknownTarget()], occurrenceKind: "astro_content_load_unresolved",
+    status: "unresolved", reason: reason ?? "astro_content_entry_not_found", algorithm: null,
+  };
+}
+
+/** What the graph says about a call that loads content. */
+function contentLoad(
+  { api, collection, entry }: ContentCall,
+  { paths, reason }: LoadedFiles,
+  { fileNode, unknownTarget }: Pick<AstroSemanticInput, "fileNode" | "unknownTarget">,
+): ContentLoad {
+  const condition = { "astro.resource": "content", ...(collection === null ? {} : { "astro.content.collection": collection }) };
+  const evidence = { content_api: api, content_collection: collection ?? "computed", ...(typeof entry === "string" ? { content_entry: entry } : {}) };
+  const files = paths.flatMap((file) => fileNode(file) ?? []);
+  return { ...contentOutcome(files, reason, unknownTarget), condition, evidence };
 }
 
 function collectAstroComponents(node: AstroNode, result: AstroComponentNode[]): void {
@@ -643,7 +568,7 @@ function importedNameOf({ namespace, importedName }: ImportBinding, members: rea
 }
 
 /** What a name such as `Card`, or `Ui.Card` of a namespace, imports. A property of an export is not known. */
-function importedReference(parsed: ParsedFrontmatter, reference: string): ImportedReference | null {
+function importedReference(parsed: ParsedCode, reference: string): ImportedReference | null {
   const [root, ...members] = reference.split(".");
   const imported = parsed.bindings.get(root!);
   const importedName = imported && importedNameOf(imported.binding, members);
@@ -812,6 +737,21 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     return added;
   };
 
+  const addContentLoad = (loader: GraphNode, relativePath: string, source: string, call: ContentCall): void => {
+    const environment = preferredWebEnvironment("server");
+    const load = contentLoad(call, loadedContentFiles(call, input.collectionFiles(relativePath)), input);
+    addRelation(
+      loader, load.targets, "loads", contentSpecifier(call), relativePath, spanFor(source, call.startOffset, call.endOffset),
+      astroCondition(environment, null, load.condition), environment, load.occurrenceKind,
+      load.status, load.reason, load.algorithm, load.evidence,
+    );
+  };
+  /** Adds what a file loads with the functions of `astro:content`. `otherCode` is the code outside `parsed`. */
+  const addContentLoads = (loader: GraphNode, relativePath: string, source: string, parsed: ParsedCode, otherCode: readonly PlacedCode[] = []): void => {
+    const calls = contentCalls([parsed, ...otherCode], (name) => contentApi(parsed, name));
+    for (const call of calls) addContentLoad(loader, relativePath, source, call);
+  };
+
   for (const entry of input.entries.filter((candidate) => candidate.framework === "astro")) {
     const owner = input.owner(entry);
     const route = addNode(frameworkRoute(entry, owner));
@@ -833,6 +773,8 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       );
       continue;
     }
+    const script = input.scriptSources.get(entry.relativeFile);
+    if (script !== undefined) addContentLoads(route, entry.relativeFile, script, parseCode(script, script, 0, false));
     const handlers = ASTRO_HTTP_METHODS.flatMap((method) => (
       exportedDefinitionKeys(entry.relativeFile, method).map((key) => ({ method, key }))
     ));
@@ -981,7 +923,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
 
   const resolveReference = async (
     relativePath: string,
-    parsed: ParsedFrontmatter,
+    parsed: ParsedCode,
     reference: string,
     environment: string,
   ): Promise<ResolvedTag | null> => {
@@ -990,7 +932,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
   };
   const resolveTag = async (
     relativePath: string,
-    parsed: ParsedFrontmatter,
+    parsed: ParsedCode,
     name: string,
     environment: string,
   ): Promise<ResolvedTag> => {
@@ -1179,50 +1121,8 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       );
     }
 
-    for (const call of parsed.contentCalls) {
-      const owner = input.ownerForPath(relativePath);
-      const ownerRoot = owner.relativePath === "." ? "" : owner.relativePath;
-      const collection = call.collection;
-      const entry = call.entry;
-      const safeCollection = collection !== null && /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/u.test(collection);
-      const safeEntry = entry === null || /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u.test(entry);
-      let targetPaths: string[] = [];
-      if (safeCollection && safeEntry) {
-        const prefix = path.posix.join(ownerRoot, "src/content", collection!);
-        targetPaths = input.inventoryFiles.filter((candidate) => {
-          if (!(candidate === prefix || candidate.startsWith(`${prefix}/`))) return false;
-          const extension = path.posix.extname(candidate).toLowerCase();
-          if (!ASTRO_CONTENT_EXTENSIONS.has(extension)) return false;
-          if (call.kind === "getCollection") return true;
-          const relativeEntry = candidate.slice(prefix.length + 1, -extension.length);
-          return relativeEntry === entry;
-        }).sort(compareUtf8);
-      }
-      const contentTargets = targetPaths.map((targetPath) => input.fileNode(targetPath)).filter((target): target is GraphNode => target !== null);
-      const status: ResolutionStatus = contentTargets.length === 0 ? "unresolved" : contentTargets.length === 1 ? "resolved" : "candidates";
-      const targets = contentTargets.length === 0 ? [input.unknownTarget()] : contentTargets;
-      const specifier = collection === null
-        ? `astro:content/${call.kind}/<computed>`
-        : `astro:content/${collection}${entry === null ? "" : `/${entry}`}`;
-      addRelation(
-        sourceComponent, targets, "loads", specifier, relativePath, call.span,
-        astroCondition(preferredWebEnvironment("server"), null, {
-          "astro.resource": "content",
-          ...(collection === null ? {} : { "astro.content.collection": collection }),
-        }),
-        preferredWebEnvironment("server"), status === "unresolved" ? "astro_content_load_unresolved" : "astro_content_load",
-        status,
-        status === "unresolved"
-          ? collection === null || !safeCollection || !safeEntry ? "astro_content_specifier_non_literal_or_unsafe" : "astro_content_entry_not_found"
-          : status === "candidates" ? "astro_content_collection_entries" : null,
-        status === "candidates" ? "astro-static-content-collection-v1" : null,
-        {
-          content_api: call.kind,
-          content_collection: collection ?? "computed",
-          ...(entry === null ? {} : { content_entry: entry }),
-        },
-      );
-    }
+    const isContentPage = parsed.imports.some(({ moduleSpecifier }) => moduleSpecifier === CONTENT_MODULE);
+    if (isContentPage) addContentLoads(sourceComponent, relativePath, source, parsed, templateCode(parsedAstro.ast, source));
 
     if (errors.length > 0 && occurrences.length === 0) {
       addDiagnostic({
