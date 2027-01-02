@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readUtf8 } from "./fs";
+import { readJson } from "./fs";
 import { npmReadsShrinkwrap } from "./npm-shrinkwrap";
 import { isJsonObject } from "./static-jsonc";
 
@@ -28,7 +28,6 @@ export interface ManagerDetection {
   /** The lockfile of the manager that its declared version no longer reads. */
   unreadLockfile: string | null;
 }
-
 
 interface PresentLockfile {
   manager: string;
@@ -81,8 +80,8 @@ function unsettled(candidates: readonly PresentLockfile[], conflict: string | nu
   };
 }
 
-function namesOf(declared: readonly DeclaredManager[]): string[] {
-  return [...new Set(declared.map((entry) => entry.name))];
+function npmVersions(declared: readonly DeclaredManager[]): unknown[] {
+  return declared.filter((entry) => entry.name === "npm").map((entry) => entry.version);
 }
 
 /** The names that the manifest leaves open: only the pinned one when its two fields agree. */
@@ -111,12 +110,13 @@ function chooseManager(pinned: string | null, engines: readonly string[], presen
   return unsettled(locked, `packageManager names ${pinned}, but devEngines.packageManager names ${engines.join(", ")}`);
 }
 
-/** The lockfile without its formatting, or null when it is not valid JSON, which has its own diagnostic. */
+/** The installs of the lockfile as text, or null when it is not a JSON object, which has its own diagnostic. */
 async function lockContent(root: string, lockfile: string): Promise<string | null> {
-  const source = await readUtf8(root, path.join(root, lockfile));
   try {
-    return JSON.stringify(JSON.parse((source ?? "").replace(/^\uFEFF/u, "")));
+    const lock = await readJson(root, path.join(root, lockfile));
+    return lock === null ? null : JSON.stringify(lock.packages ?? lock);
   } catch {
+    // Nested too deeply to write out again.
     return null;
   }
 }
@@ -159,7 +159,6 @@ export async function detectManager(
 ): Promise<ManagerDetection> {
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
-  const npmVersions = [...pinned, ...engines].filter((entry) => entry.name === "npm").map((entry) => entry.version);
-  const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), presentLockfiles(files));
-  return withNpmLockfile(root, detection, files, npmReadsShrinkwrap(npmVersions));
+  const detection = chooseManager(pinned[0]?.name ?? null, [...new Set(engines.map((entry) => entry.name))], presentLockfiles(files));
+  return withNpmLockfile(root, detection, files, npmReadsShrinkwrap([npmVersions(pinned), npmVersions(engines)]));
 }

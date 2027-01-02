@@ -149,7 +149,7 @@ test("npm lockfiles that differ give no version when the npm version is not know
       ["web.package_manager_ambiguous", "package-lock.json"],
     ]);
   }
-  const reformatted = { "npm-shrinkwrap.json": JSON.stringify(JSON.parse(NPM_LOCK), null, 2) };
+  const reformatted = { "npm-shrinkwrap.json": JSON.stringify({ ...JSON.parse(NPM_LOCK), lockfileVersion: 2, dependencies: {} }, null, 2) };
   assert.deepEqual(await detect(context, {}, { ...reformatted, ...npm }), { manager: "npm", versions: ["2.1.2"], issues: [], reasons: [] });
   const marked = { "npm-shrinkwrap.json": `\uFEFF${NPM_LOCK}` };
   assert.deepEqual((await detect(context, {}, { ...marked, ...npm })).versions, ["2.1.2"]);
@@ -178,10 +178,11 @@ test("a range tells whether npm reads npm-shrinkwrap.json only when all its vers
     null: ["*", "", "latest", ">=10", ">11.0.0", "<13", "<12.5.0", "<=12", "^11 || ^12", "10 - 12"],
   };
   for (const [verdict, ranges] of Object.entries(verdicts)) {
-    for (const range of ranges) assert.equal(String(npmReadsShrinkwrap([range])), verdict, range);
+    for (const range of ranges) assert.equal(String(npmReadsShrinkwrap([[range]])), verdict, range);
   }
   assert.equal(npmReadsShrinkwrap([]), null);
-  assert.equal(npmReadsShrinkwrap([undefined]), null);
-  assert.equal(npmReadsShrinkwrap(["11.6.0", ">=10", undefined]), true);
-  assert.equal(npmReadsShrinkwrap(["11.6.0", "^12.0.0"]), null);
+  assert.equal(npmReadsShrinkwrap([[undefined], []]), null);
+  assert.equal(npmReadsShrinkwrap([["11.6.0"], [">=10"]]), true);
+  assert.equal(npmReadsShrinkwrap([["11.6.0"], ["^12.0.0"]]), null);
+  assert.equal(npmReadsShrinkwrap([[], ["^11.0.0", ">=10"]]), null);
 });
