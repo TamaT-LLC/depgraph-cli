@@ -22,6 +22,7 @@ import type {
   TypeScriptRawDefinitionEndpoint,
   TypeScriptSemanticIssue,
 } from "./typescript-semantic";
+import { contentHash } from "./ids";
 import { IMPORT_CALL_PHASES } from "./imports";
 import type { Condition } from "./types";
 
@@ -222,6 +223,17 @@ export function hasUnpairedSurrogate(value: string): boolean {
 /** Cuts a text to a limit. Half of a surrogate pair left at the cut becomes U+FFFD. */
 export function boundedSpecifier(text: string, maxChars = MAX_SPECIFIER_CHARS): string {
   return text.slice(0, maxChars).toWellFormed();
+}
+
+/**
+ * The form of a name that the graph records. A name over the limit ends in a digest of the whole name instead,
+ * so that names that start alike, such as two `data:` URLs or `[…].join` and `[…].map`, stay apart.
+ * The raw delta keeps whole names, because only those lead to a module.
+ */
+export function recordedName(text: string): string {
+  if (text.length <= MAX_SPECIFIER_CHARS) return text.toWellFormed();
+  const digest = `…${contentHash(text)}`;
+  return `${boundedSpecifier(text, MAX_SPECIFIER_CHARS - digest.length)}${digest}`;
 }
 
 export function isCanonicalRelativePath(value: string): boolean {

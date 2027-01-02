@@ -46,13 +46,11 @@ import { isWithoutDefinitions, packageNameOf, scanTypeScriptSyntaxTokens } from 
 import { nodeBuiltinLocator } from "./node-builtins";
 import { isRuntimeProvidedModule } from "./runtime-modules";
 import { aggregateConditions, canonicalizeCondition, WEB_CONDITION, type Condition } from "./types";
-import { contentHash } from "./ids";
 import {
   isTypeUseTargetKind,
   basisForTargets,
   beginQuery,
   bindingScopeSpan,
-  boundedSpecifier,
   callCallee,
   calleeText,
   callOccurrenceKind,
@@ -80,13 +78,13 @@ import {
   MAX_EXPORTS_PER_MODULE,
   MAX_MODULE_EXPORT_BINDINGS,
   MAX_SITES,
-  MAX_SPECIFIER_CHARS,
   MAX_SYMBOL_DECLARATIONS,
   nodeEnd,
   nodeSpan,
   nodeStart,
   NO_RESOLUTION_MODE,
   querySymbol,
+  recordedName,
   resolutionModeDirective,
   resolutionModeForOccurrence,
   siteKey,
@@ -1019,18 +1017,12 @@ function externalTarget(specifier: string, symbolName?: string): TypeScriptRawDe
   };
 }
 
-/**
- * The standard library boundary of a call. A name over the limit ends in a digest of the whole name instead,
- * so that calls on long expressions that start alike, such as `[…].join` and `[…].map`, keep separate targets.
- */
+/** The standard library boundary of a call. Cut here, because the calls of a long chain would each keep the chain before them. */
 function stdlibCallTarget(
   node: CallExpression | NewExpression | TaggedTemplateExpression,
   sourceFile: SourceFile,
 ): TypeScriptRawDependencyTarget {
-  const name = `typescript:stdlib:${calleeText(node, sourceFile)}`;
-  if (name.length <= MAX_SPECIFIER_CHARS) return externalTarget(name);
-  const digest = `…${contentHash(name)}`;
-  return externalTarget(`${boundedSpecifier(name, MAX_SPECIFIER_CHARS - digest.length)}${digest}`);
+  return externalTarget(recordedName(`typescript:stdlib:${calleeText(node, sourceFile)}`));
 }
 
 async function externalSymbolBoundary(
@@ -1672,7 +1664,7 @@ function createSite(
     kind,
     edgeKind,
     source,
-    specifier: boundedSpecifier(protocolSpecifier),
+    specifier: protocolSpecifier,
     moduleSpecifier,
     importedName,
     localName,
@@ -4409,7 +4401,6 @@ export {
   MAX_EXPORTS_PER_MODULE,
   MAX_MODULE_EXPORT_BINDINGS,
   MAX_SITES,
-  MAX_SPECIFIER_CHARS,
   nodeEnd,
   nodeSpan,
   nodeStart,

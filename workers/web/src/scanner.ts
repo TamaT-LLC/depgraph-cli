@@ -1,5 +1,5 @@
 import { compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
-import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
+import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS, recordedName } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
 import { isStyleFile, stylesNamingOtherFiles } from "./style-files";
@@ -706,19 +706,20 @@ class GraphBuilder {
       properties: { language: "web", profile_id: PROFILE_ID },
     });
     const externalTarget = (target: Extract<TypeScriptRawDependencyTarget, { kind: "external" }>): GraphNode => {
+      const locator = recordedName(target.locator);
       const canonicalIdentity = {
         language: "typescript",
         compiler_version: TYPESCRIPT_COMPILER_VERSION,
-        locator: target.locator,
+        locator,
       };
       const id = stableId("external", canonicalIdentity);
       return {
         id,
         kind: "external_system",
-        locator: `external://typescript/${encodeURIComponent(target.locator)}`,
+        locator: `external://typescript/${encodeURIComponent(locator)}`,
         // Node identity is package/compiler boundary scoped, not binding
         // scoped. Keep display stable when several imported names share it.
-        display_name: target.locator,
+        display_name: locator,
         properties: {
           language: "typescript",
           external: true,
@@ -769,13 +770,13 @@ class GraphBuilder {
     const semanticSites: DependencySite[] = [];
     const semanticEdges: GraphEdge[] = [];
     let previousRawKey = "";
-    for (const raw of dependencyDelta.sites) {
+    for (const raw of dependencyDelta.sites.map(withRecordedNames)) {
       if (previousRawKey !== "" && previousRawKey >= raw.key) throw new Error("TypeScript dependency sites are not in strict canonical order");
       previousRawKey = raw.key;
       const emptyModuleSpecifier = raw.moduleSpecifier === ""
         && raw.kind !== "type_use"
         && raw.specifier === "";
-      if ((raw.specifier.length === 0 && !emptyModuleSpecifier) || raw.specifier.length > 2_048) {
+      if (raw.specifier.length === 0 && !emptyModuleSpecifier) {
         throw new Error("TypeScript dependency site has an invalid specifier");
       }
       if (typeof raw.typeOnly !== "boolean") throw new Error("TypeScript dependency site has an invalid type-only marker");
@@ -793,8 +794,7 @@ class GraphBuilder {
         && raw.exportPath[0] === ""
         && ["default_import", "named_import", "named_reexport"].includes(raw.evidence.occurrenceKind);
       if (
-        (raw.moduleSpecifier !== null && raw.moduleSpecifier.length > 2_048)
-        || (raw.importedName !== null && (
+        (raw.importedName !== null && (
           (raw.importedName.length === 0 && !emptyModuleExportName)
           || raw.importedName.length > 512
         ))
@@ -925,17 +925,16 @@ class GraphBuilder {
     }
     let previousCallKey = "";
     const callSites: DependencySite[] = [];
-    for (const raw of dependencyDelta.calls) {
+    for (const raw of dependencyDelta.calls.map(withRecordedNames)) {
       if (previousCallKey !== "" && compareUtf8(previousCallKey, raw.key) >= 0) {
         throw new Error("TypeScript call sites are not in strict canonical order");
       }
       previousCallKey = raw.key;
       if (
         raw.specifier.length === 0
-        || raw.specifier.length > 2_048
         || !["function", "method", "constructor", "tagged_template"].includes(raw.callKind)
         || !["direct", "static", "private", "fresh_instance", "super", "external", "dynamic", "open"].includes(raw.dispatch)
-        || (raw.moduleSpecifier !== null && (raw.moduleSpecifier.length === 0 || raw.moduleSpecifier.length > 2_048))
+        || raw.moduleSpecifier === ""
       ) throw new Error("TypeScript call site has invalid call metadata");
       if (raw.targets.length === 0 || raw.targetConditions.length !== raw.targets.length) {
         throw new Error("TypeScript call site has no target or unaligned target conditions");
@@ -1555,6 +1554,12 @@ function withoutPackagesBesideFiles(resolution: Resolution): Resolution {
 /** Whether the target is one that the compiler proved, such as a method of the standard library. */
 function isProvenExternal(target: TypeScriptRawDependencyTarget): boolean {
   return target.kind === "external" && canonicalExternalLocator(target.locator);
+}
+
+/** The site or the call with the names that the graph records. */
+function withRecordedNames<Site extends TypeScriptRawDependencySite | TypeScriptRawCallSite>(site: Site): Site {
+  const { specifier, moduleSpecifier } = site;
+  return { ...site, specifier: recordedName(specifier), moduleSpecifier: moduleSpecifier && recordedName(moduleSpecifier) };
 }
 
 /** Whether the call has an external target only because of the specifier of an import. */

@@ -3720,6 +3720,61 @@ test("calls on long expressions keep the TypeScript semantic graph and separate 
   assert.ok(targets[4]!.slice(0, -digestLength).endsWith("x\ufffd"));
 });
 
+test("imports of specifiers over the limit keep the TypeScript semantic graph and stay apart", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-long-specifiers-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const url = `data:text/javascript,${"x".repeat(3_000)}`;
+  const detour = `./${"own/../".repeat(600)}dep`;
+  await mkdir(path.join(root, "own"));
+  const lines: Array<[source: string, kind: string, written: string]> = [
+    [`import first from "${url}1";`, "web_import", `${url}1`],
+    [`import { named } from "${url}2";`, "web_import", `${url}2`],
+    [`import * as all from "${url}3";`, "web_import", `${url}3`],
+    [`import "${url}4";`, "web_import", `${url}4`],
+    [`export { again } from "${url}5";`, "web_reexport", `${url}5`],
+    [`export * from "${url}6";`, "web_reexport", `${url}6`],
+    [`export * as scope from "${url}7";`, "web_reexport", `${url}7`],
+    [`export type Imported = import("${url}8").Name;`, "web_import", `${url}8`],
+    [`export const lazy = () => import("${url}9");`, "web_import", `${url}9`],
+    [`export const computed = () => import("${url}10" + value);`, "web_import", `"${url}10" + value`],
+    [`import { value as far } from "${detour}";`, "web_import", detour],
+    [`/** @import { Doc } from "${url}12" */`, "web_import", `${url}12`],
+    [`import old = require("${url}13");`, "web_import", `${url}13`],
+    [`export const loaded = require("${url}14");`, "web_import", `${url}14`],
+    [`import { value as aliased } from "@app/${detour.slice(2)}";`, "web_import", `@app/${detour.slice(2)}`],
+    [`import bare from "data:,${"x".repeat(3_000)}";`, "web_import", `data:,${"x".repeat(3_000)}`],
+  ];
+  await Promise.all([
+    writeFile(path.join(root, "package.json"), JSON.stringify({ name: "long-specifiers", version: "1.0.0" })),
+    writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@app/*": ["./*"] } } })),
+    writeFile(path.join(root, "own/kept.ts"), "export const kept = 1;\n"),
+    writeFile(path.join(root, "dep.ts"), "export const value = 1;\nexport function read(): number { return value; }\n"),
+    writeFile(path.join(root, "near.ts"), 'import { read } from "./dep";\nexport const result = read();\n'),
+    writeFile(path.join(root, "long.ts"), `${lines.map(([source]) => source).join("\n")}\nimport { value } from "./dep";\nfirst(named, all, far, old, aliased, bare());\n`),
+  ]);
+
+  const { events } = await run("long-specifiers", root);
+  assert.deepEqual(events.flatMap((event) => event.diagnostic?.code ?? []).filter((code) => code.endsWith("_discarded")), []);
+  const sites = events.flatMap((event) => event.site ?? []);
+  const siteOn = (file: string, line: number, kind: string) => {
+    const found = sites.find((site) => site.kind === kind && site.evidence[0].path === file && site.evidence[0].start_line === line);
+    assert.ok(found, `${kind} in ${file}:${line}`);
+    return found;
+  };
+  const recorded = lines.map(([, kind, written], index) => {
+    const site = siteOn("long.ts", index + 1, kind);
+    assert.equal(site.specifier.length, 2_048);
+    assert.match(site.specifier, /…sha256:[0-9a-f]{64}$/u);
+    assert.ok(written.startsWith(site.specifier.slice(0, -"…sha256:".length - 64)));
+    assert.equal(site.evidence[0].properties.module_specifier, site.specifier);
+    return site;
+  });
+  assert.equal(new Set(recorded.map((site) => site.specifier)).size, lines.length);
+  // An import still leads to the file that its whole specifier names.
+  for (const line of [11, 15]) assert.equal(siteOn("long.ts", line, "web_import").resolution_status, "resolved");
+  assert.equal(siteOn("near.ts", 2, "call").resolution_status, "resolved");
+});
+
 test("qualified namespace and import-type references resolve the same canonical nested type", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-worker-qualified-types-"));
   context.after(async () => rm(root, { recursive: true, force: true }));

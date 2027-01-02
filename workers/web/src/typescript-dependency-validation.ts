@@ -1841,8 +1841,6 @@ function buildModuleCallSpanIndex(
       || (spanValue.occurrenceKind !== "require_call" && spanValue.occurrenceKind !== "dynamic_import")
       || !["literal", "computed", "missing"].includes(spanValue.syntax)
       || typeof spanValue.moduleSpecifier !== "string"
-      || spanValue.moduleSpecifier.length > MAX_SPECIFIER_CHARS
-      || hasUnpairedSurrogate(spanValue.moduleSpecifier)
     ) throw new DependencyContractError("raw dependency module-call validation span is invalid");
     const key = `${spanValue.startOffset}\0${spanValue.endOffset}\0${spanValue.occurrenceKind}\0${spanValue.syntax}`;
     if (calls.has(key)) throw new DependencyContractError("raw dependency module-call validation span is duplicated");
@@ -1874,8 +1872,6 @@ function buildNonLiteralModuleSpanIndex(
       || !["dynamic_import", "import_type", "export_star", "import_equals"].includes(spanValue.occurrenceKind)
       || typeof spanValue.moduleSpecifier !== "string"
       || spanValue.moduleSpecifier.length === 0
-      || spanValue.moduleSpecifier.length > MAX_SPECIFIER_CHARS
-      || hasUnpairedSurrogate(spanValue.moduleSpecifier)
       || source.text.slice(spanValue.startOffset, spanValue.endOffset) !== spanValue.moduleSpecifier
       || typeof spanValue.typeOnly !== "boolean"
       || (spanValue.resolutionMode !== null
@@ -2725,17 +2721,9 @@ function validateTypeScriptDependencySites(
     const emptyModuleSpecifier = site.moduleSpecifier === ""
       && site.kind !== "type_use"
       && site.specifier === "";
+    if (site.specifier.length === 0 && !emptyModuleSpecifier) throw new DependencyContractError("raw dependency specifier is invalid");
     if (
-      (site.specifier.length === 0 && !emptyModuleSpecifier)
-      || site.specifier.length > MAX_SPECIFIER_CHARS
-      || hasUnpairedSurrogate(site.specifier)
-    ) throw new DependencyContractError("raw dependency specifier is invalid");
-    if (
-      (site.moduleSpecifier !== null && (
-        typeof site.moduleSpecifier !== "string"
-        || site.moduleSpecifier.length > MAX_SPECIFIER_CHARS
-        || hasUnpairedSurrogate(site.moduleSpecifier)
-      ))
+      (site.moduleSpecifier !== null && typeof site.moduleSpecifier !== "string")
       || (site.importedName !== null && (
         typeof site.importedName !== "string"
         || (site.importedName.length === 0 && !emptyModuleExportName)
@@ -2828,14 +2816,7 @@ function validateTypeScriptDependencySites(
         if (!sourceLengths.has(target.relativePath) && !repositoryModulePaths.has(target.relativePath)) throw new DependencyContractError("raw dependency target file is missing");
         if (!moduleLevelOccurrences.has(site.evidence.occurrenceKind) && !isWithoutDefinitions(target.relativePath)) throw new DependencyContractError("raw named binding target cannot fall back to a file");
       } else if (target.kind === "external") {
-        if (
-          target.locator.length === 0
-          || target.locator.length > MAX_SPECIFIER_CHARS
-          || target.displayName.length === 0
-          || target.displayName.length > MAX_SPECIFIER_CHARS
-          || hasUnpairedSurrogate(target.locator)
-          || hasUnpairedSurrogate(target.displayName)
-        ) throw new DependencyContractError("raw external target identity is invalid");
+        if (target.locator.length === 0 || target.displayName.length === 0) throw new DependencyContractError("raw external target identity is invalid");
       } else if (target.kind !== "unknown") {
         throw new DependencyContractError("raw dependency target kind is invalid");
       }
@@ -2891,11 +2872,7 @@ function validateTypeScriptCallLedger(
       || !["direct", "static", "private", "fresh_instance", "super", "external", "dynamic", "open"].includes(call.dispatch)
       || (call.evidence.occurrenceKind === "new_expression" && call.callKind !== "constructor")
       || (call.evidence.occurrenceKind === "tagged_template" && call.callKind !== "tagged_template")
-      || (call.moduleSpecifier !== null && (
-        call.moduleSpecifier.length === 0
-        || call.moduleSpecifier.length > MAX_SPECIFIER_CHARS
-        || hasUnpairedSurrogate(call.moduleSpecifier)
-      ))
+      || call.moduleSpecifier === ""
     ) throw new DependencyContractError("raw call metadata is invalid");
     let sourcePath: string;
     if (call.source.kind === "definition") {
@@ -2950,14 +2927,7 @@ function validateTypeScriptCallLedger(
           ].includes(definition.semanticKind)
         ) throw new DependencyContractError("raw call target is not a canonical callable symbol");
       } else if (target.kind === "external") {
-        if (
-          target.locator.length === 0
-          || target.locator.length > MAX_SPECIFIER_CHARS
-          || target.displayName.length === 0
-          || target.displayName.length > MAX_SPECIFIER_CHARS
-          || hasUnpairedSurrogate(target.locator)
-          || hasUnpairedSurrogate(target.displayName)
-        ) throw new DependencyContractError("raw call external target is invalid");
+        if (target.locator.length === 0 || target.displayName.length === 0) throw new DependencyContractError("raw call external target is invalid");
       } else if (target.kind !== "unknown") {
         throw new DependencyContractError("raw call target kind is invalid");
       }
