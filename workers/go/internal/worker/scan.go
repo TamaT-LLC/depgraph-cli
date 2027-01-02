@@ -2036,6 +2036,10 @@ func (s *scannerState) addAssemblyBoundaries(
 	return discovered, nil
 }
 
+// indirectRequirementReason marks a requirement with an "// indirect" comment. No
+// package of the module has to be imported here. depgraph-core reads this value.
+const indirectRequirementReason = "go_indirect_requirement"
+
 func (s *scannerState) addModuleRequirements(modules []Module, work WorkFile, moduleNodes map[string]Node) {
 	workReplacements := map[string]Replacement{}
 	for _, replacement := range work.Replacements {
@@ -3519,10 +3523,6 @@ func findReplacement(replacements map[string]Replacement, requirement Requiremen
 	replacement, ok := replacements[requirement.Path+"@"]
 	return replacement, ok
 }
-
-// indirectRequirementReason marks a requirement with an "// indirect" comment. No
-// package of the module has to be imported here. depgraph-core reads this value.
-const indirectRequirementReason = "go_indirect_requirement"
 
 func sourceEvidence(path string, startLine, startColumn, endLine, endColumn int, snippet string) []Evidence {
 	return []Evidence{{

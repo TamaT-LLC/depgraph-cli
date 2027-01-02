@@ -412,8 +412,15 @@ func parseGoWork(path, root string) (WorkFile, []Diagnostic) {
 	return work, diagnostics
 }
 
+// hasIndirectComment follows the Go command: the comment is "indirect" alone or
+// starts with "indirect;".
+func hasIndirectComment(line string) bool {
+	_, comment, _ := strings.Cut(line, "//")
+	fields := strings.Fields(comment)
+	return len(fields) == 1 && fields[0] == "indirect" || len(fields) > 1 && fields[0] == "indirect;"
+}
+
 func parseRequirement(line string, lineNo int) (Requirement, bool) {
-	indirect := strings.Contains(line, "// indirect")
 	fields := strings.Fields(stripLineComment(line))
 	if len(fields) != 2 {
 		return Requirement{}, false
@@ -423,7 +430,7 @@ func parseRequirement(line string, lineNo int) (Requirement, bool) {
 	if path == "" || version == "" {
 		return Requirement{}, false
 	}
-	return Requirement{Path: path, Version: version, Indirect: indirect, Line: lineNo}, true
+	return Requirement{Path: path, Version: version, Indirect: hasIndirectComment(line), Line: lineNo}, true
 }
 
 // isEmptyBlock reports whether syntax is a supported block without entries on one
