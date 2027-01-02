@@ -28,6 +28,28 @@ snapshots:
 const NPM_LOCK = JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/ms": { version: "2.1.2" } } });
 const BUN_LOCK = JSON.stringify({ lockfileVersion: 1, workspaces: { "": {} }, packages: { ms: ["ms@2.1.3", "", {}, "sha512-x"] } });
 
+const PNPM_LOCK_V13 = `{
+	"lockfileVersion": "13.0",
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"ms": {
+					"specifier": "^2.0.0",
+					"version": "2.1.1",
+				},
+			},
+		},
+	},
+
+	"packages": {
+		"ms@2.1.1": {
+			"integrity": "sha512-a",
+		},
+	},
+}
+`;
+
 const pnpm = { "pnpm-lock.yaml": PNPM_LOCK };
 const npm = { "package-lock.json": NPM_LOCK };
 const bun = { "bun.lock": BUN_LOCK };
@@ -185,4 +207,19 @@ test("a range tells whether npm reads npm-shrinkwrap.json only when all its vers
   assert.equal(npmReadsShrinkwrap([["11.6.0"], [">=10"]]), true);
   assert.equal(npmReadsShrinkwrap([["11.6.0"], ["^12.0.0"]]), null);
   assert.equal(npmReadsShrinkwrap([[], ["^11.0.0", ">=10"]]), null);
+});
+
+test("a pnpm lockfile in the form of v13 is reported with its version", async (context) => {
+  const fields = { packageManager: "pnpm@12.30.1" };
+  const reason = "pnpm lockfile version 13.0 is not supported; the versions read from it can be incomplete";
+  assert.deepEqual(await detect(context, fields, { "pnpm-lock.yaml": PNPM_LOCK_V13 }), {
+    manager: "pnpm",
+    versions: ["2.1.1"],
+    issues: [["web.lockfile_unsupported", "pnpm-lock.yaml"]],
+    reasons: [reason],
+  });
+  const nested = await detect(context, fields, { "pnpm-lock.yaml": PNPM_LOCK_V13 }, "apps/site");
+  assert.deepEqual(nested.reasons, [reason]);
+  const broken = await detect(context, fields, { "pnpm-lock.yaml": "{\n" });
+  assert.deepEqual(broken.issues, [["web.lockfile_invalid", "pnpm-lock.yaml"]]);
 });

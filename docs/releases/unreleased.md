@@ -396,6 +396,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - npm の版がわからず、2つのファイルの中身が違うときは、どちらも使わず、診断 `web.package_manager_ambiguous` を2つのファイルに出します。依存の版は、宣言した範囲から仮に決めたものになります。
 - npm 12 以上で `npm-shrinkwrap.json` しかないときは、lockfile がないものとして扱い、診断 `web.lockfile_unsupported` で知らせます。
 
+## pnpm の lockfile v13 を、版の番号つきで知らせる
+
+- pnpm 12.19 以降の `lockfile.format: v13` で書いた `pnpm-lock.yaml` は、壊れた lockfile とせず、診断 `web.lockfile_unsupported` に版の番号を出します（#724）。v13 は pnpm が実験的としている形式で、今後も形が変わりえます。外部のパッケージの版は読みますが、どのパッケージがどの版を使うかは読みません。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。

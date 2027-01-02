@@ -1507,6 +1507,13 @@ interface LockLoadResult {
   /** The version of the format, 0 from Yarn 1. */
   yarnLockVersion?: number;
   invalidReason: string | null;
+  /** Why only a part of a valid lockfile can be read. */
+  unsupportedReason?: string;
+}
+
+function lockfileIssues(file: string, { invalidReason, unsupportedReason }: LockLoadResult): WorkspaceIssue[] {
+  if (invalidReason !== null) return [{ code: "web.lockfile_invalid", path: file, reason: invalidReason }];
+  return unsupportedReason === undefined ? [] : [{ code: "web.lockfile_unsupported", path: file, reason: unsupportedReason }];
 }
 
 function escapePnpmSegment(segment: string): string {
@@ -1814,6 +1821,24 @@ function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: 
 }
 
 /**
+ * The version of a lockfile in the JSON-like form that pnpm 12.19 writes with
+ * `lockfile.format: v13`, or null for the form of v9 and earlier.
+ */
+function pnpmJsonLockVersion(lines: readonly string[]): string | null {
+  const [opening, version = ""] = lines.filter((line) => !pnpmIgnorableLine(line) && !isYamlDocumentStart(line));
+  return opening?.startsWith("{") ? /^\s*"lockfileVersion"\s*:\s*"([^"]+)"/u.exec(version)?.[1] ?? null : null;
+}
+
+/** pnpm can still change the form, so only the packages that it has in common with v9 are read. */
+function pnpmUnsupportedFormat(lines: readonly string[]): Pick<LockLoadResult, "invalidReason" | "unsupportedReason"> | null {
+  const version = pnpmJsonLockVersion(lines);
+  return version === null ? null : {
+    invalidReason: null,
+    unsupportedReason: `pnpm lockfile version ${version} is not supported; the versions read from it can be incomplete`,
+  };
+}
+
+/**
  * `isPackage` tells for which directories of the lockfile's importers there is a
  * manifest. It compares the text, so the lockfile cannot spell a deep path to one.
  */
@@ -1924,6 +1949,7 @@ async function loadLockInstances(
     yarnLockVersion: Number(source.match(/^__metadata:\s+version: (\d+)/mu)?.[1] ?? 0),
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
+    ...pnpmUnsupportedFormat(pnpmLines),
   };
 }
 
@@ -2071,9 +2097,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   }
   const lockLoad = await loadLockInstances(root, manager, lockfile, (directory) => manifestLoads.has(directory));
   const lockInstances = lockLoad.instances;
-  if (lockfile !== null && lockLoad.invalidReason !== null) {
-    issues.push({ code: "web.lockfile_invalid", path: lockfile, reason: lockLoad.invalidReason });
-  }
+  if (lockfile !== null) issues.push(...lockfileIssues(lockfile, lockLoad));
   for (const [candidate, candidateManager] of LOCKFILE_MANAGERS) {
     if (!relativeFiles.has(candidate) || candidate === lockfile || rootDetection.ambiguousLockfiles.includes(candidate)) continue;
     if (candidate === ".pnp.data.json" && manager === "yarn") continue;
@@ -2085,16 +2109,12 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       });
       continue;
     }
-    const candidateLoad = await loadLockInstances(root, candidateManager, candidate);
-    if (candidateLoad.invalidReason !== null) {
-      issues.push({ code: "web.lockfile_invalid", path: candidate, reason: candidateLoad.invalidReason });
-    }
+    issues.push(...lockfileIssues(candidate, await loadLockInstances(root, candidateManager, candidate)));
   }
   if (manager === "yarn" && relativeFiles.has(".pnp.data.json") && lockfile !== ".pnp.data.json") {
     const pnpLoad = await loadLockInstances(root, "yarn", ".pnp.data.json");
-    if (pnpLoad.invalidReason !== null) {
-      issues.push({ code: "web.lockfile_invalid", path: ".pnp.data.json", reason: pnpLoad.invalidReason });
-    } else {
+    issues.push(...lockfileIssues(".pnp.data.json", pnpLoad));
+    if (pnpLoad.invalidReason === null) {
       // PnP's registry is the authoritative installed-instance inventory.
       // Replace same-name lock catalog entries so one PnP reference does not
       // appear twice under both a descriptor and an installed reference.
@@ -2136,9 +2156,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     }
     const isPackage = (directory: string): boolean => manifestLoads.has(directory === "." ? workspaceRoot : `${workspaceRoot}/${directory}`);
     const loaded = await loadLockInstances(path.join(root, workspaceRoot), detected.manager, detected.lockfile, isPackage);
-    if (detected.lockfile !== null && loaded.invalidReason !== null) {
-      issues.push({ code: "web.lockfile_invalid", path: scopeIssuesPath(detected.lockfile), reason: loaded.invalidReason });
-    }
+    if (detected.lockfile !== null) issues.push(...lockfileIssues(scopeIssuesPath(detected.lockfile), loaded));
     scopes.push({
       root: workspaceRoot,
       manager: detected.manager,
