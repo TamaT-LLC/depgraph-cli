@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use depgraph_protocol::EvidenceKind;
-use depgraph_store::{GraphSnapshot, NodeRecord};
+use depgraph_store::{EdgeRecord, GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use crate::{
@@ -257,7 +257,12 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
         }
         let api_changes = public_api_changes(before, after, &mut budget, &mut is_cancelled)?;
         let subjects = api_changes.iter().map(|(id, _)| id.as_str()).collect();
-        let mut locations = node_locations([after, before], &subjects, &mut is_cancelled)?;
+        let mut locations = public_subject_locations(
+            [after, before],
+            &subjects,
+            options.changed_paths,
+            &mut is_cancelled,
+        )?;
         for change in api_changes {
             budget.step(&mut is_cancelled)?;
             push_finding(
@@ -493,6 +498,86 @@ fn changed_location<'a>(
     Ok(None)
 }
 
+/// Where a dependency of each subject is written. `subjects_of` gives the
+/// subjects that an edge belongs to, each with the order of the edge in it.
+fn evidence_locations<'a, Subject: Copy + Ord>(
+    snapshot: &'a GraphSnapshot,
+    changed_paths: &BTreeSet<&str>,
+    is_cancelled: &mut impl FnMut() -> bool,
+    subjects_of: impl Fn(&'a EdgeRecord) -> Vec<(Subject, usize)>,
+) -> Result<BTreeMap<Subject, SourceLocation>, HealthAnalysisError> {
+    let mut edges = HashMap::new();
+    for edge in &snapshot.edges {
+        check_cancelled(is_cancelled)?;
+        let subjects = subjects_of(edge);
+        if !subjects.is_empty() {
+            edges.insert(edge.id.as_str(), subjects);
+        }
+    }
+    let mut written = BTreeMap::new();
+    for evidence in &snapshot.evidence {
+        check_cancelled(is_cancelled)?;
+        let Some(subjects) = edges
+            .get(evidence.owner_id.as_str())
+            .filter(|_| evidence.owner_type == "edge")
+        else {
+            continue;
+        };
+        let Some(location) = evidence_location(
+            &evidence.path,
+            (evidence.start_line, evidence.start_column),
+            (evidence.end_line, evidence.end_column),
+        ) else {
+            continue;
+        };
+        let is_observed = matches!(evidence.kind.as_str(), "build" | "runtime");
+        for &(subject, place) in subjects {
+            let order = (
+                evidence_rank(is_observed, &evidence.path, changed_paths),
+                place,
+                evidence.path.as_str(),
+                evidence.start_line,
+                evidence.start_column,
+            );
+            let first = written
+                .entry(subject)
+                .or_insert_with(|| (order, location.clone()));
+            if order < first.0 {
+                *first = (order, location.clone());
+            }
+        }
+    }
+    Ok(written
+        .into_iter()
+        .map(|(subject, (_, location))| (subject, location))
+        .collect())
+}
+
+/// Where the public subjects `wanted` are. A subject without a file of its own,
+/// such as a symbol of another module, is where a dependency on it is written.
+fn public_subject_locations<'a>(
+    snapshots: [&'a GraphSnapshot; 2],
+    wanted: &BTreeSet<&str>,
+    changed_paths: &BTreeSet<&str>,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeMap<&'a str, SourceLocation>, HealthAnalysisError> {
+    let mut locations = node_locations(snapshots, wanted, is_cancelled)?;
+    for snapshot in snapshots {
+        if wanted.iter().all(|id| locations.contains_key(id)) {
+            break;
+        }
+        let written = evidence_locations(snapshot, changed_paths, is_cancelled, |edge| {
+            [edge.source.as_str(), edge.target.as_str()]
+                .into_iter()
+                .filter(|id| wanted.contains(id) && !locations.contains_key(id))
+                .map(|id| (id, 0))
+                .collect()
+        })?;
+        locations.extend(written);
+    }
+    Ok(locations)
+}
+
 /// Where a dependency of each cycle is written, in the order of `cycles`. The
 /// dependencies written in `changed_paths` come first. A cycle whose
 /// dependencies have no evidence is where one of its nodes is.
@@ -516,46 +601,12 @@ fn cycle_locations(
                 .push((cycle, place));
         }
     }
-    let mut edges = HashMap::new();
-    for edge in &snapshot.edges {
-        check_cancelled(is_cancelled)?;
-        if let Some(steps) = steps.get(&(edge.source.as_str(), edge.target.as_str())) {
-            edges.insert(edge.id.as_str(), steps);
-        }
-    }
-    let mut written = BTreeMap::new();
-    for evidence in &snapshot.evidence {
-        check_cancelled(is_cancelled)?;
-        let Some(steps) = edges
-            .get(evidence.owner_id.as_str())
-            .filter(|_| evidence.owner_type == "edge")
-        else {
-            continue;
-        };
-        let Some(location) = evidence_location(
-            &evidence.path,
-            (evidence.start_line, evidence.start_column),
-            (evidence.end_line, evidence.end_column),
-        ) else {
-            continue;
-        };
-        let is_observed = matches!(evidence.kind.as_str(), "build" | "runtime");
-        for &(cycle, place) in *steps {
-            let order = (
-                evidence_rank(is_observed, &evidence.path, changed_paths),
-                place,
-                evidence.path.as_str(),
-                evidence.start_line,
-                evidence.start_column,
-            );
-            let first = written
-                .entry(cycle)
-                .or_insert_with(|| (order, location.clone()));
-            if order < first.0 {
-                *first = (order, location.clone());
-            }
-        }
-    }
+    let mut written = evidence_locations(snapshot, changed_paths, is_cancelled, |edge| {
+        steps
+            .get(&(edge.source.as_str(), edge.target.as_str()))
+            .cloned()
+            .unwrap_or_default()
+    })?;
     let members = cycles
         .iter()
         .enumerate()
@@ -564,7 +615,7 @@ fn cycle_locations(
         .collect();
     let nodes = node_locations([snapshot], &members, is_cancelled)?;
     let locations = cycles.iter().enumerate().map(|(cycle, node_ids)| {
-        if let Some((_, location)) = written.remove(&cycle) {
+        if let Some(location) = written.remove(&cycle) {
             return Some(location);
         }
         node_ids
@@ -1086,7 +1137,13 @@ mod tests {
             "build_unit",
             json!({"target_kind": "bin", "src_path": "src/bin/tool.rs"}),
         ));
+        after.nodes.push(node(
+            "external:Println",
+            "external_system",
+            json!({"exported": true, "external": true}),
+        ));
         after.edges.extend([
+            edge("file:a", "external:Println"),
             edge("file:a", "file:b"),
             edge("package_instance:p", "package_instance:q"),
             edge("package_instance:q", "package_instance:p"),
@@ -1094,6 +1151,7 @@ mod tests {
         after.evidence = vec![
             evidence("file:a", "file:b", "src/a.js", 3),
             evidence("file:b", "file:a", "src/b.js", 1),
+            evidence("file:a", "external:Println", "src/a.js", 7),
         ];
         // A run has no place in the repository, and a build names its output.
         for (kind, path) in [("runtime", ""), ("build", "dist/a.js")] {
@@ -1137,6 +1195,7 @@ mod tests {
             locate("file:a", "src/a.js", &after),
             expect(&[
                 ("build_unit:added", "src/bin/tool.rs", None),
+                ("external:Println", "src/a.js", Some(7)),
                 ("file:a", "src/a.js", None),
                 ("file:a->file:b", "src/a.js", Some(3)),
                 (packages, "pkg/p/package.json", None),
@@ -1155,7 +1214,9 @@ mod tests {
         // The file did not change. Its module did.
         let located = locate("file:a", "go.mod", &after);
         assert!(located.contains(&expect(&[("file:a", "go.mod", None)])[0]));
-        after.evidence.clear();
+        after
+            .evidence
+            .retain(|evidence| evidence.owner_id.ends_with("Println"));
         let located = locate("file:b", "src/b.js", &after);
         assert!(located.contains(&expect(&[("file:a->file:b", "src/b.js", None)])[0]));
     }
