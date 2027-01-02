@@ -2029,7 +2029,7 @@ function metadataFiles(allFiles: string[], root: string): string[] {
     .filter((file) => {
       const name = path.basename(file);
       return name === "package.json"
-        || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
+        || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock(?:\..+)?\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
         || isTypeScriptConfigPath(name)
         || isMetadataConfig(name);
     })

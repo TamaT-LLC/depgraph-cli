@@ -411,6 +411,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - パッケージの場所に `pnpm-lock.yaml` があり、ルートの lockfile の `importers` にその場所がないときは、設定がなくても同じように読みます。両方が同じパッケージを載せているときは、`pnpm-workspace.yaml` の `sharedWorkspaceLockfile` で決め、設定がなければルートの lockfile を使います。`.npmrc` の `shared-workspace-lockfile` は読みません。
 - `workspace:*` などのワークスペース内の依存は、これまでどおり同じワークスペースのパッケージに結び付けます。
 
+## pnpm がブランチごとに書く lockfile を読む
+
+- リポジトリのルートの `pnpm-workspace.yaml` に `gitBranchLockfile: true` があるとき、`.git/HEAD` のブランチから `pnpm-lock.<ブランチ名>.yaml` を選んで読みます（#722）。そのブランチの lockfile がなければ `pnpm-lock.yaml` を読みます。これまではどちらの名前も知らず、npm のリポジトリと判定していました。
+- HEAD がブランチを指さないとき、リポジトリのルートでない場所を scan したとき、設定がないときは、ブランチの lockfile を使わず、診断 `web.lockfile_unsupported` をその lockfile に出します。設定がなくても、`pnpm-lock.yaml` があればそれを読み、診断は出しません。
+- この設定があるリポジトリでは、ブランチを変えると TypeScript と JavaScript の解析をやり直します。
+- lockfile も宣言もないとき、`pnpm-workspace.yaml` があれば pnpm と判定します。これまでは npm と判定していたため、ワークスペースのパッケージの識別子が `package://npm:workspace:…` から `package://pnpm:workspace:…` に変わります。
+
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
 - workspace のパッケージを `^1.0.0` のような普通の範囲で参照しているとき、lockfile がその依存を workspace のディレクトリに結び付けていれば、そのパッケージだけを `resolved`、`exact` にします（#727）。これまでは、実在しない外部パッケージを候補に加えていました。`package.json` の依存の辺と import の辺の両方が変わります。

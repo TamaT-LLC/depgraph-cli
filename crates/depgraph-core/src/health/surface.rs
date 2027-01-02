@@ -177,7 +177,8 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "tsconfig.json"
             | "pyproject.toml"
             | "setup.cfg"
-    ) || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
+    ) || crate::analysis_plan::is_pnpm_branch_lockfile(file_name)
+        || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("jsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("requirements") && file_name.ends_with(".txt")
 }

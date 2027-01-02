@@ -514,6 +514,7 @@ fn classify_control_path(path: &str) -> ControlPath {
         | "yarn.lock"
         | "bun.lock"
         | "bun.lockb" => ControlPath::Lockfile("web"),
+        _ if crate::analysis_plan::is_pnpm_branch_lockfile(name) => ControlPath::Lockfile("web"),
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
         // Others often reference or extend a config with a longer name. One

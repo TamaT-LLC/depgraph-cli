@@ -101,3 +101,46 @@ test("a broken pnpm-lock.yaml of a package is reported, and the one of another m
   });
   assert.equal(npm.packageScopes.size, 0);
 });
+
+const BRANCH = {
+  "package.json": JSON.stringify({ name: "app", dependencies: { ms: "^2.1.0" } }),
+  "pnpm-workspace.yaml": "gitBranchLockfile: true\n",
+  ".git/HEAD": "ref: refs/heads/Feature/one#2\n",
+  "pnpm-lock.feature!one!2.yaml": pnpmLock({ ".": { ms: ["^2.1.0", "2.1.3"] } }),
+  "pnpm-lock.main.yaml": pnpmLock({ ".": { ms: ["^2.1.0", "2.1.1"] } }),
+};
+
+test("gitBranchLockfile takes the lockfile of the current branch", async (context) => {
+  assert.deepEqual(await select(context, BRANCH, ".", "ms"), ["pnpm:ms@2.1.3 exact"]);
+  const shared = { ...BRANCH, "pnpm-lock.yaml": pnpmLock({ ".": { ms: ["^2.1.0", "2.1.2"] } }) };
+  assert.deepEqual(await select(context, shared, ".", "ms"), ["pnpm:ms@2.1.3 exact"]);
+  const other = { ...shared, ".git/HEAD": "ref: refs/heads/other\n" };
+  assert.deepEqual(await select(context, other, ".", "ms"), ["pnpm:ms@2.1.2 exact"]);
+  const unset = { ...shared, "pnpm-workspace.yaml": "packages: []\n" };
+  assert.deepEqual(await select(context, unset, ".", "ms"), ["pnpm:ms@2.1.2 exact"]);
+});
+
+test("branch lockfiles that are not read are reported, and still tell the package manager", async (context) => {
+  const found = async (changes: Record<string, string>) => {
+    const { manager, lockfile, issues } = await discoverRepository(context, { ...BRANCH, ...changes });
+    return { manager, lockfile, issues: issues.map(({ code, path, reason }) => [code, path, reason.replace(/^.*: /u, "")]) };
+  };
+  const unread = (reason: string) => ({
+    manager: "pnpm",
+    lockfile: null,
+    issues: ["pnpm-lock.feature!one!2.yaml", "pnpm-lock.main.yaml"].map((file) => ["web.lockfile_unsupported", file, reason]),
+  });
+  assert.deepEqual(await found({ ".git/HEAD": "0123456789abcdef0123456789abcdef01234567\n" }), unread(".git/HEAD names no branch"));
+  assert.deepEqual(await found({ ".git/HEAD": "ref: refs/heads/new\n" }), unread("the current branch uses pnpm-lock.new.yaml"));
+  assert.deepEqual(
+    await found({ "pnpm-workspace.yaml": "packages: []\n" }),
+    unread("the pnpm-workspace.yaml at the root of the repository does not set gitBranchLockfile"),
+  );
+});
+
+test("pnpm-workspace.yaml tells the package manager where no lockfile or manifest does", async (context) => {
+  const { "pnpm-lock.yaml": _, ...rootless } = { ...SPLIT, "package.json": JSON.stringify({ name: "root", private: true }) };
+  assert.deepEqual(await select(context, rootless, "packages/app", "ms"), ["pnpm:ms@2.1.3 exact"]);
+  const npm = await discoverRepository(context, { "package.json": "{}", "pnpm-workspace.yaml": "packages: []\n", "package-lock.json": "{}" });
+  assert.equal(npm.manager, "npm");
+});

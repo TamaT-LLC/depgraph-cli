@@ -287,12 +287,24 @@ const WEB_LOCKFILES: [&str; 6] = [
     "npm-shrinkwrap.json",
 ];
 
+/// `pnpm-lock.<branch>.yaml`, which pnpm writes with `gitBranchLockfile: true`.
+pub(crate) fn is_pnpm_branch_lockfile(name: &str) -> bool {
+    name.strip_prefix("pnpm-lock.")
+        .and_then(|rest| rest.strip_suffix(".yaml"))
+        .is_some_and(|branch| !branch.is_empty())
+}
+
+fn is_web_lockfile(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    WEB_LOCKFILES.contains(&name) || is_pnpm_branch_lockfile(name)
+}
+
 /// Lockfiles and TypeScript configs that the Web worker interprets for every
 /// package below them. The worker accepts these names as metadata that a unit
 /// owns from outside its root.
 pub(crate) fn is_web_shared_metadata(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    WEB_LOCKFILES.contains(&name) || name == ".pnp.data.json" || is_typescript_config(path)
+    is_web_lockfile(path) || name == ".pnp.data.json" || is_typescript_config(path)
 }
 
 pub(crate) fn is_typescript_config(path: &str) -> bool {
@@ -1048,7 +1060,12 @@ fn classify_file(path: &str) -> FileKind {
         | "turbo.json"
         | "workspace.json"
         | "wrangler.toml" => FileKind::Config,
-        _ if name.starts_with("tsconfig.") || name.starts_with("jsconfig.") => FileKind::Config,
+        _ if name.starts_with("tsconfig.")
+            || name.starts_with("jsconfig.")
+            || is_pnpm_branch_lockfile(name) =>
+        {
+            FileKind::Config
+        }
         _ if name.starts_with("next.config.")
             || name.starts_with("astro.config.")
             || name.starts_with("vite.config.")
@@ -3335,10 +3352,11 @@ fn finalize_units(
         unit.config_fingerprint = fingerprint_paths(digests, &unit.config_paths);
         let mut parts = BTreeMap::from([("configs".to_owned(), unit.config_fingerprint.clone())]);
         if unit.adapter == AnalysisAdapter::Web {
-            let (lockfiles, configs): (Vec<_>, Vec<_>) =
-                unit.config_paths.iter().cloned().partition(|path| {
-                    WEB_LOCKFILES.contains(&path.rsplit('/').next().unwrap_or(path))
-                });
+            let (lockfiles, configs): (Vec<_>, Vec<_>) = unit
+                .config_paths
+                .iter()
+                .cloned()
+                .partition(|path| is_web_lockfile(path));
             parts.insert("configs".into(), fingerprint_paths(digests, &configs));
             parts.insert("lockfiles".into(), fingerprint_paths(digests, &lockfiles));
             if let Some(declarations) = declarations {
@@ -4351,6 +4369,26 @@ mod tests {
 
     fn input() -> AnalysisPlanInput {
         AnalysisPlanInput::new(["profile:web:source"], "web-worker@unit-test")
+    }
+
+    #[test]
+    fn a_pnpm_lockfile_of_a_branch_is_a_lockfile_of_the_web_units() {
+        for name in ["pnpm-lock.main.yaml", "a/pnpm-lock.feature!one.v2.yaml"] {
+            assert_eq!(classify_file(name), FileKind::Config, "{name}");
+            assert!(
+                is_web_lockfile(name) && is_web_shared_metadata(name),
+                "{name}"
+            );
+            // Its bytes stay part of every key, as the worker picks one by the branch.
+            assert!(!is_web_witnessed_lockfile(name), "{name}");
+        }
+        for name in [
+            "pnpm-lock..yaml",
+            "pnpm-lock.yaml.bak",
+            "my-pnpm-lock.main.yaml",
+        ] {
+            assert!(!is_web_lockfile(name), "{name}");
+        }
     }
 
     #[test]

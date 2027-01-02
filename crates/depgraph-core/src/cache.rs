@@ -1728,16 +1728,42 @@ fn go_embed_file_identity(root: &Path, path: &Path, remaining: &mut u64) -> Resu
 // URL の抽出規則を二重実装せず、実行キーとスナップショットの両方に入力の
 // ダイジェストだけを含める。設定がない場合も修正前のキーとは区別する。
 fn web_repository_fingerprint(root: &Path) -> Result<String, ()> {
-    let config = Path::new(".git/config");
-    match fs::symlink_metadata(root.join(config)) {
+    let config = git_file_fingerprint(root, ".git/config", "config")?;
+    if !uses_branch_lockfiles(root) {
+        return Ok(config);
+    }
+    // ブランチごとの lockfile を使うリポジトリだけ、いまのブランチも入力にする。
+    // ほかのリポジトリで、ブランチを変えるたびに解析をやり直さないようにする。
+    let head = git_file_fingerprint(root, ".git/HEAD", "head")?;
+    Ok(format!("{config}:{head}"))
+}
+
+/// The worker reads the setting in the same files, and decides what it means.
+fn uses_branch_lockfiles(root: &Path) -> bool {
+    ["pnpm-workspace.yaml", "pnpm-workspace.yml"]
+        .iter()
+        .filter_map(|name| {
+            depgraph_protocol::read_bounded_repository_file(
+                root,
+                Path::new(name),
+                CACHE_MAX_FILE_BYTES as usize,
+            )
+            .ok()
+        })
+        .any(|bytes| String::from_utf8_lossy(&bytes).contains("gitBranchLockfile"))
+}
+
+fn git_file_fingerprint(root: &Path, file: &str, label: &str) -> Result<String, ()> {
+    let file = Path::new(file);
+    match fs::symlink_metadata(root.join(file)) {
         Ok(_) => {
             let bytes = depgraph_protocol::read_bounded_repository_file(
                 root,
-                config,
+                file,
                 CACHE_MAX_FILE_BYTES as usize,
             )
             .map_err(|_| ())?;
-            Ok(digest_bytes("web-git-config-v1", &bytes))
+            Ok(digest_bytes(&format!("web-git-{label}-v1"), &bytes))
         }
         Err(error)
             if matches!(
@@ -1745,7 +1771,7 @@ fn web_repository_fingerprint(root: &Path) -> Result<String, ()> {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            Ok("no-git-config".to_owned())
+            Ok(format!("no-git-{label}"))
         }
         Err(_) => Err(()),
     }
@@ -2242,7 +2268,8 @@ fn is_manifest_lock_or_config(path: &str) -> bool {
             | ".depgraph.toml"
             | "pyproject.toml"
             | "setup.cfg"
-    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+    ) || crate::analysis_plan::is_pnpm_branch_lockfile(name)
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
         || name.starts_with("tsconfig")
         || name.starts_with("next.config.")
         || name.starts_with("astro.config.")
@@ -2774,6 +2801,19 @@ mod tests {
         assert_ne!(first, identity());
         fs::remove_file(config)?;
         assert_eq!(identity(), unbound);
+
+        // pnpm picks the lockfile by the branch only with this setting.
+        let head = root.path().join(".git/HEAD");
+        fs::write(&head, "ref: refs/heads/one\n")?;
+        assert_eq!(identity(), unbound);
+        fs::write(
+            root.path().join("pnpm-workspace.yaml"),
+            "gitBranchLockfile: true\n",
+        )?;
+        let branch = identity();
+        assert_ne!(branch, unbound);
+        fs::write(&head, "ref: refs/heads/two\n")?;
+        assert_ne!(branch, identity());
         Ok(())
     }
 

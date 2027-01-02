@@ -1,3 +1,4 @@
+import { isPnpmBranchLockfile } from "./pnpm-branch-lockfile";
 import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -76,9 +77,13 @@ const ANALYSIS_AUXILIARY_BASENAMES = new Set([
   "npm-shrinkwrap.json",
 ]);
 
+function isSharedMetadataName(basename: string): boolean {
+  return ANALYSIS_AUXILIARY_BASENAMES.has(basename) || isPnpmBranchLockfile(basename);
+}
+
 function isAnalysisAuxiliaryPath(relativePath: string): boolean {
   const basename = path.basename(relativePath);
-  return ANALYSIS_AUXILIARY_BASENAMES.has(basename)
+  return isSharedMetadataName(basename)
     || isTypeScriptConfigPath(relativePath)
     || isStyleFile(relativePath)
     || isMetadataConfig(basename);

@@ -3,7 +3,7 @@ import { percentDecoded } from "./percent-encoding";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
-import { detectManager, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
+import { detectManager, isManagerEvidence, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, withParentDirectories, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
 import { parseYarnLock } from "./yarn-lockfile";
@@ -926,22 +926,17 @@ async function repositoryIdentity(
   return stableId("repository", { identity: "relative-package-manifests", manifests });
 }
 
-/** The lockfiles that leave the package manager of a workspace open, and the one that it does not read. */
-function managerIssues({ ambiguousLockfiles, conflict, unreadLockfile }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
-  if (unreadLockfile !== null) {
-    return [{
-      code: "web.lockfile_unsupported",
-      path: normalizeRelative(path.join(workspaceRoot, unreadLockfile)),
-      reason: `npm 12 and later do not read ${unreadLockfile}; rename it to package-lock.json for exact package versions`,
-    }];
-  }
+/** The lockfiles that leave the package manager of a workspace open, and the ones that it does not read. */
+function managerIssues({ ambiguousLockfiles, conflict, unread }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
   const where = workspaceRoot === "." ? "across lockfiles" : `in workspace ${workspaceRoot}`;
   const cause = conflict ?? `package manager is ambiguous ${where}: ${ambiguousLockfiles.join(", ")}`;
-  return ambiguousLockfiles.map((file) => ({
-    code: "web.package_manager_ambiguous",
-    path: normalizeRelative(path.join(workspaceRoot, file)),
-    reason: `${cause}; no lockfile was selected`,
-  }));
+  const issuesOf = (code: WorkspaceIssue["code"], files: readonly string[], reason: string) => (
+    files.map((file) => ({ code, path: normalizeRelative(path.join(workspaceRoot, file)), reason }))
+  );
+  return [
+    ...issuesOf("web.package_manager_ambiguous", ambiguousLockfiles, `${cause}; no lockfile was selected`),
+    ...issuesOf("web.lockfile_unsupported", unread.files, unread.reason),
+  ];
 }
 
 function compareLockInstances(left: LockInstance, right: LockInstance): number {
@@ -2111,7 +2106,9 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   const scopeManifests = (scopeRoot: string): ScopeManifests => new Map((packagesByScope.get(scopeRoot) ?? [])
     .map(([relative]) => [normalizeRelative(path.relative(scopeRoot, relative)), manifestLoads.get(relative)?.manifest ?? null]));
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
-  const rootDetection = await detectManager(root, rootManifest, relativeFiles);
+  const evidence = Map.groupBy([...relativeFiles].filter((file) => isManagerEvidence(path.posix.basename(file))), path.posix.dirname);
+  const evidenceIn = (directory: string): Set<string> => new Set((evidence.get(directory) ?? []).map((file) => path.posix.basename(file)));
+  const rootDetection = await detectManager(root, ".", rootManifest, evidenceIn("."));
   const { manager, lockfile } = rootDetection;
   issues.push(...managerIssues(rootDetection, "."));
   if (lockfile === "bun.lockb") {
@@ -2169,9 +2166,8 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       scopes.push(rootScope);
       continue;
     }
-    const scopeFiles = scopeLockFiles(relativeFiles, workspaceRoot);
     const scopeManifest = manifestLoads.get(workspaceRoot)?.manifest ?? null;
-    const detected = await detectManager(path.join(root, workspaceRoot), scopeManifest, scopeFiles);
+    const detected = await detectManager(root, workspaceRoot, scopeManifest, evidenceIn(workspaceRoot));
     const scopeIssuesPath = (value: string): string => normalizeRelative(path.join(workspaceRoot, value));
     issues.push(...managerIssues(detected, workspaceRoot));
     if (detected.lockfile === "bun.lockb") {
@@ -2359,15 +2355,6 @@ export function packageProperties(record: PackageRecord, manager: string): Recor
     locator: record.locator,
     workspace: true,
   };
-}
-
-function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: string): Set<string> {
-  const scopeFiles = new Set<string>();
-  const prefix = `${workspaceRoot}/`;
-  for (const lockName of LOCKFILE_MANAGERS.keys()) {
-    if (relativeFiles.has(`${prefix}${lockName}`)) scopeFiles.add(lockName);
-  }
-  return scopeFiles;
 }
 
 const workspaceScopeIndex = new WeakMap<Workspace, Map<string, WorkspaceScope>>();

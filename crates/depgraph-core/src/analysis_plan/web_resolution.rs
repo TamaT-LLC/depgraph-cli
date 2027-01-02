@@ -3,8 +3,8 @@
 use super::web_project_files::{FileLists, ProjectFiles, declared_path, referenced_configs};
 use super::{
     AnalysisAdapter, AnalysisDependencyResolution, AnalysisUnit, FileKind, MAX_MANIFEST_BYTES,
-    REPOSITORY_ROOT, WebResolutionContext, is_within, join_relative, most_specific_executable,
-    parent_directory, read_bounded, web_import_package_name,
+    REPOSITORY_ROOT, WebResolutionContext, is_pnpm_branch_lockfile, is_within, join_relative,
+    most_specific_executable, parent_directory, read_bounded, web_import_package_name,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -120,17 +120,19 @@ impl WebInputs {
             projects: BTreeMap::new(),
         };
         let mut locked = BTreeMap::new();
+        // The worker picks the lockfile of the current branch. Any of them tells what is external.
+        let mut pnpm_locked = BTreeMap::<_, BTreeSet<_>>::new();
         for path in files.keys() {
             let name = path.rsplit('/').next().unwrap_or(path);
             if matches!(name, "tsconfig.json" | "jsconfig.json") {
                 project_groups.insert(path.clone(), projects.load_group(path)?);
             }
-            if name == "pnpm-lock.yaml" || name == "pnpm-lock.yml" {
+            if matches!(name, "pnpm-lock.yaml" | "pnpm-lock.yml") || is_pnpm_branch_lockfile(name) {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
-                locked.insert(
-                    parent_directory(path).to_owned(),
-                    pnpm_packages(&String::from_utf8_lossy(&bytes)),
-                );
+                pnpm_locked
+                    .entry(parent_directory(path).to_owned())
+                    .or_default()
+                    .extend(pnpm_packages(&String::from_utf8_lossy(&bytes)));
             } else if matches!(name, "package-lock.json" | "npm-shrinkwrap.json") {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
                 if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
@@ -153,6 +155,7 @@ impl WebInputs {
                 }
             }
         }
+        locked.extend(pnpm_locked);
         lockfiles::add_yarn_and_bun(root, files, &mut locked);
         Ok(Self {
             project_groups,

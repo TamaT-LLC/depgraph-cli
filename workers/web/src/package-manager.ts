@@ -1,5 +1,6 @@
 import path from "node:path";
 import { readJson } from "./fs";
+import { findPnpmLockfile, isPnpmBranchLockfile, NONE_UNREAD, type UnreadLockfiles } from "./pnpm-branch-lockfile";
 import { npmReadsShrinkwrap } from "./npm-shrinkwrap";
 import { isJsonObject } from "./static-jsonc";
 
@@ -25,8 +26,8 @@ export interface ManagerDetection {
   ambiguousLockfiles: string[];
   /** Why the manifest itself does not settle it, or null when only the lockfiles disagree. */
   conflict: string | null;
-  /** The lockfile of the manager that its declared version no longer reads. */
-  unreadLockfile: string | null;
+  /** The lockfiles of the manager that it does not read. */
+  unread: UnreadLockfiles;
 }
 
 interface PresentLockfile {
@@ -34,11 +35,22 @@ interface PresentLockfile {
   lockfile: string;
 }
 
-function presentLockfiles(files: ReadonlySet<string>): PresentLockfile[] {
-  return MANAGER_LOCKFILES.flatMap(([manager, lockfiles]) => {
+/** One lockfile of each manager. `pnpmLockfiles` has the one that pnpm reads, or those that it does not, which still tell the manager. */
+function presentLockfiles(files: ReadonlySet<string>, pnpmLockfiles: readonly string[]): PresentLockfile[] {
+  const others = MANAGER_LOCKFILES.filter(([manager]) => manager !== "pnpm");
+  return [["pnpm", pnpmLockfiles] as const, ...others].flatMap(([manager, lockfiles]) => {
     const lockfile = lockfiles.find((file) => files.has(file));
     return lockfile === undefined ? [] : [{ manager, lockfile }];
   });
+}
+
+/** Whether the directory has a file that tells which package manager is used there, or which lockfile. */
+export function isManagerEvidence(name: string): boolean {
+  return LOCKFILE_MANAGERS.has(name) || isPnpmWorkspaceFile(name) || isPnpmBranchLockfile(name);
+}
+
+function isPnpmWorkspaceFile(name: string): boolean {
+  return name === "pnpm-workspace.yaml" || name === "pnpm-workspace.yml";
 }
 
 function isSupported(name: unknown): name is string {
@@ -67,7 +79,7 @@ function engineManagers(manifest: Record<string, unknown> | null): DeclaredManag
 
 function settled(manager: string, present: readonly PresentLockfile[]): ManagerDetection {
   const lockfile = present.find((entry) => entry.manager === manager)?.lockfile;
-  return { manager, lockfile: lockfile ?? null, ambiguousLockfiles: [], conflict: null, unreadLockfile: null };
+  return { manager, lockfile: lockfile ?? null, ambiguousLockfiles: [], conflict: null, unread: NONE_UNREAD };
 }
 
 function unsettled(candidates: readonly PresentLockfile[], conflict: string | null): ManagerDetection {
@@ -76,7 +88,7 @@ function unsettled(candidates: readonly PresentLockfile[], conflict: string | nu
     lockfile: null,
     ambiguousLockfiles: candidates.map((entry) => entry.lockfile).sort(),
     conflict,
-    unreadLockfile: null,
+    unread: NONE_UNREAD,
   };
 }
 
@@ -90,9 +102,10 @@ function declaredManagers(pinned: string | null, engines: readonly string[]): re
   return engines.includes(pinned) ? [pinned] : [pinned, ...engines];
 }
 
-function undeclaredManager(engines: readonly string[], present: readonly PresentLockfile[]): ManagerDetection {
+/** `expected` has the managers to assume without a lockfile, the one that wins first. */
+function undeclaredManager(expected: readonly string[], present: readonly PresentLockfile[]): ManagerDetection {
   if (present.length > 1) return unsettled(present, null);
-  const [manager] = [...present.map((entry) => entry.manager), ...engines, "npm"];
+  const [manager] = [...present.map((entry) => entry.manager), ...expected];
   return settled(manager!, present);
 }
 
@@ -101,11 +114,16 @@ function undeclaredManager(engines: readonly string[], present: readonly Present
  * the tools differ in which of the two they prefer: when they name different
  * managers and more than one of those has a lockfile, none is taken.
  */
-function chooseManager(pinned: string | null, engines: readonly string[], present: readonly PresentLockfile[]): ManagerDetection {
+function chooseManager(
+  pinned: string | null,
+  engines: readonly string[],
+  present: readonly PresentLockfile[],
+  assumed: string,
+): ManagerDetection {
   const names = declaredManagers(pinned, engines);
   const locked = present.filter((entry) => names.includes(entry.manager));
   if (locked.length === 1) return settled(locked[0]!.manager, present);
-  if (pinned === null) return undeclaredManager(engines, present);
+  if (pinned === null) return undeclaredManager([...engines, assumed], present);
   if (locked.length === 0) return settled(pinned, present);
   return unsettled(locked, `packageManager names ${pinned}, but devEngines.packageManager names ${engines.join(", ")}`);
 }
@@ -137,7 +155,9 @@ async function withComparedNpmLocks(root: string, detection: ManagerDetection, f
 /** The detection for an npm that reads `package-lock.json` only. */
 function withoutShrinkwrap(detection: ManagerDetection, files: ReadonlySet<string>): ManagerDetection {
   if (files.has("package-lock.json")) return { ...detection, lockfile: "package-lock.json" };
-  return { ...detection, lockfile: null, unreadLockfile: detection.lockfile };
+  if (detection.lockfile === null) return detection;
+  const reason = `npm 12 and later do not read ${detection.lockfile}; rename it to package-lock.json for exact package versions`;
+  return { ...detection, lockfile: null, unread: { files: [detection.lockfile], reason } };
 }
 
 /** Settles which of npm's two lockfiles the declared version reads. */
@@ -151,14 +171,26 @@ async function withNpmLockfile(
   return readsShrinkwrap === false ? withoutShrinkwrap(detection, files) : withComparedNpmLocks(root, detection, files);
 }
 
-/** The package manager of the workspace in `root`, whose directory has `files`, and its lockfile. */
+function assumedManager(files: ReadonlySet<string>): string {
+  return [...files].some(isPnpmWorkspaceFile) ? "pnpm" : "npm";
+}
+
+function namesOf(declared: readonly DeclaredManager[]): string[] {
+  return [...new Set(declared.map((entry) => entry.name))];
+}
+
+/** The package manager of the workspace in a directory of the repository, which has `files`, and its lockfile. */
 export async function detectManager(
-  root: string,
+  repository: string,
+  directory: string,
   manifest: Record<string, unknown> | null,
   files: ReadonlySet<string>,
 ): Promise<ManagerDetection> {
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
-  const detection = chooseManager(pinned[0]?.name ?? null, [...new Set(engines.map((entry) => entry.name))], presentLockfiles(files));
-  return withNpmLockfile(root, detection, files, npmReadsShrinkwrap([npmVersions(pinned), npmVersions(engines)]));
+  const { lockfile, unread } = await findPnpmLockfile(repository, directory, files);
+  const present = presentLockfiles(files, lockfile === null ? unread.files : [lockfile]);
+  const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), present, assumedManager(files));
+  if (detection.manager === "pnpm") return { ...detection, lockfile, unread };
+  return withNpmLockfile(path.join(repository, directory), detection, files, npmReadsShrinkwrap([npmVersions(pinned), npmVersions(engines)]));
 }
