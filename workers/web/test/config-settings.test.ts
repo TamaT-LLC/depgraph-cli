@@ -45,6 +45,9 @@ const stated = {
   "a function beside the options of a plugin": 'export default withPlugin(async (phase) => ({ basePath: "/docs" }), { org: "x" });',
   "defaults below the earlier config": 'let config = { basePath: "/docs" }; config = { basePath: "/no", ...config }; export default config;',
   "the default export of a compiled module": 'Object.defineProperty(exports, "__esModule", { value: true }); const config = { basePath: "/docs" }; exports.default = config;',
+  "a fallback to an empty object": 'const config = { basePath: "/docs" }; module.exports = withPlugin(config || {});',
+  "a list of plugins in a variable": 'const plugins = [withA]; export default withPlugins(plugins, { basePath: "/docs" });',
+  "a method whose type has an object": 'export default async () => { const config = { basePath: "/docs", async headers(): Promise<{ source: string; }[]> { return []; } }; return config; };',
   "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
 };
 
@@ -69,6 +72,8 @@ test("knows which settings only running the config can tell", () => {
     'export default (phase) => { const config = {}; if (phase) return config; config.basePath = "/docs"; return config; }',
     'const defaults = { basePath: "/docs" }; const withDefaults = (c) => ({ ...defaults, ...c }); export default withDefaults({ output: "export" });',
     'const config = { output: "standalone" }; export default withPlugin(config, { basePath: "/assets" });',
+    'function withAdmin(config) { config.basePath = "/admin"; return config; } export default () => { const config = { basePath: "/docs" }; return config; };',
+    'const withDocs = (options) => (config) => ({ ...config, basePath: "/docs" }); export default withDocs({})({ basePath: "/old" });',
     'const withDocs = (config) => ({ ...config, basePath: "/docs" }); export default withDocs({ output: "export" });',
     'if (process.env.CI) { module.exports = { basePath: "/ci" }; } else { module.exports = { basePath: "/docs" }; }',
     'const config = {}; if (isProduction) config.basePath = "/docs"; export default config;',
@@ -106,6 +111,8 @@ test("says when a part of the config is in another file", () => {
     'import base from "./base"; export default base;',
     'import base from "./base"; export default { ...base, output: "export" };',
     "module.exports = createConfig();",
+    'import { createConfig } from "./create"; export default createConfig(true);',
+    'import base from "./base"; const withBase = (c) => ({ ...base, ...c }); export default withBase({ output: "export" });',
     'import base from "./base"; export default Object.assign({}, base);',
     'import base from "./base"; export default deepmerge(base, { output: "export" });',
     'export default { [key]: "/docs" };',
