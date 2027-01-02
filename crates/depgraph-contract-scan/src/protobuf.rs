@@ -2826,7 +2826,6 @@ mod tests {
         CROSS_LANGUAGE_COMPLETENESS_PROPERTY, CrossLanguageCapabilityStatus,
         CrossLanguageCompletenessLedger, ResolutionStatus, validate_cross_language_adapter_delta,
     };
-    use prost::Message as _;
     use prost_types::{
         DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
         MessageOptions, MethodDescriptorProto, ServiceDescriptorProto, SourceCodeInfo,

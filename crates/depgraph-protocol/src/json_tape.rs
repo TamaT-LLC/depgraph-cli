@@ -235,7 +235,7 @@ pub fn plain_length(text: &[u8]) -> usize {
     let mut length = 0;
     // Testing a whole block without leaving early lets the compiler use
     // vector instructions.
-    for block in text.chunks_exact(32) {
+    for block in text.as_chunks::<32>().0 {
         if block
             .iter()
             .fold(false, |found, byte| found | is_special(byte))

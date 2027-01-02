@@ -21,7 +21,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 pub(crate) const TOOLCHAIN_SELECTION_CONTRACT: &str = "installed-verified-rust-toolchain-v1";
 pub(crate) const TOOLCHAIN_REMEDIATION: &str =
-    "rustup toolchain install 1.93.1 --profile minimal --component rust-src";
+    "rustup toolchain install 1.101.0 --profile minimal --component rust-src";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolchainSelectionKind {
@@ -980,7 +980,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\n[ \"$PWD\" != {:?} ] || exit 10\n[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || exit 11\n[ \"$CARGO_NET_OFFLINE\" = true ] || exit 12\n[ -z \"$RUSTUP_TOOLCHAIN\" ] || exit 13\ncase \"$HOME$CARGO_HOME$TMPDIR$RUSTUP_HOME\" in *{:?}*) exit 14;; esac\nprintf '{} 1.93.1 (test)\\nrelease: 1.93.1\\ncommit-hash: {}\\nhost: test-host\\n'\n",
+                    "#!/bin/sh\n[ \"$PWD\" != {:?} ] || exit 10\n[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || exit 11\n[ \"$CARGO_NET_OFFLINE\" = true ] || exit 12\n[ -z \"$RUSTUP_TOOLCHAIN\" ] || exit 13\ncase \"$HOME$CARGO_HOME$TMPDIR$RUSTUP_HOME\" in *{:?}*) exit 14;; esac\nprintf '{} 1.101.0 (test)\\nrelease: 1.101.0\\ncommit-hash: {}\\nhost: test-host\\n'\n",
                     root,
                     root,
                     name,
@@ -1026,7 +1026,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\nprintf '{} 1.93.1 (test)\\nrelease: 1.93.1\\ncommit-hash: {}\\nhost: test-host\\n'\n",
+                    "#!/bin/sh\nprintf '{} 1.101.0 (test)\\nrelease: 1.101.0\\ncommit-hash: {}\\nhost: test-host\\n'\n",
                     name, commit,
                 ),
             )
@@ -1068,7 +1068,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\nprintf '{} 1.93.1 (test)\\nrelease: 1.93.1\\ncommit-hash: {}\\nhost: test-host\\n'\n",
+                    "#!/bin/sh\nprintf '{} 1.101.0 (test)\\nrelease: 1.101.0\\ncommit-hash: {}\\nhost: test-host\\n'\n",
                     name, commit,
                 ),
             )
@@ -1140,7 +1140,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\nprintf '{} 1.93.1 (test)\\nrelease: 1.93.1\\ncommit-hash: {}\\nhost: test-host\\n'\n",
+                    "#!/bin/sh\nprintf '{} 1.101.0 (test)\\nrelease: 1.101.0\\ncommit-hash: {}\\nhost: test-host\\n'\n",
                     name, commit,
                 ),
             )
