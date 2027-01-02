@@ -1914,3 +1914,19 @@ func TestGoWorkWithoutGoDirectiveRejectsNewerMembers(t *testing.T) {
 		t.Fatalf("completeness = %v, diagnostics = %+v", result.Coverage.Completeness, result.Diagnostics)
 	}
 }
+
+func TestIndirectRequirementsHaveAReason(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module myapp\n\ngo 1.26\n\nrequire example.test/direct v1.0.0\n\nrequire example.test/indirect v1.0.0 // indirect\n")
+	writeTestFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() {}\n")
+	result, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for specifier, want := range map[string]string{"example.test/direct": "", "example.test/indirect": "go_indirect_requirement"} {
+		site := findSite(result.Sites, "module_requirement", specifier)
+		if site == nil || site.Reason != want || site.ResolutionStatus != "external" {
+			t.Fatalf("site of %s = %+v, want reason %q", specifier, site, want)
+		}
+	}
+}

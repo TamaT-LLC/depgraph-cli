@@ -2135,6 +2135,9 @@ func (s *scannerState) addModuleRequirements(modules []Module, work WorkFile, mo
 				ResolutionStatus: status, TargetIDs: targetIDs, ProfileID: s.profile.ID,
 				Condition: AlwaysCondition(), Precision: "exact", Evidence: evidence,
 			}
+			if requirement.Indirect {
+				site.Reason = indirectRequirementReason
+			}
 			s.addSiteWithEdges(site, "depends_on")
 		}
 	}
@@ -3516,6 +3519,10 @@ func findReplacement(replacements map[string]Replacement, requirement Requiremen
 	replacement, ok := replacements[requirement.Path+"@"]
 	return replacement, ok
 }
+
+// indirectRequirementReason marks a requirement with an "// indirect" comment. No
+// package of the module has to be imported here. depgraph-core reads this value.
+const indirectRequirementReason = "go_indirect_requirement"
 
 func sourceEvidence(path string, startLine, startColumn, endLine, endColumn int, snippet string) []Evidence {
 	return []Evidence{{

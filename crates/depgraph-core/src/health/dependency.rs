@@ -25,6 +25,9 @@ use crate::analysis_plan::web_import_package_name;
 /// Every reason in the Web worker's `LOCKFILE_IMPORTER_REASONS` starts with this.
 const LOCKFILE_IMPORTER_REASON_PREFIX: &str = "package_instance_from_lockfile_";
 
+/// The reason that the Go worker gives a `require` with an `// indirect` comment.
+const GO_INDIRECT_REQUIREMENT_REASON: &str = "go_indirect_requirement";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestIdentity {
     pub path: String,
@@ -229,7 +232,10 @@ pub(crate) fn analyze_dependencies_with_budget(
             budget,
             &mut is_cancelled,
         )?;
-        if !used_from_production && !used_from_test {
+        // `go mod tidy` adds an indirect requirement because a dependency needs it,
+        // so a missing import does not make it unused.
+        let usage_expected = site.reason.as_deref() != Some(GO_INDIRECT_REQUIREMENT_REASON);
+        if usage_expected && !used_from_production && !used_from_test {
             push_finding(
                 &mut findings,
                 &mut finding_ids,
@@ -1783,6 +1789,62 @@ mod tests {
             target_ids: vec![target.to_owned()],
             reason: None,
         }
+    }
+
+    #[test]
+    fn go_indirect_requirements_are_not_unused() {
+        let requirement = |path: &str, reason: Option<&str>| SiteRecord {
+            reason: reason.map(str::to_owned),
+            ..ecosystem_site(
+                &format!("site:{path}"),
+                "go:app",
+                "module_requirement",
+                "profile:go",
+                path,
+                &format!("go:{path}"),
+                json!({}),
+            )
+        };
+        let mut snapshot = ecosystem_graph(
+            ecosystem_profile("profile:go", "go"),
+            vec![ecosystem_package(
+                "go:app",
+                "example.com/app",
+                "go.mod",
+                "go",
+            )],
+            vec![
+                requirement("example.net/direct", None),
+                requirement("example.net/indirect", Some("go_indirect_requirement")),
+            ],
+            Vec::new(),
+        );
+        for path in ["example.net/direct", "example.net/indirect"] {
+            snapshot.nodes.push(NodeRecord {
+                id: format!("go:{path}"),
+                kind: "external_system".to_owned(),
+                locator: format!("gomod:{path}@v1.0.0"),
+                display_name: path.to_owned(),
+                properties: json!({"language": "go", "requested_module_path": path}),
+            });
+        }
+        let manifest = ManifestIdentity {
+            path: "go.mod".to_owned(),
+            digest: "sha256:go".to_owned(),
+            declared: BTreeSet::from([
+                "example.net/direct".to_owned(),
+                "example.net/indirect".to_owned(),
+            ]),
+            drifted: false,
+        };
+        let reasons = analyze_dependencies(&snapshot, &[manifest])
+            .into_iter()
+            .map(|finding| finding.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            ["declared dependency has no graph usage edges: example.net/direct"]
+        );
     }
 
     fn ecosystem_usage_edge(id: &str, source: &str, target: &str, profile_id: &str) -> EdgeRecord {

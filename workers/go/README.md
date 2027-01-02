@@ -120,7 +120,8 @@ complete before the semantic profile can claim `semantic-complete`.
 
 - `go.work` membership and workspace-level replacements; one member resolves an
   import of another without a `require`, as the Go command does
-- `go.mod` module, require, and local/remote replace directives
+- `go.mod` module, require, and local/remote replace directives; the site of a
+  requirement with an `// indirect` comment has the reason `go_indirect_requirement`
 - `go.mod` tool directives, as `side_effect_import` sites of the module, which is
   what a blank import in a `tools.go` file gives its file
 - `go.mod` ignore directives, as the `ignored_directories` property of the module;
