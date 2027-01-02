@@ -151,24 +151,37 @@ test("npm lockfiles that differ give no version when the npm version is not know
   }
   const reformatted = { "npm-shrinkwrap.json": JSON.stringify(JSON.parse(NPM_LOCK), null, 2) };
   assert.deepEqual(await detect(context, {}, { ...reformatted, ...npm }), { manager: "npm", versions: ["2.1.2"], issues: [], reasons: [] });
+  const marked = { "npm-shrinkwrap.json": `\uFEFF${NPM_LOCK}` };
+  assert.deepEqual((await detect(context, {}, { ...marked, ...npm })).versions, ["2.1.2"]);
   assert.deepEqual((await detect(context, {}, shrinkwrap)).versions, ["2.0.0"]);
+  const broken = await detect(context, {}, { ...shrinkwrap, "package-lock.json": "<<<<<<< HEAD" });
+  assert.deepEqual(broken.versions, ["2.0.0"]);
+  assert.deepEqual(broken.issues, [["web.lockfile_invalid", "package-lock.json"]]);
 });
 
 test("an npm-shrinkwrap.json that npm 12 does not read is reported", async (context) => {
-  const result = await detect(context, { packageManager: "npm@12.2.3" }, shrinkwrap);
-  assert.deepEqual(result.versions, []);
-  assert.deepEqual(result.issues, [["web.lockfile_unsupported", "npm-shrinkwrap.json"]]);
+  const engine = { devEngines: { packageManager: { name: "npm", version: "^12.0.0" } } };
+  for (const result of [
+    await detect(context, { packageManager: "npm@12.2.3" }, shrinkwrap),
+    await detect(context, engine, { ...shrinkwrap, ...pnpm }),
+  ]) {
+    assert.equal(result.manager, "npm");
+    assert.deepEqual(result.versions, []);
+    assert.deepEqual(result.issues, [["web.lockfile_unsupported", "npm-shrinkwrap.json"]]);
+  }
 });
 
 test("a range tells whether npm reads npm-shrinkwrap.json only when all its versions agree", () => {
   const verdicts = {
-    true: ["11.21.3", "^11.0.0", "~10.2", "=9", "v8.0.0", "<12", "< 12.0.0", "<=11.9", ">=10 <12", "10.x || ^11", "11.*"],
-    false: ["12.2.3", "^12.0.0", ">=12", "> 12.1", "12.x || ^13", ">=12.0.0 <14", "12.0.0-pre.1"],
-    null: ["*", "", "latest", ">=10", "<13", "<12.5.0", "<=12", "^11 || ^12", "10 - 12"],
+    true: ["11.21.3", "^11.0.0", "~10.2", "=9", "v8.0.0", "<12", "< 12.0.0", "<=11.9", ">=10 <12", "10.x || ^11", "11.*", "10 - 11", "<12.0.0-0", "<12.x"],
+    false: ["12.2.3", "^12.0.0", ">=12", "> 12.1", "12.x || ^13", ">=12.0.0 <14", "12.0.0-pre.1", ">11", ">11.x", "12 - 13"],
+    null: ["*", "", "latest", ">=10", ">11.0.0", "<13", "<12.5.0", "<=12", "^11 || ^12", "10 - 12"],
   };
   for (const [verdict, ranges] of Object.entries(verdicts)) {
     for (const range of ranges) assert.equal(String(npmReadsShrinkwrap([range])), verdict, range);
   }
   assert.equal(npmReadsShrinkwrap([]), null);
   assert.equal(npmReadsShrinkwrap([undefined]), null);
+  assert.equal(npmReadsShrinkwrap(["11.6.0", ">=10", undefined]), true);
+  assert.equal(npmReadsShrinkwrap(["11.6.0", "^12.0.0"]), null);
 });

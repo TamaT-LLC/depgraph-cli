@@ -1,5 +1,4 @@
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { readUtf8 } from "./fs";
 import { npmReadsShrinkwrap } from "./npm-shrinkwrap";
 import { isJsonObject } from "./static-jsonc";
@@ -112,20 +111,21 @@ function chooseManager(pinned: string | null, engines: readonly string[], presen
   return unsettled(locked, `packageManager names ${pinned}, but devEngines.packageManager names ${engines.join(", ")}`);
 }
 
-async function lockContent(root: string, lockfile: string): Promise<unknown> {
+/** The lockfile without its formatting, or null when it is not valid JSON, which has its own diagnostic. */
+async function lockContent(root: string, lockfile: string): Promise<string | null> {
   const source = await readUtf8(root, path.join(root, lockfile));
   try {
-    return JSON.parse(source ?? "");
+    return JSON.stringify(JSON.parse((source ?? "").replace(/^\uFEFF/u, "")));
   } catch {
-    return source;
+    return null;
   }
 }
 
 /** Takes neither of npm's two lockfiles when they differ and the npm version that picks one is not known. */
 async function withComparedNpmLocks(root: string, detection: ManagerDetection, files: ReadonlySet<string>): Promise<ManagerDetection> {
   if (!NPM_LOCKFILES.every((lockfile) => files.has(lockfile))) return detection;
-  const [shrinkwrap, packageLock] = await Promise.all(NPM_LOCKFILES.map((lockfile) => lockContent(root, lockfile)));
-  if (isDeepStrictEqual(shrinkwrap, packageLock)) return detection;
+  const contents = await Promise.all(NPM_LOCKFILES.map((lockfile) => lockContent(root, lockfile)));
+  if (contents.includes(null) || contents[0] === contents[1]) return detection;
   return {
     ...detection,
     lockfile: null,
@@ -134,13 +134,10 @@ async function withComparedNpmLocks(root: string, detection: ManagerDetection, f
   };
 }
 
-function withUnreadShrinkwrap(detection: ManagerDetection, files: ReadonlySet<string>): ManagerDetection {
-  const isUnread = detection.lockfile === null && files.has("npm-shrinkwrap.json");
-  return isUnread ? { ...detection, unreadLockfile: "npm-shrinkwrap.json" } : detection;
-}
-
-function withoutShrinkwrap(files: ReadonlySet<string>): ReadonlySet<string> {
-  return new Set([...files].filter((file) => file !== "npm-shrinkwrap.json"));
+/** The detection for an npm that reads `package-lock.json` only. */
+function withoutShrinkwrap(detection: ManagerDetection, files: ReadonlySet<string>): ManagerDetection {
+  if (files.has("package-lock.json")) return { ...detection, lockfile: "package-lock.json" };
+  return { ...detection, lockfile: null, unreadLockfile: detection.lockfile };
 }
 
 /** Settles which of npm's two lockfiles the declared version reads. */
@@ -151,7 +148,7 @@ async function withNpmLockfile(
   readsShrinkwrap: boolean | null,
 ): Promise<ManagerDetection> {
   if (detection.manager !== "npm" || readsShrinkwrap === true) return detection;
-  return readsShrinkwrap === false ? withUnreadShrinkwrap(detection, files) : withComparedNpmLocks(root, detection, files);
+  return readsShrinkwrap === false ? withoutShrinkwrap(detection, files) : withComparedNpmLocks(root, detection, files);
 }
 
 /** The package manager of the workspace in `root`, whose directory has `files`, and its lockfile. */
@@ -163,8 +160,6 @@ export async function detectManager(
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
   const npmVersions = [...pinned, ...engines].filter((entry) => entry.name === "npm").map((entry) => entry.version);
-  const readsShrinkwrap = npmReadsShrinkwrap(npmVersions);
-  const present = presentLockfiles(readsShrinkwrap === false ? withoutShrinkwrap(files) : files);
-  const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), present);
-  return withNpmLockfile(root, detection, files, readsShrinkwrap);
+  const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), presentLockfiles(files));
+  return withNpmLockfile(root, detection, files, npmReadsShrinkwrap(npmVersions));
 }
