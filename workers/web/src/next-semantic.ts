@@ -32,7 +32,7 @@ import {
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
 import { stableId } from "./ids";
-import { componentTags, fileComponents, jsxTagRoot, type FileComponent } from "./next-render-sources";
+import { renderingTags, fileComponents, jsxTagRoot, type FileComponent } from "./next-render-sources";
 import { visit } from "./tanstack-ast";
 import { compareRouteSource, type RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
@@ -847,10 +847,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     target.kind === "definition" && definitions.has(target.key) && !canBeComponent(target.key)
   ));
   const entryPaths = new Set(repositoryRoutes.map(({ entry }) => entry.relativeFile));
-  const renderingFiles = new Set([
-    ...contexts.filter(({ components }) => components.length === 1).map(({ entry }) => entry.relativeFile),
-    ...input.componentFiles.filter((file) => !entryPaths.has(file)),
-  ]);
+  const singleComponentContexts = contexts.filter(({ components }) => components.length === 1);
+  const otherFiles = input.componentFiles.filter((file) => !entryPaths.has(file));
+  const renderingFiles = new Set([...singleComponentContexts.map(({ entry }) => entry.relativeFile), ...otherFiles]);
   const renderedNamesByPath = new Map<string, ReadonlySet<string | null>>();
   // The loop below reports a relative import without a target, but no import by alias or package name.
   for (const site of input.dependencies.sites) {
@@ -859,7 +858,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     if (site.localName === null || site.moduleSpecifier === null || site.moduleSpecifier.startsWith(".") || !leadsToUnlinkedDefinition(site)) continue;
     const { relativePath, startOffset, endOffset } = site.evidence;
     const source = input.sources.get(relativePath) ?? "";
-    const renderedNames = renderedNamesByPath.get(relativePath) ?? new Set(componentTags(metadataOfSite.sourceFile).map(jsxTagRoot));
+    const renderedNames = renderedNamesByPath.get(relativePath) ?? new Set(renderingTags(metadataOfSite.sourceFile).map(jsxTagRoot));
     renderedNamesByPath.set(relativePath, renderedNames);
     if (!renderedNames.has(site.localName)) continue;
     addDiagnostic({
@@ -881,9 +880,12 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
       : "next-react-component";
     return componentFor(key, entryKind, routeContext?.routerKind ?? sourceKind);
   };
-  const importedKeys = new Set(input.dependencies.sites
-    .filter(({ localName }) => localName !== null)
-    .flatMap(({ targets }) => targets.flatMap((target) => (target.kind === "definition" ? [target.key] : []))));
+  const importedKeys = new Set<string>();
+  const importedNames = new Map<string, Array<string | null>>();
+  for (const { localName, targets, evidence: { relativePath } } of input.dependencies.sites.filter((site) => site.localName !== null)) {
+    for (const target of targets) if (target.kind === "definition") importedKeys.add(target.key);
+    appendGroupedItem(importedNames, relativePath, localName);
+  }
   /** The nodes of a component: one for each route that has it, and one for the files that import it. */
   const sourceComponents = (key: string): GraphNode[] => {
     const ofRoutes = entryComponents.get(key) ?? [];
@@ -892,8 +894,7 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   };
   /** A function without a name, such as that in `memo(() => <Menu />)`, has no identity that a node could have. */
   const reportUnlinkedComponent = (relativePath: string, { sourceFile }: SourceMetadata, tags: readonly JsxTagNameExpression[]): void => {
-    const importedNames = new Set(input.dependencies.sites.filter(({ evidence: { relativePath: file } }) => file === relativePath).map(({ localName }) => localName));
-    const tag = tags.find((candidate) => importedNames.has(jsxTagRoot(candidate)));
+    const tag = tags.find((candidate) => importedNames.get(relativePath)?.includes(jsxTagRoot(candidate)));
     if (!tag) return;
     const span = spanFor(input.sources.get(relativePath) ?? "", tag.getStart(sourceFile), tag.getEnd());
     addDiagnostic({
@@ -909,17 +910,17 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
   const renderSources = (relativePath: string): RenderSource[] => {
     const fileMetadata = metadataFor(relativePath);
     if (!fileMetadata) return [];
-    return fileComponents(fileMetadata.sourceFile, definitionsByPath.get(relativePath) ?? [], exportedDefinitionKeys(relativePath, "default"))
+    return fileComponents(fileMetadata.sourceFile, definitionsByPath.get(relativePath) ?? [], () => exportedDefinitionKeys(relativePath, "default"))
       .flatMap(({ key, tags, ownsCall }) => {
         const sources = sourceComponents(key);
         if (sources.length === 0) reportUnlinkedComponent(relativePath, fileMetadata, tags);
         return sources.map((component) => ({ component, relativePath, routerKind: null, tags, ownsCall }));
       });
   };
-  const entrySources = contexts.filter(({ components }) => components.length === 1).flatMap(({ entry, routerKind, components, metadata }): RenderSource[] => (metadata ? [{
-    component: components[0]!, relativePath: entry.relativeFile, routerKind, tags: componentTags(metadata.sourceFile), ownsCall: () => true,
+  const entrySources = singleComponentContexts.flatMap(({ entry, routerKind, components, metadata }): RenderSource[] => (metadata ? [{
+    component: components[0]!, relativePath: entry.relativeFile, routerKind, tags: renderingTags(metadata.sourceFile), ownsCall: () => true,
   }] : []));
-  const otherSources = input.componentFiles.filter((file) => !entryPaths.has(file)).flatMap((relativePath) => renderSources(relativePath));
+  const otherSources = otherFiles.flatMap(renderSources);
   const isFirst = firstTime();
   for (const { component: sourceComponent, relativePath, routerKind, tags, ownsCall } of [...entrySources, ...otherSources]) {
     const source = input.sources.get(relativePath);
@@ -1024,19 +1025,14 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
           for (const target of uniqueTargets) {
             const targetPath = target.properties.source_path;
             if (typeof targetPath !== "string" || !isFirst("boundary", sourceComponent.id, target.id)) continue;
-            // One anchor has one boundary of a component, so a second target of the file gets its tag as the anchor.
-            const anchorFor = (directive: Span): [string, Span] | null => {
-              if (isFirst("directive", sourceComponent.id, targetPath)) return [targetPath, directive];
-              return isFirst("tag", sourceComponent.id, JSON.stringify(useSpan)) ? [relativePath, useSpan] : null;
-            };
             const targetMeta = metadataFor(targetPath);
-            const client = targetMeta?.directives.find((directive) => directive.value === "use client");
-            const server = targetMeta?.directives.find((directive) => directive.value === "use server");
-            const sourceEnvironment = sourceComponent.properties.environment as string;
-            const isIntoClient = client !== undefined && sourceEnvironment !== preferredWebEnvironment("browser");
-            const crossed = isIntoClient ? client : sourceEnvironment === preferredWebEnvironment("browser") ? server : undefined;
-            const anchor = crossed ? anchorFor(crossed.span) : null;
-            if (!crossed || !anchor) continue;
+            const isIntoClient = sourceComponent.properties.environment !== preferredWebEnvironment("browser");
+            const crossed = targetMeta?.directives.find(({ value }) => value === (isIntoClient ? "use client" : "use server"));
+            if (!crossed) continue;
+            // One anchor has one boundary of a component, so a second target of the file gets its tag as the anchor.
+            const isFirstOfFile = isFirst("directive", sourceComponent.id, targetPath);
+            if (!isFirstOfFile && !isFirst("tag", sourceComponent.id, JSON.stringify(useSpan))) continue;
+            const anchor: [string, Span] = isFirstOfFile ? [targetPath, crossed.span] : [relativePath, useSpan];
             const boundaryKind = isIntoClient ? "client_boundary" : "server_boundary";
             addRelation(
               sourceComponent,

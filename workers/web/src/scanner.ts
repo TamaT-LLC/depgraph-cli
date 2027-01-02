@@ -3779,7 +3779,7 @@ export async function scan(
     ...[...nativeTypeScript.frameworkContextSourceFiles].filter(([relativePath]) => frameworkConfigPaths.has(relativePath)),
   ]);
   const tanstackRouteFiles = tanStackRouteFiles([...outputRouteEntries, ...routeHelpers], routeDiscovery.virtualRouteSources, frameworkSourceFiles, ownerForPath);
-  const nextPackages = new Set(routeDiscovery.entries.filter((entry) => entry.framework === "next").map((entry) => owningPackage(workspace, entry.absoluteFile).id));
+  const nextPackages = new Set(routeDiscovery.entries.filter((entry) => entry.framework === "next").map((entry) => ownerForPath(entry.relativeFile).id));
   const nextComponentFiles = [...nativeTypeScript.semanticSourceFiles.keys()].filter((relativePath) => nextPackages.has(ownerForPath(relativePath).id)).sort(compareUtf8);
   // What this scan or unit emits, and what the repository as a whole uses.
   const outputFrameworks = new Set([...outputRouteEntries.map((entry) => entry.framework), ...tanstackRouteFiles.keys(), ...(nextComponentFiles.length > 0 ? ["next" as const] : [])]);
@@ -3816,7 +3816,7 @@ export async function scan(
     emittedFrameworks.add(framework);
   };
   const nextEntries = outputRouteEntries.filter((entry) => entry.framework === "next");
-  if (nextEntries.length > 0 || nextComponentFiles.length > 0) {
+  if (outputFrameworks.has("next")) {
     frameworkAttempted = true;
     if (semanticGraphEmitted && nativeTypeScript.project.definitionGraphStatus === "ready") {
       try {
