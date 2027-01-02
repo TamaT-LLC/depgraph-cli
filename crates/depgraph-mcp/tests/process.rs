@@ -3783,6 +3783,45 @@ fn issue_304_hostile_inputs_are_rejected_before_missing_store_access_without_ech
 }
 
 #[test]
+fn inputs_that_exclude_each_other_are_rejected_by_the_server() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("repository");
+    let store_path = temporary.path().join("store.sqlite");
+    fs::create_dir(&root).unwrap();
+    seed_issue_303_store(&store_path, &root, "input-combinations");
+    for (name, arguments) in [
+        ("graph_query", json!({})),
+        (
+            "graph_query",
+            json!({"query":"MATCH","query_file":"query.depgraph"}),
+        ),
+        ("runtime_trace_validate", json!({})),
+        (
+            "runtime_trace_validate",
+            json!({"trace":"{}","trace_file":"trace.json"}),
+        ),
+        (
+            "profile_plan_get",
+            json!({"profile_budget":1,"profiles_document":"{}"}),
+        ),
+        (
+            "profile_plan_get",
+            json!({"profile_budget":1,"profiles_file":"profiles.json"}),
+        ),
+        (
+            "profile_plan_get",
+            json!({"profiles_document":"{}","profiles_file":"profiles.json"}),
+        ),
+    ] {
+        let result = call_issue_300_tool(&root, &store_path, name, arguments.clone());
+        assert_eq!(
+            result["structuredContent"]["error"]["code"], "INVALID_ARGUMENT",
+            "{name} {arguments}: {result}"
+        );
+    }
+}
+
+#[test]
 fn issue_317_file_and_path_selector_security_corpus_is_confined_and_non_reflective() {
     const SECRET: &str = "ISSUE_317_SECURITY_CORPUS_SECRET";
     const FULL_CAPABILITIES: &[&str] = &[

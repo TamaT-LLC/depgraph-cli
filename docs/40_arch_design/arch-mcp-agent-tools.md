@@ -442,7 +442,7 @@ MCP toolへ公開する。
 
 ### `graph_impact_get` の起点と辺の絞り込み
 
-`selector`、`changed_ref`、`paths` のうち一つを指定する。複数指定、全て省略、明示的な `null`、未知の引数は `INVALID_ARGUMENT` になる。入力スキーマの `oneOf` と `dependentRequired` に加え、サーバーでも組み合わせを検証する。
+`selector`、`changed_ref`、`paths` のうち一つを指定する。複数指定、全て省略、明示的な `null`、未知の引数は `INVALID_ARGUMENT` になる。組み合わせの決まりは各項目の説明に書き、サーバーが検証する。入力スキーマの最上位に `oneOf` などを置くと、ツールを断ったり黙って落としたりするホストがあるため、どのツールでも置かない。
 
 | 入力例 | 影響解析の起点 |
 | --- | --- |
@@ -500,7 +500,7 @@ runtime trace validationをCLI固有のstore orchestrationから共有read-only 
 | invalid/credential queryはstore前に非反射で拒否 | core missing-store testsとMCP hostile process corpus |
 | worst-case output cap超過はexecution前の`QUERY_REJECTED` | configured service-limit test、hostile planner process test、typed error mapper test |
 | runtime validateは永続状態を変更しない | store digest/row/current pointer、snapshot ID、source-file digestのservice/CLI/MCP tests |
-| inlineまたはroot-confined regular fileだけを受理 | service exactly-one、absolute/traversal/symlink/nonregular/oversize testsとcatalog `oneOf` validation |
+| inlineまたはroot-confined regular fileだけを受理 | service exactly-one、absolute/traversal/symlink/nonregular/oversize testsと、各項目の説明（入力スキーマの最上位に `oneOf` は置かない） |
 | closed/paged/cancellable Agent response | DTO semantic Deserialize、schema closure、input-bound cursor、Read runtime controller process tests |
 | CLI/MCP/catalog/schema parity | shared-service routing、real stdio parity/security test、canonical schema/catalog/contract fixtures |
 | repository validation | focused core/CLI/MCP tests、`cargo fmt`、Clippy `-D warnings`、`cargo xtask test` |

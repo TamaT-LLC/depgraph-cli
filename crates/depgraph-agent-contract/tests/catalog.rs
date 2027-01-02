@@ -747,7 +747,6 @@ fn issue_304_query_and_runtime_validate_advertise_exact_one_confined_inputs() {
         fields.sort_unstable();
         assert_eq!(fields, expected_fields);
         assert_eq!(tool.operation_behavior(), OperationBehavior::Immediate);
-        assert_eq!(tool.input_schema()["oneOf"].as_array().unwrap().len(), 2);
         assert_eq!(
             success_output_schema(tool.output_schema())["properties"]["result"]["$ref"],
             result_ref
@@ -773,11 +772,6 @@ fn issue_304_query_and_runtime_validate_advertise_exact_one_confined_inputs() {
         );
         let input_schema = serde_json::Value::Object(tool.input_schema().clone());
         let schema = jsonschema::draft202012::new(&input_schema).unwrap();
-        let inline_field = if field == "query_file" {
-            "query"
-        } else {
-            "trace"
-        };
         let valid = serde_json::json!({
             "contract_version": "depgraph-mcp-tools-v1",
             "repository_id": "repository",
@@ -792,18 +786,6 @@ fn issue_304_query_and_runtime_validate_advertise_exact_one_confined_inputs() {
             });
             assert!(!schema.is_valid(&invalid));
         }
-        let neither = serde_json::json!({
-            "contract_version": "depgraph-mcp-tools-v1",
-            "repository_id": "repository"
-        });
-        assert!(!schema.is_valid(&neither));
-        let both = serde_json::json!({
-            "contract_version": "depgraph-mcp-tools-v1",
-            "repository_id": "repository",
-            (field): "fixtures/input.json",
-            (inline_field): "inline"
-        });
-        assert!(!schema.is_valid(&both));
     }
 }
 
@@ -1178,11 +1160,6 @@ fn store_write_tools_have_closed_inputs_outputs_and_remain_capability_filtered()
             .extend(valid.as_object().unwrap().clone());
         assert!(runtime_validator.is_valid(&input));
     }
-    assert!(!runtime_validator.is_valid(&common));
-    let mut both = common;
-    both["trace"] = serde_json::json!("{}");
-    both["trace_file"] = serde_json::json!("traces/runtime.json");
-    assert!(!runtime_validator.is_valid(&both));
 
     let read_only = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
     assert!(read_only.tool("scan_submit").is_none());
@@ -1197,10 +1174,10 @@ fn lifecycle_tool_inputs_and_exact_output_contracts_are_frozen() {
     let daemon = catalog.tool("daemon_get").unwrap();
     let doctor = catalog.tool("doctor_get").unwrap();
 
-    assert_eq!(
-        profile.input_schema()["properties"]["profile_budget"],
-        serde_json::json!({"type":"integer","minimum":1,"maximum":32})
-    );
+    let budget = &profile.input_schema()["properties"]["profile_budget"];
+    assert_eq!(budget["type"], "integer");
+    assert_eq!(budget["minimum"], 1);
+    assert_eq!(budget["maximum"], 32);
     assert_eq!(
         profile.input_schema()["properties"]["profiles_document"]["x-depgraph-maxUtf8Bytes"],
         1_048_576
@@ -1212,26 +1189,11 @@ fn lifecycle_tool_inputs_and_exact_output_contracts_are_frozen() {
         "repository_id":"repository"
     });
     assert!(validator.is_valid(&common));
-    for invalid in [
-        serde_json::json!({
-            "contract_version":"depgraph-mcp-tools-v1","repository_id":"repository",
-            "profile_budget":1,"profiles_document":"{}"
-        }),
-        serde_json::json!({
-            "contract_version":"depgraph-mcp-tools-v1","repository_id":"repository",
-            "profile_budget":1,"profiles_file":"profiles.json"
-        }),
-        serde_json::json!({
-            "contract_version":"depgraph-mcp-tools-v1","repository_id":"repository",
-            "profiles_document":"{}","profiles_file":"profiles.json"
-        }),
-        serde_json::json!({
-            "contract_version":"depgraph-mcp-tools-v1","repository_id":"repository",
-            "profiles_file":"../private.json"
-        }),
-    ] {
-        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
-    }
+    let outside = serde_json::json!({
+        "contract_version":"depgraph-mcp-tools-v1","repository_id":"repository",
+        "profiles_file":"../private.json"
+    });
+    assert!(!validator.is_valid(&outside));
 
     for (tool, definition) in [
         (profile, "AgentProfilePlan"),
@@ -1344,6 +1306,60 @@ fn assert_only_objects(schema: &Value, definitions: &Value, tool: &str) {
     for branch in branches {
         assert_only_objects(branch, definitions, tool);
     }
+}
+
+#[test]
+fn input_schemas_have_no_combinator_at_the_root() {
+    let catalog = ToolCatalog::for_capabilities(&full_capabilities()).unwrap();
+    assert_eq!(catalog.tools().len(), EXPECTED_TOOL_NAMES.len());
+    for tool in catalog.tools() {
+        let mut keys = tool.input_schema().keys().collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "$schema",
+                "additionalProperties",
+                "properties",
+                "required",
+                "title",
+                "type"
+            ],
+            "{}",
+            tool.name()
+        );
+    }
+}
+
+#[test]
+fn fields_that_depend_on_each_other_say_so() {
+    let catalog = ToolCatalog::for_capabilities(&full_capabilities()).unwrap();
+    for (tool, fields) in [
+        (
+            "graph_impact_get",
+            &["selector", "changed_ref", "paths"][..],
+        ),
+        (
+            "profile_plan_get",
+            &["profile_budget", "profiles_document", "profiles_file"],
+        ),
+        ("graph_query", &["query", "query_file"]),
+        ("runtime_trace_validate", &["trace", "trace_file"]),
+        ("runtime_trace_import_submit", &["trace", "trace_file"]),
+    ] {
+        let properties = &catalog.tool(tool).unwrap().input_schema()["properties"];
+        for field in fields {
+            let description = properties[field]["description"].as_str().unwrap();
+            for other in fields {
+                assert!(description.contains(other), "{tool}.{field}: {description}");
+            }
+        }
+    }
+    let impact = &catalog.tool("graph_impact_get").unwrap().input_schema()["properties"];
+    let since = impact["changed_since"]["description"].as_str().unwrap();
+    assert!(since.contains("selector"), "{since}");
+    let changed_ref = impact["changed_ref"]["description"].as_str().unwrap();
+    assert!(changed_ref.contains("snapshot"), "{changed_ref}");
 }
 
 #[test]
@@ -1624,7 +1640,7 @@ fn impact_file_selectors_reject_invalid_path_components_like_paths() {
 }
 
 #[test]
-fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_only() {
+fn impact_schema_checks_each_field() {
     let catalog = ToolCatalog::for_capabilities(&DepgraphCapabilitySet::read_only()).unwrap();
     let input = Value::Object(
         catalog
@@ -1653,14 +1669,6 @@ fn impact_schema_requires_exactly_one_target_and_keeps_changed_since_selector_on
             .unwrap_or_else(|err| panic!("{valid}: {err}"));
     }
     for invalid in [
-        json!({}),
-        json!({"selector":"id:node:src","paths":["src/lib.rs"]}),
-        json!({"selector":"id:node:src","changed_ref":"HEAD"}),
-        json!({"paths":["src/lib.rs"],"changed_ref":"HEAD"}),
-        json!({"paths":["src/lib.rs"],"changed_since":"HEAD"}),
-        json!({"changed_ref":"HEAD","changed_since":"HEAD"}),
-        json!({"changed_ref":"HEAD","snapshot":"issue-303"}),
-        json!({"changed_ref":"HEAD","snapshot":fixed}),
         json!({"paths":[]}),
         json!({"paths":["/secret"]}),
         json!({"paths":["../secret"]}),

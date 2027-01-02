@@ -848,56 +848,70 @@ fn input_schema(spec: &ToolSpec) -> Map<String, Value> {
     for field in spec.input_fields {
         properties.insert((*field).to_owned(), field_schema(spec.name, field));
     }
-    let required = required_input_fields(spec.name).to_vec();
-    let mut schema = json!({
+    for (field, rule) in input_combination_rules(spec.name) {
+        let field = &mut properties[*field];
+        let description = match field["description"].as_str() {
+            Some(description) => format!("{description} {rule}"),
+            None => (*rule).to_owned(),
+        };
+        field["description"] = json!(description);
+    }
+    // Some hosts reject or drop a tool whose input schema has a combinator such
+    // as `oneOf` at the root.
+    json_object(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": format!("{}_input", spec.name),
         "type": "object",
         "properties": properties,
-        "required": required,
+        "required": required_input_fields(spec.name),
         "additionalProperties": false
-    });
-    if spec.name == "graph_impact_get" {
-        schema["oneOf"] = json!([
-            {"required": ["selector"]},
-            {"required": ["changed_ref"]},
-            {"required": ["paths"]}
-        ]);
-        schema["dependentRequired"] = json!({"changed_since": ["selector"]});
-        schema["if"] = json!({"required": ["changed_ref"]});
-        schema["then"] = json!({"properties": {"snapshot": current_snapshot_schema()}});
+    }))
+}
+
+/// The rules between the fields of a tool, as sentences for the descriptions of
+/// those fields. The server rejects a call that breaks one of them with
+/// `INVALID_ARGUMENT`.
+fn input_combination_rules(tool_name: &str) -> &'static [(&'static str, &'static str)] {
+    match tool_name {
+        "graph_impact_get" => &[
+            (
+                "selector",
+                "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。",
+            ),
+            (
+                "changed_ref",
+                "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。changed_ref では、snapshot は省略するか current にしてください。",
+            ),
+            (
+                "paths",
+                "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。",
+            ),
+            ("changed_since", "selector と一緒のときだけ指定できます。"),
+        ],
+        "profile_plan_get" => &[
+            (
+                "profile_budget",
+                "Pass at most one of profile_budget, profiles_document and profiles_file.",
+            ),
+            (
+                "profiles_document",
+                "Pass at most one of profile_budget, profiles_document and profiles_file.",
+            ),
+            (
+                "profiles_file",
+                "Pass at most one of profile_budget, profiles_document and profiles_file.",
+            ),
+        ],
+        "graph_query" => &[
+            ("query", "Pass exactly one of query and query_file."),
+            ("query_file", "Pass exactly one of query and query_file."),
+        ],
+        "runtime_trace_validate" | "runtime_trace_import_submit" => &[
+            ("trace", "Pass exactly one of trace and trace_file."),
+            ("trace_file", "Pass exactly one of trace and trace_file."),
+        ],
+        _ => &[],
     }
-    if spec.name == "profile_plan_get" {
-        schema
-            .as_object_mut()
-            .expect("input schema is an object")
-            .insert(
-                "allOf".to_owned(),
-                json!([
-                    {"not": {"required": ["profile_budget", "profiles_document"]}},
-                    {"not": {"required": ["profile_budget", "profiles_file"]}},
-                    {"not": {"required": ["profiles_document", "profiles_file"]}}
-                ]),
-            );
-    }
-    if matches!(
-        spec.name,
-        "graph_query" | "runtime_trace_validate" | "runtime_trace_import_submit"
-    ) {
-        let (inline, file) = if spec.name == "graph_query" {
-            ("query", "query_file")
-        } else {
-            ("trace", "trace_file")
-        };
-        schema
-            .as_object_mut()
-            .expect("input schema is an object")
-            .insert(
-                "oneOf".to_owned(),
-                json!([{"required": [inline]}, {"required": [file]}]),
-            );
-    }
-    json_object(schema)
 }
 
 fn output_schema(spec: &ToolSpec) -> Map<String, Value> {

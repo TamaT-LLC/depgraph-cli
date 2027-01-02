@@ -490,3 +490,7 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## MCP のツールの入力スキーマを平らにする
+
+- `graph_impact_get`、`graph_query`、`profile_plan_get`、`runtime_trace_validate`、`runtime_trace_import_submit` の入力スキーマの最上位から、`oneOf`、`allOf`、`if`、`then`、`dependentRequired` を外しました（#835）。最上位にこれらがあると、ツールを断る API や、黙って落とすホストがあるためです。「どちらか片方だけ」などの決まりは各項目の説明に書きました。受け付ける入力は変わらず、決まりに合わない呼び出しは、これまでどおりサーバーが `INVALID_ARGUMENT` で断ります。
