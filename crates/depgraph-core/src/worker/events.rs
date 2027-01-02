@@ -434,7 +434,7 @@ impl GraphEventText {
             let evidence = std::mem::take(&mut site.site.evidence);
             let mut evidence_start = 0;
             let event = EncodedEvent::write(buffer, name, |json| {
-                GraphObject::Site(&site.site).write_event_json(json, &site.common);
+                GraphObject::Site(&site.site).write_event_json(json, &site.common, site.common.seq);
                 evidence_start = json.len() - NO_EVIDENCE_END.len();
                 json.truncate(evidence_start);
                 serde_json::to_writer(&mut *json, &evidence).expect("evidence always serializes");
@@ -455,7 +455,7 @@ impl GraphEventText {
         let common = event.common();
         Some(Self {
             event: EncodedEvent::write(buffer, name, |json| {
-                object.write_event_json(json, common);
+                object.write_event_json(json, common, common.seq);
             }),
             evidence_start: 0,
         })
