@@ -1800,10 +1800,30 @@ fn parse_go_work_manifest(path: &str, text: &str) -> Result<ParsedManifest> {
     })
 }
 
-pub(crate) const WEB_SOURCE_SUFFIXES: [&str; 14] = [
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".astro", ".vue", ".svelte",
-    ".md", ".mdx", ".html",
+pub(crate) const WEB_SOURCE_SUFFIXES: [&str; 19] = [
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".astro",
+    ".vue",
+    ".svelte",
+    ".md",
+    ".markdown",
+    ".mdown",
+    ".mkdn",
+    ".mkd",
+    ".mdwn",
+    ".mdx",
+    ".html",
 ];
+
+/// What Astro reads as Markdown.
+const MARKDOWN_SUFFIXES: [&str; 6] = [".md", ".markdown", ".mdown", ".mkdn", ".mkd", ".mdwn"];
 
 pub(crate) fn has_suffix(path: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|suffix| path.ends_with(suffix))
@@ -2947,7 +2967,7 @@ fn extract_web_imports(
 ) -> Result<(Vec<String>, Vec<String>)> {
     // Plain Markdown is still an owned source, but fenced documentation is
     // not an executable JavaScript module. MDX keeps its real ESM imports.
-    if path.ends_with(".md") {
+    if has_suffix(path, &MARKDOWN_SUFFIXES) {
         return Ok(Default::default());
     }
     let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;

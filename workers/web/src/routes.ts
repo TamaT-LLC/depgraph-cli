@@ -1,7 +1,7 @@
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
-import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
+import { isWithinRoot, MARKDOWN_EXTENSIONS, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { readPlaceConfig, tanStackPlaces, withoutPlaces, type PlaceConfig, type StatedPlace, type TanStackPlaces } from "./tanstack-route-config";
@@ -342,7 +342,7 @@ const MODULE_EXTENSIONS = new Set([".js", ".mjs", ".jsx", ".ts", ".tsx"]);
 const NEXT_PAGES_SPECIAL_FILES = new Set(["_app", "_document", "_error"]);
 // Files that Next loads by name have no URL, so their pattern is synthetic.
 const NEXT_SPECIAL_PATTERN_PREFIX = "/_next/special/";
-const ASTRO_PAGE_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html", ".js", ".ts"]);
+const ASTRO_PAGE_EXTENSIONS: ReadonlySet<string> = new Set([".astro", ...MARKDOWN_EXTENSIONS, ".mdx", ".html", ".js", ".ts"]);
 const TANSTACK_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
 
 function literalProperty(source: string, key: string): string | null {
@@ -875,6 +875,24 @@ function discoverNext(record: PackageRecord, fileIndex: RouteFileIndex, root: st
   return entries;
 }
 
+/** Whether a directory or a file under `pages` has no route. */
+const isAstroPrivateName = (name: string): boolean => name.startsWith("_") || (name.startsWith(".") && name !== ".well-known");
+
+/** The extension of the file of a page or an endpoint, or null. A type declaration has no code to run. */
+function astroPageExtension(parts: readonly string[]): string | null {
+  const filename = parts.at(-1)!;
+  if (filename.endsWith(".d.ts") || parts.some(isAstroPrivateName)) return null;
+  const extension = path.extname(filename);
+  return ASTRO_PAGE_EXTENSIONS.has(extension) ? extension : null;
+}
+
+/** Only brackets have a meaning in the paths of Astro: `(group)` and `@me` stay in the URL. */
+function astroPattern(segments: readonly string[]): string {
+  return `/${segments.join("/")}`
+    .replace(/\[\.\.\.([^\]]+)\]/gu, (_match, name: string) => `$${name}*`)
+    .replace(/\[([^\]]+)\]/gu, (_match, name: string) => `$${name}`);
+}
+
 function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: string, config: StaticRouteConfig): RouteEntry[] {
   const packageRootFiles = fileIndex.byDir.get(record.absolutePath) ?? [];
   if (!hasDependency(record, ["astro"]) && !packageRootFiles.some((file) => /^astro\.config\./u.test(path.basename(file)))) return [];
@@ -883,15 +901,14 @@ function discoverAstro(record: PackageRecord, fileIndex: RouteFileIndex, root: s
     for (const file of filesUnderDirectory(fileIndex, pagesRoot)) {
       const parts = relativeUnder(pagesRoot, file);
       if (!parts || parts.length === 0) continue;
-      const extension = path.extname(parts.at(-1)!);
-      if (!ASTRO_PAGE_EXTENSIONS.has(extension)) continue;
+      const extension = astroPageExtension(parts);
+      if (extension === null) continue;
       const base = path.basename(parts.at(-1)!, extension);
-      if (base.startsWith("_")) continue;
       const routeSegments = pageRouteSegments(parts, base);
       const relativeFile = normalizeRelative(path.relative(root, file));
       entries.push({
         framework: "astro",
-        pattern: withBasePath(config.astroBasePath, normalizePattern(routeSegments)),
+        pattern: withBasePath(config.astroBasePath, astroPattern(routeSegments)),
         absoluteFile: file,
         relativeFile,
         entryKind: extension === ".js" || extension === ".ts" ? "endpoint" : "page",

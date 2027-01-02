@@ -467,6 +467,12 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - 式の括弧が対応せず、読み違えたおそれが残るファイルには `web.astro_template_graph_incomplete` の診断を出し、フレームワークの解析を `incomplete` にします。
 - パーサーは、これまでどおり `@astrojs/compiler` 4.0.0 です。
 
+## Astro のページのルートを、Astro と同じ規則で決める
+
+- `src/pages` の下の `_drafts/` や `.hidden/` のように、`_` か `.` で始まるディレクトリのファイルと、`.` で始まるファイル、`.d.ts` のファイルを、ルートにしないように直しました（#770）。`.well-known` はこれまでどおりルートになります。
+- `(group)/inner.astro` は `/(group)/inner`、`@me.astro` は `/@me`、`@[user]/index.astro` は `/@$user` になります。これまでは `(group)` と `@` で始まる部分を URL から除き、別のページと同じルートにまとめていました。Next.js のルートは変わりません。
+- `.markdown`、`.mdown`、`.mkdn`、`.mkd`、`.mdwn` のファイルもソースとして数え、`src/pages` の下ではページにします。`.astro` のテンプレートで部品として使うと、`.md` と同じく解決します。これらのファイルの中の import は、`.md` と同じく読まず、`web.unsupported_file_kind` で示します。そのため、これらのファイルがあるリポジトリでは、`scan --strict` が新しく失敗することがあります。
+
 ## Astro のコンテンツコレクションを設定どおりのファイルへつなぐ
 
 - `getCollection("blog")` などの `loads` を、いつも `src/content/blog/` のファイルへ `resolved` でつないでいた誤りを直しました（#772）。`src/content.config.*` を実行せずに読み、`glob` の `pattern` と `base`、`file` のパスに合うファイルへつなぎます。

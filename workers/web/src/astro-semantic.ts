@@ -31,6 +31,7 @@ import {
   type Resolution,
   type ResolvedTarget,
 } from "./imports";
+import { MARKDOWN_EXTENSIONS } from "./fs";
 import { sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
@@ -58,7 +59,7 @@ export const ASTRO_HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEA
 /** The files whose default export is a component, and its kind. */
 const COMPONENT_KIND_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   [".astro", "astro-component"],
-  [".md", "astro-markdown-component"],
+  ...MARKDOWN_EXTENSIONS.map((extension) => [extension, "astro-markdown-component"] as const),
   [".mdx", "astro-mdx-component"],
   [".html", "astro-html-component"],
   [".svg", "astro-svg-component"],

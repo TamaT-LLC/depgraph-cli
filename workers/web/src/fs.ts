@@ -52,6 +52,9 @@ export function isTypeScriptConfigPath(relativePath: string): boolean {
   return /^(?:tsconfig|jsconfig)(?:\.[^.]+)*\.json$/u.test(path.posix.basename(relativePath));
 }
 
+/** What Astro 7.5.3 reads as Markdown. */
+export const MARKDOWN_EXTENSIONS = [".md", ".markdown", ".mdown", ".mkdn", ".mkd", ".mdwn"] as const;
+
 export const WEB_SOURCE_EXTENSIONS = new Set([
   ".ts",
   ".tsx",
@@ -62,7 +65,7 @@ export const WEB_SOURCE_EXTENSIONS = new Set([
   ".mjs",
   ".cjs",
   ".astro",
-  ".md",
+  ...MARKDOWN_EXTENSIONS,
   ".mdx",
   ".html",
 ]);
