@@ -1146,11 +1146,22 @@ fn collect_auxiliary_paths_by_unit<'a>(
             relevant_paths.entry(style.as_str()).or_default();
         }
     }
+    let is_component_image = |path: &str, owner: &AnalysisUnit| {
+        is_svg_path(path)
+            && owner
+                .source_paths
+                .iter()
+                .any(|source| is_astro_path(source))
+    };
     for path in inventory {
-        let Some(reader) = relevant_paths.get(path.as_str()) else {
-            continue;
+        let owner = match relevant_paths.get(path.as_str()) {
+            Some(reader) => owner_index.owner(path).or(*reader),
+            None if adapter == AnalysisAdapter::Web => owner_index
+                .owner(path)
+                .filter(|owner| is_component_image(path, owner)),
+            None => None,
         };
-        if let Some(owner) = owner_index.owner(path).or(*reader) {
+        if let Some(owner) = owner {
             by_unit
                 .entry(owner.id.as_str())
                 .or_default()
@@ -1175,13 +1186,26 @@ fn is_web_route_config_path(path: &str) -> bool {
 
 /// Styles that the Web worker checks for references that it does not follow.
 fn is_web_style_path(path: &str) -> bool {
+    has_web_extension(path, &["css", "less", "sass", "scss"])
+}
+
+/// Images that an Astro file can use as components.
+fn is_svg_path(path: &str) -> bool {
+    has_web_extension(path, &["svg"])
+}
+
+fn is_astro_path(path: &str) -> bool {
+    has_web_extension(path, &["astro"])
+}
+
+/// A name such as `.css` has no extension for the worker.
+fn has_web_extension(path: &str, extensions: &[&str]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    // A name such as `.css` has no extension for the worker.
     name.rsplit_once('.').is_some_and(|(stem, extension)| {
         !stem.is_empty()
-            && ["css", "less", "sass", "scss"]
+            && extensions
                 .iter()
-                .any(|style| extension.eq_ignore_ascii_case(style))
+                .any(|known| extension.eq_ignore_ascii_case(known))
     })
 }
 
@@ -1205,15 +1229,26 @@ fn source_batch_auxiliary_paths(
         return Vec::new();
     }
     if stage == AnalysisStage::Syntax {
-        return context.auxiliary_paths.clone();
+        return context
+            .auxiliary_paths
+            .iter()
+            .filter(|path| !is_svg_path(path))
+            .cloned()
+            .collect();
     }
     if adapter != AnalysisAdapter::Web || stage != AnalysisStage::Semantic {
         return Vec::new();
     }
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
-    // batch as well; other auxiliary dependencies remain syntax-owned.
-    web_route_config_paths(context).cloned().collect()
+    // batch as well. An image is a component only there. Other auxiliary
+    // dependencies remain syntax-owned.
+    context
+        .auxiliary_paths
+        .iter()
+        .filter(|path| is_web_route_config_path(path) || is_svg_path(path))
+        .cloned()
+        .collect()
 }
 
 fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
@@ -2493,6 +2528,64 @@ mod tests {
             [vec!["app/a.css".to_owned()], Vec::new()]
         );
         assert_eq!(styles("semantic")?, [Vec::<String>::new(), Vec::new()]);
+        Ok(())
+    }
+
+    #[test]
+    fn first_semantic_batch_of_a_unit_with_astro_files_owns_its_images() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for (path, text) in [
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["app","lib"]}"#,
+            ),
+            ("app/package.json", r#"{"name":"app"}"#),
+            (
+                "app/index.astro",
+                "---\nimport Logo from './logo.svg';\n---\n<Logo />",
+            ),
+            ("app/other.ts", "export const other = 1;"),
+            ("app/logo.svg", "<svg />"),
+            ("lib/package.json", r#"{"name":"lib"}"#),
+            ("lib/index.ts", "export const lib = 1;"),
+            ("lib/icon.svg", "<svg />"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent"))?;
+            std::fs::write(file, text)?;
+        }
+        let mut config = crate::Config::default();
+        config.scan.max_unit_source_files = 1;
+        let plan = plan_analysis_units(root, &config, None)?;
+        let images = |unit_root: &str, stage| -> Result<Vec<Vec<String>>> {
+            let unit = plan
+                .executable_units()
+                .into_iter()
+                .find(|unit| unit.unit_root == unit_root)
+                .expect("package");
+            Ok(
+                source_batch_requests(root, &config, &plan, unit, stage, None)?
+                    .iter()
+                    .map(|request| {
+                        let paths = request["auxiliary_paths"].as_array().expect("paths");
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|path| path.ends_with(".svg"))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .collect(),
+            )
+        };
+        let none = Vec::<String>::new;
+        assert_eq!(images("app", "syntax")?, [none(), none()]);
+        assert_eq!(
+            images("app", "semantic")?,
+            [vec!["app/logo.svg".to_owned()], none()]
+        );
+        assert_eq!(images("lib", "semantic")?, [none()]);
         Ok(())
     }
 

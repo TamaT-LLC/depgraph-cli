@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isStyleFile } from "./style-files";
 import { isMetadataConfig } from "./config-files";
-import { isTypeScriptConfigPath, normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
+import { isSvgFile, isTypeScriptConfigPath, normalizeRelative, WEB_SOURCE_EXTENSIONS } from "./fs";
 import { type LockfileReads, parseLockfileProjectionQueries } from "./lockfile-witness";
 import { compareUtf8 } from "./types";
 
@@ -81,6 +81,7 @@ function isAnalysisAuxiliaryPath(relativePath: string): boolean {
   return ANALYSIS_AUXILIARY_BASENAMES.has(basename)
     || isTypeScriptConfigPath(relativePath)
     || isStyleFile(relativePath)
+    || isSvgFile(relativePath)
     || isMetadataConfig(basename);
 }
 

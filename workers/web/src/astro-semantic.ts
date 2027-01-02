@@ -51,7 +51,18 @@ import type { PackageRecord } from "./workspace";
 
 const ASTRO_EXTRACTOR = "astro-static-adapter";
 export const ASTRO_HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ALL"] as const;
-const ASTRO_COMPONENT_EXTENSIONS = new Set([".astro", ".md", ".mdx", ".html"]);
+/** The files whose default export is a component, and its kind. */
+const COMPONENT_KIND_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
+  [".astro", "astro-component"],
+  [".md", "astro-markdown-component"],
+  [".mdx", "astro-mdx-component"],
+  [".html", "astro-html-component"],
+  [".svg", "astro-svg-component"],
+  [".vue", "astro-vue-component"],
+  [".svelte", "astro-svelte-component"],
+]);
+/** The queries that make an import the text or the URL of a file. */
+const ASSET_QUERY = /[?&](?:raw|url|inline|no-inline)(?:[&=]|$)/u;
 const ASTRO_SCRIPT_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const ASTRO_ASSET_EXTENSIONS = new Set([
   ".avif", ".bmp", ".css", ".gif", ".ico", ".jpeg", ".jpg", ".less", ".png",
@@ -116,8 +127,8 @@ export interface AstroSemanticInput {
   dependencies: TypeScriptRawDependencyDelta;
   definitionNode(key: string): GraphNode | null;
   fileNode(relativePath: string): GraphNode | null;
-  /** Only a covered file can be evidence. Another analysis unit or source batch can cover the file instead. */
-  isFileCovered(relativePath: string): boolean;
+  /** Only a covered file can be evidence. False when another analysis unit or source batch covers the file instead. */
+  ensureFileCoverage(relativePath: string): boolean;
   owner(entry: RouteEntry): PackageRecord;
   ownerForPath(relativePath: string): PackageRecord;
   resolveImport(relativePath: string, dependency: RawDependency): Promise<Resolution>;
@@ -250,22 +261,13 @@ function astroCondition(
   return canonicalizeCondition({ op: "all", conditions });
 }
 
-function componentKindForFile(relativePath: string): string {
-  switch (path.posix.extname(relativePath).toLowerCase()) {
-    case ".md": return "astro-markdown-component";
-    case ".mdx": return "astro-mdx-component";
-    case ".html": return "astro-html-component";
-    default: return "astro-component";
-  }
-}
-
 function fileComponent(
   relativePath: string,
   owner: PackageRecord,
   environment: string,
   source: string | undefined,
 ): GraphNode {
-  const componentKind = componentKindForFile(relativePath);
+  const componentKind = COMPONENT_KIND_BY_EXTENSION.get(path.posix.extname(relativePath).toLowerCase())!;
   const resolverIdentity = `astro:file:${relativePath}#default`;
   const canonicalIdentity: Record<string, JsonValue> = {
     framework: "astro",
@@ -644,7 +646,7 @@ export function astroComponentExportNames(source: string): string[] {
   const references = components.flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []]);
   return references
     .flatMap((reference) => importedReference(parsed, reference) ?? [])
-    .filter(({ record }) => !ASTRO_COMPONENT_EXTENSIONS.has(path.posix.extname(record.moduleSpecifier).toLowerCase()))
+    .filter(({ record }) => !COMPONENT_KIND_BY_EXTENSION.has(path.posix.extname(record.moduleSpecifier).toLowerCase()))
     .map(({ importedName }) => importedName);
 }
 
@@ -795,7 +797,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     const owner = input.owner(entry);
     const route = addNode(frameworkRoute(entry, owner));
     const extension = path.posix.extname(entry.relativeFile).toLowerCase();
-    if (ASTRO_COMPONENT_EXTENSIONS.has(extension)) {
+    if (COMPONENT_KIND_BY_EXTENSION.has(extension)) {
       const component = componentForFile(entry.relativeFile, preferredWebEnvironment("server"));
       const span = entrySpan(entry);
       addRelation(
@@ -915,9 +917,9 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       const targetPath = targetRelativePath(target);
       if (targetPath === "") continue;
       const extension = path.posix.extname(targetPath).toLowerCase();
-      if (ASTRO_COMPONENT_EXTENSIONS.has(extension)) {
-        if (importedName !== "default") continue;
-        if (!input.isFileCovered(targetPath)) return unresolved(uncoveredReason);
+      if (COMPONENT_KIND_BY_EXTENSION.has(extension)) {
+        if (importedName !== "default" || ASSET_QUERY.test(record.moduleSpecifier)) continue;
+        if (!input.ensureFileCoverage(targetPath)) return unresolved(uncoveredReason);
         targets.push(componentForFile(targetPath, environment));
         continue;
       }
@@ -925,7 +927,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       const keys = exportedDefinitionKeys(targetPath, importedName);
       // The exports of an uncovered file can be unknown.
       const declaringPaths = keys.length === 0 ? [targetPath] : keys.map((key) => definitions.get(key)!.relativePath);
-      if (!declaringPaths.every((declaringPath) => input.isFileCovered(declaringPath))) return unresolved(uncoveredReason);
+      if (!declaringPaths.every((declaringPath) => input.ensureFileCoverage(declaringPath))) return unresolved(uncoveredReason);
       for (const key of keys) {
         const component = componentForDefinition(key, environment);
         if (component) targets.push(component);

@@ -5,13 +5,14 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { walkFiles } from "../src/fs";
 import { scan } from "../src/scanner";
+import { parseAnalysisUnitRequest } from "../src/analysis-unit";
 import type { ScanModel } from "../src/types";
 
 type Files = Readonly<Record<string, string>>;
 
 const COMPONENT_KINDS: ReadonlySet<string> = new Set(["renders", "hydrates", "client_boundary"]);
 
-async function scanSite(context: TestContext, files: Files): Promise<ScanModel> {
+async function writeSite(context: TestContext, files: Files): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-astro-components-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
   const siteFiles = { "package.json": '{"name":"site","private":true,"dependencies":{"astro":"7.5.3"}}', ...files };
@@ -19,6 +20,11 @@ async function scanSite(context: TestContext, files: Files): Promise<ScanModel> 
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
     await writeFile(path.join(root, relative), source);
   }
+  return root;
+}
+
+async function scanSite(context: TestContext, files: Files): Promise<ScanModel> {
+  const root = await writeSite(context, files);
   return scan(root, await walkFiles(root));
 }
 
@@ -62,4 +68,48 @@ const Chosen = Astro.props.isMenu ? Menu.Other : Counter;
     "renders Missing -> astro_component_export_unresolved",
     "renders Panels -> Tabs",
   ]);
+});
+
+test("resolves SVG, Vue and Svelte files that are components", async (context) => {
+  const page = "src/pages/index.astro";
+  const sources = ["src/components/Counter.vue", "src/components/Tabs.svelte", page];
+  const images = ["src/components/logo.svg", "src/components/photo.svg"];
+  const root = await writeSite(context, {
+    [sources[0]!]: "<template><b>count</b></template>\n",
+    [sources[1]!]: "<b>tabs</b>\n",
+    [images[0]!]: "<svg />\n",
+    [images[1]!]: "<svg />\n",
+    [page]: `---
+import Logo from "../components/logo.svg";
+import LogoUrl from "../components/logo.svg?url";
+import photo from "../components/photo.svg";
+import Counter, { helper as Helper } from "../components/Counter.vue";
+import Tabs from "../components/Tabs.svelte";
+---
+<Logo width={10} /><LogoUrl /><img src={photo.src} />
+<Counter client:load /><Helper />
+<Tabs client:visible />
+`,
+  });
+  const files = [...await walkFiles(root), ...sources.slice(0, 2).map((file) => path.join(root, file))];
+  const scanUnit = async (ownedImages: string[]): Promise<ScanModel> => await scan(root, files, [], undefined, parseAnalysisUnitRequest({
+    contract_version: "depgraph-analysis-unit-v2", unit_id: "web:site", adapter: "web", unit_root: ".",
+    source_paths: sources, context_paths: sources, auxiliary_paths: ownedImages,
+    stage: "semantic", chunk_id: "chunk-0", chunk_index: 0, chunk_count: 1, context_fingerprint: "d".repeat(64),
+  }));
+  const model = await scanUnit(images);
+  const withoutLogo = [
+    "client_boundary Counter -> Counter.vue",
+    "client_boundary Tabs -> Tabs.svelte",
+    "hydrates Counter -> Counter.vue",
+    "hydrates Tabs -> Tabs.svelte",
+    "renders Counter -> Counter.vue",
+    "renders Helper -> astro_component_export_unresolved",
+    "renders LogoUrl -> astro_component_export_unresolved",
+    "renders Tabs -> Tabs.svelte",
+  ];
+  assert.deepEqual(componentUses(model), [...withoutLogo, "renders Logo -> logo.svg"].sort());
+  assert.deepEqual(model.files.map(({ path: file }) => file).filter((file) => file.endsWith(".svg")), [images[0]]);
+  // A later batch of the unit does not own the images.
+  assert.deepEqual(componentUses(await scanUnit([])), [...withoutLogo, "renders Logo -> astro_component_file_not_covered"].sort());
 });

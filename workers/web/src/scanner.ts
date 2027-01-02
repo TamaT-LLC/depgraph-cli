@@ -4,7 +4,7 @@ import path from "node:path";
 import ts from "typescript";
 import { isStyleFile, stylesNamingOtherFiles } from "./style-files";
 import { isConfigOf, isMetadataConfig } from "./config-files";
-import { hadUnexpectedFailure, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
+import { hadUnexpectedFailure, isSvgFile, isTypeScriptConfigPath, nodeModulesProbes, nodeModulesReads, normalizeRelative, readJson, readUtf8, readUtf8Within, WEB_SOURCE_EXTENSIONS, type FileInventoryIssue } from "./fs";
 import { compareById, contentHash, stableId } from "./ids";
 import {
   BASE_URL_REASON,
@@ -3951,7 +3951,12 @@ export async function scan(
         dependencies: nativeTypeScript.dependencyGraph,
         definitionNode: (key) => graph.typeScriptDefinitionNode(key),
         fileNode: (relativePath) => graph.fileNode(path.resolve(root, relativePath)),
-        isFileCovered: (relativePath) => graph.files.has(relativePath),
+        ensureFileCoverage: (relativePath) => {
+          // The inventory of the sources leaves images out.
+          const isOwnImage = isSvgFile(relativePath) && analysisAuxiliaryPaths?.has(relativePath) !== false;
+          if (isOwnImage) graph.ensureCoverage(graph.fileNode(path.resolve(root, relativePath)), relativePath);
+          return graph.files.has(relativePath);
+        },
         owner: (entry) => owningPackage(workspace, entry.absoluteFile),
         ownerForPath: (relativePath) => owningPackage(workspace, path.resolve(root, relativePath)),
         resolveImport: async (relativePath, dependency) => {

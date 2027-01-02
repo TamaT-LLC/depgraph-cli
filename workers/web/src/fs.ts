@@ -73,6 +73,10 @@ const WEB_RESOURCE_EXTENSIONS = new Set([
   ".yaml", ".yml",
 ]);
 
+export function isSvgFile(file: string): boolean {
+  return path.extname(file).toLowerCase() === ".svg";
+}
+
 function isRelevantFileName(name: string): boolean {
   return WEB_SOURCE_EXTENSIONS.has(path.extname(name).toLowerCase())
     || WEB_RESOURCE_EXTENSIONS.has(path.extname(name).toLowerCase())

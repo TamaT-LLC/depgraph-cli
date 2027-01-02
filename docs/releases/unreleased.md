@@ -444,6 +444,13 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `.astro` からだけ import した `.tsx`、`.jsx`、`.ts`、`.js` のコンポーネントが未解決になり、`client:load` などを付けても `hydrates` と `client_boundary` が出なかった誤りを直しました（#779）。これまでは、ほかのスクリプトが同じ名前を import しているときだけ解決していました。
 - 名前のない関数や `memo(…)` の結果を `export default` したコンポーネントは、これまでどおり未解決です。
 
+## Astro の `.svg`、`.vue`、`.svelte` をコンポーネントとして扱う
+
+- `.astro` のテンプレートで、既定の import をタグに使った `.svg`、`.vue`、`.svelte` が未解決になっていた誤りを直しました（#773）。`renders` がそのファイルのコンポーネントを指し、`client:load` などを付けると `hydrates` と `client_boundary` も出ます。
+- `?url` や `?raw` を付けた import は文字列なので、コンポーネントにしません。画像として読む SVG の `loads` は変わりません。
+- `.vue` と `.svelte` の中の import は、これまでどおり読まず、`web.unsupported_file_kind` で示します。
+- 大きなパッケージを複数の回に分けて解析するとき、SVG のコンポーネントは最初の回でだけ解決します。ほかの回では `astro_component_file_not_covered` の未解決になります。
+
 ## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
 
 - `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。
