@@ -2097,13 +2097,13 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       return local === "." || (local !== ".." && !local.startsWith("../"));
     })
     .sort((left, right) => right.root.length - left.root.length || compareUtf8(left.root, right.root))[0];
-  const pnpmRuleOf = (manifest: string): WorkspaceRule | undefined => {
+  const pnpmFileOf = (manifest: string): string | null => {
     const directory = path.posix.dirname(manifest);
     const rule = containingWorkspaceRule(directory);
-    return rule?.pnpmFile && isMember(rule, directory) ? rule : undefined;
+    return rule !== undefined && isMember(rule, directory) ? rule.pnpmFile : null;
   };
-  for (const [rule, manifests] of Map.groupBy(packagesWithoutJson(relativeFiles), pnpmRuleOf)) {
-    if (rule?.pnpmFile) issues.push({ code: "web.package_manifest_unsupported", path: rule.pnpmFile, reason: unreadManifestsReason(manifests) });
+  for (const [file, manifests] of Map.groupBy(packagesWithoutJson(relativeFiles), pnpmFileOf)) {
+    if (file !== null) issues.push({ code: "web.package_manifest_unsupported", path: file, reason: unreadManifestsReason(manifests) });
   }
   // Every manifest is an analysis unit. A manifest excluded by its nearest
   // workspace declaration keeps an isolated package/lock scope, so it can be
@@ -2119,12 +2119,11 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       if (candidate.relative !== ".") standalonePackagePaths.add(candidate.relative);
       continue;
     }
-    const local = normalizeRelative(path.relative(rule.root, candidate.relative));
     const included = isMember(rule, candidate.relative);
     packageScopeRoots.set(candidate.relative, included ? rule.root : candidate.relative);
     if (included) continue;
     standalonePackagePaths.add(candidate.relative);
-    if (rule.isUnread || rule.globs.mayInclude(local)) possibleMemberPaths.add(candidate.relative);
+    if (rule.isUnread || rule.globs.mayInclude(normalizeRelative(path.relative(rule.root, candidate.relative)))) possibleMemberPaths.add(candidate.relative);
   }
   const scopeRootPaths = new Set([...workspaceRootPaths, ...packageScopeRoots.values()]);
   const yarnSettings = (scopeRoot: string) => {

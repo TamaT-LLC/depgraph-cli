@@ -3,7 +3,7 @@ import path from "node:path";
 const LISTED_FILES = 10;
 
 /** pnpm also takes these as the manifest of a package. The worker reads neither. */
-export function isOtherPnpmManifest(name: string): boolean {
+function isOtherPnpmManifest(name: string): boolean {
   return name === "package.yaml" || name === "package.json5";
 }
 

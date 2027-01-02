@@ -480,7 +480,7 @@ fn manifest_ecosystem(path: &str) -> Option<&'static str> {
     match path.rsplit('/').next().unwrap_or(path) {
         "Cargo.toml" => Some("rust"),
         "go.mod" => Some("go"),
-        "package.json" => Some("web"),
+        "package.json" | "package.json5" | "package.yaml" => Some("web"),
         _ => None,
     }
 }
@@ -1026,8 +1026,14 @@ mod tests {
     }
 
     #[test]
-    fn wrangler_configuration_replans_every_web_package() {
-        for path in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+    fn configuration_of_the_workspace_replans_every_web_package() {
+        for path in [
+            "wrangler.json",
+            "wrangler.jsonc",
+            "wrangler.toml",
+            "package.yaml",
+            "package.json5",
+        ] {
             let plan = plan_incremental_invalidation(
                 "snapshot:base",
                 &snapshot(),

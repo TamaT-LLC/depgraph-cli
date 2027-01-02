@@ -31,7 +31,7 @@ mod workspace_globs;
 
 use pnpm_workspace::{PnpmPackages, pnpm_packages};
 use workspace_globs::{
-    UNREAD_WORKSPACE, workspace_globs, workspace_includes, workspace_may_include,
+    UNREAD_WORKSPACE, WorkspaceGlobs, workspace_globs, workspace_includes, workspace_may_include,
 };
 
 pub const ANALYSIS_PLAN_CONTRACT_VERSION: &str = "depgraph-analysis-plan-v1";
@@ -1858,9 +1858,8 @@ fn attach_web_workspace_manifests(
         .map(|(root, (manifest, paths))| {
             let globs = workspace_globs(&manifest.workspace_members);
             let is_member = |path: &str| {
-                relative_to(parent_directory(path), &root).is_some_and(|directory| {
-                    directory == REPOSITORY_ROOT || workspace_includes(&globs, directory)
-                })
+                relative_to(parent_directory(path), &root)
+                    .is_some_and(|directory| is_workspace_member(&globs, directory))
             };
             let mut config_paths = manifest.included_paths.clone();
             if classify_file(&manifest.path) == FileKind::WebWorkspace {
@@ -1885,7 +1884,7 @@ fn attach_web_workspace_manifests(
             continue;
         };
         let relative = relative_to(&unit.unit_root, root).unwrap_or_default();
-        let is_member = relative == REPOSITORY_ROOT || workspace_includes(globs, relative);
+        let is_member = is_workspace_member(globs, relative);
         let scope = if is_member { root } else { &unit.unit_root };
         scopes.insert(unit.id.clone(), scope.clone());
         // A pattern that was not applied may select this package, so its
@@ -1906,23 +1905,16 @@ fn other_pnpm_manifests(files: &BTreeMap<String, FileKind>) -> Vec<&str> {
         .keys()
         .map(String::as_str)
         .filter(|path| {
-            let (directory, name) = path.rsplit_once('/').unwrap_or((REPOSITORY_ROOT, path));
-            matches!(name, "package.yaml" | "package.json5")
-                && join_relative(directory, "package.json")
+            matches!(file_name(path), "package.yaml" | "package.json5")
+                && join_relative(parent_directory(path), "package.json")
                     .is_some_and(|manifest| !files.contains_key(&manifest))
         })
         .collect()
 }
 
-/// The path from a directory that has it.
-fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
-    if path == root {
-        return Some(REPOSITORY_ROOT);
-    }
-    if root == REPOSITORY_ROOT {
-        return Some(path);
-    }
-    path.strip_prefix(root)?.strip_prefix('/')
+/// Whether a package in a directory of the workspace belongs to it.
+fn is_workspace_member(globs: &WorkspaceGlobs, directory: &str) -> bool {
+    directory == REPOSITORY_ROOT || workspace_includes(globs, directory)
 }
 
 fn add_web_workspace_members(
@@ -4328,11 +4320,18 @@ fn is_local_specifier(value: &str) -> bool {
 }
 
 pub(crate) fn is_within(path: &str, root: &str) -> bool {
-    root == REPOSITORY_ROOT
-        || path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
+    relative_to(path, root).is_some()
+}
+
+/// `path` from the directory `root`, or `None` when it is outside.
+fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if path == root {
+        return Some(REPOSITORY_ROOT);
+    }
+    if root == REPOSITORY_ROOT {
+        return Some(path);
+    }
+    path.strip_prefix(root)?.strip_prefix('/')
 }
 
 fn glob_matches(pattern: &str, value: &str) -> bool {
