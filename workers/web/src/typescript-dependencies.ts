@@ -2811,6 +2811,7 @@ function callExecutionOwner(
 ): { source: TypeScriptRawCallSource; unavailable: boolean } {
   let branch: Node = node;
   let insideDecorator = false;
+  let insideCallableName = false;
   for (let current = node.parent, depth = 0; current !== undefined && depth < MAX_AST_DEPTH; current = current.parent, depth += 1) {
     if (current.kind === SyntaxKind.Decorator) insideDecorator = true;
     if (current.kind === SyntaxKind.PropertyDeclaration) {
@@ -2841,6 +2842,7 @@ function callExecutionOwner(
     if (name === branch) {
       // A computed callable name executes in the surrounding scope, not when
       // the callable body is invoked. Continue looking for that outer scope.
+      insideCallableName = true;
       branch = current;
       continue;
     }
@@ -2871,6 +2873,8 @@ function callExecutionOwner(
       unavailable: true,
     };
   }
+  // The owner of the occurrence is then the callable with the name, which does not run here.
+  if (insideCallableName) return { source: { kind: "module_initializer", relativePath: context.source.relativePath }, unavailable: false };
   const owner = context.owner.kind === "definition"
     ? index.definitions.get(context.owner.key)
     : undefined;

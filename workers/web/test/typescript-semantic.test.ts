@@ -859,7 +859,7 @@ function syntheticSource(relativePath: string, children: readonly Node[]): TypeS
   return { relativePath, compilerPath, expectedText: "", sourceFile, syntacticallyValid: true };
 }
 
-const computedMember = { name: { kind: SyntaxKind.ComputedPropertyName } };
+const computedMember = { name: { kind: SyntaxKind.ComputedPropertyName, expression: { kind: SyntaxKind.CallExpression } } };
 
 test("the definition limit counts over all sources and nothing skipped after it is reported", async () => {
   const delta = await extractTypeScriptRawDefinitionDelta({} as Checker, [
@@ -1001,7 +1001,7 @@ test("bounded semantic issues survive a full nonfatal issue buffer and truncatio
   }) as unknown as Node;
   const noisyMethods = Array.from({ length: 1_000 }, () => ({
     ...emptyNode(SyntaxKind.MethodDeclaration),
-    name: emptyNode(SyntaxKind.ComputedPropertyName),
+    ...computedMember,
     modifierFlags: 0,
   }) as Node);
   let child: Node | undefined;
@@ -1722,7 +1722,7 @@ void object;
   const definitions = new Map(fixture.definitions.definitions.map((definition) => [definition.key, definition]));
   const calls = fixture.dependencies.calls.filter((call) => call.specifier === "target");
   const unresolved = calls.filter((call) => call.reason === "caller_definition_unavailable");
-  assert.equal(unresolved.length, 5, JSON.stringify(calls));
+  assert.equal(unresolved.length, 4, JSON.stringify(calls));
   assert.ok(unresolved.every((call) => (
     call.status === "unresolved"
     && call.dispatch === "dynamic"
@@ -1734,8 +1734,11 @@ void object;
     && definitions.get(call.source.key)?.displayName === "method"
   ));
   assert.equal(methodCalls.length, 2, JSON.stringify(calls));
+  // The name of the method with a computed name runs with the module, and its body does not.
   const moduleCalls = calls.filter((call) => call.status === "resolved" && call.source.kind === "module_initializer");
   assert.equal(moduleCalls.length, 1, JSON.stringify(calls));
+  const computedCalls = calls.filter((call) => call.source.kind === "definition" && definitions.get(call.source.key)?.displayName === "anonymous function");
+  assert.deepEqual(computedCalls.map((call) => call.status), ["resolved"]);
   const regularCall = calls.find((call) => (
     call.status === "resolved"
     && call.source.kind === "definition"
@@ -4532,4 +4535,56 @@ test("a declared module pattern gives a type to a file that TypeScript does not 
     "web_reexport @notes/env 16 -> env.md",
   ]);
   assert.deepEqual(calls, ["call go 14 -> symbol"]);
+});
+
+/** The calls of `close` by the kind and the name of their caller, and the issues about definitions. */
+async function closeCalls(context: TestContext, source: string): Promise<{ callers: string[]; issues: string[] }> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-member-names-"));
+  context.after(async () => await rm(root, { recursive: true, force: true }));
+  const files = [path.join(root, "package.json"), path.join(root, "main.ts")];
+  await writeFile(files[0]!, '{"name":"member-names","version":"1.0.0","type":"module"}');
+  await writeFile(files[1]!, `export function close(): number { return 1 }\n${source}`);
+  const model = await scan(root, files);
+  const callerOf = (id: string): string => {
+    const { display_name: name, properties } = model.nodes.find((node) => node.id === id)!;
+    return `${properties.symbol_kind} ${name}`;
+  };
+  return {
+    callers: model.sites.filter(({ kind, specifier }) => kind === "call" && specifier === "close").map((site) => `${callerOf(site.source)}: ${site.reason ?? "resolved"}`).sort(),
+    issues: model.diagnostics.filter(({ code }) => code.startsWith("web.typescript_semantic_") && code.endsWith("_skipped")).map(({ code }) => code),
+  };
+}
+
+test("a method with a literal or a well-known symbol between brackets has that name", async (context) => {
+  assert.deepEqual(await closeCalls(context, `
+export class Resource {
+  [Symbol.dispose]() { close() }
+  static [Symbol.hasInstance]() { return close() === 1 }
+  ["lit"]() { close() }
+  [\`template\`]() { close() }
+  [1]() { close() }
+}
+export interface Box { [Symbol.iterator](): void; ["named"](): void }
+`), {
+    callers: ["lit", "template", "1", "[Symbol.dispose]", "[Symbol.hasInstance]"].map((name) => `method ${name}: resolved`).sort(),
+    issues: [],
+  });
+});
+
+test("the calls in a method whose name only running the code can tell are its own", async (context) => {
+  const computed = "web.typescript_semantic_computed_member_skipped";
+  assert.deepEqual(await closeCalls(context, `
+const key = "a" + close();
+export class Resource { [key]() { close() } [Symbol.other]() { close() } }
+`), { callers: ["anonymous_function anonymous function: resolved", "anonymous_function anonymous function: resolved", "generated_module_initializer main.ts module initializer: resolved"], issues: [computed] });
+  const shadowed = await closeCalls(context, `
+export function shadow() { const Symbol = { dispose: "x" as const }; return class Inner { [Symbol.dispose]() { close() } } }
+`);
+  assert.deepEqual(shadowed.callers, ["anonymous_function anonymous function: resolved"]);
+});
+
+test("two members that look alike do not discard the other definitions", async (context) => {
+  const { callers, issues } = await closeCalls(context, `export class Alike { #name() { close() } ["#name"]() {} other() { close() } }`);
+  assert.deepEqual(callers, ["method #name: resolved", "method other: resolved"]);
+  assert.deepEqual(issues, ["web.typescript_semantic_merged_definition_skipped"]);
 });

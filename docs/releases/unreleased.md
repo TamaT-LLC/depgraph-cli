@@ -535,3 +535,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## `[Symbol.dispose]` などの名前を持つメソッドを読む
+
+- `[Symbol.dispose]` や `[Symbol.iterator]` のように、組み込みの `Symbol` の既知シンボルを名前にしたメソッドと、`["name"]` や `[1]` のようにリテラルを角かっこで囲んだメソッドも、メソッドの定義として出します（#755）。中の呼び出しは、そのメソッドからの `calls` になります。これまでは定義を出さず、中の呼び出しをモジュールの初期化処理からの未解決の呼び出しにしていました。
+- `[key]` のように、実行しないと名前が決まらないメソッドは、これまでどおり診断 `web.typescript_semantic_computed_member_skipped` に残します。中の呼び出しは、モジュールの初期化処理ではなく、名前のない関数 `anonymous function` からの `calls` になります。
+- 1 つのクラスに `#name` と `"#name"` のような見分けのつかないメソッドがあっても、ほかの定義を捨てません。後のメソッドだけを診断 `web.typescript_semantic_merged_definition_skipped` に残します。

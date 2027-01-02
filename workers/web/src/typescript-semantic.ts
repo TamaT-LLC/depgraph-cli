@@ -9,8 +9,12 @@ import {
 } from "typescript/unstable/async";
 import {
   SyntaxKind,
+  isComputedPropertyName,
+  isIdentifier,
+  isPropertyAccessExpression,
   isTypeNode,
   type ClassDeclaration,
+  type ComputedPropertyName,
   type EnumDeclaration,
   type ExpressionWithTypeArguments,
   type ExportAssignment,
@@ -24,8 +28,10 @@ import {
   type ModuleDeclaration,
   type NamedExports,
   type Node,
+  type PropertyAccessExpression,
   type PropertyName,
   type SourceFile,
+  type StringLiteral,
   type TypeAliasDeclaration,
   type TypeNode,
   type TypeParameterDeclaration,
@@ -49,6 +55,7 @@ const MAX_TYPE_DESCRIPTOR_MEMBERS = 256;
 const MAX_TYPE_DESCRIPTOR_NODES = MAX_TYPE_ARGUMENT_DESCRIPTOR_CHARS;
 const MAX_SYMBOL_DECLARATIONS = 4_096;
 const MAX_TYPECHECKER_QUERIES = 1_000_000;
+const ANONYMOUS_FUNCTION = "anonymous function";
 
 export type TypeScriptSemanticLanguage = "typescript" | "javascript";
 export type TypeScriptRawGraphKind = "symbol" | "type";
@@ -168,6 +175,8 @@ interface Declaration {
   readonly graphKind: TypeScriptRawGraphKind;
   readonly initialSemanticKind: string;
   readonly displayName: string;
+  /** Whether only running the code can tell the name. */
+  readonly hasComputedName?: boolean;
   readonly nameNode: Node | null;
   readonly owner: Declaration | null;
   readonly lexicalPath: readonly string[];
@@ -182,6 +191,8 @@ interface Declaration {
 interface Candidate extends Declaration {
   readonly source: TypeScriptSemanticSource;
   readonly owner: Candidate | null;
+  displayName: string;
+  hasComputedName?: boolean;
   exported: boolean;
   symbol: CompilerSymbol | null;
   type: CompilerType | null;
@@ -440,6 +451,38 @@ function propertyName(node: PropertyName): string | null {
   }
 }
 
+/** The symbols that the language itself defines, as properties of the global `Symbol`. */
+const WELL_KNOWN_SYMBOLS: ReadonlySet<string> = new Set([
+  "asyncDispose", "asyncIterator", "dispose", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll",
+  "metadata", "replace", "search", "species", "split", "toPrimitive", "toStringTag", "unscopables",
+]);
+
+const isNameOfWellKnownSymbol = ({ expression, name }: PropertyAccessExpression): boolean => (
+  isIdentifier(expression) && expression.text === "Symbol" && WELL_KNOWN_SYMBOLS.has(name.text)
+);
+
+/** The `Symbol.dispose` of the name `[Symbol.dispose]`. Only the TypeChecker can tell whether that is the global `Symbol`. */
+function wellKnownSymbol({ expression }: ComputedPropertyName): PropertyAccessExpression | null {
+  return isPropertyAccessExpression(expression) && isNameOfWellKnownSymbol(expression) ? expression : null;
+}
+
+/** The literals that can be a name between brackets. */
+const LITERAL_NAMES: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.NumericLiteral,
+]);
+
+/** The name between the brackets of a member. */
+function bracketedName(node: ComputedPropertyName): string | null {
+  if (LITERAL_NAMES.has(node.expression.kind)) return (node.expression as StringLiteral).text;
+  const symbol = wellKnownSymbol(node);
+  return symbol && `[Symbol.${symbol.name.text}]`;
+}
+
+/** The name of a member. Null for one that only running the code can tell. */
+function memberName(node: PropertyName): string | null {
+  return isComputedPropertyName(node) ? bracketedName(node) : propertyName(node);
+}
+
 function moduleName(node: ModuleDeclaration): string | null {
   return propertyName(node.name);
 }
@@ -593,7 +636,7 @@ function declarationCandidate(
     case SyntaxKind.FunctionDeclaration: {
       const declaration = node as FunctionDeclaration;
       const displayName = declaration.name?.text
-        ?? ((declaration.modifierFlags & ModifierFlags.Default) !== 0 ? "default" : "anonymous function");
+        ?? ((declaration.modifierFlags & ModifierFlags.Default) !== 0 ? "default" : ANONYMOUS_FUNCTION);
       return {
         ...common,
         graphKind: "symbol",
@@ -604,24 +647,23 @@ function declarationCandidate(
     }
     case SyntaxKind.MethodDeclaration: {
       const declaration = node as MethodDeclaration;
-      const name = propertyName(declaration.name);
-      if (name === null) {
-        return skip(
-          "typescript_semantic_computed_member_skipped",
-          "A computed method name could not be canonicalized without evaluating project code",
-        );
-      }
+      const name = memberName(declaration.name);
+      if (name === null) skip(
+        "typescript_semantic_computed_member_skipped",
+        "A computed method name could not be canonicalized without evaluating project code",
+      );
       return {
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "method",
-        displayName: name,
+        displayName: name ?? ANONYMOUS_FUNCTION,
+        ...(name === null ? { hasComputedName: true } : {}),
         nameNode: declaration.name,
       };
     }
     case SyntaxKind.MethodSignature: {
       const declaration = node as MethodSignatureDeclaration;
-      const name = propertyName(declaration.name);
+      const name = memberName(declaration.name);
       if (name === null) {
         return skip(
           "typescript_semantic_computed_member_skipped",
@@ -667,7 +709,7 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: "anonymous_function",
-        displayName: "anonymous function",
+        displayName: ANONYMOUS_FUNCTION,
         nameNode: null,
       };
     case SyntaxKind.FunctionExpression: {
@@ -676,7 +718,7 @@ function declarationCandidate(
         ...common,
         graphKind: "symbol",
         initialSemanticKind: expression.name === undefined ? "anonymous_function" : "local_function",
-        displayName: expression.name?.text ?? "anonymous function",
+        displayName: expression.name?.text ?? ANONYMOUS_FUNCTION,
         nameNode: expression.name ?? null,
       };
     }
@@ -772,14 +814,10 @@ function walkSourceDeclarations(sourceFile: SourceFile): SourceDeclarations {
       || node.kind === SyntaxKind.VariableStatement
       || node.kind === SyntaxKind.VariableDeclarationList
     );
-    // A computed method that could not be represented must not leak nested
-    // definitions with the containing class as a fabricated direct owner.
-    if (declaration !== null || node.kind !== SyntaxKind.MethodDeclaration) {
-      node.forEachChild((child) => {
-        visit(child, childOwner, childLexicalPath, childModuleScoped, astDepth + 1);
-        return undefined;
-      });
-    }
+    node.forEachChild((child) => {
+      visit(child, childOwner, childLexicalPath, childModuleScoped, astDepth + 1);
+      return undefined;
+    });
   };
 
   visit(sourceFile, null, [], true, 0);
@@ -1026,6 +1064,28 @@ async function isUnknownSymbolCached(
   return unknown;
 }
 
+/** Takes the name from the methods whose `[Symbol.dispose]` is not the symbol of the language, because `Symbol` is a name of the project. */
+async function applyShadowedSymbols(
+  checker: Checker,
+  candidates: readonly Candidate[],
+  sourceByCompilerPath: ReadonlyMap<string, TypeScriptSemanticSource>,
+  counter: QueryCounter,
+): Promise<void> {
+  const named = candidates.flatMap((candidate) => {
+    const symbol = candidate.nameNode && isComputedPropertyName(candidate.nameNode) ? wellKnownSymbol(candidate.nameNode) : null;
+    return symbol ? [{ candidate, object: symbol.expression }] : [];
+  });
+  const isOfProject = ({ path: file }: CompilerSymbol["declarations"][number]): boolean => sourceByCompilerPath.has(compilerInternalPathKey(String(file)));
+  const symbols = await querySymbols(checker, named.map(({ object }) => object), counter, "well-known symbol");
+  for (const [index, { candidate }] of named.entries()) {
+    if (symbols[index]?.declarations.some((declaration) => !isOfProject(declaration))) continue;
+    candidate.displayName = ANONYMOUS_FUNCTION;
+    candidate.hasComputedName = true;
+    // A signature has no body, so it is nothing without its name.
+    if (candidate.node.kind === SyntaxKind.MethodSignature) candidate.type = null;
+  }
+}
+
 function candidateResolver(candidate: Candidate): string | null {
   if (candidate.graphKind === "type") {
     return candidate.owner === null && candidate.moduleScoped
@@ -1044,21 +1104,8 @@ function candidateResolver(candidate: Candidate): string | null {
       ])}`;
   }
 
-  if (candidate.node.kind === SyntaxKind.MethodDeclaration) {
-    if (!hasCanonicalMemberOwner(candidate.node, candidate.owner)) return null;
-    const ownerResolver = candidateResolver(candidate.owner);
-    if (ownerResolver === null) return null;
-    const isStatic = ((candidate.node as MethodDeclaration).modifierFlags & ModifierFlags.Static) !== 0;
-    return `definition:${JSON.stringify([
-      "member",
-      candidate.graphKind,
-      ownerResolver,
-      isStatic ? "static" : "instance",
-      candidate.displayName,
-    ])}`;
-  }
-  if (candidate.node.kind === SyntaxKind.MethodSignature) {
-    if (!hasCanonicalMemberOwner(candidate.node, candidate.owner)) return null;
+  if (candidate.node.kind === SyntaxKind.MethodDeclaration || candidate.node.kind === SyntaxKind.MethodSignature) {
+    if (candidate.hasComputedName || !hasCanonicalMemberOwner(candidate.node, candidate.owner)) return null;
     const ownerResolver = candidateResolver(candidate.owner);
     if (ownerResolver === null) return null;
     const isStatic = ((candidate.node as MethodDeclaration).modifierFlags & ModifierFlags.Static) !== 0;
@@ -1292,6 +1339,7 @@ function createGroups(
   }
 
   const groups: CandidateGroup[] = [];
+  const keys = new Set<string>();
   const candidateGroups = new Map<number, CandidateGroup>();
   for (const [ephemeralKey, membersValue] of grouped) {
     const members = [...membersValue].sort(sortCandidates);
@@ -1342,6 +1390,16 @@ function createGroups(
       ),
       skipped: false,
     };
+    // Distinct members can look alike, as `#name` and `"#name"` do. One of them has the identity.
+    if (keys.has(group.key)) {
+      addIssue(issues, issue(
+        "typescript_semantic_merged_definition_skipped",
+        `Definition ${primary.displayName} has the canonical resolver of another one`,
+        primary.source.relativePath,
+      ));
+      continue;
+    }
+    keys.add(group.key);
     groups.push(group);
     for (const candidate of members) candidateGroups.set(candidate.index, group);
   }
@@ -2300,6 +2358,12 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     else if (candidate.owner?.type !== null && candidate.owner?.type !== undefined) candidate.type = candidate.owner.type;
   }
 
+  const sourceByCompilerPath = new Map<string, TypeScriptSemanticSource>();
+  for (const source of sources) {
+    sourceByCompilerPath.set(compilerInternalPathKey(String(source.sourceFile.path)), source);
+    sourceByCompilerPath.set(compilerInternalPathKey(source.sourceFile.fileName), source);
+  }
+  await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter);
   for (const candidate of collection.candidates) {
     candidate.resolverIdentity = candidateResolver(candidate);
     candidate.identityKind = candidateIdentityKind(candidate, candidate.resolverIdentity);
@@ -2327,11 +2391,6 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
     }
   }
 
-  const sourceByCompilerPath = new Map<string, TypeScriptSemanticSource>();
-  for (const source of sources) {
-    sourceByCompilerPath.set(compilerInternalPathKey(String(source.sourceFile.path)), source);
-    sourceByCompilerPath.set(compilerInternalPathKey(source.sourceFile.fileName), source);
-  }
   const { groups, candidateGroups } = createGroups(collection.candidates, sourceByCompilerPath, issueCollector);
 
   const definitions: TypeScriptRawDefinition[] = [];
