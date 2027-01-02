@@ -258,8 +258,10 @@ is counted as a skipped input with `unsupported-swagger-version`.
 
 Only repository-relative references inside the admitted inventory are
 followed. JSON Pointer, object count, depth, scalar size, total bytes, reference
-fan-out, and cycles are bounded. YAML uses a safe data parser with arbitrary
-tags disabled and alias expansion bounded. Server variables and examples are
+fan-out, and cycles are bounded. YAML 1.2 uses a safe data parser that accepts
+only the standard tags and scalar mapping keys, and bounds what aliases copy.
+Merge keys (`<<`), several documents in one file, and non-finite numbers are
+rejected with a reason. Server variables and examples are
 not executed or persisted. Consumer/provider code mapping requires the common
 proof rules; a URL literal or `operationId` match alone is not exact.
 

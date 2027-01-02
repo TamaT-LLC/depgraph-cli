@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 mod generated;
+mod yaml;
 
 pub use generated::OPENAPI_GENERATED_MAPPING_SCHEMA_VERSION;
 
@@ -420,16 +421,16 @@ fn parse_openapi_document(
     bytes: &[u8],
 ) -> std::result::Result<OpenApiDocument, String> {
     let source = std::str::from_utf8(bytes).map_err(|_| "input-is-not-utf8".to_owned())?;
-    let first = source
-        .trim_start_matches('\u{feff}')
+    let content = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let first = content
         .trim_start()
         .chars()
         .next()
         .ok_or_else(|| "input-is-empty".to_owned())?;
     let root = if matches!(first, '{' | '[') {
-        parse_bounded_json(bytes)?
+        parse_bounded_json(content.as_bytes())?
     } else {
-        parse_bounded_yaml(source)?
+        yaml::parse_bounded_yaml(content)?
     };
     validate_value_bounds(&root, 0, &mut 0_usize)?;
     let object = root
@@ -688,353 +689,6 @@ fn validate_value_bounds(
         }
         _ => Ok(()),
     }
-}
-
-#[derive(Clone, Debug)]
-struct YamlLine {
-    indent: usize,
-    content: String,
-}
-
-struct SafeYamlParser {
-    lines: Vec<YamlLine>,
-    index: usize,
-}
-
-fn parse_bounded_yaml(source: &str) -> std::result::Result<Value, String> {
-    let lines = preprocess_yaml(source)?;
-    if lines.is_empty() {
-        return Err("yaml-document-is-empty".to_owned());
-    }
-    let mut parser = SafeYamlParser { lines, index: 0 };
-    let indent = parser.lines[0].indent;
-    if indent != 0 {
-        return Err("yaml-root-must-start-at-column-one".to_owned());
-    }
-    let value = parser.parse_block(indent, 0)?;
-    if parser.index != parser.lines.len() {
-        return Err("yaml-document-has-unconsumed-content".to_owned());
-    }
-    Ok(value)
-}
-
-fn preprocess_yaml(source: &str) -> std::result::Result<Vec<YamlLine>, String> {
-    let mut lines = Vec::new();
-    for raw in source.lines() {
-        if raw.contains('\t') {
-            return Err("yaml-tabs-are-not-supported".to_owned());
-        }
-        let indent = raw
-            .chars()
-            .take_while(|character| *character == ' ')
-            .count();
-        if indent > MAX_OPENAPI_DEPTH * 8 {
-            return Err("yaml-indentation-limit-exceeded".to_owned());
-        }
-        let content = strip_yaml_comment(&raw[indent..])?.trim_end().to_owned();
-        if content.trim().is_empty() || matches!(content.trim(), "---" | "...") {
-            continue;
-        }
-        if content.starts_with('%') {
-            return Err("yaml-directives-are-not-supported".to_owned());
-        }
-        if contains_yaml_graph_syntax(&content) {
-            return Err("yaml-tags-anchors-and-aliases-are-not-supported".to_owned());
-        }
-        if content.len() > MAX_OPENAPI_SCALAR_BYTES {
-            return Err("yaml-line-limit-exceeded".to_owned());
-        }
-        lines.push(YamlLine { indent, content });
-        if lines.len() > MAX_OPENAPI_VALUES {
-            return Err("yaml-value-count-limit-exceeded".to_owned());
-        }
-    }
-    Ok(lines)
-}
-
-fn strip_yaml_comment(line: &str) -> std::result::Result<&str, String> {
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    for (index, character) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if double => escaped = true,
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '#' if !single && !double && (index == 0 || bytes[index - 1].is_ascii_whitespace()) => {
-                return Ok(&line[..index]);
-            }
-            _ => {}
-        }
-    }
-    if single || double || escaped {
-        return Err("unterminated-yaml-quoted-scalar".to_owned());
-    }
-    Ok(line)
-}
-
-fn contains_yaml_graph_syntax(line: &str) -> bool {
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
-    let mut previous = None;
-    for character in line.chars() {
-        if escaped {
-            escaped = false;
-            previous = Some(character);
-            continue;
-        }
-        match character {
-            '\\' if double => escaped = true,
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '&' | '*' | '!'
-                if !single
-                    && !double
-                    && previous.is_none_or(|value: char| {
-                        value.is_ascii_whitespace() || matches!(value, ':' | '[' | '{' | ',' | '-')
-                    }) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        previous = Some(character);
-    }
-    false
-}
-
-impl SafeYamlParser {
-    fn parse_block(&mut self, indent: usize, depth: usize) -> std::result::Result<Value, String> {
-        if depth > MAX_OPENAPI_DEPTH || self.index >= self.lines.len() {
-            return Err("yaml-depth-or-content-limit-exceeded".to_owned());
-        }
-        if self.lines[self.index].indent != indent {
-            return Err("yaml-indentation-is-not-canonical".to_owned());
-        }
-        if self.lines[self.index].content == "-" || self.lines[self.index].content.starts_with("- ")
-        {
-            self.parse_sequence(indent, depth)
-        } else {
-            self.parse_mapping(indent, depth, None)
-        }
-    }
-
-    fn parse_mapping(
-        &mut self,
-        indent: usize,
-        depth: usize,
-        first: Option<(String, String)>,
-    ) -> std::result::Result<Value, String> {
-        let mut object = Map::new();
-        if let Some((key, raw_value)) = first {
-            self.insert_mapping_value(&mut object, key, raw_value, indent, depth)?;
-        }
-        while self.index < self.lines.len() {
-            let line = &self.lines[self.index];
-            if line.indent < indent {
-                break;
-            }
-            if line.indent != indent || line.content == "-" || line.content.starts_with("- ") {
-                return Err("yaml-mapping-indentation-is-invalid".to_owned());
-            }
-            let (key, raw_value) = split_yaml_mapping(&line.content)?;
-            self.index += 1;
-            self.insert_mapping_value(&mut object, key, raw_value, indent, depth)?;
-        }
-        Ok(Value::Object(object))
-    }
-
-    fn insert_mapping_value(
-        &mut self,
-        object: &mut Map<String, Value>,
-        raw_key: String,
-        raw_value: String,
-        indent: usize,
-        depth: usize,
-    ) -> std::result::Result<(), String> {
-        let key = parse_yaml_key(&raw_key)?;
-        if key == "<<" {
-            return Err("yaml-merge-keys-are-not-supported".to_owned());
-        }
-        if object.contains_key(&key) {
-            return Err("duplicate-yaml-mapping-key".to_owned());
-        }
-        let value = if raw_value.is_empty() {
-            if self.index < self.lines.len() && self.lines[self.index].indent > indent {
-                let child_indent = self.lines[self.index].indent;
-                self.parse_block(child_indent, depth + 1)?
-            } else {
-                Value::Null
-            }
-        } else if matches!(raw_value.as_str(), "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-            self.parse_block_scalar(indent, raw_value.starts_with('>'))?
-        } else {
-            parse_yaml_scalar(&raw_value)?
-        };
-        object.insert(key, value);
-        Ok(())
-    }
-
-    fn parse_sequence(
-        &mut self,
-        indent: usize,
-        depth: usize,
-    ) -> std::result::Result<Value, String> {
-        let mut values = Vec::new();
-        while self.index < self.lines.len() {
-            let line = &self.lines[self.index];
-            if line.indent < indent {
-                break;
-            }
-            if line.indent != indent || !(line.content == "-" || line.content.starts_with("- ")) {
-                return Err("yaml-sequence-indentation-is-invalid".to_owned());
-            }
-            let item = line
-                .content
-                .strip_prefix('-')
-                .unwrap()
-                .trim_start()
-                .to_owned();
-            self.index += 1;
-            let value = if item.is_empty() {
-                if self.index >= self.lines.len() || self.lines[self.index].indent <= indent {
-                    Value::Null
-                } else {
-                    self.parse_block(self.lines[self.index].indent, depth + 1)?
-                }
-            } else if let Ok((key, raw_value)) = split_yaml_mapping(&item) {
-                let map_indent = self
-                    .lines
-                    .get(self.index)
-                    .filter(|line| line.indent > indent)
-                    .map_or(indent + 2, |line| line.indent);
-                self.parse_mapping(map_indent, depth + 1, Some((key, raw_value)))?
-            } else {
-                if self.index < self.lines.len() && self.lines[self.index].indent > indent {
-                    return Err("yaml-scalar-sequence-item-has-nested-content".to_owned());
-                }
-                parse_yaml_scalar(&item)?
-            };
-            values.push(value);
-        }
-        Ok(Value::Array(values))
-    }
-
-    fn parse_block_scalar(
-        &mut self,
-        parent_indent: usize,
-        folded: bool,
-    ) -> std::result::Result<Value, String> {
-        let mut parts = Vec::new();
-        while self.index < self.lines.len() && self.lines[self.index].indent > parent_indent {
-            parts.push(self.lines[self.index].content.clone());
-            self.index += 1;
-        }
-        let separator = if folded { " " } else { "\n" };
-        let value = parts.join(separator);
-        if value.len() > MAX_OPENAPI_SCALAR_BYTES {
-            return Err("yaml-block-scalar-limit-exceeded".to_owned());
-        }
-        Ok(Value::String(value))
-    }
-}
-
-fn split_yaml_mapping(line: &str) -> std::result::Result<(String, String), String> {
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
-    let mut flow_depth = 0_i32;
-    for (index, character) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if double => escaped = true,
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '[' | '{' if !single && !double => flow_depth += 1,
-            ']' | '}' if !single && !double => flow_depth -= 1,
-            ':' if !single && !double && flow_depth == 0 => {
-                let next = line[index + 1..].chars().next();
-                if next.is_none_or(char::is_whitespace) {
-                    let key = line[..index].trim().to_owned();
-                    let value = line[index + 1..].trim().to_owned();
-                    if key.is_empty() {
-                        return Err("yaml-mapping-key-is-empty".to_owned());
-                    }
-                    return Ok((key, value));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err("yaml-line-is-not-a-mapping".to_owned())
-}
-
-fn parse_yaml_key(raw: &str) -> std::result::Result<String, String> {
-    match parse_yaml_scalar(raw)? {
-        Value::String(value) if bounded_text(&value, MAX_OPENAPI_SCALAR_BYTES) => Ok(value),
-        Value::Number(value) => Ok(value.to_string()),
-        _ => Err("yaml-mapping-key-must-be-a-scalar-string".to_owned()),
-    }
-}
-
-fn parse_yaml_scalar(raw: &str) -> std::result::Result<Value, String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return Ok(Value::Null);
-    }
-    if value.starts_with('"') {
-        let parsed: String =
-            serde_json::from_str(value).map_err(|_| "invalid-yaml-double-quote".to_owned())?;
-        return bounded_scalar_text(&parsed, MAX_OPENAPI_SCALAR_BYTES)
-            .then_some(Value::String(parsed))
-            .ok_or_else(|| "yaml-scalar-limit-exceeded".to_owned());
-    }
-    if value.starts_with('\'') {
-        if !value.ends_with('\'') || value.len() < 2 {
-            return Err("invalid-yaml-single-quote".to_owned());
-        }
-        let parsed = value[1..value.len() - 1].replace("''", "'");
-        return bounded_scalar_text(&parsed, MAX_OPENAPI_SCALAR_BYTES)
-            .then_some(Value::String(parsed))
-            .ok_or_else(|| "yaml-scalar-limit-exceeded".to_owned());
-    }
-    if value.starts_with('{') || value.starts_with('[') {
-        return parse_bounded_json(value.as_bytes())
-            .map_err(|_| "unsupported-yaml-flow-value".to_owned());
-    }
-    match value {
-        "null" | "Null" | "NULL" | "~" => return Ok(Value::Null),
-        "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),
-        "false" | "False" | "FALSE" => return Ok(Value::Bool(false)),
-        ".nan" | ".NaN" | ".NAN" | ".inf" | ".Inf" | ".INF" | "-.inf" | "+.inf" => {
-            return Err("non-finite-yaml-number".to_owned());
-        }
-        _ => {}
-    }
-    if let Ok(integer) = value.parse::<i64>() {
-        return Ok(Value::Number(integer.into()));
-    }
-    if let Ok(unsigned) = value.parse::<u64>() {
-        return Ok(Value::Number(unsigned.into()));
-    }
-    if let Ok(float) = value.parse::<f64>()
-        && let Some(number) = Number::from_f64(float)
-    {
-        return Ok(Value::Number(number));
-    }
-    if !bounded_scalar_text(value, MAX_OPENAPI_SCALAR_BYTES) {
-        return Err("yaml-scalar-limit-exceeded".to_owned());
-    }
-    Ok(Value::String(value.to_owned()))
 }
 
 struct OpenApiGraphBuilder {
@@ -2758,7 +2412,7 @@ components:
     }
 
     #[test]
-    fn duplicate_keys_yaml_graph_features_and_external_symlinks_are_ledgered_as_skipped() {
+    fn duplicate_keys_custom_yaml_tags_and_external_symlinks_are_ledgered_as_skipped() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("openapi-duplicate.json"),
@@ -2766,8 +2420,8 @@ components:
         )
         .unwrap();
         fs::write(
-            root.path().join("openapi-anchor.yaml"),
-            "openapi: 3.1.1\npaths: &paths {}\n",
+            root.path().join("openapi-tag.yaml"),
+            "openapi: 3.1.1\npaths: !include paths.yaml\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -2802,7 +2456,7 @@ components:
         assert!(
             ledger.entries[0]
                 .reasons
-                .contains(&"yaml-tags-anchors-and-aliases-are-not-supported".to_owned())
+                .contains(&"yaml-tag-is-not-supported".to_owned())
         );
     }
 
@@ -3160,5 +2814,58 @@ components:
             ledger(&delta).entries[0].skipped_count,
             MAX_OPENAPI_DOCUMENTS as u64
         );
+    }
+
+    #[test]
+    fn common_yaml_styles_do_not_hide_the_operations_of_a_document() {
+        const PATHS: &str = "
+openapi: 3.1.1
+info: {title: t, version: 1.0.0}
+paths:
+  /pets:
+    get:
+      responses:
+        200: {description: ok}
+";
+        for (style, rest) in [
+            (
+                "sequence at the indentation of its key",
+                "tags:\n- name: pets\n",
+            ),
+            (
+                "apostrophe in a plain scalar",
+                "tags:\n  - name: pets\n    description: The pet's owner\n",
+            ),
+            (
+                "apostrophe and emphasis in a block scalar",
+                "x-note: |\n  It's a *bold* pet.\n  # not a comment\n",
+            ),
+            (
+                "multi-line plain scalar",
+                "tags:\n  - name: pets\n    description: one two\n      three\n",
+            ),
+            ("unquoted flow collection", "security: [{apiKey: []}]\n"),
+            ("anchor and alias", "x-a: &a {}\nx-b: *a\n"),
+            ("tab before a comment", "x-a: 1\t# one\n"),
+        ] {
+            let delta = scan_single_file("api.yaml", &format!("{PATHS}{rest}")).unwrap();
+            let entry = &ledger(&delta).entries[0];
+            assert!(entry.reasons.is_empty(), "{style}: {:?}", entry.reasons);
+            assert_eq!(operation_coordinates(&delta), ["get /pets"], "{style}");
+        }
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_ignored_in_json_and_yaml() {
+        for (name, source) in [
+            ("api.json", document_with_version("3.0.4")),
+            (
+                "api.yaml",
+                "openapi: 3.0.4\npaths: {/pets: {get: {}}}\n".to_owned(),
+            ),
+        ] {
+            let delta = scan_single_file(name, &format!("\u{feff}{source}")).unwrap();
+            assert_eq!(operation_coordinates(&delta), ["get /pets"], "{name}");
+        }
     }
 }
