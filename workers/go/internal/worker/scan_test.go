@@ -464,6 +464,10 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 			files: map[string]string{"go.mod": "module myapp\n\ngo 1.26\n\nrequire myapp/nested\n"},
 		},
 		{
+			name: "member whose go.mod is only partly read", importPath: "myapp/nested/pkg", want: "external",
+			files: map[string]string{"go.work": "go 1.26\n\nuse (\n\t.\n\t./b\n)\n", "b/go.mod": "module example.test/b\n\ngo 1.26\n\nrequire myapp/nested\n"},
+		},
+		{
 			name: "workspace with a member outside the root", importPath: "myapp/lib", want: "external",
 			files: map[string]string{"go.work": "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n"},
 		},

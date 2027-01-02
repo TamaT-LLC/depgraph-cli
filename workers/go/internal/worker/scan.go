@@ -58,7 +58,7 @@ type packageGroup struct {
 // or an effective local replace directive.
 type localModuleResolution struct {
 	workspaceMembers  map[string]bool
-	workIncomplete    bool // go.work was not fully read or uses an undiscovered module
+	workIncomplete    bool // go.work or the go.mod of a member was not fully read
 	modulesByDir      map[string]Module
 	modulesByPath     map[string][]Module
 	replacementTarget map[string]map[string]string
@@ -78,7 +78,7 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 		resolution.modulesByPath[module.Path] = append(resolution.modulesByPath[module.Path], module)
 	}
 	for member := range resolution.workspaceMembers {
-		if _, discovered := resolution.modulesByDir[member]; !discovered {
+		if module, discovered := resolution.modulesByDir[member]; !discovered || module.ParseIssues > 0 {
 			resolution.workIncomplete = true
 		}
 	}
