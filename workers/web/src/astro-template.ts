@@ -23,6 +23,8 @@ export interface AstroTemplateSources {
 
 interface Collector extends AstroTemplateSources {
   source: string;
+  /** Found in the code to collect. */
+  wanted: RegExp;
   sourceOffset(byteOffset: number): number;
 }
 
@@ -82,9 +84,9 @@ function rangeOf({ source, sourceOffset }: Collector, { text, node }: CodeText):
   return { start, end: start + text.length };
 }
 
-/** Records code that can load a module. */
+/** Records code with a wanted word. */
 function addCode(collector: Collector, kind: AstroTemplateCode["kind"], texts: readonly CodeText[]): void {
-  if (!texts.some(({ text }) => MODULE_LOAD_KEYWORD.test(text))) return;
+  if (!texts.some(({ text }) => collector.wanted.test(text))) return;
   const parts = texts.map((text) => rangeOf(collector, text));
   if (parts.every(({ start }) => start >= 0)) collector.code.push({ kind, parts });
 }
@@ -204,9 +206,9 @@ function visit(collector: Collector, node: AstroNode, ancestors: readonly Elemen
   }
 }
 
-/** Finds the code outside the frontmatter that can load modules, in the order of the template. */
-export function collectAstroTemplateSources(root: RootNode, source: string): AstroTemplateSources {
-  const collector: Collector = { code: [], scriptSources: [], source, sourceOffset: createByteOffsetReader(source) };
+/** Finds the code outside the frontmatter that has a wanted word, in the order of the template. Without one, it finds the code that can load modules. */
+export function collectAstroTemplateSources(root: RootNode, source: string, wanted = MODULE_LOAD_KEYWORD): AstroTemplateSources {
+  const collector: Collector = { code: [], scriptSources: [], source, wanted, sourceOffset: createByteOffsetReader(source) };
   visit(collector, root, []);
   return { code: collector.code, scriptSources: collector.scriptSources };
 }

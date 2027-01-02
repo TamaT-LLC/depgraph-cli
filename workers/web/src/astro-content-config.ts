@@ -36,6 +36,12 @@ const CONFIG_NAMES = ["content.config", "content/config"].flatMap((name) => ["mj
 /** The files that the loaders read, of those in the inventory. */
 const CONTENT_EXTENSIONS: ReadonlySet<string> = new Set([".json", ".md", ".mdx", ".yaml", ".yml"]);
 
+/** Whether a path or a pattern names files of other types, such as the `mdoc` of `*.{md,mdoc}`. */
+function namesOtherTypes(file: string): boolean {
+  const extensions = /\.([^./]*)$/u.exec(file)?.[1]?.split(/[{},]/u) ?? [];
+  return extensions.some((extension) => /^\w+$/u.test(extension) && !CONTENT_EXTENSIONS.has(`.${extension.toLowerCase()}`));
+}
+
 const isContentFile = (file: string): boolean => CONTENT_EXTENSIONS.has(path.posix.extname(file).toLowerCase());
 
 /** The directory with the `pages` of a route, as `srcDir` can change it. */
@@ -119,6 +125,8 @@ const CONFIG_MODULES: ReadonlySet<string> = new Set(["astro:content", "astro/con
 const LOADER_MODULES: ReadonlySet<string> = new Set(["astro/loaders"]);
 
 const NOT_STATIC_CONFIG = "astro_content_config_not_static";
+/** The inventory has no files of the type, so it cannot tell which ones exist. */
+const NOT_READ_TYPE = "astro_content_file_type_not_read";
 const NOT_STATIC_LOADER = "astro_content_loader_not_static";
 
 function stringsOf(value: Expression | null): string[] | null {
@@ -158,8 +166,9 @@ function filesBelow(directory: string, files: readonly string[]): string[] {
 
 function globFiles(patterns: readonly string[], base: string, hasOwnIds: boolean, files: readonly string[]): ContentFiles | string {
   if (!patterns.every(isReadablePattern)) return "glob_pattern_unsupported";
-  const exclusions = patterns.filter((pattern) => pattern.startsWith("!")).map((pattern) => withoutDot(pattern.slice(1)));
   const inclusions = patterns.filter((pattern) => !pattern.startsWith("!")).map(withoutDot);
+  if (inclusions.some(namesOtherTypes)) return NOT_READ_TYPE;
+  const exclusions = patterns.filter((pattern) => pattern.startsWith("!")).map((pattern) => withoutDot(pattern.slice(1)));
   const matched = filesBelow(base, files)
     .filter((file) => inclusions.some((pattern) => matchesGlobWithCase(file, pattern)) && !isExcluded(file, exclusions));
   return {
@@ -190,6 +199,7 @@ function fileLoaderFiles({ arguments: [argument] }: CallExpression, sourceFile: 
   const stated = statedLiteral(argument, sourceFile);
   const file = stated === null ? null : projectPath(project, stated);
   if (file === null) return NOT_STATIC_LOADER;
+  if (namesOtherTypes(file)) return NOT_READ_TYPE;
   return { paths: project.files.filter((candidate) => candidate === file), hasEntry: () => true };
 }
 

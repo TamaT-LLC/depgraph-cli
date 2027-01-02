@@ -107,6 +107,8 @@ export const collections = {
   computed: define({ loader: glob({ pattern: "*.md", base: new URL("./data", import.meta.url) }) }),
   ids: define({ loader: glob({ pattern: "*.md", base: "data", generateId: ({ entry }) => entry }) }),
   folder: define({ schema: {} }),
+  docs: define({ loader: glob({ pattern: "*.{md,mdoc}", base: "data" }) }),
+  table: define({ loader: file("data/table.toml") }),
   outside: define({ loader: glob({ pattern: "../data/*.md", base: "src" }) }),
 };`),
     "data/one.md": "one\n",
@@ -118,6 +120,8 @@ await getCollection("ids");
 await getEntry("ids", "one");
 await getCollection("folder");
 await getCollection("other");
+await getCollection("docs");
+await getCollection("table");
 await getCollection("outside");
 await getCollection(Astro.params.name);
 await getEntries(ids);
@@ -126,6 +130,7 @@ await getLiveEntry("live", "one");`),
   });
   assert.deepEqual(contentLoads(model), [
     "index.astro astro:content/computed -> astro_content_loader_not_static",
+    "index.astro astro:content/docs -> astro_content_file_type_not_read",
     "index.astro astro:content/folder -> astro_content_loader_missing",
     "index.astro astro:content/getCollection/<computed> -> astro_content_specifier_non_literal_or_unsafe",
     "index.astro astro:content/getEntries/<computed> -> astro_content_specifier_non_literal_or_unsafe",
@@ -136,6 +141,7 @@ await getLiveEntry("live", "one");`),
     "index.astro astro:content/other -> astro_content_collection_not_defined",
     "index.astro astro:content/outside -> glob_pattern_unsupported",
     "index.astro astro:content/own -> astro_content_loader_not_static",
+    "index.astro astro:content/table -> astro_content_file_type_not_read",
   ]);
 });
 

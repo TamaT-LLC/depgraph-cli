@@ -1,9 +1,9 @@
-import type { AttributeNode, Node as AstroNode } from "@astrojs/compiler/types";
+import type { RootNode } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
 import type { CollectionFiles, ContentFiles } from "./astro-content-config";
 import { dottedName, isNameToken, splitItems, type SyntaxToken } from "./astro-tokens";
 import { MAX_GLOB_MATCHES } from "./glob-imports";
-import { isStringToken, matchingParen, scanTypeScriptSyntaxTokens } from "./imports";
+import { isStringToken, matchingParen, tokenizeAstroTemplate } from "./imports";
 
 /** One collection or entry that a call of `astro:content` loads. A null name is known only when the code runs. */
 export interface ContentCall {
@@ -105,16 +105,15 @@ function contentApiOf(name: Tokens, apiOf: ApiOf): string | null {
   return api && LOADS_ENTRIES.has(api) ? api : null;
 }
 
-/** The index of the `)` of a call, or the end, because a template divides a call around the tags inside it. */
-const closeOf = (tokens: Tokens, open: number): number => matchingParen(tokens, open) ?? tokens.length;
+/** The index of the `)` of the arguments that start at an index. */
+const closeOf = (tokens: Tokens, open: number): number | null => (tokens[open]?.kind === SyntaxKind.OpenParenToken ? matchingParen(tokens, open) : null);
 
 function callAt(tokens: Tokens, index: number, apiOf: ApiOf): Call | null {
   const name = nameAt(tokens, index);
   const open = index + name.length;
-  const api = tokens[open]?.kind === SyntaxKind.OpenParenToken ? contentApiOf(name, apiOf) : null;
-  if (api === null) return null;
   const close = closeOf(tokens, open);
-  return { api, name, args: tokens.slice(open + 1, close), last: tokens.slice(0, close + 1).at(-1)! };
+  const api = contentApiOf(name, apiOf);
+  return api && close ? { api, name, args: tokens.slice(open + 1, close), last: tokens[close]! } : null;
 }
 
 /** The calls in a file that load content. `apiOf` tells which function of `astro:content` a name stands for. */
@@ -125,37 +124,10 @@ export function contentCalls(code: readonly PlacedCode[], apiOf: ApiOf): Content
   })).sort((left, right) => left.startOffset - right.startOffset);
 }
 
-const CODE_ATTRIBUTES: ReadonlySet<AttributeNode["kind"]> = new Set(["expression", "spread", "template-literal"]);
-
-type OffsetOf = (byteOffset: number) => number;
-
-/** The compiler counts bytes, and a place in the source is a count of UTF-16 units. */
-function offsetsIn(source: string): OffsetOf {
-  const bytes = Buffer.from(source);
-  return (byteOffset) => bytes.subarray(0, byteOffset).toString().length;
-}
-
-const placedCode = (code: string, start: number): PlacedCode => ({ tokens: scanTypeScriptSyntaxTokens(code, true), start });
-
-function attributeCode({ kind, name, value, raw, position }: AttributeNode, source: string, offsetOf: OffsetOf): PlacedCode[] {
-  const text = { spread: name, "template-literal": raw }[kind as string] ?? value;
-  if (!CODE_ATTRIBUTES.has(kind) || !position) return [];
-  const start = offsetOf(position.start.offset);
-  return [placedCode(text, Math.max(start, source.indexOf(text, start)))];
-}
-
-const childrenOf = (node: AstroNode): AstroNode[] => ("children" in node ? node.children : []);
-
 /** The code in the braces of a template. */
-export function templateCode(root: AstroNode, source: string): PlacedCode[] {
-  const offsetOf = offsetsIn(source);
-  const textCode = (node: AstroNode): PlacedCode[] => (node.type === "text" ? [placedCode(node.value, offsetOf(node.position!.start.offset))] : []);
-  const codeOf = (node: AstroNode): PlacedCode[] => [
-    ...("attributes" in node ? node.attributes.flatMap((attribute) => attributeCode(attribute, source, offsetOf)) : []),
-    ...(node.type === "expression" ? node.children.flatMap(textCode) : []),
-    ...childrenOf(node).flatMap(codeOf),
-  ];
-  return codeOf(root);
+export function templateCode(root: RootNode, source: string): PlacedCode[] {
+  const { code } = tokenizeAstroTemplate(source, root, /\(/u);
+  return code.filter(({ kind }) => kind === "expression").map(({ tokens }) => ({ tokens, start: 0 }));
 }
 
 const LITERAL_NAME = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u;

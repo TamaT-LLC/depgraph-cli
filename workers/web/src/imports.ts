@@ -1240,9 +1240,9 @@ interface TokenizedAstroTemplate {
 }
 
 /** The code outside the frontmatter. Empty unless the Astro compiler could read the source. */
-export function tokenizeAstroTemplate(source: string, root: RootNode | undefined): TokenizedAstroTemplate {
+export function tokenizeAstroTemplate(source: string, root: RootNode | undefined, wanted?: RegExp): TokenizedAstroTemplate {
   if (root === undefined) return { code: [], scriptSources: [] };
-  const { code, scriptSources } = collectAstroTemplateSources(root, source);
+  const { code, scriptSources } = collectAstroTemplateSources(root, source, wanted);
   return { code: code.map((item) => ({ kind: item.kind, tokens: templateCodeTokens(source, item) })), scriptSources };
 }
 
