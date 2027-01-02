@@ -392,7 +392,7 @@
       "required": ["method", "route_template"],
       "properties": {
         "method": {
-          "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"]
+          "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "QUERY"]
         },
         "route_template": {
           "type": "string",

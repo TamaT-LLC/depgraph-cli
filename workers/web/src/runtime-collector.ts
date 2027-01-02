@@ -41,8 +41,21 @@ export interface RuntimeRedactionInput {
   redactedValueCount?: number;
 }
 
+const HTTP_METHODS = [
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "CONNECT",
+  "TRACE",
+  "QUERY",
+] as const;
+
 export interface RuntimeHttpObservationInput {
-  method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE";
+  method: (typeof HTTP_METHODS)[number];
   routeTemplate: string;
   format?: "openapi" | "protobuf" | "graphql";
   operation?: string;
@@ -697,9 +710,7 @@ function canonicalizeHttpObservation(
       "contractLocator",
       "formatVersion",
     ])
-    || !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"].includes(
-      input.method,
-    )
+    || !HTTP_METHODS.includes(input.method)
     || !validateString(input.routeTemplate, Math.min(maximum, 512))
     || !input.routeTemplate.startsWith("/")
     || /:\/\/|[?\s#%\\]/u.test(input.routeTemplate)

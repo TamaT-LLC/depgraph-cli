@@ -490,3 +490,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## 実行時トレースの HTTP メソッドに `QUERY` を使えるようにする
+
+- `runtime validate` と `runtime import` は、`events[].http.method` が `QUERY`（RFC 10008）のトレースを受け付けます（#848）。これまでは、1件でも含まれるとトレース全体を拒否していました。Web の実行時 collector も `QUERY` を記録します。
+- トレースの版 `depgraph-runtime-trace-v1` は変えていません。v0.8.0 以前の CLI は、`QUERY` を含むトレースを拒否します。

@@ -49,6 +49,10 @@ errors. Production output marked
 HTTP(S) graph locators and HTTP targets containing
 userinfo/path/query/fragment. Unmarked trace v1 input retains its existing
 compatibility behavior without claiming the production collector guarantee.
+An event's `http.method` is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
+`DELETE`, `OPTIONS`, `CONNECT`, `TRACE`, and `QUERY` (RFC 10008), in upper case.
+`QUERY` was added without a new trace version, so v0.8.0 and earlier reject a
+whole trace that contains it.
 Environment variables, headers, and secrets are represented only by
 sorted/deduplicated names and redaction counts; their values are not part of the
 contract or output.

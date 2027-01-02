@@ -1255,7 +1255,16 @@ fn validate_http_observation(
 ) -> Result<()> {
     if !matches!(
         observation.method.as_str(),
-        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE"
+        "GET"
+            | "HEAD"
+            | "POST"
+            | "PUT"
+            | "PATCH"
+            | "DELETE"
+            | "OPTIONS"
+            | "CONNECT"
+            | "TRACE"
+            | "QUERY"
     ) {
         bail!("runtime trace events[].http.method is not a canonical HTTP method");
     }
@@ -2323,6 +2332,15 @@ mod tests {
                 format_version: Some("3.1.0".to_owned()),
             })
         );
+
+        // The schema and the reader keep separate lists of methods.
+        for (method, accepted) in [("QUERY", true), ("query", false), ("PROPFIND", false)] {
+            let mut other_method = value.clone();
+            other_method["events"][1]["http"]["method"] = json!(method);
+            assert_eq!(validator.is_valid(&other_method), accepted, "{method}");
+            let read = read_runtime_trace(Cursor::new(serde_json::to_vec(&other_method)?));
+            assert_eq!(read.is_ok(), accepted, "{method}");
+        }
 
         let secret = "fixture-secret-value";
         let mut raw_query = value.clone();

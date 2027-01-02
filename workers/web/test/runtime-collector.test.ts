@@ -507,6 +507,29 @@ test("HTTP operation observations retain only authority and canonical contract m
   assert.equal(trace.events.length, 1);
 });
 
+test("HTTP operation observations accept QUERY and reject unregistered method names", async () => {
+  const fixture = await readFixture("next");
+  const collector = createRuntimeCollector({
+    repository: fixture.repository,
+    session: fixture.session,
+    sink: memorySink(),
+    clock: new StepClock("2026-07-24T00:00:00Z"),
+  });
+  const recordMethod = (method: string): boolean =>
+    collector.recordRoute({
+      source: { kind: "repository_path", path: "src/client.ts", nodeKind: "symbol" },
+      target: { kind: "external", namespace: "https", name: "api.example.test" },
+      http: { method, routeTemplate: "/pets" },
+    } as unknown as Omit<RuntimeObservation, "kind">);
+  assert.equal(recordMethod("QUERY"), true);
+  assert.equal(recordMethod("query"), false);
+  assert.equal(recordMethod("FETCH"), false);
+  const trace = JSON.parse(collector.snapshot()!) as {
+    events: Array<{ http: { method: string } }>;
+  };
+  assert.deepEqual(trace.events.map((event) => event.http.method), ["QUERY"]);
+});
+
 test("shutdown is bounded, idempotent, and never throws sink failures into the app", async () => {
   const fixture = await readFixture("next");
   const collector = createRuntimeCollector({
