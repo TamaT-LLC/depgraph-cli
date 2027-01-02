@@ -513,3 +513,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - ほかのプロジェクトにだけある名前は、依存を宣言していなければ未解決です。
 - 複数の依存先に同じモジュールがあるときは、候補を並べます。
 - 標準モジュールと同じ名前のファイルに結ぶのは、プロジェクト直下に `queue.py` や `queue/__init__.py` があるときだけです。`src/types.py` や、`__init__.py` のない `email/` があっても、`import types` や `import email.message` は標準モジュールへの import のままです。
+
+## Python のパッケージの置き場所の設定を読む
+
+- uv、setuptools、Hatch、Poetry、PDM、maturin の設定で決めたソースの置き場所からも、絶対 import とエントリポイントを探します。`python/` や `lib/` に置いたパッケージを、テストやほかのモジュールからたどれます。
+- 名前を付け替える指定や読めない指定があると `unsupported_source_root` を診断し、プロジェクトのディレクトリと `src/` から探します。
+- 読む設定の一覧は [設計 ADR](../40_arch_design/adr-python-static-adapter.md) に記載します。`setup.py` の `package_dir` は、実行しないと決まらないので読みません。

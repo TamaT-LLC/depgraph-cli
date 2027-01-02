@@ -101,8 +101,79 @@ def table(value, *keys):
     return value if isinstance(value, dict) else {}
 
 
-def entry_paths(data):
-    """宣言されたエントリポイントを探す場所ごとに、ファイルの候補をマニフェストからの相対パスで優先順に返す。"""
+def package_root(path, package):
+    """「a.b」か「a/b」が「lib/a/b」にあれば lib を返す。名前を付け替える指定では None。"""
+    if not isinstance(path, str) or not isinstance(package, str):
+        return None
+    parts, names = PurePosixPath(path).parts, PurePosixPath(package.replace(".", "/")).parts
+    start = len(parts) - len(names)
+    return "/".join(parts[:start]) if parts[start:] == names else None
+
+
+def distinct_roots(roots):
+    return {str(PurePosixPath(root)) if isinstance(root, str) else None for root in roots}
+
+
+def list_items(value):
+    """リストの要素を返す。リストでなければ、読めない要素が1つあるとみなす。"""
+    return value if isinstance(value, list) else [None]
+
+
+def package_dir_roots(value):
+    return [package_root(path, package) for package, path in value.items()] if isinstance(
+        value, dict) else [None]
+
+
+def pyproject_source_roots(data):
+    """パッケージの置き場所の設定から、モジュール名の起点を返す。読めない設定は None にする。"""
+    tool = table(data, "tool")
+    for settings, key in ((table(tool, "uv", "build-backend"), "module-root"),
+                          (table(tool, "pdm", "build"), "package-dir"),
+                          (table(tool, "maturin"), "python-source")):
+        if key in settings:
+            yield settings[key]
+    setuptools = table(tool, "setuptools")
+    yield from package_dir_roots(setuptools.get("package-dir", {}))
+    yield from list_items(table(setuptools, "packages", "find").get("where", []))
+    for entry in list_items(table(tool, "poetry").get("packages", [])):
+        # to は配布物の中の置き場所を変える。
+        if not isinstance(entry, dict) or "to" in entry:
+            yield None
+        elif "wheel" in entry.get("format", "wheel"):
+            yield entry.get("from", ".")
+    yield from hatch_source_roots(table(tool, "hatch", "build"))
+
+
+def hatch_source_roots(build):
+    wheel = table(build, "targets", "wheel")
+    packages, sources = (wheel.get(key, build.get(key, [])) for key in ("packages", "sources"))
+    if isinstance(sources, dict):
+        sources = [package_root(path, name) for path, name in sources.items()]
+    else:
+        sources = list_items(sources)
+    yield from sources
+    for path in list_items(packages):
+        if not isinstance(path, str):
+            yield None
+        elif not any(isinstance(source, str) and PurePosixPath(path).is_relative_to(source)
+                     for source in sources):
+            # sources に当たらなければ、最後の要素だけを残して配布物に入れる。
+            yield str(PurePosixPath(path).parent)
+
+
+def setup_cfg_source_roots(cfg):
+    def items(section, option):
+        value = cfg.get(section, option, fallback="")
+        return [item.strip() for item in value.replace(",", "\n").splitlines() if item.strip()]
+
+    pairs = (item.partition("=") for item in items("options", "package_dir"))
+    yield from package_dir_roots({name.strip(): path.strip() for name, _, path in pairs})
+    # setuptools は where の最初の要素だけを使う。
+    yield from items("options.packages.find", "where")[:1]
+
+
+def entry_references(data):
+    """宣言されたエントリポイントを、(ファイルの指定か, パスの要素) で返す。"""
     groups = [table(data, "project", "scripts"), table(data, "project", "gui-scripts"),
               table(data, "tool", "poetry", "scripts"),
               *(table(group) for groups in (table(data, "project", "entry-points"),
@@ -116,14 +187,11 @@ def entry_paths(data):
         if not isinstance(reference, str):
             continue
         if is_file:
-            yield (reference,)
+            yield True, PurePosixPath(reference).parts
             continue
         parts = reference.partition(":")[0].partition("[")[0].strip().split(".")
         if all(part.isidentifier() for part in parts):
-            module = "/".join(parts)
-            # どちらの配置をビルドが使うかは分からないので、別々に探す。
-            for base in ("src/", ""):
-                yield f"{base}{module}/__init__.py", f"{base}{module}.py"
+            yield False, tuple(parts)
 
 
 def file_url_path(requirement):
@@ -175,6 +243,7 @@ def manifest(filename, text):
     entries = []
     workspace = None
     is_project = False
+    source_roots = set()
     sources = {}
     if filename == "pyproject.toml":
         data = tomllib.loads(text)
@@ -199,11 +268,13 @@ def manifest(filename, text):
         sources = {normalized(key): found for key, value in declared.items()
                    if any(found := list(local_sources(value)))}
         sources.update(uv_sources)
-        is_project = bool(project or poetry or workspace or "build-system" in data)
-        entries = sorted(set(entry_paths(data)))
+        source_roots = distinct_roots(pyproject_source_roots(data))
+        is_project = bool(project or poetry or workspace or source_roots or "build-system" in data)
+        entries = sorted(set(entry_references(data)))
     elif filename == "setup.cfg":
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read_string(text)
+        source_roots = distinct_roots(setup_cfg_source_roots(cfg))
         is_project = cfg.has_section("metadata") or cfg.has_section("options")
         name = cfg.get("metadata", "name", fallback=None)
         requirements = cfg.get("options", "install_requires", fallback="").splitlines()
@@ -225,7 +296,8 @@ def manifest(filename, text):
     if name is not None and (not isinstance(name, str) or distribution_name(name) != name):
         raise ValueError
     return dict(name=name, dependencies=dependencies, entries=entries, unsupported=unsupported,
-                workspace=workspace, is_project=is_project, sources=sources)
+                workspace=workspace, is_project=is_project, sources=sources,
+                source_roots=source_roots)
 
 
 def glob_patterns(value):
@@ -399,11 +471,6 @@ def prefer_local(outside_sources, other):
         outside_sources[project] = None if outside is None else known
 
 
-def source_roots(project):
-    """モジュール名の起点になるディレクトリを、パスの要素で返す。"""
-    return project.parts, (*project.parts, "src")
-
-
 def nearest(path, mapping, *default):
     return next((parent for parent in path.parents if parent in mapping), *default)
 
@@ -436,6 +503,9 @@ class Graph:
         # 初期化ファイルのない名前空間パッケージも含む。
         self.package_roots = {}
         self.projects = set()
+        # プロジェクトごとの、設定で決まるモジュール名の起点。
+        self.configured_roots = {}
+        self.known_source_roots = {}
         # マニフェストのディレクトリごとの、リポジトリ内の依存先から外部の候補への表。
         # 候補がなく、リポジトリの中と決まっていれば None。
         self.outside_sources = {}
@@ -537,6 +607,24 @@ class Graph:
                 declared[key] = max(declared.get(key, found[:2]), found[:2],
                                     key=lambda item: rank.get(item[1], 2))
 
+    def configure_roots(self, path, source_roots):
+        roots = {root if root is None else repository_path(path.parent, root)
+                 for root in source_roots}
+        if None in roots:
+            self.stream.diagnostic("unsupported_source_root",
+                                   "パッケージの置き場所の設定を一部読めませんでした。", path)
+        self.configured_roots.setdefault(path.parent, []).extend(
+            sorted(root.parts for root in roots if root is not None))
+
+    def entry_files(self, directory, entries, paths):
+        for is_file, parts in entries:
+            # どの配置をビルドが使うかは分からないので、起点ごとに探す。
+            places = [[(*directory.parts, *parts)]] if is_file else [
+                [(*root, *parts, "__init__.py"), (*root, *parts[:-1], parts[-1] + ".py")]
+                for root in self.source_roots(directory)]
+            for candidates in places:
+                yield from [paths[place] for place in candidates if place in paths][:1]
+
     def index(self, files, manifests):
         root = PurePosixPath(".")
         anchors = {root: min(files)}
@@ -552,12 +640,12 @@ class Graph:
                 anchors.setdefault(path.parent, path)
                 if manifests[path]["name"]:
                     names.setdefault(path.parent, manifests[path]["name"])
-                for entry in manifests[path]["entries"]:
-                    found = [target for candidate in entry
-                             if (target := path.parent / candidate) in files]
-                    entry_files.update(found[:1])
+                self.configure_roots(path, manifests[path]["source_roots"])
             elif path.name in ("__init__.py", "__init__.pyi"):
                 anchors[path.parent] = path
+        paths = {path.parts: path for path in files}
+        for path, data in manifests.items():
+            entry_files.update(self.entry_files(path.parent, data["entries"], paths))
         # パスの辞書順に依存せず、ルートから親、子の順で登録する。
         for directory in sorted(anchors, key=lambda p: (len(p.parts), p)):
             anchor = anchors[directory]
@@ -623,19 +711,33 @@ class Graph:
                 return found
         return {}
 
+    def source_roots(self, project):
+        """モジュール名の起点になるディレクトリを、パスの要素で返す。"""
+        if project not in self.known_source_roots:
+            self.known_source_roots[project] = tuple(dict.fromkeys(
+                (*self.configured_roots.get(project, ()), project.parts, (*project.parts, "src"))))
+        return self.known_source_roots[project]
+
     def has_package(self, root, top):
         return root in self.package_roots.get(top, ())
 
     def distributed_roots(self, project, top):
-        """配布物に入るモジュールの起点を返す。src/ にある名前は、その外からは探さない。"""
-        flat, *layouts = source_roots(project)
+        """配布物に入るモジュールの起点を返す。
+
+        設定した置き場所か src/ にある名前は、その外からは探さない。
+        """
+        flat, source = project.parts, (*project.parts, "src")
+        layouts = self.configured_roots.get(project, [])
         # src/ 自体がパッケージなら、起点ではない。
-        layouts = [root for root in layouts if self.has_package(root[:-1], root[-1]) and root not in self.locations]
-        found = [root for root in layouts if self.has_package(root, top)]
-        if found or normalized(top) != normalized(self.names.get(project, "")) and top in NOT_DISTRIBUTED:
+        if not layouts and self.has_package(flat, "src") and source not in self.locations:
+            layouts = [source]
+        found = [root for root in layouts if root != flat and self.has_package(root, top)]
+        is_own_name = normalized(top) == normalized(self.names.get(project, ""))
+        if found or top in NOT_DISTRIBUTED and not is_own_name:
             return found
-        is_found = (*flat, top) in self.locations if layouts else self.has_package(flat, top)
-        return [flat] if is_found else []
+        if layouts and flat not in layouts:
+            return [flat] if (*flat, top) in self.locations else []
+        return [flat] if self.has_package(flat, top) else []
 
     def providers(self, project, manifest_directory, top):
         """リポジトリ内の依存先のうち先頭の名前を持つものを、起点から外部の候補への表で返す。"""
@@ -645,7 +747,7 @@ class Graph:
             prefer_local(outside, self.outside_sources.get(manifest_directory, {}))
             self.known_dependencies[owners] = {root: (dependency, target)
                                                for dependency, target in outside.items()
-                                               for root in source_roots(dependency)}
+                                               for root in self.source_roots(dependency)}
         dependencies = self.known_dependencies[owners]
         if (*owners, top) not in self.known_providers:
             named = dict(dependencies[root] for root in self.package_roots.get(top, ())
@@ -658,8 +760,9 @@ class Graph:
         """プロジェクトの中で先頭の名前を探す起点と、それが通常のパッケージかを返す。"""
         top = base[0]
         # src/ の中のファイルからは、プロジェクト直下の起動用スクリプトなどより src/ を先に探す。
-        roots = sorted((root for root in source_roots(project) if self.has_package(root, top)),
-                       key=lambda root: path.parts[:len(root)] == root and -len(root))
+        roots = sorted((root for root in self.source_roots(project) if self.has_package(root, top)),
+                       key=lambda root: root != project.parts and path.parts[:len(root)] == root
+                       and -len(root))
         # 「a.b」の a は、単独のファイルではなくパッケージでなければならない。
         location = (top,) if len(base) == 1 else (top, "__init__")
         regular = [root for root in roots if (*root, *location) in self.locations]
@@ -787,7 +890,8 @@ def scan(stream, files):
                            ) if data["workspace"] else 0
             if (facts > graph.remaining or patterns > MAX_WORKSPACE_PATTERNS
                     or any(len(name) > 1024 for name in names)
-                    or any(len(sources) > MAX_SOURCES for sources in data["sources"].values())):
+                    or any(len(sources) > MAX_SOURCES for sources in
+                           (data["source_roots"], *data["sources"].values()))):
                 errors[path] = "fact_limit"
                 continue
             if data["unsupported"]:

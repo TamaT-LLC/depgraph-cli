@@ -544,6 +544,109 @@ absent = { path = "../libs/absent" }
             ("tests/test_app.py", "app"): ("resolved", "app.py"),
         })
 
+    def test_configured_source_roots_are_searched(self):
+        settings = {
+            "uv": '[tool.uv.build-backend]\nmodule-root = "lib/"',
+            "pdm": '[tool.pdm.build]\npackage-dir = "./lib"',
+            "maturin": '[tool.maturin]\npython-source = "lib"',
+            "find": '[tool.setuptools.packages.find]\nwhere = ["lib"]',
+            "dir": '[tool.setuptools.package-dir]\n"" = "lib"',
+            "named": '[tool.setuptools.package-dir]\n"pkg_named" = "lib/pkg_named"',
+            "poetry": '[tool.poetry]\npackages = [{ include = "pkg_poetry", from = "lib" }]',
+            "hatch": '[tool.hatch.build.targets.wheel]\npackages = ["lib/pkg_hatch"]',
+            "sources": '[tool.hatch.build]\nsources = ["lib"]',
+            "mapping": '[tool.hatch.build.targets.wheel.sources]\n"lib" = ""',
+            "same": '[tool.hatch.build.targets.wheel.sources]\n"lib/pkg_same" = "pkg_same"',
+            # 同じ起点になる指定は、いくつあっても1つと数える。
+            "many": "[tool.poetry]\npackages = [" + '{ include = "a" }, ' * 65
+                    + '{ include = "pkg_many", from = "lib" }]',
+        }
+        for name, text in settings.items():
+            self.put(f"{name}/pyproject.toml", text + f'\n[project.scripts]\nrun = "pkg_{name}.cli:main"')
+        for name, text in {"cfg_dir": "[options]\npackage_dir =\n    = lib",
+                           "cfg_find": "[options.packages.find]\nwhere =\n    lib\n    other"}.items():
+            settings[name] = text
+            self.put(f"{name}/setup.cfg", "[metadata]\nname = x\n" + text)
+        for name in settings:
+            self.put(f"{name}/lib/pkg_{name}/__init__.py")
+            self.put(f"{name}/lib/pkg_{name}/cli.py")
+            self.put(f"{name}/use.py", f"from pkg_{name}.cli import main")
+        # 置き場所は、隣の setup.cfg で決めてもよい。ディレクトリの外も指せる。
+        self.put("pair/pyproject.toml", '[project.scripts]\nrun = "pkg_pair.cli:main"')
+        self.put("pair/setup.cfg", "[options]\npackage_dir = =lib")
+        self.put("pair/lib/pkg_pair/cli.py")
+        self.put("crates/ext/pyproject.toml", '[tool.maturin]\npython-source = "../../python"\n'
+                 '[project.scripts]\nrun = "pkg_up.cli:main"')
+        self.put("python/pkg_up/cli.py")
+        # 推測した src/ より、設定した起点を優先する。
+        self.put("uv/src/pkg_uv/cli.py")
+        # リポジトリ内の依存先でも、設定した起点から探す。
+        self.put("user/pyproject.toml", '[project]\ndependencies = ["uv @ file:../uv"]')
+        self.put("user/use.py", "import pkg_uv.cli")
+        self.scan()
+        self.assertEqual(self.imported_files(), {
+            ("user/use.py", "pkg_uv.cli"): ("resolved", "uv/lib/pkg_uv/cli.py"),
+            **{(f"{name}/use.py", f"pkg_{name}.cli.main"): ("resolved", f"{name}/lib/pkg_{name}/cli.py")
+               for name in settings}})
+        self.assertEqual({n["display_name"] for n in self.nodes.values()
+                          if n["properties"].get("entry_point")},
+                         {*(f"{name}/lib/pkg_{name}/cli.py" for name in settings if "cfg" not in name),
+                          # どちらをビルドが使うかは決められない。
+                          "uv/src/pkg_uv/cli.py", "pair/lib/pkg_pair/cli.py", "python/pkg_up/cli.py"})
+        self.assertEqual(self.diagnostics, [])
+
+    def test_configured_source_roots_follow_the_rules_of_each_tool(self):
+        # packages の親ではなく、sources にある起点だけを使う。
+        self.put("hatch/pyproject.toml", '[project]\ndependencies = ["redis"]\n'
+                 '[tool.hatch.build]\nsources = ["old"]\npackages = ["old/pkg"]\n'
+                 '[tool.hatch.build.targets.wheel]\npackages = ["src/acme/plug"]\nsources = ["src"]')
+        self.put("hatch/src/acme/redis/__init__.py")
+        self.put("hatch/src/acme/plug/use.py", "import redis\nimport acme.plug.use\nimport pkg")
+        self.put("hatch/old/pkg/__init__.py")
+        # 設定した起点を、プロジェクトのディレクトリより優先する。
+        self.put("nested/app/pyproject.toml", '[tool.maturin]\npython-source = "lib"')
+        self.put("nested/app/lib/pkg/__init__.py")
+        self.put("nested/app/pkg/__init__.py")
+        self.put("nested/app/use.py", "import pkg")
+        self.put("flat/pyproject.toml", '[tool.poetry]\nname = "flat"\npackages = [{ include = "flat" }, '
+                 '{ include = "other", from = "lib" }, '
+                 '{ include = "helpers", from = "tests", format = "sdist" }]')
+        self.put("flat/flat/core.py")
+        self.put("flat/lib/other/core.py")
+        self.put("flat/tests/helpers/__init__.py")
+        self.put("user/pyproject.toml", '[project]\ndependencies = ["flat @ file:../flat"]')
+        self.put("user/use.py", "import flat.core, other.core, tests.helpers, helpers")
+        self.scan()
+        self.assertEqual(self.imported_files(), {
+            ("hatch/src/acme/plug/use.py", "redis"): ("external", "redis"),
+            ("hatch/src/acme/plug/use.py", "acme.plug.use"): ("resolved", "hatch/src/acme/plug/use.py"),
+            ("hatch/src/acme/plug/use.py", "pkg"): ("unresolved", "pkg"),
+            ("nested/app/use.py", "pkg"): ("resolved", "nested/app/lib/pkg/__init__.py"),
+            ("user/use.py", "flat.core"): ("resolved", "flat/flat/core.py"),
+            ("user/use.py", "other.core"): ("resolved", "flat/lib/other/core.py"),
+            ("user/use.py", "tests.helpers"): ("unresolved", "tests.helpers"),
+            ("user/use.py", "helpers"): ("unresolved", "helpers"),
+        })
+
+    def test_unsupported_source_roots_fall_back_to_the_default_layout(self):
+        settings = {
+            "renamed": '[tool.setuptools.package-dir]\n"acme.plug" = "vendor/plugin"',
+            "moved": '[[tool.poetry.packages]]\ninclude = "pkg"\nto = "acme"',
+            "mapped": '[tool.hatch.build.targets.wheel.sources]\n"lib" = "acme"',
+            "typed": "[tool.maturin]\npython-source = 1",
+            "listed": '[tool.setuptools.packages.find]\nwhere = "lib"',
+            "outside": '[tool.uv.build-backend]\nmodule-root = "../../lib"',
+        }
+        for name, text in settings.items():
+            self.put(f"{name}/pyproject.toml", text)
+            self.put(f"{name}/src/pkg/__init__.py")
+            self.put(f"{name}/use.py", "import pkg")
+        self.scan()
+        self.assertEqual(self.imported_files(), {
+            (f"{name}/use.py", "pkg"): ("resolved", f"{name}/src/pkg/__init__.py") for name in settings})
+        self.assertEqual({(d["code"], d["path"]) for d in self.diagnostics},
+                         {("unsupported_source_root", f"{name}/pyproject.toml") for name in settings})
+
     def test_manifests_and_external(self):
         self.put("pyproject.toml", '[project]\nname="demo"\ndependencies=["Foo-Bar[cli]>=1", "Foo-Bar"]')
         self.put("setup.cfg", "[metadata]\nname=demo\n[options]\ninstall_requires =\n    dep>=2")
