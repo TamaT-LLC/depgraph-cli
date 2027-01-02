@@ -3789,7 +3789,7 @@ fn inputs_that_exclude_each_other_are_rejected_by_the_server() {
     let store_path = temporary.path().join("store.sqlite");
     fs::create_dir(&root).unwrap();
     seed_issue_303_store(&store_path, &root, "input-combinations");
-    for (name, arguments) in [
+    let calls = [
         ("graph_query", json!({})),
         (
             "graph_query",
@@ -3812,8 +3812,10 @@ fn inputs_that_exclude_each_other_are_rejected_by_the_server() {
             "profile_plan_get",
             json!({"profiles_document":"{}","profiles_file":"profiles.json"}),
         ),
-    ] {
-        let result = call_issue_300_tool(&root, &store_path, name, arguments.clone());
+    ];
+    let (_, results) = issue_300_catalog_and_results(&root, &store_path, &calls);
+    assert_eq!(results.len(), calls.len());
+    for ((name, arguments), result) in calls.iter().zip(&results) {
         assert_eq!(
             result["structuredContent"]["error"]["code"], "INVALID_ARGUMENT",
             "{name} {arguments}: {result}"

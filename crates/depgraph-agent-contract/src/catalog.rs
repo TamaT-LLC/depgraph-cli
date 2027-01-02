@@ -848,13 +848,15 @@ fn input_schema(spec: &ToolSpec) -> Map<String, Value> {
     for field in spec.input_fields {
         properties.insert((*field).to_owned(), field_schema(spec.name, field));
     }
-    for (field, rule) in input_combination_rules(spec.name) {
-        let field = &mut properties[*field];
-        let description = match field["description"].as_str() {
-            Some(description) => format!("{description} {rule}"),
-            None => (*rule).to_owned(),
-        };
-        field["description"] = json!(description);
+    for (fields, rule) in input_combination_rules(spec.name) {
+        for field in *fields {
+            let field = &mut properties[*field];
+            let description = match field["description"].as_str() {
+                Some(description) => format!("{description} {rule}"),
+                None => (*rule).to_owned(),
+            };
+            field["description"] = json!(description);
+        }
     }
     // Some hosts reject or drop a tool whose input schema has a combinator such
     // as `oneOf` at the root.
@@ -869,47 +871,36 @@ fn input_schema(spec: &ToolSpec) -> Map<String, Value> {
 }
 
 /// The rules between the fields of a tool, as sentences for the descriptions of
-/// those fields. The server rejects a call that breaks one of them with
-/// `INVALID_ARGUMENT`.
-fn input_combination_rules(tool_name: &str) -> &'static [(&'static str, &'static str)] {
+/// the fields that they are about. The server rejects a call that breaks one of
+/// them with `INVALID_ARGUMENT`.
+fn input_combination_rules(tool_name: &str) -> &'static [(&'static [&'static str], &'static str)] {
     match tool_name {
         "graph_impact_get" => &[
             (
-                "selector",
+                &["selector", "changed_ref", "paths"],
                 "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。",
             ),
             (
-                "changed_ref",
-                "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。changed_ref では、snapshot は省略するか current にしてください。",
+                &["changed_ref"],
+                "changed_ref では、snapshot は省略するか current にしてください。",
             ),
             (
-                "paths",
-                "selector、changed_ref、paths のうち、ちょうど 1 つを指定してください。",
-            ),
-            ("changed_since", "selector と一緒のときだけ指定できます。"),
-        ],
-        "profile_plan_get" => &[
-            (
-                "profile_budget",
-                "Pass at most one of profile_budget, profiles_document and profiles_file.",
-            ),
-            (
-                "profiles_document",
-                "Pass at most one of profile_budget, profiles_document and profiles_file.",
-            ),
-            (
-                "profiles_file",
-                "Pass at most one of profile_budget, profiles_document and profiles_file.",
+                &["changed_since"],
+                "selector と一緒のときだけ指定できます。",
             ),
         ],
-        "graph_query" => &[
-            ("query", "Pass exactly one of query and query_file."),
-            ("query_file", "Pass exactly one of query and query_file."),
-        ],
-        "runtime_trace_validate" | "runtime_trace_import_submit" => &[
-            ("trace", "Pass exactly one of trace and trace_file."),
-            ("trace_file", "Pass exactly one of trace and trace_file."),
-        ],
+        "profile_plan_get" => &[(
+            &["profile_budget", "profiles_document", "profiles_file"],
+            "Pass at most one of profile_budget, profiles_document and profiles_file.",
+        )],
+        "graph_query" => &[(
+            &["query", "query_file"],
+            "Pass exactly one of query and query_file.",
+        )],
+        "runtime_trace_validate" | "runtime_trace_import_submit" => &[(
+            &["trace", "trace_file"],
+            "Pass exactly one of trace and trace_file.",
+        )],
         _ => &[],
     }
 }
