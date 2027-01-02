@@ -17,6 +17,8 @@ interface YarnLock {
   /** The version of the format, 0 from Yarn 1. */
   readonly formatVersion: number;
   readonly isRecognized: boolean;
+  /** Why only a part of the entries is read. */
+  readonly unsupportedReason?: string;
 }
 
 /** The key that starts an entry. Yarn writes one of more than 1,024 characters as `? key`, with the `:` on the next line. */
@@ -41,20 +43,14 @@ function yarnTextEntries(source: string): YarnLockEntry[] {
   return entries;
 }
 
-function isYarnText(source: string): boolean {
-  return [
-    /^# yarn lockfile v1\s*$/mu,
-    /^__metadata:\s*$/mu,
-    /^\S.*:\s*$[\s\S]*?^\s+version(?::\s*|\s+)/mu,
-  ].some((pattern) => pattern.test(source));
-}
-
 /** What Yarn 2 to 4 write in YAML, and Yarn 1 in a form of its own. */
 function parseYarnText(source: string): YarnLock {
+  const entries = yarnTextEntries(source);
+  const hasHeader = /^(?:# yarn lockfile v1|__metadata:)\s*$/mu.test(source);
   return {
-    entries: yarnTextEntries(source),
+    entries,
     formatVersion: Number(source.match(/^__metadata:\s+version: (\d+)/mu)?.[1] ?? 0),
-    isRecognized: source.trim() === "" || isYarnText(source),
+    isRecognized: hasHeader || entries.some(({ version }) => version !== ""),
   };
 }
 
@@ -68,6 +64,12 @@ function yarnJsonEntry([descriptor, entry]: [string, unknown]): YarnLockEntry[] 
   return [{ descriptor, version: text(install.version), resolution: text(install.resolution), resolved: "" }];
 }
 
+/** Yarn 6 can install some workspace packages apart from the others, as an island that can lock another version of a range. */
+function unreadIslands({ islands }: Record<string, unknown>): Pick<YarnLock, "unsupportedReason"> {
+  if (!isJsonObject(islands)) return {};
+  return { unsupportedReason: "the islands of yarn.lock are not supported; the versions read from it can be incomplete" };
+}
+
 /** Yarn 6 writes JSON, and leaves the workspace packages out. */
 function parseYarnJson(source: string): YarnLock {
   const lock = parseStaticJsonc(source);
@@ -77,6 +79,7 @@ function parseYarnJson(source: string): YarnLock {
     entries: Object.entries(lock!.entries ?? {}).flatMap(yarnJsonEntry),
     formatVersion: Number(metadata.version),
     isRecognized: true,
+    ...unreadIslands(lock!),
   };
 }
 

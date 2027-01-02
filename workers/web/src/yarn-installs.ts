@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { percentDecoded } from "./percent-encoding";
 
 interface YamlEntry {
   readonly indent: number;
@@ -75,7 +76,7 @@ const ORIGIN = "::locator=workspace:";
 function canonicalDescriptor(descriptor: string): string {
   return descriptor
     .replace(/::locator=[^:]*%40workspace%3A/u, ORIGIN)
-    .replace(/(?<=^.[^@]*@patch:)[^#]+/u, (source) => encodeURIComponent(decodedPatchSource(source)));
+    .replace(/(?<=^.[^@]*@patch:)[^#]+/u, (source) => encodeURIComponent(percentDecoded(source).toWellFormed()));
 }
 
 /** Yarn 6 names the workspace package where a relative path starts, as in `::parent=app@workspace:app`, and not its directory. */
@@ -145,7 +146,7 @@ function resolutionFor(name: string, pattern: string): Partial<Record<string, st
 }
 
 /** What Yarn 2, 3, 4 and 6 write for a patch that they apply by themselves. */
-const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:(?:~|optional!)?builtin<[^>]*>|<builtin>)$/u;
+const BUILTIN_PATCH = /^(?:@[^/]+\/)?[^@/]+@patch:(?<source>[^#]+)#(?:(?:~|optional!)?builtin<[^>]*>|<builtin>(?:::parent=.*)?)$/u;
 
 /**
  * By descriptor, such as `lib@npm:^1.0.0`, what the entries of `yarn.lock` hold.
@@ -169,14 +170,6 @@ function uniqueInstalls<Install extends { readonly locator: string }>(entries: r
 
 /** Yarn 2 and 3 quote the range without `npm:`. */
 function patchedDescriptor(source: string): string {
-  const [, name, range] = decodedPatchSource(source).match(/^((?:@[^/]+\/)?[^@/]+)@(.+)$/u) ?? ["", "", ""];
+  const [, name, range] = percentDecoded(source).match(/^((?:@[^/]+\/)?[^@/]+)@(.+)$/u) ?? ["", "", ""];
   return `${name}@${withProtocol(range!)}`;
-}
-
-function decodedPatchSource(source: string): string {
-  try {
-    return decodeURIComponent(source);
-  } catch {
-    return source;
-  }
 }

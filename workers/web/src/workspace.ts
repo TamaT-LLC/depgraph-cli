@@ -1,4 +1,5 @@
 import path from "node:path";
+import { percentDecoded } from "./percent-encoding";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
@@ -299,14 +300,6 @@ function isRelativeDirectory(declared: string): boolean {
   return /^\.\.?(?:\/|$)/u.test(declared) && !isPackageArchive(declared);
 }
 
-function decodedReference(reference: string): string {
-  try {
-    return decodeURIComponent(reference);
-  } catch {
-    return reference;
-  }
-}
-
 /**
  * The directory or archive that a `file:`, `link:`, or `portal:` dependency names,
  * or a relative directory, which can follow `workspace:`. Yarn uses `workspace:.`
@@ -325,7 +318,7 @@ function workspaceRelativePath(declared: string): string | undefined {
 
 function urlPath(declared: string): string | undefined {
   const reference = declared.match(/^(?:file|link|portal):(.+)$/u)?.[1];
-  return reference === undefined ? undefined : decodedReference(reference);
+  return reference === undefined ? undefined : percentDecoded(reference);
 }
 
 /** The packages that a `workspace:` dependency names: `lib` for `"alias": "workspace:lib@*"`, otherwise its own name. */
@@ -1809,8 +1802,9 @@ function pnpmLockIsRecognized(sourceLines: readonly string[], applicationLines: 
  * `lockfile.format: v13`, or null for the form of v9 and earlier.
  */
 function pnpmJsonLockVersion(lines: readonly string[]): string | null {
-  const [opening, version = ""] = lines.filter((line) => !pnpmIgnorableLine(line) && !isYamlDocumentStart(line));
-  return opening?.startsWith("{") ? /^\s*"lockfileVersion"\s*:\s*"([^"]+)"/u.exec(version)?.[1] ?? null : null;
+  const opening = lines.findIndex((line) => !pnpmIgnorableLine(line) && !isYamlDocumentStart(line));
+  const start = lines.slice(opening, opening + 10).join("\n");
+  return /^\{\s*"lockfileVersion"\s*:\s*"([^"]+)"/u.exec(start)?.[1] ?? null;
 }
 
 /** pnpm can still change the form, so only the packages that it has in common with v9 are read. */
@@ -1874,6 +1868,7 @@ async function loadLockInstances(
   let linkedPackages: LinkedPackages = new Map();
   let yarnInstalls: YarnInstalls = new Map();
   let yarnLockVersion = 0;
+  let unsupportedReason: string | undefined;
   if (manager === "pnpm") {
     const sourceLines = source.replace(/^\uFEFF/u, "").split(/\r?\n/u);
     pnpmLines = pnpmApplicationLines(sourceLines);
@@ -1885,8 +1880,9 @@ async function loadLockInstances(
     }
   } else if (manager === "yarn") {
     const lock = parseYarnLock(source);
-    structurallyRecognized = lock.isRecognized;
+    structurallyRecognized ||= lock.isRecognized;
     yarnLockVersion = lock.formatVersion;
+    unsupportedReason = lock.unsupportedReason;
     const linkInstalls: NamedInstall[] = [];
     const yarnEntries: [string, LockInstance][] = [];
     for (const { descriptor, version, resolution, resolved } of lock.entries) {
@@ -1911,6 +1907,7 @@ async function loadLockInstances(
     linkedPackages,
     yarnInstalls,
     yarnLockVersion,
+    ...(unsupportedReason === undefined ? {} : { unsupportedReason }),
     ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
     ...pnpmUnsupportedFormat(pnpmLines),

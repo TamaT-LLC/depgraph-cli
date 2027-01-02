@@ -1,4 +1,5 @@
 import path from "node:path";
+import { percentDecoded } from "./percent-encoding";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { hasTextsAt } from "./glob-imports";
 import {
@@ -188,14 +189,6 @@ const COMPILED_EXTENSIONS: ReadonlyMap<string, readonly string[]> = new Map([
   [".cjs", [".cts"]],
 ]);
 
-function decodedPath(pathname: string): string {
-  try {
-    return decodeURIComponent(pathname);
-  } catch {
-    return pathname;
-  }
-}
-
 function directoriesOf(files: ReadonlySet<string>): Set<string> {
   const directories = new Set<string>();
   for (const file of files) {
@@ -231,7 +224,7 @@ function takesUrl({ kind, specifier }: RawDependency): boolean {
 
 function decodedSpecifier(reference: RawDependency): string {
   const { literal, specifier } = reference;
-  return literal && takesUrl(reference) ? decodedPath(pathOfUrl(specifier)) : specifier;
+  return literal && takesUrl(reference) ? percentDecoded(pathOfUrl(specifier)) : specifier;
 }
 
 function isLiteralPath({ literal, specifier }: RawDependency): boolean {

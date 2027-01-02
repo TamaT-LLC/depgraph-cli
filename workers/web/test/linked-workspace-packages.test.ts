@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
-import { yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName } from "../src/yarn-installs";
+import { yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, withParentDirectories } from "../src/yarn-installs";
 
 type Manifest = Record<string, unknown>;
 
@@ -565,6 +565,9 @@ test("Yarn takes the entry of a yarn.lock in JSON that the range leads to", asyn
   const workspace = await discoverFixture(context, { lock: ["yarn.lock", YARN_6_LOCK] });
   assert.deepEqual(workspace.issues, []);
   assert.equal(workspace.scopes[0]!.lockInstances.has("archive"), false);
+  const islands = JSON.stringify({ ...JSON.parse(YARN_6_LOCK), islands: { web: { entries: {} } } });
+  const partial = await discoverFixture(context, { lock: ["yarn.lock", islands] });
+  assert.deepEqual(partial.issues.map(({ code, path: file }) => [code, file]), [["web.lockfile_unsupported", "yarn.lock"]]);
 });
 
 test("Yarn takes no entry when the catalog, the resolutions, or the lockfile lack the range", async (context) => {
@@ -727,6 +730,7 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
     ["ms@patch:ms@npm%3A2.1.3#./ms.patch::locator=b%20%C3%A9-2bb8c6%40workspace%3Ab%20%C3%A9", "b"],
     // The form of Yarn 6, with a patch of the package under its own one
     ["acorn@patch:acorn%40npm%3A8.0.0#~/a.patch", "a.patch"],
+    ["resolve@patch:resolve%40patch%3Aresolve%2540npm%253A2.0.0%23.%2Fr.patch%3A%3Aparent%3Dapp%40workspace%3Aapp#<builtin>::parent=app@workspace:app", "patched relative"],
     ["acorn@patch:acorn%40patch%3Aacorn%2540npm%253A8.0.0%23~%2Fa.patch#<builtin>", "patched a.patch"],
   ] as const;
   const installs = yarnInstallsOf(entries.map(([descriptor, locator]) => [descriptor, { locator }]));
@@ -739,6 +743,11 @@ test("the keys of yarn.lock lead to the patch that Yarn installs", () => {
   // For every package, Yarn starts the path of a patch below its own one from the root.
   for (const origin of [".", "a"]) assert.equal(found("typescript", "patch:typescript@npm%3A5.4.5#./p.patch", origin), "patched p.patch");
   assert.equal(found("resolve", "patch:resolve@npm%3A1.22.14#./r.patch", "."), "patched r.patch");
+  const placed = withParentDirectories(installs, new Map([["app", "packages/app"]]));
+  const relative = { range: "patch:resolve@npm%3A2.0.0#./r.patch", origin: "packages/app" };
+  assert.equal(yarnInstallDescriptors("resolve", relative).flatMap((key) => placed.get(key)?.locator ?? [])[0], "patched relative");
+  // A lone surrogate cannot be encoded.
+  assert.equal(found("acorn", "patch:acorn@npm%3A8.0.0\uD800#./a.patch", "."), undefined);
   for (const quoted of ["acorn%40npm%3A8.0.0", "acorn@npm%3A8.0.0"]) assert.equal(found("acorn", `patch:${quoted}#~/a.patch`, "."), "patched a.patch");
   // Yarn 4.19.0 names a package without a name after its directory.
   for (const [origin, locator] of [["a", "a"], ["b \u00E9", "b"], ["c", undefined], [".", undefined]] as const) {
