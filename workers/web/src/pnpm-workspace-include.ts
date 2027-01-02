@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readUtf8 } from "./fs";
+import { readUtf8Within } from "./fs";
 import { pnpmPackagesSources, pnpmWorkspacePackages } from "./pnpm-workspace";
 
 /** The files that a repository has, by their path in it. */
@@ -11,23 +11,32 @@ interface RepositoryFiles {
 interface PnpmPackages {
   /** Relative to the directory of `pnpm-workspace.yaml`. */
   readonly patterns: readonly string[];
-  /** Why the patterns could not all be read. `patterns` is then empty. */
-  readonly unread: readonly string[];
+  /** Why the patterns could not all be read, or `null`. `patterns` is then empty. */
+  readonly unread: string | null;
 }
 
+/** As `MAX_MANIFEST_BYTES` of the analysis plan. */
+const MAX_INCLUDED_BYTES = 16 * 1024 * 1024;
 const LIST_FORM = "write it as a list of plain or quoted strings, without aliases, tags, or values on several lines";
 const INCLUDE_FORM = "write it as a mapping from each source to '*' or to a list of settings, without aliases, tags, or braces";
 
 function unreadPackages(reason: string): PnpmPackages {
-  return { patterns: [], unread: [reason] };
+  return { patterns: [], unread: reason };
+}
+
+/** The path of a directory from the workspace. Above the repository, only that it is outside is known. */
+function directoryFromWorkspace(workspace: string, directory: string): string {
+  return /^\.\.(?:\/|$)/u.test(directory) ? ".." : path.posix.relative(`/${workspace}`, `/${directory}`);
 }
 
 /** A pattern of an included file, which is relative to that file, as one of the workspace. */
 function patternOfWorkspace(workspace: string, file: string, pattern: string): string {
-  const [, negation, ups, rest] = pattern.match(/^(!?)((?:\.\.?(?:\/+|$))*)(.*)$/su)!;
-  if (rest!.startsWith("/")) return pattern;
-  const directory = path.posix.relative(workspace, path.posix.join(path.posix.dirname(file), ups!));
-  return negation! + ([directory, rest!].filter((part) => part !== "").join("/") || ".");
+  // `workspaceGlobs` applies no pattern that starts with `!!`, `!(`, or `/`.
+  const parts = pattern.match(/^(!(?![!(]))?(?!!)((?:\.\.?(?:\/+|$))*)((?!\/).*)$/su);
+  if (parts === null) return pattern;
+  const [, negation = "", steps, rest] = parts;
+  const directory = directoryFromWorkspace(workspace, path.posix.join(path.posix.dirname(file), steps!));
+  return negation + ([directory, rest!].filter((part) => part !== "").join("/") || ".");
 }
 
 /** The path of an included file in the repository, or `null` for a source that is not one. */
@@ -38,13 +47,19 @@ function includedFile(workspaceFile: string, source: string, { files }: Reposito
 
 async function includedPackages(workspaceFile: string, source: string, repository: RepositoryFiles): Promise<PnpmPackages> {
   const file = includedFile(workspaceFile, source, repository);
-  const text = file === null ? null : await readUtf8(repository.root, path.join(repository.root, file));
+  const text = file === null ? null : await readUtf8Within(repository.root, path.join(repository.root, file), MAX_INCLUDED_BYTES);
   if (text === null) {
     return unreadPackages(`\`include\` lets ${JSON.stringify(source.slice(0, 256))} define \`packages\`, which is not a .yaml or .yml file that could be read in the repository`);
   }
   const patterns = pnpmWorkspacePackages(text);
   if (patterns === null) return unreadPackages(`\`packages\` of ${file} could not be read; ${LIST_FORM}`);
-  return { patterns: patterns.map((pattern) => patternOfWorkspace(path.posix.dirname(workspaceFile), file!, pattern)), unread: [] };
+  return { patterns: patterns.map((pattern) => patternOfWorkspace(path.posix.dirname(workspaceFile), file!, pattern)), unread: null };
+}
+
+/** The list with patterns. pnpm accepts one file that defines `packages`. */
+function onlyList(lists: readonly (readonly string[])[]): PnpmPackages {
+  const [patterns = [], second] = lists.filter((list) => list.length > 0);
+  return second === undefined ? { patterns, unread: null } : unreadPackages("more than one file defines `packages`, which pnpm does not accept");
 }
 
 /** The `packages` of a `pnpm-workspace.yaml` and of the files that it includes. */
@@ -54,6 +69,5 @@ export async function pnpmPackages(workspaceFile: string, source: string, reposi
   const sources = pnpmPackagesSources(source);
   if (sources === null) return unreadPackages(`\`include\` could not be read; ${INCLUDE_FORM}`);
   const included = await Promise.all(sources.map((name) => includedPackages(workspaceFile, name, repository)));
-  const unread = included.flatMap((packages) => packages.unread);
-  return { patterns: unread.length > 0 ? [] : [...own, ...included.flatMap(({ patterns }) => patterns)], unread };
+  return included.find(({ unread }) => unread !== null) ?? onlyList([own, ...included.map(({ patterns }) => patterns)]);
 }

@@ -421,8 +421,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 ## pnpm-workspace.yaml の include が指すファイルから packages を読む
 
-- pnpm 12.15 以降の `include` が `packages` か `'*'` を委ねた `.yaml` と `.yml` を読み、その `packages` をワークスペースのパターンに加えます（#716）。パターンは、pnpm と同じく、書いてあるファイルの場所から数えます。これまでは `include` を読まず、ワークスペースのパッケージ同士の依存が未解決になっていました。
-- 委ねた先がリポジトリのファイルでないとき、そのファイルがないとき、`include` を読めない形のときは、診断 `web.pnpm_workspace_unsupported` を `pnpm-workspace.yaml` に出し、どのパッケージもワークスペースに入れません。`packages` も `'*'` も委ねない include には、診断を出しません。
+- pnpm 12.15 以降の `include` が `packages` か `'*'` を委ねた `.yaml` と `.yml` を読み、その `packages` をワークスペースのパターンにします（#716）。パターンは、pnpm と同じく、書いてあるファイルの場所から数えます。これまでは `include` を読まず、ワークスペースのパッケージ同士の依存が未解決になっていました。
+- 委ねた先がリポジトリのファイルでないとき、そのファイルがないとき、`include` を読めない形のとき、2つ以上のファイルが `packages` を書いているときは、診断 `web.pnpm_workspace_unsupported` を `pnpm-workspace.yaml` に出し、どのパッケージもワークスペースに入れません。`packages` も `'*'` も委ねない include には、診断を出しません。
 - 含めたファイルの内容はキャッシュのキーに入ります。
 
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める

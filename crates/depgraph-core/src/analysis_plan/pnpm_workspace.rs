@@ -14,33 +14,47 @@ pub(super) struct PnpmPackages {
     pub(super) included: Vec<String>,
 }
 
-/// `read` gives the text of a file of the repository.
+/// `is_input` tells whether the repository has a file, and `read` gives its text.
 pub(super) fn pnpm_packages(
     workspace_file: &str,
     source: &str,
+    is_input: impl Fn(&str) -> bool,
     read: impl Fn(&str) -> Option<String>,
 ) -> PnpmPackages {
     let sources = pnpm_packages_sources(source);
-    let mut patterns = pnpm_workspace_packages(source).filter(|_| sources.is_some());
-    let mut included = Vec::new();
-    for source in sources.unwrap_or_default() {
-        let file = included_file(workspace_file, &source);
-        let text = file.as_deref().and_then(&read);
-        let found = text.as_deref().and_then(pnpm_workspace_packages);
-        if let (Some(patterns), Some(file), Some(found)) = (&mut patterns, &file, found) {
-            let workspace = parent_directory(workspace_file);
-            patterns.extend(
-                found
-                    .iter()
-                    .map(|pattern| pattern_of_workspace(workspace, file, pattern)),
-            );
-        } else {
-            patterns = None;
-        }
+    let included = sources
+        .iter()
+        .flatten()
+        .map(|source| included_file(workspace_file, source).filter(|file| is_input(file)))
+        .collect::<Vec<_>>();
+    let workspace = parent_directory(workspace_file);
+    let read_included = |file: &String| -> Option<Vec<String>> {
+        let found = pnpm_workspace_packages(&read(file)?)?;
+        let patterns = found.iter();
+        Some(
+            patterns
+                .map(|pattern| pattern_of_workspace(workspace, file, pattern))
+                .collect(),
+        )
+    };
+    let lists = std::iter::once(pnpm_workspace_packages(source).filter(|_| sources.is_some()))
+        .chain(
+            included
+                .iter()
+                .map(|file| file.as_ref().and_then(read_included)),
+        )
+        .collect::<Option<Vec<_>>>();
+    PnpmPackages {
+        patterns: lists.and_then(only_list),
         // One without a readable list stays an input.
-        included.extend(file.filter(|_| text.is_some()));
+        included: included.into_iter().flatten().collect(),
     }
-    PnpmPackages { patterns, included }
+}
+
+/// The list with patterns. pnpm accepts one file that defines `packages`.
+fn only_list(mut lists: Vec<Vec<String>>) -> Option<Vec<String>> {
+    lists.retain(|list| !list.is_empty());
+    (lists.len() < 2).then(|| lists.pop().unwrap_or_default())
 }
 
 /// The path of an included file in the repository.
@@ -55,6 +69,10 @@ fn included_file(workspace_file: &str, source: &str) -> Option<String> {
 /// A pattern of an included file, which is relative to that file, as one of the
 /// workspace.
 fn pattern_of_workspace(workspace: &str, file: &str, pattern: &str) -> String {
+    // `workspace_globs` applies no pattern that starts with `!!`, `!(`, or `/`.
+    if pattern.starts_with("!!") || pattern.starts_with("!(") {
+        return pattern.to_owned();
+    }
     let (negation, mut rest) = pattern
         .strip_prefix('!')
         .map_or(("", pattern), |rest| ("!", rest));
@@ -179,7 +197,7 @@ fn read_include(value: &str) -> Option<Vec<String>> {
     let starts = line_starts(entries)
         .filter(|line| {
             line.strip_prefix(indent).is_some_and(|key| {
-                !key.is_empty() && !is_item(key) && !key.starts_with([' ', '\t', '\n', '#'])
+                !key.is_empty() && !is_item(key) && !key.starts_with([' ', '\t', '\n', '#', ']'])
             })
         })
         .map(|line| entries.len() - line.len())
@@ -596,6 +614,9 @@ mod tests {
             (".", "ws.yaml", "packages/*", "packages/*"),
             ("web", "web/config/ws.yaml", "../apps/*", "apps/*"),
             ("web", "config/ws.yaml", "../web/apps/*", "../web/apps/*"),
+            (".", "config/ws.yaml", "!!../a", "!!../a"),
+            (".", "config/ws.yaml", "!(a|b)", "!(a|b)"),
+            (".", "config/ws.yaml", "/a", "/a"),
             ("web", "config/ws.yaml", "../other/*", "../other/*"),
         ] {
             assert_eq!(

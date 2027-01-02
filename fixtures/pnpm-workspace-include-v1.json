@@ -11,6 +11,7 @@
   {"source": "{\"include\": []}\n", "sources": null},
   {"source": "x:\n  include:\n    ./a.yaml: '*'\n", "sources": []},
   {"source": "include:\n  ./a.yaml: '*'\ninclude:\n  ./b.yaml: '*'\n", "sources": null},
+  {"source": "include:\n  ./a.yaml: [\n    catalog,\n    packages,\n  ]\n  ./b.yaml: '*'\n", "sources": ["./a.yaml", "./b.yaml"]},
   {"source": "include: {./a.yaml: [packages]}\n", "sources": null},
   {"source": "include:\n  ./a.yaml: *all\n", "sources": null},
   {"source": "include:\n  ./a.yaml: packages\n", "sources": null},

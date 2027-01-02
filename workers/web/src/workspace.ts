@@ -2070,11 +2070,11 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     // root. Do not merge package.json workspaces into it: doing so can make a
     // package selected by one declaration appear in the other manager's scope.
     const { patterns, unread } = yaml === null
-      ? { patterns: manifestPatterns(manifest), unread: [] }
+      ? { patterns: manifestPatterns(manifest), unread: null }
       : await pnpmPackages(yamlPath!, yaml, { root, files: relativeFiles });
-    issues.push(...unread.map((reason): WorkspaceIssue => ({ code: "web.pnpm_workspace_unsupported", path: yamlPath!, reason })));
+    if (unread !== null) issues.push({ code: "web.pnpm_workspace_unsupported", path: yamlPath!, reason: unread });
     const globs = workspaceGlobs(patterns);
-    workspaceRules.push({ root: workspaceRoot, globs, isUnread: unread.length > 0 });
+    workspaceRules.push({ root: workspaceRoot, globs, isUnread: unread !== null });
     issues.push(...globs.unsupported.map((pattern): WorkspaceIssue => ({
       code: "web.workspace_pattern_unsupported",
       path: yamlPath ?? normalizeRelative(path.join(workspaceRoot, "package.json")),

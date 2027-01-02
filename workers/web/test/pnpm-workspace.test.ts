@@ -57,8 +57,17 @@ test("a source of packages that is not read is reported", async (context) => {
       source,
     );
   }
-  assert.deepEqual(
-    await members(context, { "config/ws.yaml": "packages: *list\n" }),
-    { members: [], unread: ["web.pnpm_workspace_unsupported pnpm-workspace.yaml"] },
-  );
+  const unread = { members: [], unread: ["web.pnpm_workspace_unsupported pnpm-workspace.yaml"] };
+  assert.deepEqual(await members(context, { "config/ws.yaml": "packages: *list\n" }), unread);
+  assert.deepEqual(await members(context, { "pnpm-workspace.yaml": "packages: [other]\ninclude:\n  ./config/ws.yaml: [packages]\n" }), unread);
+});
+
+test("a pattern of an included file that is not applied is reported as in pnpm-workspace.yaml", async (context) => {
+  for (const pattern of ["!!../packages/*", "!(a|b)", "../../packages/*"]) {
+    assert.deepEqual(
+      await members(context, { "config/ws.yaml": `packages:\n  - '${pattern}'\n` }),
+      { members: [], unread: ["web.workspace_pattern_unsupported pnpm-workspace.yaml"] },
+      pattern,
+    );
+  }
 });

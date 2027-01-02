@@ -121,7 +121,7 @@ function readInclude(value: string): string[] | null {
   const indent = value.slice(0, value.length - entries.length).match(/\n([ \t]*)$/u)?.[1];
   if (indent === undefined) return null;
   // As `NEXT_KEY`, for the keys of this mapping.
-  const nextEntry = new RegExp(String.raw`(?<=\n)${indent}(?![ \t\n#]|-(?:[ \t\n]|$)|$)`, "u");
+  const nextEntry = new RegExp(String.raw`(?<=\n)${indent}(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)`, "u");
   return packagesSources(entries.split(nextEntry).map(readIncludeEntry));
 }
 

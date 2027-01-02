@@ -1558,12 +1558,11 @@ fn parse_manifests(
             FileKind::GoWorkspace => parse_go_work_manifest(path, &text)?,
             FileKind::WebManifest => parse_web_manifest(path, &text)?,
             FileKind::WebWorkspace => {
-                let PnpmPackages { patterns, included } = pnpm_packages(path, &text, |file| {
-                    if !is_in_inventory(file) {
-                        return None;
-                    }
-                    String::from_utf8(read_bounded(root, file, MAX_MANIFEST_BYTES).ok()?).ok()
-                });
+                let PnpmPackages { patterns, included } =
+                    pnpm_packages(path, &text, &is_in_inventory, |file| {
+                        let bytes = read_bounded(root, file, MAX_MANIFEST_BYTES).ok()?;
+                        String::from_utf8(bytes).ok()
+                    });
                 ParsedManifest {
                     path: path.clone(),
                     adapter: AnalysisAdapter::Web,
