@@ -11,7 +11,7 @@ import { unquoteLockScalar } from "./lock-scalar";
 import { compareUtf8, type GraphNode, type JsonValue } from "./types";
 import { workspaceGlobs, type WorkspaceGlobs } from "./workspace-globs";
 import { parsePnpmPattern } from "./pnpm-scalar";
-import { pnpmWorkspacePackages } from "./pnpm-workspace";
+import { pnpmWorkspaceFlag, pnpmWorkspacePackages } from "./pnpm-workspace";
 
 export interface PackageRecord {
   absolutePath: string;
@@ -152,6 +152,8 @@ export interface Workspace {
   manager: string;
   lockfile: string | null;
   readonly lockInstances: ReadonlyMap<string, readonly LockInstance[]>;
+  /** By the directory of a package, the scope of the lockfile that pnpm writes there with `sharedWorkspaceLockfile: false`. */
+  readonly packageScopes: ReadonlyMap<string, WorkspaceScope>;
   /** Records the lockfile-derived facts read after discovery. */
   readonly lockfileReads: LockfileReadRecorder;
   workspaceNode: GraphNode;
@@ -347,9 +349,9 @@ function explicitLocalPackages(
   return atPath.length > 0 ? atPath : namedWorkspacePackages(owner, declared, namedLocal, allPackages);
 }
 
-/** The owner's directory relative to the root of its workspace, as a lockfile names it. */
-function importerPath(owner: PackageRecord): string {
-  return normalizeRelative(path.relative(owner.workspaceRoot, owner.relativePath));
+/** The owner's directory relative to the root of its workspace, or to the one of the lockfile, as a lockfile names it. */
+function importerPath(owner: PackageRecord, root = owner.workspaceRoot): string {
+  return normalizeRelative(path.relative(root, owner.relativePath));
 }
 
 /**
@@ -388,7 +390,7 @@ export function selectPackageInstallCandidates(
     }
   }
 
-  const scoped = workspaceScopeForRoot(workspace, owner.workspaceRoot);
+  const scoped = lockfileScopeOf(workspace, owner);
   const locked = scoped === undefined
     ? workspace.lockInstances.get(name) ?? []
     : scoped.lockInstances.get(name) ?? [];
@@ -397,7 +399,7 @@ export function selectPackageInstallCandidates(
     : local.filter((record) => semverSatisfies(record.version, declared) !== false);
   if (declared !== null) {
     const request = { owner, name, installRange: owner.dependencies.get(name)?.installRange ?? declared };
-    const imported = scoped === undefined ? null : importerSelection(workspace, scoped, request, pnpmImporterKey(importerPath(owner), name));
+    const imported = scoped === undefined ? null : importerSelection(workspace, scoped, request, pnpmImporterKey(importerPath(owner, scoped.root), name));
     if (imported !== null) return imported;
     const placed = placedSelection(locked, request, localMatches, scoped);
     if (placed !== null) return placed;
@@ -699,11 +701,11 @@ function importedInstances(
  * which starts at the lockfile. pnpm writes a hash for a long list of peers, and
  * `patch_hash=` for a patch.
  */
-function linkedDirectory(root: string, { owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
+function linkedDirectory(lockfileRoot: string, { owner, name }: InstallRequest, imported: PnpmImporterResolution): string | undefined {
   const [, protocol, reference] = lockedPackage(name, imported.version).version
     .match(/^(link|file):(.+?)(?:\((?:[^/]*[@=].*|[0-9a-z]{26,})\))?$/u) ?? [];
   if (reference === undefined) return undefined;
-  return path.resolve(protocol === "link" ? owner.absolutePath : path.resolve(root, owner.workspaceRoot), reference);
+  return path.resolve(protocol === "link" ? owner.absolutePath : lockfileRoot, reference);
 }
 
 /**
@@ -771,13 +773,13 @@ function installedInstanceSelection(
 /** What the entry means: a package of the repository, or an installed instance. */
 function lockedSelection(
   workspace: Workspace,
-  lockInstances: WorkspaceScope["lockInstances"],
+  { root, lockInstances }: Pick<WorkspaceScope, "root" | "lockInstances">,
   request: InstallRequest,
   imported: PnpmImporterResolution,
   reason: string,
 ): PackageInstallSelection | null {
   const installed = installedInstanceSelection(lockInstances, request, imported, reason);
-  const directory = linkedDirectory(workspace.root, request, imported);
+  const directory = linkedDirectory(path.resolve(workspace.root, root), request, imported);
   if (directory === undefined) return installed;
   const linked = packageAt(workspace, directory);
   return linked === undefined
@@ -794,14 +796,14 @@ function lockedSelection(
  */
 function importerSelection(
   workspace: Workspace,
-  { importerResolutions = new Map(), lockInstances, overrides }: WorkspaceScope,
+  { root, importerResolutions = new Map(), lockInstances, overrides }: WorkspaceScope,
   request: InstallRequest,
   importerKey: string,
 ): PackageInstallSelection | null {
   const imported = importerResolutions.get(importerKey);
   if (imported === undefined) return null;
   const reason = importerSelectionReason(imported.specifier, request, overrides);
-  return reason === null ? null : lockedSelection(workspace, lockInstances, request, imported, reason);
+  return reason === null ? null : lockedSelection(workspace, { root, lockInstances }, request, imported, reason);
 }
 
 async function loadManifest(root: string, file: string): Promise<{ manifest: Record<string, unknown> | null; source?: string | null; issue?: WorkspaceIssue }> {
@@ -852,6 +854,12 @@ function pnpmWorkspaceFileFor(relativeRoot: string, files: ReadonlySet<string>):
   if (files.has(yaml)) return yaml;
   const yml = relativeRoot === "." ? "pnpm-workspace.yml" : normalizeRelative(path.join(relativeRoot, "pnpm-workspace.yml"));
   return files.has(yml) ? yml : null;
+}
+
+/** The text of the `pnpm-workspace.yaml` in the directory, empty without one. */
+async function pnpmWorkspaceSource(root: string, relativeRoot: string, files: ReadonlySet<string>): Promise<string> {
+  const file = pnpmWorkspaceFileFor(relativeRoot, files);
+  return (file === null ? null : await readUtf8(root, path.join(root, file))) ?? "";
 }
 
 interface WorkspaceRule {
@@ -1475,6 +1483,8 @@ type YarnInstalls = ReadonlyMap<string, LockInstance | undefined>;
 
 interface LockLoadResult {
   instances: Map<string, LockInstance[]>;
+  /** The directories that pnpm locks here, also those without a dependency. */
+  importers?: ReadonlySet<string>;
   importerResolutions?: ReadonlyMap<string, PnpmImporterResolution>;
   overrides?: PnpmOverrides;
   linkedPackages?: LinkedPackages;
@@ -1755,6 +1765,11 @@ function pnpmImporterBlocks(lines: readonly string[]): readonly (readonly string
   return lineBlocks(importerLines, (line) => indentOf(line) <= importerIndent);
 }
 
+function pnpmImporterDirectories(lines: readonly string[]): Set<string> {
+  const keys = pnpmImporterBlocks(lines).map(([importer = ""]) => importer.match(YAML_KEY)?.[0] ?? "");
+  return new Set(keys.map((key) => unquoteLockScalar(key.replace(/\s*:$/u, ""))));
+}
+
 /**
  * Only the keys directly below an importer are sections: a package can have the
  * name of one. An inline mapping that is not empty can hold any section.
@@ -1908,7 +1923,7 @@ async function loadLockInstances(
     yarnInstalls,
     yarnLockVersion,
     ...(unsupportedReason === undefined ? {} : { unsupportedReason }),
-    ...(manager === "pnpm" ? parsePnpmImporters(pnpmLines) : {}),
+    ...(manager === "pnpm" ? { ...parsePnpmImporters(pnpmLines), importers: pnpmImporterDirectories(pnpmLines) } : {}),
     invalidReason: structurallyRecognized ? null : `non-empty ${manager} lockfile has no recognized static structure`,
     ...pnpmUnsupportedFormat(pnpmLines),
   };
@@ -1947,6 +1962,51 @@ async function currentInstalls(root: string, settings: string | null, manager: s
   const { yarnInstalls, yarnLockVersion } = loaded;
   if (!yarnInstalls?.size) return explainedInstalls(loaded.placedInstalls, manager, manifests);
   return yarnLockVersion === 0 ? yarnClassicInstalls(yarnInstalls, manifests) : yarnPlacedInstalls(root, settings, loaded, manifests);
+}
+
+interface PackageLockfile {
+  member: string;
+  lockfile: string;
+  loaded: LockLoadResult;
+}
+
+interface ScopeMembers {
+  files: ReadonlySet<string>;
+  /** By the root of a scope, the directories that its lockfile has. */
+  importers: ReadonlyMap<string, ReadonlySet<string> | undefined>;
+  members: (scopeRoot: string) => readonly string[];
+}
+
+/** The directories that the lockfile of the workspace locks, none when pnpm does not share it. */
+async function sharedImporters(root: string, scopeRoot: string, { files, importers }: ScopeMembers): Promise<ReadonlySet<string>> {
+  const source = await pnpmWorkspaceSource(root, scopeRoot, files);
+  const isSplit = pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile") === false;
+  return (isSplit ? undefined : importers.get(scopeRoot)) ?? new Set();
+}
+
+/** The `pnpm-lock.yaml` of each workspace package that the lockfile of its workspace does not lock. */
+async function packageLockfiles(root: string, scopes: readonly WorkspaceScope[], scopeMembers: ScopeMembers): Promise<PackageLockfile[]> {
+  const found = await Promise.all(scopes.filter(({ manager }) => manager === "pnpm").map(async (scope) => {
+    const shared = await sharedImporters(root, scope.root, scopeMembers);
+    return scopeMembers.members(scope.root)
+      .filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))))
+      .map((member) => ({ member, lockfile: `${member}/pnpm-lock.yaml` }))
+      .filter(({ lockfile }) => scopeMembers.files.has(lockfile));
+  }));
+  const loads = found.flat().map(async (entry) => ({ ...entry, loaded: await loadLockInstances(root, "pnpm", entry.lockfile) }));
+  return Promise.all(loads);
+}
+
+function pnpmPackageScope(member: string, lockfile: string, loaded: LockLoadResult): WorkspaceScope {
+  return {
+    root: member,
+    manager: "pnpm",
+    lockfile,
+    lockInstances: loaded.instances,
+    importerResolutions: loaded.importerResolutions ?? new Map(),
+    overrides: loaded.overrides ?? new Map(),
+    placedInstalls: new Map(),
+  };
 }
 
 export async function discoverWorkspace(root: string, allFiles: string[]): Promise<Workspace> {
@@ -2100,6 +2160,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     placedInstalls: await currentInstalls(root, yarnSettings("."), manager, lockLoad, scopeManifests(".")),
   };
   const scopes: WorkspaceScope[] = [];
+  const lockedImportersByScope = new Map([[".", lockLoad.importers]]);
   for (const workspaceRoot of [...scopeRootPaths].sort(compareUtf8)) {
     if (workspaceRoot === ".") {
       scopes.push(rootScope);
@@ -2120,6 +2181,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     const isPackage = (directory: string): boolean => manifestLoads.has(directory === "." ? workspaceRoot : `${workspaceRoot}/${directory}`);
     const loaded = await loadLockInstances(path.join(root, workspaceRoot), detected.manager, detected.lockfile, isPackage);
     if (detected.lockfile !== null) issues.push(...lockfileIssues(scopeIssuesPath(detected.lockfile), loaded));
+    lockedImportersByScope.set(workspaceRoot, loaded.importers);
     scopes.push({
       root: workspaceRoot,
       manager: detected.manager,
@@ -2132,12 +2194,18 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     });
   }
   if (scopes.length === 0) scopes.push(rootScope);
+  const packageLocks = await packageLockfiles(root, scopes, {
+    files: relativeFiles,
+    importers: lockedImportersByScope,
+    members: (scopeRoot) => (packagesByScope.get(scopeRoot) ?? []).map(([relative]) => relative),
+  });
+  issues.push(...packageLocks.flatMap(({ lockfile: file, loaded }) => lockfileIssues(file, loaded)));
   // Every later lookup of lockfile-derived facts goes through these wrappers,
   // so a semantic checkpoint can bind exactly the facts its analysis read.
   const lockfileReads = new LockfileReadRecorder({
     manager,
     lockfile,
-    scopes: scopes.map((scope) => ({ root: scope.root, manager: scope.manager, lockfile: scope.lockfile })),
+    scopes: [...scopes.map((scope) => ({ root: scope.root, manager: scope.manager, lockfile: scope.lockfile })), ...packageLocks.map(({ lockfile: file }) => file)],
     issues: issues
       .map((issue) => [issue.code, issue.path, issue.reason])
       .sort((left, right) => compareUtf8(left.join("\0"), right.join("\0"))),
@@ -2146,14 +2214,16 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   if (issues.some((issue) => issue.code === "web.lockfile_invalid" || issue.code === "web.lockfile_unsupported")) {
     lockfileReads.noteAll();
   }
-  const recordedScopes: WorkspaceScope[] = scopes.map((scope) => ({
+  const recorded = (scope: WorkspaceScope): WorkspaceScope => ({
     ...scope,
     lockInstances: lockfileReads.record(`instances:${scope.root}`, scope.lockInstances),
     importerResolutions: lockfileReads.record(`importers:${scope.root}`, scope.importerResolutions ?? new Map<string, PnpmImporterResolution>()),
     overrides: lockfileReads.record(`overrides:${scope.root}`, scope.overrides ?? new Map<string, PnpmOverride[]>()),
     linkedPackages: lockfileReads.record(`linked-packages:${scope.root}`, scope.linkedPackages ?? new Map<string, LinkedPackage>()),
     placedInstalls: lockfileReads.record(`placed-installs:${scope.root}`, scope.placedInstalls),
-  }));
+  });
+  const recordedScopes = scopes.map(recorded);
+  const packageScopes = new Map(packageLocks.map(({ member, lockfile: file, loaded }) => [member, recorded(pnpmPackageScope(member, file, loaded))]));
   // No scope label can produce this one: scope labels start with `instances:`.
   const recordedLockInstances = lockfileReads.record("workspace-instances", lockInstances);
   const scopeByRoot = new Map(recordedScopes.map((scope) => [scope.root, scope]));
@@ -2243,6 +2313,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     packageByName,
     packageByScopeName,
     scopes: recordedScopes,
+    packageScopes,
     manager,
     lockfile,
     lockInstances: recordedLockInstances,
@@ -2297,6 +2368,11 @@ function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: strin
 }
 
 const workspaceScopeIndex = new WeakMap<Workspace, Map<string, WorkspaceScope>>();
+
+/** The scope of the lockfile that locks what the package declares. */
+export function lockfileScopeOf(workspace: Workspace, owner: PackageRecord): WorkspaceScope | undefined {
+  return workspace.packageScopes.get(owner.relativePath) ?? workspaceScopeForRoot(workspace, owner.workspaceRoot);
+}
 
 function workspaceScopeForRoot(workspace: Workspace, scopeRoot: string): WorkspaceScope | undefined {
   let index = workspaceScopeIndex.get(workspace);

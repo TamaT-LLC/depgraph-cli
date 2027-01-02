@@ -133,3 +133,9 @@ export function pnpmWorkspacePackages(source: string): string[] | null {
   const [start] = text.match(DOCUMENT_START)!;
   return readDocument(start, text.slice(start.length));
 }
+
+/** A setting at the top of `pnpm-workspace.yaml` that is `true` or `false`, or `null` without one. */
+export function pnpmWorkspaceFlag(source: string, name: string): boolean | null {
+  const value = source.match(new RegExp(String.raw`^(["']?)${name}\1[ \t]*:[ \t]+(true|false)[ \t\r]*(?:#.*)?$`, "mu"))?.[2];
+  return value === undefined ? null : value === "true";
+}

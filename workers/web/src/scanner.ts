@@ -108,6 +108,7 @@ import {
   owningPackage,
   onlyConfiguresDirectory,
   packageProperties,
+  lockfileScopeOf,
   selectPackageInstallCandidates,
   type DependencySection,
   type PackageRecord,
@@ -2834,7 +2835,7 @@ async function installedLocalTypeScriptVersion(
 }
 
 function localTypeScriptLockInstances(workspace: Workspace, record: PackageRecord): readonly { version: string }[] {
-  const scope = workspace.scopes.find((candidate) => candidate.root === record.workspaceRoot);
+  const scope = lockfileScopeOf(workspace, record);
   // Once a package belongs to a discovered workspace scope, an absent
   // TypeScript entry means that scope did not prove an installed version.
   // Falling back to the repository-wide catalog would import a sibling

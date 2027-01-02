@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { npmReadsShrinkwrap } from "../src/npm-shrinkwrap";
-import { discoverWorkspace } from "../src/workspace";
+import { discoverRepository } from "./support/repository";
 
 const PNPM_LOCK = `lockfileVersion: '9.0'
 
@@ -56,19 +54,13 @@ const bun = { "bun.lock": BUN_LOCK };
 
 /** What the scan takes from a root with these manifest fields and lockfiles. */
 async function detect(context: TestContext, fields: Record<string, unknown>, lockfiles: Record<string, string>, directory = ".") {
-  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-package-manager-"));
-  context.after(async () => rm(root, { recursive: true, force: true }));
   const contents = {
     "package.json": JSON.stringify({ name: "app", dependencies: { ms: "^2.0.0" }, ...fields }),
     ...lockfiles,
   };
-  await mkdir(path.join(root, directory), { recursive: true });
-  const files = await Promise.all(Object.entries(contents).map(async ([name, content]) => {
-    const file = path.join(root, directory, name);
-    await writeFile(file, content);
-    return file;
-  }));
-  const workspace = await discoverWorkspace(root, files);
+  const workspace = await discoverRepository(context, Object.fromEntries(
+    Object.entries(contents).map(([name, content]) => [path.join(directory, name), content]),
+  ));
   const scope = workspace.scopes.find((candidate) => candidate.root === directory)!;
   return {
     manager: scope.manager,
