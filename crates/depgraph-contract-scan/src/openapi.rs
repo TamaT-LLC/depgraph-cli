@@ -40,7 +40,7 @@ pub const MAX_OPENAPI_REFERENCE_DEPTH: usize = 64;
 const EXTRACTOR: &str = "depgraph-openapi-adapter";
 const MAX_PARTICIPATING_PROFILES: usize = 64;
 const MAX_REASON_BYTES: usize = 256;
-const OPENAPI_VERSION_MISSING: &str = "openapi-version-is-missing";
+const UNSUPPORTED_SWAGGER_VERSION: &str = "unsupported-swagger-version";
 
 /// Safely inventories repository-local OpenAPI 3.0/3.1 JSON/YAML files and builds
 /// one common-contract closure. No project code, custom loader, command, or
@@ -209,19 +209,25 @@ enum OpenApiFeatureSet {
 }
 
 fn openapi_feature_set(version: &str) -> Option<OpenApiFeatureSet> {
-    let (feature_set, patch) = version.rsplit_once('.')?;
-    if patch.is_empty() || !patch.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    match feature_set {
-        "3.0" => Some(OpenApiFeatureSet::V3_0),
-        "3.1" => Some(OpenApiFeatureSet::V3_1),
+    let (major_minor, patch) = version.rsplit_once('.')?;
+    let patch_is_number =
+        patch.bytes().all(|byte| byte.is_ascii_digit()) && patch.parse::<u32>().is_ok();
+    match major_minor {
+        "3.0" if patch_is_number => Some(OpenApiFeatureSet::V3_0),
+        "3.1" if patch_is_number => Some(OpenApiFeatureSet::V3_1),
         _ => None,
     }
 }
 
+/// 3.1 added `webhooks` and gave meaning to the members beside a schema `$ref`.
+fn extends_openapi_3_0(feature_set: OpenApiFeatureSet) -> bool {
+    feature_set != OpenApiFeatureSet::V3_0
+}
+
 fn inventory_openapi_documents(root: &Path) -> Result<Vec<InputRecord>> {
     let mut records = Vec::new();
+    // Kept apart so that unsupported files cannot use up the document limit.
+    let mut swagger_records = Vec::new();
     let mut probed_bytes = 0_usize;
     let mut inventory_entries = 0_usize;
     let walker = WalkDir::new(root)
@@ -285,14 +291,24 @@ fn inventory_openapi_documents(root: &Path) -> Result<Vec<InputRecord>> {
             continue;
         }
         probed_bytes = total_bytes;
-        let openapi_candidate = named_candidate || contains_openapi_marker(&bytes);
-        if !openapi_candidate && !contains_swagger_version_field(&bytes) {
+        let openapi_candidate = named_candidate || contains_marker(&bytes, b"openapi");
+        if !openapi_candidate && !contains_marker(&bytes, b"swagger") {
             continue;
         }
         let digest = sha256_prefixed(&bytes);
         match parse_openapi_document(&locator, &digest, &bytes) {
-            // The nested `swagger` field of an unrelated document is not a contract.
-            Err(reason) if !openapi_candidate && reason == OPENAPI_VERSION_MISSING => continue,
+            Err(reason) if reason == UNSUPPORTED_SWAGGER_VERSION => {
+                if swagger_records.len() < MAX_OPENAPI_DOCUMENTS {
+                    swagger_records.push(InputRecord {
+                        locator,
+                        digest,
+                        document: None,
+                        reason: Some(reason),
+                    });
+                }
+            }
+            // Package manifests and similar files mention `swagger` without declaring it.
+            Err(_) if !openapi_candidate => {}
             Ok(document) => push_openapi_inventory_record(
                 &mut records,
                 InputRecord {
@@ -313,6 +329,7 @@ fn inventory_openapi_documents(root: &Path) -> Result<Vec<InputRecord>> {
             )?,
         }
     }
+    records.append(&mut swagger_records);
     records.sort_by(|left, right| left.locator.cmp(&right.locator));
     Ok(records)
 }
@@ -369,36 +386,10 @@ fn named_openapi_candidate(locator: &str) -> bool {
             .any(|component| matches!(component, "openapi" | "api-spec" | "api-schema"))
 }
 
-fn contains_openapi_marker(bytes: &[u8]) -> bool {
+fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
     bytes
-        .windows(b"openapi".len())
-        .any(|window| window.eq_ignore_ascii_case(b"openapi"))
-}
-
-/// Finds a `swagger` mapping key whose value starts with a version digit, such as
-/// `"swagger": "2.0"` or `swagger: '2.0'`. The word alone is too common to
-/// admit a file: package manifests name `swagger-ui` and similar packages.
-fn contains_swagger_version_field(bytes: &[u8]) -> bool {
-    const KEY: &[u8] = b"swagger";
-    bytes
-        .windows(KEY.len())
-        .enumerate()
-        .filter(|(_, window)| *window == KEY)
-        .any(|(index, _)| {
-            let after_key = strip_optional_quote(&bytes[index + KEY.len()..]).trim_ascii_start();
-            after_key.strip_prefix(b":").is_some_and(|value| {
-                strip_optional_quote(value.trim_ascii_start())
-                    .first()
-                    .is_some_and(u8::is_ascii_digit)
-            })
-        })
-}
-
-fn strip_optional_quote(bytes: &[u8]) -> &[u8] {
-    match bytes {
-        [b'"' | b'\'', rest @ ..] => rest,
-        _ => bytes,
-    }
+        .windows(marker.len())
+        .any(|window| window.eq_ignore_ascii_case(marker))
 }
 
 fn repository_locator(root: &Path, path: &Path) -> Option<String> {
@@ -446,9 +437,9 @@ fn parse_openapi_document(
         .ok_or_else(|| "openapi-root-is-not-an-object".to_owned())?;
     let Some(version) = object.get("openapi").and_then(Value::as_str) else {
         let reason = if object.contains_key("swagger") {
-            "unsupported-swagger-version"
+            UNSUPPORTED_SWAGGER_VERSION
         } else {
-            OPENAPI_VERSION_MISSING
+            "openapi-version-is-missing"
         };
         return Err(reason.to_owned());
     };
@@ -462,7 +453,7 @@ fn parse_openapi_document(
     {
         return Err("openapi-paths-is-not-an-object".to_owned());
     }
-    if feature_set != OpenApiFeatureSet::V3_0
+    if extends_openapi_3_0(feature_set)
         && let Some(webhooks) = object.get("webhooks")
         && !webhooks.is_object()
     {
@@ -1234,7 +1225,7 @@ impl OpenApiGraphBuilder {
         let webhooks = self
             .documents
             .get(locator)
-            .filter(|document| document.feature_set != OpenApiFeatureSet::V3_0)
+            .filter(|document| extends_openapi_3_0(document.feature_set))
             .and_then(|document| document.root.get("webhooks"))
             .and_then(Value::as_object)
             .cloned()
@@ -2408,7 +2399,7 @@ fn collect_schema_references(
     if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
         output.push((format!("{pointer}/$ref"), reference.to_owned()));
         // OpenAPI 3.0 has a Reference Object here, whose other members are ignored.
-        if feature_set == OpenApiFeatureSet::V3_0 {
+        if !extends_openapi_3_0(feature_set) {
             return Ok(());
         }
     }
@@ -2995,11 +2986,11 @@ components:
         scan_openapi_repository(root.path(), &participating_profiles()).unwrap()
     }
 
-    fn node_coordinates(delta: &CrossLanguageAdapterDelta, kind: &str) -> Vec<String> {
+    fn operation_coordinates(delta: &CrossLanguageAdapterDelta) -> Vec<String> {
         let mut coordinates = delta
             .nodes
             .iter()
-            .filter(|node| node.kind == kind)
+            .filter(|node| node.kind == "operation")
             .map(|node| {
                 node.properties["canonical_identity"]["coordinate"]
                     .as_str()
@@ -3069,11 +3060,7 @@ components:
                 "{version}: {:?}",
                 entry.reasons
             );
-            assert_eq!(
-                node_coordinates(&delta, "operation"),
-                operations,
-                "{version}"
-            );
+            assert_eq!(operation_coordinates(&delta), operations, "{version}");
             assert_eq!(
                 referenced_schemas(&delta, "schema #/components/schemas/Alias"),
                 alias_targets,
@@ -3088,6 +3075,7 @@ components:
     #[test]
     fn unknown_feature_sets_and_malformed_versions_stay_unsupported() {
         for version in [
+            "3.1.99999999999",
             "3.3.0",
             "4.0.0",
             "3.1",
@@ -3126,11 +3114,35 @@ components:
         for source in [
             r#"{"dependencies":{"swagger-ui":"5.0.0"}}"#,
             r#"{"dependencies":{"swagger":"2.0.0"}}"#,
+            r#"[{"swagger":"2.0"}]"#,
         ] {
             assert!(
                 scan_single_file("package.json", source).is_none(),
                 "{source}"
             );
         }
+        let compose = "services:\n  swagger: 8080\n  web: !custom {}\n";
+        assert!(scan_single_file("compose.yaml", compose).is_none());
+    }
+
+    #[test]
+    fn swagger_2_documents_do_not_use_up_the_document_limit() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_OPENAPI_DOCUMENTS {
+            fs::write(
+                root.path().join(format!("old-{index}.json")),
+                r#"{"swagger":"2.0","paths":{}}"#,
+            )
+            .unwrap();
+        }
+        fs::write(root.path().join("new.json"), document_with_version("3.1.1")).unwrap();
+        let delta = scan_openapi_repository(root.path(), &participating_profiles())
+            .unwrap()
+            .unwrap();
+        assert!(operation_coordinates(&delta).contains(&"get /pets".to_owned()));
+        assert_eq!(
+            ledger(&delta).entries[0].skipped_count,
+            MAX_OPENAPI_DOCUMENTS as u64
+        );
     }
 }
