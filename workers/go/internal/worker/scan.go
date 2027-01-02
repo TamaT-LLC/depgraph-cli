@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type sourceFile struct {
@@ -195,25 +196,31 @@ func (resolution localModuleResolution) replacementImport(sourceDir, importPath 
 }
 
 // moduleOwners maps the module paths that an import in source can belong to to
-// the directories of the modules. A module that is not local to source has none.
+// the directories of the modules. A module has none when it is not local to
+// source, or when the workspace also requires a version that is not local.
 func (resolution localModuleResolution) moduleOwners(source Module) map[string][]string {
 	owners := map[string][]string{}
-	add := func(modulePath string, directories ...string) {
-		owners[modulePath] = append(owners[modulePath], directories...)
-	}
+	remote := map[string]bool{}
 	for dir, module := range resolution.modulesByDir {
 		if !resolution.directlyVisible(source.Dir, dir) {
-			add(module.Path)
+			if _, known := owners[module.Path]; !known {
+				owners[module.Path] = nil
+			}
 			continue
 		}
-		add(module.Path, dir)
+		owners[module.Path] = append(owners[module.Path], dir)
 		for _, requirement := range module.Requirements {
-			if target := resolution.replacementTarget[dir][requirement.Path]; target != "" {
-				add(requirement.Path, target)
-			} else {
-				add(requirement.Path)
+			targets := resolution.requirementTargets(module, requirement)
+			for _, target := range targets {
+				owners[requirement.Path] = append(owners[requirement.Path], target.Dir)
+			}
+			if len(targets) == 0 {
+				remote[requirement.Path] = true
 			}
 		}
+	}
+	for modulePath := range remote {
+		owners[modulePath] = nil
 	}
 	return owners
 }
@@ -2226,7 +2233,7 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 // path owns an import. Packages that exist but were not scanned, such as those
 // below testdata, are not missing.
 func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) bool {
-	if s.moduleResolution.workIncomplete {
+	if s.moduleResolution.workIncomplete || source.ParseIssues > 0 {
 		return false
 	}
 	scope := source.Dir
@@ -2265,9 +2272,13 @@ func (s *scannerState) mayContainGoPackage(directory string) bool {
 	if slices.ContainsFunc(strings.Split(relativePath(s.root, directory), "/"), shouldSkipInventoryDirectory) {
 		return true
 	}
+	info, err := os.Stat(directory)
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) || err == nil && !info.IsDir() {
+		return false
+	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return !os.IsNotExist(err)
+		return true
 	}
 	return slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return isGoSourceFileName(entry.Name()) })
 }

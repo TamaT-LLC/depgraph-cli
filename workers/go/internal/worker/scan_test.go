@@ -430,6 +430,7 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 	}{
 		{name: "own module without a dot", importPath: "myapp/gen/missing", want: "unresolved"},
 		{name: "directory without Go files", files: map[string]string{"gen/schema.sql": ""}, importPath: "myapp/gen", want: "unresolved"},
+		{name: "file in place of a directory", files: map[string]string{"gen": ""}, importPath: "myapp/gen/api", want: "unresolved"},
 		{name: "excluded Go files", files: map[string]string{"gen/a.go": "package gen\n"}, excluded: []string{"gen/a.go"}, importPath: "myapp/gen", want: "external"},
 		{name: "package that is not scanned", files: map[string]string{"testdata/a/a.go": "package a\n"}, importPath: "myapp/testdata/a", want: "external"},
 		{name: "standard package below the module path", files: map[string]string{"go.mod": "module net\n\ngo 1.26\n"}, importPath: "net/http", want: "external"},
@@ -448,6 +449,19 @@ func TestImportsOfMissingLocalPackagesAreUnresolved(t *testing.T) {
 		{
 			name: "workspace member", importPath: "example.test/lib/missing", want: "unresolved",
 			files: map[string]string{"go.work": "go 1.26\n\nuse (\n\t.\n\t./lib\n)\n", "lib/go.mod": "module example.test/lib\n\ngo 1.26\n"},
+		},
+		{
+			name: "workspace that also requires a remote version", importPath: "example.test/lib/missing", want: "external",
+			files: map[string]string{
+				"go.mod":     "module myapp\n\ngo 1.26\n\nrequire example.test/lib v1.1.0\n",
+				"go.work":    "go 1.26\n\nuse (\n\t.\n\t./b\n)\n\nreplace example.test/lib v1.0.0 => ./lib\n",
+				"b/go.mod":   "module example.test/b\n\ngo 1.26\n\nrequire example.test/lib v1.0.0\n",
+				"lib/go.mod": "module example.test/lib\n\ngo 1.26\n",
+			},
+		},
+		{
+			name: "go.mod that is only partly read", importPath: "myapp/nested/pkg", want: "external",
+			files: map[string]string{"go.mod": "module myapp\n\ngo 1.26\n\nrequire myapp/nested\n"},
 		},
 		{
 			name: "workspace with a member outside the root", importPath: "myapp/lib", want: "external",
