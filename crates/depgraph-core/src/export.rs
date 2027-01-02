@@ -527,6 +527,7 @@ fn write_mermaid_with_partial_metadata<W: io::Write>(
         .enumerate()
         .map(|(index, node)| (node.id.as_str(), index))
         .collect::<std::collections::BTreeMap<_, _>>();
+    let profiles = write_mermaid_profiles(&snapshot.edges, output)?;
     for edge in &snapshot.edges {
         if let (Some(source), Some(target)) = (
             indexes.get(edge.source.as_str()),
@@ -543,7 +544,7 @@ fn write_mermaid_with_partial_metadata<W: io::Write>(
                 mermaid_escape(&edge.phase),
                 mermaid_escape(&edge.resolution_status),
                 mermaid_escape(&edge.precision),
-                mermaid_escape(&edge.profile_id),
+                profiles[edge.profile_id.as_str()],
                 mermaid_escape(&render_condition(&edge.condition)),
                 mermaid_escape(&observed)
             )?;
@@ -604,11 +605,33 @@ fn dot_escape(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn mermaid_escape(value: &str) -> String {
+/// Writes a comment with a short name for each profile of `edges`, and returns
+/// the names. A profile ID in the label of every edge would fill most of the
+/// text that Mermaid renders.
+pub(crate) fn write_mermaid_profiles<'a, W: io::Write>(
+    edges: &'a [EdgeRecord],
+    output: &mut W,
+) -> Result<BTreeMap<&'a str, String>> {
+    let ids = edges
+        .iter()
+        .map(|edge| edge.profile_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut names = BTreeMap::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        let name = format!("p{}", index + 1);
+        writeln!(output, "  %% {name} = {}", id.replace('\n', " "))?;
+        names.insert(id, name);
+    }
+    Ok(names)
+}
+
+/// Mermaid reads a character code as `#124;`, without the `&` of HTML.
+pub(crate) fn mermaid_escape(value: &str) -> String {
     value
+        .replace('#', "#35;")
         .replace('&', "&amp;")
-        .replace('|', "&#124;")
-        .replace('`', "&#96;")
+        .replace('|', "#124;")
+        .replace('`', "#96;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -759,7 +782,10 @@ mod tests {
         assert_eq!(first, second);
         assert!(!first.contains("another-scan"));
         assert!(!first.contains("/tmp"));
-        assert_eq!(mermaid_escape("a|`<b>"), "a&#124;&#96;&lt;b&gt;");
+        assert_eq!(
+            mermaid_escape("a|`<b>&#124;"),
+            "a#124;#96;&lt;b&gt;&amp;#35;124;"
+        );
 
         let mut layered = snapshot;
         layered.nodes = ["a", "b"]
@@ -794,12 +820,15 @@ mod tests {
                 generated: phase == "build",
             })
             .collect();
+        layered.edges[1].profile_id = "web:client".to_owned();
         let dot = export(&layered, ExportFormat::Dot)?;
         let mermaid = export(&layered, ExportFormat::Mermaid)?;
         assert!(dot.contains("imports [build; resolved; observed; web:server; true]"));
-        assert!(dot.contains("imports [source; resolved; exact; web:server; true]"));
-        assert!(mermaid.contains("imports [build; resolved; observed; web:server; true]"));
-        assert!(mermaid.contains("imports [source; resolved; exact; web:server; true]"));
+        assert!(dot.contains("imports [source; resolved; exact; web:client; true]"));
+        assert!(mermaid.contains("imports [build; resolved; observed; p2; true]"));
+        assert!(mermaid.contains("imports [source; resolved; exact; p1; true]"));
+        assert_eq!(mermaid.matches("%% p1 = web:client\n").count(), 1);
+        assert_eq!(mermaid.matches("%% p2 = web:server\n").count(), 1);
         layered.profile_matrix.correlations = vec![ProfileCorrelationRecord {
             id: "correlation".to_owned(),
             effective_profile_id: "effective-profile".to_owned(),

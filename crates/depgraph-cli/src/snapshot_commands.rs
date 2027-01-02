@@ -13,6 +13,8 @@ use depgraph_core::service::{
 use depgraph_core::{CancellationToken, GraphQueryFilter};
 use depgraph_store::CoverageRecord;
 use serde::Serialize;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 pub(crate) fn snapshot(
@@ -197,11 +199,53 @@ pub(crate) fn export(
             ),
             &CancellationToken::new(),
         )?;
+        if format == GraphExportFormat::Mermaid {
+            let graph = BufReader::new(File::open(root.join(output))?);
+            warn_above_mermaid_limits(graph)?;
+        }
     } else {
         let rendered = service.graph_export(&request, &CancellationToken::new())?;
         print!("{}", rendered.content);
+        if format == GraphExportFormat::Mermaid {
+            warn_above_mermaid_limits(rendered.content.as_bytes())?;
+        }
     }
     Ok(0)
+}
+
+/// The defaults of `maxTextSize` and `maxEdges` in Mermaid. A graph cannot change
+/// them. Only the page or the app that renders it can.
+const MERMAID_MAX_TEXT_SIZE: usize = 50_000;
+const MERMAID_MAX_EDGES: usize = 500;
+
+fn warn_above_mermaid_limits(graph: impl BufRead) -> Result<()> {
+    if let Some(warning) = mermaid_limit_warning(graph)? {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
+fn mermaid_limit_warning(graph: impl BufRead) -> Result<Option<String>> {
+    let (characters, edges) = mermaid_size(graph)?;
+    let is_above = characters > MERMAID_MAX_TEXT_SIZE || edges > MERMAID_MAX_EDGES;
+    Ok(is_above.then(|| {
+        format!(
+            "warning: Mermaid renders at most {MERMAID_MAX_TEXT_SIZE} characters and {MERMAID_MAX_EDGES} edges by default, and this graph has {characters} characters and {edges} edges\n\
+             hint: narrow the graph with --phase, --profile, --session or --environment, or use --format dot or graphml, which have no such limit"
+        )
+    }))
+}
+
+/// The length of the text as JavaScript counts it, and the number of edges.
+fn mermaid_size(mut graph: impl BufRead) -> Result<(usize, usize)> {
+    let (mut characters, mut edges) = (0, 0);
+    let mut line = String::new();
+    while graph.read_line(&mut line)? > 0 {
+        characters += line.encode_utf16().count();
+        edges += usize::from(line.starts_with("  n") && line.contains(" -->|"));
+        line.clear();
+    }
+    Ok((characters, edges))
 }
 
 #[derive(Serialize)]
@@ -263,4 +307,37 @@ fn coverage_summary(coverage: &CoverageRecord) -> String {
         display_list(&coverage.reasons),
         coverage.project_code_executed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_above_a_mermaid_limit_gets_a_warning() -> Result<()> {
+        let graph = |edges: usize, label: &str| {
+            let header = "flowchart LR\n  n0[\"a\\n(file)\"]\n  %% p1 = web\n";
+            let edge = format!("  n0 -->|\"{label}\"| n0\n");
+            format!("{header}{}", edge.repeat(edges))
+        };
+        assert_eq!(
+            mermaid_limit_warning(graph(500, "imports").as_bytes())?,
+            None
+        );
+        let many_edges = mermaid_limit_warning(graph(501, "imports").as_bytes())?
+            .expect("501 edges are above the limit");
+        assert!(
+            many_edges.contains(" and 501 edges\nhint: "),
+            "{many_edges}"
+        );
+        let long = "あ".repeat(50_000);
+        let long = mermaid_limit_warning(graph(1, &long).as_bytes())?
+            .expect("the label alone reaches the limit");
+        let characters = graph(1, "").len() + 50_000;
+        assert!(
+            long.contains(&format!(" {characters} characters and 1 edges")),
+            "{long}"
+        );
+        Ok(())
+    }
 }

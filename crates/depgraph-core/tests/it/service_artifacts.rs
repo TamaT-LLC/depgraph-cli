@@ -658,7 +658,11 @@ fn inline_exports_are_safe_deterministic_bounded_and_content_addressed() -> Resu
                 );
             }
             GraphExportFormat::Dot => assert!(first.content.starts_with("digraph depgraph")),
-            GraphExportFormat::Mermaid => assert!(first.content.starts_with("flowchart LR")),
+            GraphExportFormat::Mermaid => {
+                assert!(first.content.starts_with("flowchart LR"));
+                assert_eq!(first.content.matches("\n  %% p1 = ").count(), 1);
+                assert_eq!(first.content.matches("; p1; ").count(), 2);
+            }
             GraphExportFormat::Graphml => assert!(first.content.contains("<graphml xmlns=")),
         }
     }

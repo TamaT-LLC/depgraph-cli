@@ -1788,7 +1788,8 @@ fn assert_expected_visual_exports(
                     contract.source_locator, contract.kind, contract.target_locator
                 )
             })?;
-        let label = visual_edge_label(edge)?;
+        let profile_id = required_str(edge, "profile_id", "semantic edge")?;
+        let label = visual_edge_label(edge, profile_id)?;
         let dot_edge = format!(
             "  \"{}\" -> \"{}\" [label=\"{}\"];",
             dot_escape(source),
@@ -1806,6 +1807,14 @@ fn assert_expected_visual_exports(
         let target_index = mermaid_indexes
             .get(target.as_str())
             .with_context(|| format!("Mermaid target alias is missing for {target}"))?;
+        let profile = mermaid
+            .lines()
+            .find_map(|line| {
+                let (name, id) = line.strip_prefix("  %% ")?.split_once(" = ")?;
+                (id == profile_id).then_some(name)
+            })
+            .with_context(|| format!("Mermaid export does not name the profile {profile_id}"))?;
+        let label = visual_edge_label(edge, profile)?;
         let mermaid_edge = format!(
             "  n{source_index} -->|\"{}\"| n{target_index}",
             mermaid_escape(&label)
@@ -1818,14 +1827,14 @@ fn assert_expected_visual_exports(
     Ok(())
 }
 
-fn visual_edge_label(edge: &Value) -> Result<String> {
+fn visual_edge_label(edge: &Value, profile: &str) -> Result<String> {
     Ok(format!(
         "{} [{}; {}; {}; {}; {}]",
         required_str(edge, "kind", "semantic edge")?,
         required_str(edge, "phase", "semantic edge")?,
         required_str(edge, "resolution_status", "semantic edge")?,
         required_str(edge, "precision", "semantic edge")?,
-        required_str(edge, "profile_id", "semantic edge")?,
+        profile,
         required_str(edge, "environment", "semantic edge")?
     ))
 }
@@ -1839,9 +1848,10 @@ fn dot_escape(value: &str) -> String {
 
 fn mermaid_escape(value: &str) -> String {
     value
+        .replace('#', "#35;")
         .replace('&', "&amp;")
-        .replace('|', "&#124;")
-        .replace('`', "&#96;")
+        .replace('|', "#124;")
+        .replace('`', "#96;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

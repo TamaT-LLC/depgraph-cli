@@ -18,7 +18,10 @@ use crate::DepgraphResourceLimit;
 
 use crate::{
     CancellationToken, Config, GraphQueryFilter,
-    export::{export_filtered_with_partial_metadata, filter_snapshot, partial_export_metadata},
+    export::{
+        export_filtered_with_partial_metadata, filter_snapshot, mermaid_escape,
+        partial_export_metadata, write_mermaid_profiles,
+    },
     partial_snapshot::{load_exported_graph, read_part, read_part_of},
     policy::{
         PolicyAnnotation, PolicyAnnotationLevel, PolicyEntity, PolicyEvidenceSpan, PolicyPathStep,
@@ -1935,6 +1938,7 @@ fn write_agent_safe_mermaid<W: Write>(
             mermaid_escape(&node.kind),
         )?;
     }
+    let profiles = write_mermaid_profiles(&snapshot.edges, writer)?;
     for edge in &snapshot.edges {
         let Some(source) = indexes.get(edge.source.as_str()) else {
             anyhow::bail!("export edge references a missing source node");
@@ -1949,7 +1953,7 @@ fn write_agent_safe_mermaid<W: Write>(
             mermaid_escape(&edge.phase),
             mermaid_escape(&edge.resolution_status),
             mermaid_escape(&edge.precision),
-            mermaid_escape(&edge.profile_id),
+            profiles[edge.profile_id.as_str()],
             mermaid_escape(&edge.environment),
         )?;
     }
@@ -2035,17 +2039,6 @@ fn dot_escape(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
-}
-
-fn mermaid_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('|', "&#124;")
-        .replace('`', "&#96;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', " ")
 }
 
 fn xml_escape(value: &str) -> String {

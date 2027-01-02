@@ -179,6 +179,13 @@ names `--output`. A file export over 512 MiB exits with code 3 and
 export with `--phase` or `--profile` or a more compact `--format` such as
 `dot`.
 
+Mermaid has its own limits. By default it renders at most 50,000 characters and
+500 edges, and only the page or the app that renders the graph can raise them.
+When `--format mermaid` writes more, `export` still succeeds, and standard error
+carries the size and the ways to narrow the graph. DOT and GraphML have no such
+limit. To keep the text short, an edge label names its profile as `p1`, `p2` and
+so on, and a comment such as `%% p1 = profile:sha256:...` gives the profile ID.
+
 ## GraphML export
 
 GraphML exports use standard directed `node` and `edge` elements with generated
