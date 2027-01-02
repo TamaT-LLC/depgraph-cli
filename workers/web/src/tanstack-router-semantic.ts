@@ -166,6 +166,8 @@ export interface TanStackRouterSemanticInput {
   repositoryEntries: readonly RouteEntry[];
   routeTree: RouteTree;
   virtualRouteSources: readonly VirtualRouteSource[];
+  /** The base path of the routes, by package ID. */
+  tanStackBases: ReadonlyMap<string, string>;
   /** The files among the file routes that are none. */
   routeHelpers: readonly RouteFile[];
   /** ASTs of the parent route files that another unit emits. */
@@ -270,15 +272,6 @@ function childPosition(parent: RoutePosition | null, segment: RouteSegment | nul
     id: joinRoutePath(parent.id, segment.id),
     url: segment.path === null ? parent.url : joinRoutePath(parent.url, segment.path),
   };
-}
-
-function basePath(sources: ReadonlyMap<string, string>, packagePrefix: string): string {
-  for (const [relativePath, source] of sources) {
-    if (packagePrefix !== "." && relativePath !== packagePrefix && !relativePath.startsWith(`${packagePrefix}/`)) continue;
-    const matched = [...source.matchAll(/\bbase[Pp]ath\s*:\s*(["'`])([^"'`\\]*)\1/gu)].at(-1)?.[2];
-    if (matched !== undefined) return normalizeUrl(matched);
-  }
-  return "/";
 }
 
 function withBase(base: string, pattern: string): string {
@@ -731,7 +724,7 @@ export function collectTanStackRouterSemanticDelta(
   const routerImports = new Map<string, ReadonlyMap<string, string>>();
   const registrations: Registration[] = [];
   const lazyCalls: Array<{ routeName: string; relativePath: string; call: CallExpression }> = [];
-  const maskCalls: Array<{ relativePath: string; call: CallExpression; options: ObjectLiteralExpression }> = [];
+  const maskCalls: Array<{ relativePath: string; call: CallExpression; options: Expression | undefined }> = [];
 
   for (const [relativePath, sourceFile] of input.sourceFiles) {
     const bindings = importBindings(sourceFile);
@@ -751,8 +744,7 @@ export function collectTanStackRouterSemanticDelta(
       }
       if (routeName !== null && method === "lazy") lazyCalls.push({ routeName, relativePath, call: node });
       if (isIdentifier(node.expression) && bindings.get(node.expression.text) === "createRouteMask") {
-        const options = node.arguments[0];
-        if (options && isObjectLiteralExpression(options)) maskCalls.push({ relativePath, call: node, options });
+        maskCalls.push({ relativePath, call: node, options: node.arguments[0] });
       }
     });
   }
@@ -780,24 +772,7 @@ export function collectTanStackRouterSemanticDelta(
     }
   }
 
-  const baseByPackage = new Map<string, string>();
-  /** The base of a package without a `__root` file. */
-  const configuredBase = (owner: ReturnType<typeof input.ownerForPath>): string => (
-    input.virtualRouteSources.find((source) => input.ownerForPath(source.relativePath) === owner)?.basePath
-    ?? basePath(input.sources, owner.relativePath)
-  );
-  const packageBaseFor = (relativePath: string): string => {
-    const owner = input.ownerForPath(relativePath);
-    const cached = baseByPackage.get(owner.locator);
-    if (cached) return cached;
-    const rootEntry = input.repositoryEntries.find((entry) => (
-      isTanStackRootEntry(entry)
-      && input.ownerForPath(entry.relativeFile).locator === owner.locator
-    ));
-    const value = rootEntry?.pattern ?? configuredBase(owner);
-    baseByPackage.set(owner.locator, value);
-    return value;
-  };
+  const packageBaseFor = (relativePath: string): string => input.tanStackBases.get(input.ownerForPath(relativePath).id) ?? "/";
   const parentPosition = (declaration: RouteDeclaration, visited: readonly RouteDeclaration[]): RoutePosition | null => {
     if (declaration.kind !== "code") return ROOT_POSITION;
     const parent = declaration.parentName === null ? undefined : declarationNamed(declaration.relativePath, declaration.parentName);
@@ -1343,8 +1318,7 @@ export function collectTanStackRouterSemanticDelta(
     return definition ?? routesByPath.get(relativePath)?.sort((left, right) => compareUtf8(left.node.id, right.node.id))[0]?.node ?? null;
   };
   /** The origin is the URL on which a relative target is based. */
-  const addNavigation = ({ relativePath, node, place, target, kind, occurrence }: Omit<Navigation, "origin">, origin: string | null): void => {
-    const source = navigationSource(relativePath, node);
+  const addNavigation = ({ relativePath, place, target, kind, occurrence }: Omit<Navigation, "origin" | "node">, origin: string | null, source: GraphNode | null): void => {
     if (!source) return;
     const sourceText = input.sources.get(relativePath) ?? "";
     // As the hooks that throw a redirect, such as `beforeLoad`.
@@ -1393,12 +1367,20 @@ export function collectTanStackRouterSemanticDelta(
   };
   // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
   for (const mask of maskCalls) {
-    const from = literal(propertyExpression(mask.options, "from"));
-    const to = propertyExpression(mask.options, "to");
+    const optionOf = (name: string): Expression | null => (mask.options && isObjectLiteralExpression(mask.options) ? propertyExpression(mask.options, name) : null);
+    const from = literal(optionOf("from"));
+    const to = optionOf("to");
     const source = from ? maskSource(from, mask.relativePath) : null;
-    if (source && to) addNavigation({
-      relativePath: mask.relativePath, node: source.declaration?.node ?? mask.call, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask",
-    }, null);
+    if (source && to) addNavigation({ relativePath: mask.relativePath, place: to, target: to, kind: "masks_to", occurrence: "tanstack_route_mask" }, null, source.node);
+    else addDiagnostic({
+      severity: "warning",
+      code: "web.tanstack_route_mask_unresolved",
+      message: `TanStack Router createRouteMask from ${from ?? "<dynamic-route>"} does not state a target for exactly one known route`,
+      path: mask.relativePath,
+      profile_id: PROFILE_ID,
+      evidence: semanticEvidence(mask.relativePath, spanFor(input.sources.get(mask.relativePath) ?? "", mask.call), "tanstack_route_mask_unresolved"),
+      properties: { framework_semantic_issue: true },
+    });
   }
   const routeIdKey = (relativePath: string, routeId: string): string => `${input.ownerForPath(relativePath).id}\0${routeId}`;
   const urlsByRouteId = (isKind: (route: RouteDeclaration) => boolean, urlOf: (position: RoutePosition) => string): Array<[string, string]> => (
@@ -1440,7 +1422,7 @@ export function collectTanStackRouterSemanticDelta(
     if (!inPackageScope(relativePath)) continue;
     for (const navigation of navigationsIn(relativePath)) {
       const origin = navigation.origin && originUrl(navigation.origin, relativePath);
-      addNavigation(navigation, origin);
+      addNavigation(navigation, origin, navigationSource(relativePath, navigation.node));
     }
   }
 

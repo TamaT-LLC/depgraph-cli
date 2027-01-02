@@ -361,6 +361,50 @@ test("a relative target of a route mask starts from an unknown place", async (co
   assert.deepEqual(navigations(model, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> ?"]);
 });
 
+const maskDiagnostics = (model: ScanModel): string[] => model.diagnostics
+  .filter(({ code }) => code === "web.tanstack_route_mask_unresolved").map(({ path: file, message }) => `${file}: ${message}`);
+
+test("a route mask starts from the route that it names, in another file and beside other routes", async (context) => {
+  const mask = (from: string, to = '"/posts"'): string => `createRouteMask({ routeTree, from: ${from}, to: ${to} })`;
+  const files = await scanApp(context, {
+    "src/router.tsx": `
+      import { createRouteMask, createRouter } from ${ROUTER};
+      import { routeTree } from "./routeTree.gen";
+      export const router = createRouter({ routeTree, routeMasks: [${mask('"/posts/$id"')}] });
+    `,
+  });
+  assert.deepEqual(navigations(files, "masks_to"), ["tanstack-router:tanstack-file-route:/posts/$id -> /posts"]);
+  assert.deepEqual(maskDiagnostics(files), []);
+
+  const code = await scanApp(context, {
+    "src/router.tsx": `
+      import { createRootRoute, createRoute, createRouteMask, createRouter } from ${ROUTER};
+      const rootRoute = createRootRoute();
+      const photo = createRoute({ getParentRoute: () => rootRoute, path: "/photos/$id" });
+      const modal = createRoute({ getParentRoute: () => rootRoute, path: "/photos/$id/modal" });
+      const routeTree = rootRoute.addChildren([photo, modal]);
+      export const router = createRouter({ routeTree, routeMasks: [${mask('"/photos/$id/modal"', '"/photos/$id"')}] });
+    `,
+  });
+  assert.deepEqual(navigations(code, "masks_to"), ["tanstack-router:tanstack-code-route:/photos/$id/modal -> /photos/$id"]);
+});
+
+test("a route mask without one known source is reported", async (context) => {
+  const model = await scanApp(context, {
+    "src/router.tsx": `
+      import { createRootRoute, createRouteMask } from ${ROUTER};
+      const other = createRootRoute();
+      export const masks = (from: string, options: any) => [
+        createRouteMask({ from: "/missing", to: "/posts" }), createRouteMask({ from, to: "/posts" }), createRouteMask(options),
+      ];
+    `,
+  });
+  assert.deepEqual(navigations(model, "masks_to"), []);
+  assert.deepEqual(maskDiagnostics(model).map((message) => message.replace(/ does not .*/u, "")), [
+    "src/router.tsx: TanStack Router createRouteMask from <dynamic-route>", "src/router.tsx: TanStack Router createRouteMask from /missing",
+  ]);
+});
+
 test("reads options that many objects and components share only once", { timeout: 60_000 }, async (context) => {
   const levels = Array.from({ length: 40 }, (_, index) => index + 1);
   const model = await scanApp(context, {

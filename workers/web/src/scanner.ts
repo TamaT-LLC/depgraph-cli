@@ -3893,6 +3893,7 @@ export async function scan(
     repositoryEntries: routeDiscovery.entries,
     routeTree,
     virtualRouteSources: routeDiscovery.virtualRouteSources,
+    tanStackBases: routeDiscovery.tanStackBases,
     routeHelpers,
     contextSourceFiles: nativeTypeScript.frameworkContextSourceFiles,
     sources: compilerSources,

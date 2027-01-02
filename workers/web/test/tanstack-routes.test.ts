@@ -722,7 +722,7 @@ function relations(model: ScanModel, kind: string): string[] {
 const codeRoutesOf = (...lines: string[]): Files => ({
   "package.json": manifest("code"),
   "src/main.tsx": [
-    'import { createRootRoute, createRoute, lazyRouteComponent, useNavigate } from "@tanstack/react-router";',
+    'import { createRootRoute, createRoute, createRouter, lazyRouteComponent, useNavigate } from "@tanstack/react-router";',
     "const rootRoute = createRootRoute();",
     ...lines,
   ].join("\n"),
@@ -1312,4 +1312,65 @@ test("a navigation to a virtual route has the file route as its only target", as
   assert.ok(model.edges.some((edge) => edge.kind === "navigates_to" && model.nodes.some(({ id, properties }) => (
     id === edge.target && properties.route_kind === "tanstack-virtual-route" && properties.route_pattern === "/base"
   ))));
+});
+
+/** The URLs of the file routes, and what is reported about the options of the router. */
+function routerBase(model: ScanModel): { urls: unknown[]; reports: string[] } {
+  return {
+    urls: [...new Set(model.nodes.filter(({ kind, properties }) => kind === "route" && properties.generated_tree_corroborated !== undefined)
+      .map(({ properties }) => properties.route_pattern))].sort(),
+    reports: model.diagnostics.filter(({ code, message }) => code === "web.static_config_unresolved" && message.startsWith("TanStack router "))
+      .map(({ path: file, message }) => `${file}: ${message}`),
+  };
+}
+
+const baseApp = (files: Files): Files => ({
+  "package.json": manifest("app"), "src/routes/__root.tsx": rootRoute, "src/routes/about.tsx": fileRoute("/about"), ...files,
+});
+const routerFile = (options: string, before = ""): string => (
+  `import { createRouter as createTanStackRouter } from "@tanstack/react-router"; import { routeTree } from "./routeTree.gen"; ${before}
+  export function createRouter() { return createTanStackRouter(${options}); }`
+);
+
+test("file routes get the base path that the source gives to the router", async (context) => {
+  const stated = [
+    routerFile('{ routeTree, basepath: "/app" }'),
+    routerFile("options", 'const base = { basepath: "app/" as const }; const options = { routeTree, ...base };'),
+  ];
+  for (const source of stated) {
+    assert.deepEqual(routerBase(await scanWhole(await project(context, baseApp({ "src/router.tsx": source })))), { urls: ["/app", "/app/about"], reports: [] });
+  }
+});
+
+test("the base path of a config and that of an app win over other routers", async (context) => {
+  const config = await scanWhole(await project(context, baseApp({
+    "vite.config.ts": 'export default { basepath: "/config" };', "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }'),
+  })));
+  assert.deepEqual(routerBase(config), { urls: ["/config", "/config/about"], reports: [] });
+  const tested = await scanWhole(await project(context, baseApp({
+    "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }'),
+    "src/router.test.tsx": routerFile('{ routeTree, basepath: "/test" }'),
+    "src/trpc.ts": 'import { createRouter } from "./server"; export const api = createRouter({ basepath: "/api" });',
+  })));
+  assert.deepEqual(routerBase(tested), { urls: ["/app", "/app/about"], reports: [] });
+});
+
+test("a base path that the source does not settle is reported", async (context) => {
+  const cases: Array<[Files, string[]]> = [
+    [{ "src/router.tsx": routerFile("{ routeTree, basepath: import.meta.env.BASE_URL }") }, ["src/router.tsx: TanStack router basepath is not a static string literal"]],
+    [
+      { "src/a.tsx": routerFile('{ routeTree, basepath: "/a" }'), "src/b.tsx": routerFile("{ routeTree }") },
+      ["src/b.tsx: TanStack router basepath differs between the routers of the package"],
+    ],
+    [{ "src/router.tsx": routerFile("{ routeTree, rewrite: { input: ({ url }) => url } }") }, ["src/router.tsx: TanStack router rewrite changes the URLs in a way that only running it can tell"]],
+  ];
+  for (const [files, reports] of cases) {
+    assert.deepEqual(routerBase(await scanWhole(await project(context, baseApp(files)))), { urls: ["/", "/about"], reports });
+  }
+});
+
+test("each unit of a split package finds the base path of the router", async (context) => {
+  const root = await project(context, baseApp({ "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }') }));
+  const models = await scanUnits(root, "semantic", 1);
+  assert.deepEqual(models.flatMap((model) => routerBase(model).urls).sort(), ["/app", "/app", "/app/about"]);
 });

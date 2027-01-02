@@ -539,3 +539,34 @@ export function readPluginSettings(source: string): PluginSettings {
   const [call] = pluginCalls(tokens).toSorted((left, right) => Number(isStartCall(right)) - Number(isStartCall(left)));
   return call ? calledSettings(tokens, call) : looseSettings(tokens);
 }
+
+/** What the TanStack module calls the function that makes a router. */
+const ROUTER_FACTORY = "createRouter";
+const TANSTACK_MODULE = /^@tanstack\//u;
+
+/** The names under which a file imports `createRouter`, as `import { createRouter as createTanStackRouter }` does. */
+function routerFactoryNames(tokens: Tokens): ReadonlySet<string> {
+  const names = importClauses(tokens)
+    .filter(({ end }) => TANSTACK_MODULE.test(tokens[end]?.value ?? ""))
+    .flatMap(({ start, end }) => tokens.slice(start, end).flatMap(({ text }, index) => (text === ROUTER_FACTORY ? [start + index] : [])));
+  return new Set(names.map((index) => tokens[kindAt(tokens, index + 1) === SyntaxKind.AsKeyword ? index + 2 : index]!.text));
+}
+
+/** The first argument of each call of the functions with some names. */
+function firstArguments(tokens: Tokens, names: ReadonlySet<string>): Tokens[] {
+  const calls = tokens.flatMap(({ text }, index) => (names.has(text) && kindAt(tokens, index + 1) === SyntaxKind.OpenParenToken ? [index + 1] : []));
+  return calls.map((index) => commaParts(argumentTokens(tokens, index))[0] ?? []);
+}
+
+function routerOption(lookup: ValueLookup, options: Tokens, name: string): string | null | undefined {
+  const { isPossible, value } = readSetting(lookup, options, name, null);
+  return isPossible ? null : value;
+}
+
+/** What each `createRouter` call of a file says about its options: null for a value that is no string literal, and undefined for none. */
+export function readRouterOptions<Name extends string>(source: string, jsx: boolean, names: readonly Name[]): Array<Record<Name, string | null | undefined>> {
+  const tokens = scanTypeScriptSyntaxTokens(source, jsx);
+  const lookup = valueLookup(tokens);
+  return firstArguments(tokens, routerFactoryNames(tokens))
+    .map((options) => Object.fromEntries(names.map((name) => [name, routerOption(lookup, options, name)])) as Record<Name, string | null | undefined>);
+}
