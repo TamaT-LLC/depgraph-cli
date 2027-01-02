@@ -95,10 +95,19 @@ test("fields that name different package managers are reported unless one lockfi
     issues: [["web.package_manager_ambiguous", "package-lock.json"], ["web.package_manager_ambiguous", "pnpm-lock.yaml"]],
     reasons: [reason, reason],
   });
-  const unlocked = await detect(context, fields, {});
-  assert.deepEqual(unlocked.issues, [["web.package_manager_ambiguous", "package.json"]]);
-  const settled = await detect(context, fields, pnpm);
-  assert.deepEqual(settled, { manager: "pnpm", versions: ["2.1.1"], issues: [], reasons: [] });
+  assert.deepEqual(
+    await detect(context, fields, pnpm),
+    { manager: "pnpm", versions: ["2.1.1"], issues: [], reasons: [] },
+  );
+  const unlocked = { manager: "npm", versions: [], issues: [], reasons: [] };
+  assert.deepEqual(await detect(context, fields, {}), unlocked);
+  assert.deepEqual(await detect(context, fields, bun), unlocked);
+});
+
+test("a devEngines.packageManager without a lockfile does not hide another lockfile", async (context) => {
+  assert.equal((await detect(context, engines("pnpm"), {})).manager, "pnpm");
+  assert.deepEqual((await detect(context, engines("pnpm"), npm)).versions, ["2.1.2"]);
+  assert.equal((await detect(context, engines("pnpm"), { ...npm, ...bun })).issues.length, 2);
 });
 
 test("a devEngines.packageManager without a known name declares nothing", async (context) => {

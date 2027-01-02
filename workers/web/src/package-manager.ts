@@ -9,8 +9,8 @@ const MANAGER_LOCKFILES: ReadonlyArray<readonly [manager: string, lockfiles: rea
 export interface ManagerDetection {
   manager: string;
   lockfile: string | null;
-  /** The files to report when nothing settles the package manager. */
-  ambiguousFiles: string[];
+  /** The lockfiles to report when nothing settles the package manager. */
+  ambiguousLockfiles: string[];
   /** Why the manifest itself does not settle it, or null when only the lockfiles disagree. */
   conflict: string | null;
 }
@@ -48,33 +48,23 @@ function engineManagers(manifest: Record<string, unknown> | null): string[] {
 
 function settled(manager: string, present: readonly PresentLockfile[]): ManagerDetection {
   const lockfile = present.find((entry) => entry.manager === manager)?.lockfile;
-  return { manager, lockfile: lockfile ?? null, ambiguousFiles: [], conflict: null };
+  return { manager, lockfile: lockfile ?? null, ambiguousLockfiles: [], conflict: null };
 }
 
-function unsettled(files: readonly string[], conflict: string | null): ManagerDetection {
-  return { manager: "ambiguous", lockfile: null, ambiguousFiles: [...files].sort(), conflict };
+function unsettled(candidates: readonly PresentLockfile[], conflict: string | null): ManagerDetection {
+  return { manager: "ambiguous", lockfile: null, ambiguousLockfiles: candidates.map((entry) => entry.lockfile).sort(), conflict };
 }
 
-/** The names that the manifest leaves open: one when its two fields agree. */
+/** The names that the manifest leaves open: only the pinned one when its two fields agree. */
 function declaredManagers(pinned: string | null, engines: readonly string[]): readonly string[] {
   if (pinned === null) return engines;
   return engines.includes(pinned) ? [pinned] : [pinned, ...engines];
 }
 
-/** The declared manager, or the only one of several that has a lockfile. */
-function decidedManager(names: readonly string[], present: readonly PresentLockfile[]): string | null {
-  if (names.length === 1) return names[0]!;
-  const locked = present.filter((entry) => names.includes(entry.manager));
-  return locked.length === 1 ? locked[0]!.manager : null;
-}
-
-function conflictFiles(present: readonly PresentLockfile[]): string[] {
-  return present.length === 0 ? ["package.json"] : present.map((entry) => entry.lockfile);
-}
-
-function undeclaredManager(present: readonly PresentLockfile[]): ManagerDetection {
-  if (present.length > 1) return unsettled(present.map((entry) => entry.lockfile), null);
-  return settled(present[0]?.manager ?? "npm", present);
+function undeclaredManager(engines: readonly string[], present: readonly PresentLockfile[]): ManagerDetection {
+  if (present.length > 1) return unsettled(present, null);
+  const [manager] = [...present.map((entry) => entry.manager), ...engines, "npm"];
+  return settled(manager!, present);
 }
 
 /**
@@ -82,15 +72,16 @@ function undeclaredManager(present: readonly PresentLockfile[]): ManagerDetectio
  *
  * `packageManager` and `devEngines.packageManager` have equal weight, because
  * the tools differ in which of the two they prefer: when they name different
- * managers, only a lockfile that one of those managers alone has decides.
+ * managers and both have a lockfile, neither is taken.
  */
 export function detectManager(manifest: Record<string, unknown> | null, files: ReadonlySet<string>): ManagerDetection {
   const present = presentLockfiles(files);
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
-  const manager = decidedManager(declaredManagers(pinned, engines), present);
-  if (manager !== null) return settled(manager, present);
-  if (pinned === null) return undeclaredManager(present);
-  const conflict = `packageManager names ${pinned}, but devEngines.packageManager names ${engines.join(", ")}`;
-  return unsettled(conflictFiles(present), conflict);
+  const names = declaredManagers(pinned, engines);
+  const locked = present.filter((entry) => names.includes(entry.manager));
+  if (locked.length === 1) return settled(locked[0]!.manager, present);
+  if (pinned === null) return undeclaredManager(engines, present);
+  if (locked.length === 0) return settled(pinned, present);
+  return unsettled(locked, `packageManager names ${pinned}, but devEngines.packageManager names ${engines.join(", ")}`);
 }

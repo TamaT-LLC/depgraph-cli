@@ -925,11 +925,11 @@ async function repositoryIdentity(
   return stableId("repository", { identity: "relative-package-manifests", manifests });
 }
 
-/** One diagnostic for each file that leaves the package manager of a workspace open. */
-function ambiguousManagerIssues({ ambiguousFiles, conflict }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
+/** One diagnostic for each lockfile that leaves the package manager of a workspace open. */
+function ambiguousManagerIssues({ ambiguousLockfiles, conflict }: ManagerDetection, workspaceRoot: string): WorkspaceIssue[] {
   const where = workspaceRoot === "." ? "across lockfiles" : `in workspace ${workspaceRoot}`;
-  const cause = conflict ?? `package manager is ambiguous ${where}: ${ambiguousFiles.join(", ")}`;
-  return ambiguousFiles.map((file) => ({
+  const cause = conflict ?? `package manager is ambiguous ${where}: ${ambiguousLockfiles.join(", ")}`;
+  return ambiguousLockfiles.map((file) => ({
     code: "web.package_manager_ambiguous",
     path: normalizeRelative(path.join(workspaceRoot, file)),
     reason: `${cause}; no lockfile was selected`,
@@ -2077,7 +2077,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
     ["package-lock.json", "npm"],
   ]);
   for (const [candidate, candidateManager] of knownLocks) {
-    if (!relativeFiles.has(candidate) || candidate === lockfile || rootDetection.ambiguousFiles.includes(candidate)) continue;
+    if (!relativeFiles.has(candidate) || candidate === lockfile || rootDetection.ambiguousLockfiles.includes(candidate)) continue;
     if (candidate === ".pnp.data.json" && manager === "yarn") continue;
     if (candidate === "bun.lockb") {
       issues.push({

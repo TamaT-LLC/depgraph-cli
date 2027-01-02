@@ -387,8 +387,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## `devEngines.packageManager` からパッケージ管理ツールを決める
 
 - lockfile が2種類以上あっても、`package.json` の `devEngines.packageManager` が示すツールの lockfile から、外部の依存の版を決めます（#714）。これまでは `packageManager` だけを読んでいたため、どの lockfile も使わず、`package://ambiguous:react@^18.0.0` のような仮の識別子になっていました。
-- `devEngines.packageManager` が配列で、ツールの名前が複数あるときは、そのうち1つだけが lockfile を持つ場合に使います。`packageManager` もあるときは、配列に含まれていれば `packageManager` のツールを使います。
-- `packageManager` と `devEngines.packageManager` のツールが食い違うときは、どちらか1つだけが lockfile を持つ場合に、そのツールを使います。決まらなければ、どの lockfile も使わず、診断 `web.package_manager_ambiguous` に2つの名前を出します。これまでは `packageManager` のツールを使っていました。
+- `devEngines.packageManager` が配列で、ツールの名前が複数あるときは、そのうち1つだけが lockfile を持つ場合に使います。示したツールの lockfile がないときは、これまでどおり、ある lockfile を使います。`packageManager` もあるときは、配列に含まれていれば `packageManager` のツールを使います。
+- `packageManager` と `devEngines.packageManager` のツールが食い違うときは、どちらか1つだけが lockfile を持つ場合に、そのツールを使います。両方が lockfile を持つときは、どちらも使わず、診断 `web.package_manager_ambiguous` に2つの名前を出します。これまでは `packageManager` のツールを使っていました。
 
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める
 
