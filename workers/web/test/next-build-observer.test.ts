@@ -819,6 +819,12 @@ test("routing patterns and external destinations of the Next config are observed
   const entries = [
     ["/blog/:path*", "https://user:must-not-be-persisted@Example.com:8443/blog/:path*?token=must-not-be-persisted"],
     ["/tenant/:name", "https://:name.example.com/"],
+    ["/region/:name", "https://:name([^/]+(?:a|b)).example.com/x"],
+    ["/at", "https://example.com/@user"],
+    ["/relative", "//user:must-not-be-persisted@example.com/private"],
+    ["/password-1", "https://user:must-not@be-persisted@example.com/x"],
+    ["/password-2", "https://user:must-not-be-persisted/x@example.com/x"],
+    ["/password-3", "https://user:must-not-be-persisted#x@example.com"],
     ["/post/:slug(\\d{1,})", "/news/$1"],
     ["/docs/:path?", "/?path=$1"],
     ["/:path((?!another-page$).*)", undefined],
@@ -828,6 +834,12 @@ test("routing patterns and external destinations of the Next config are observed
   assert.deepEqual(new Map(observed.routing.map(({ source, destination }) => [source, destination])), new Map<string, string | null>([
     ["/blog/:path*", "https://example.com:8443"],
     ["/tenant/:name", "https://:name.example.com"],
+    ["/region/:name", "https://:name([^/]+(?:a|b)).example.com"],
+    ["/at", "https://example.com"],
+    ["/relative", "//example.com"],
+    ["/password-1", "https://example.com"],
+    ["/password-2", "https://<redacted>"],
+    ["/password-3", "https://<redacted>"],
     ["/post/:slug(\\d{1,})", "/news/$1"],
     ["/docs/:path?", "/"],
     ["/:path((?!another-page$).*)", null],
@@ -843,7 +855,11 @@ test("a prerendered path with spaces is observed in its encoded form", async () 
   Object.assign(page!, { pathname: "/docs/my page", sourcePage: "/my page/page" });
   const observed = await collectNextBuildObservation(context, () => digest("a"));
   assert.deepEqual(observed.outputs.map(({ pathname, source_page }) => [pathname, source_page]), [["/docs/my%20page", "/my page/page"]]);
-  assert.doesNotThrow(() => buildNextObservedGraph({ observation: observed, baseNodes: [], provenance }));
+  const source = baseRoute();
+  const route = { ...source, properties: { ...source.properties, route_pattern: "/docs/my page" } };
+  const { diagnostics, edges } = buildNextObservedGraph({ observation: observed, baseNodes: [route], provenance });
+  assert.equal(edges.filter((edge) => edge.kind === "emits" && edge.source === route.id).length, 1);
+  assert.deepEqual(diagnostics.map(({ code }) => code), []);
 });
 
 test("observer failures carry bounded pathname-only detail for the failing value", async () => {

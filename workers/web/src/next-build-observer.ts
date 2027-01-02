@@ -430,10 +430,19 @@ function canonicalRoutingSource(value: unknown): string | null {
   return canonicalPathname(value) ?? (raw?.startsWith("/") ? raw : null);
 }
 
+/** The scheme, the authority and the rest of a URL. A parameter in the host can have a regular expression in parentheses. */
+const EXTERNAL_URL = /^((?:https?:)?\/\/)((?:\((?:[^()]|\([^()]*\))*\)|[^/?#\\()])+)(.*)$/iu;
+
+/** Whether an authority is only the start of credentials. A password can have a raw `/` or `#`, which seems to end the host. */
+const isCutCredentials = (authority: string, rest: string): boolean => /[^:]:(?!\d+$)/u.test(authority) && !authority.includes("@") && rest.includes("@");
+
 /** The origin of a URL in another site. Its host can have parameters, and can come after credentials. */
 function externalOrigin(value: string): string | null {
-  const [, scheme, host] = /^(https?):\/\/(?:[^/?#@]*@)?([^/?#@\s\\]+)/iu.exec(value) ?? [];
-  return host === undefined ? null : `${scheme}://${host}`.toLowerCase();
+  const url = EXTERNAL_URL.exec(value);
+  if (url === null) return null;
+  const [scheme, authority, rest] = url.slice(1) as [string, string, string];
+  const host = isCutCredentials(authority, rest) ? "" : authority.slice(authority.lastIndexOf("@") + 1);
+  return `${scheme}${host || "<redacted>"}`.toLowerCase();
 }
 
 /** The path of a destination in the app, or the origin of one in another site. */
@@ -767,7 +776,7 @@ function sanitizeRouting(
         || (route.destination !== undefined && rawDestination === null)) {
         const detail: Record<string, string> = { phase };
         const source = observerRouteDetail(route.source);
-        const destination = observerRouteDetail(route.destination);
+        const destination = observerRouteDetail(rawDestination ?? routingDetailPathname(route.destination));
         if (source !== undefined) detail.source = source;
         if (destination !== undefined) detail.destination = destination;
         failWithDetail("web.next_build_manifest_invalid", detail);
@@ -1324,13 +1333,16 @@ interface NextRouteCorrelationIndex {
   byPattern: Map<string, GraphNode[]>;
 }
 
+/** The form in which the patterns of source files and those of the build are compared. */
+const routeKey = (pattern: string): string => pattern.replace(/\s/gu, encodeURIComponent);
+
 function registerNextRoute(index: NextRouteCorrelationIndex, pattern: string, node: GraphNode): void {
-  const values = index.byPattern.get(pattern) ?? [];
+  const values = index.byPattern.get(routeKey(pattern)) ?? [];
   if (!values.some((value) => value.id === node.id)) {
     values.push(node);
     values.sort((left, right) => compareUtf8(left.id, right.id));
   }
-  index.byPattern.set(pattern, values);
+  index.byPattern.set(routeKey(pattern), values);
 }
 
 function indexNextRoutes(baseNodes: readonly GraphNode[]): NextRouteCorrelationIndex {
@@ -1360,7 +1372,7 @@ function routeCandidatesForPatterns(
 ): GraphNode[] {
   const matches = new Map<string, GraphNode>();
   for (const pattern of patterns) {
-    for (const node of index.byPattern.get(pattern) ?? []) matches.set(node.id, node);
+    for (const node of index.byPattern.get(routeKey(pattern)) ?? []) matches.set(node.id, node);
   }
   return [...matches.values()].sort((left, right) => compareUtf8(left.id, right.id));
 }
