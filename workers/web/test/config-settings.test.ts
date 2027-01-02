@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { readConfigSettings, type ConfigSetting } from "../src/config-settings";
+import { scanFiles } from "./support/scan-files";
+
+const docs: ConfigSetting = { kind: "string", value: "/docs" };
+const unread: ConfigSetting = { kind: "unread" };
+const absent: ConfigSetting = { kind: "absent" };
+
+const basePathOf = (source: string): ConfigSetting => readConfigSettings(source).settingOf("basePath");
+
+const stated = {
+  "a literal": 'export default { basePath: "/docs" };',
+  "a quoted key": 'export default { "basePath": "/docs" };',
+  "a computed string key": 'export default { ["basePath"]: "/docs" };',
+  "a template without values": "export default { basePath: `/docs` };",
+  "a shorthand": 'const basePath = "/docs"; export default { basePath };',
+  "an annotated variable": 'const config: NextConfig = { basePath: "/docs" }; export default config;',
+  "satisfies": 'export default { basePath: "/docs" } satisfies NextConfig;',
+  "CommonJS": 'module.exports = { basePath: "/docs" };',
+  "a listed export": 'const config = { basePath: "/docs" }; export { config as default };',
+  "a later property": 'const config = {}; config.basePath = "/docs"; export default config;',
+  "a later property without semicolons": 'const config = {}\nconfig["basePath"] = "/docs"\nexport default config\n',
+  "a plugin around the config": 'const config = { basePath: "/docs" }; export default withPlugin({ basePath: "/no" })(config);',
+  "a helper around the config": 'export default defineConfig({ basePath: "/docs" });',
+  "a helper around a function": 'export default defineConfig(async () => ({ basePath: "/docs" }));',
+  "a variable that a plugin wraps": 'let config = { basePath: "/docs" };\nif (process.env.A) {\n  config = withA(config);\n}\nexport default config;',
+  "an arrow function": 'module.exports = (phase) => ({ basePath: "/docs" });\nconst other = { basePath: "/no" };',
+  "a function whose results agree": 'export default async (phase) => { const f = () => { return 1; }; if (phase) { return { basePath: "/docs", headers() { return []; } }; } return { basePath: "/docs" }; };',
+  "a declared function": 'function config() { const value = { basePath: "/docs" }; return value; } export default config;',
+  "a spread of the file": 'const base = { basePath: "/docs" }; export default { ...base, ...(process.env.CI ? { output: "export" } : {}) };',
+  "a spread before the setting": 'const base = { basePath: "/no" }; export default { ...base, basePath: "/docs" };',
+  "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
+};
+
+for (const [name, source] of Object.entries(stated)) {
+  test(`reads a setting through ${name}`, () => {
+    const config = readConfigSettings(source);
+    assert.deepEqual(config.settingOf("basePath"), docs);
+    assert.equal(config.hasUnreadPart, false);
+  });
+}
+
+test("knows which settings only running the config can tell", () => {
+  for (const source of [
+    'export default { basePath: process.env.BASE || "/docs" };',
+    'export default { basePath: isProduction ? "/docs" : "" };',
+    "export default { basePath: `/${name}` };",
+    "export default { basePath: basePath() };",
+    'import { basePath } from "./paths"; export default { basePath };',
+    'let basePath = ""; if (isProduction) basePath = "/docs"; export default { basePath };',
+    'const config = {}; if (isProduction) config.basePath = "/docs"; export default config;',
+    'const config = {}; if (isProduction) { config.basePath = "/docs"; } export default config;',
+    'export default { ...(isProduction && { basePath: "/docs" }) };',
+    'export default (phase) => { if (phase) return {}; return { basePath: "/docs" }; };',
+  ]) assert.deepEqual(basePathOf(source), unread, source);
+});
+
+test("a setting of something else is absent", () => {
+  for (const source of [
+    "", "export default {};",
+    'export default { vite: { basePath: "/no" } };',
+    'export default { images: { matches: /\\{/ } }; // basePath: "/no"',
+    'const other = { basePath: "/no" }; export default { other };',
+  ]) {
+    const config = readConfigSettings(source);
+    assert.deepEqual(config.settingOf("basePath"), absent, source);
+    assert.equal(config.hasUnreadPart, false, source);
+  }
+});
+
+test("tells constants and lists from strings", () => {
+  const config = readConfigSettings('const more = ["mdx"]; export default { a: null, b: false, c: undefined, d: ["tsx", ...more], e: ["tsx", name] };');
+  assert.deepEqual(["a", "b", "c", "d", "e"].map(config.settingOf), [
+    { kind: "constant", value: null }, { kind: "constant", value: false }, { kind: "constant", value: undefined },
+    { kind: "strings", value: ["tsx", "mdx"] }, unread,
+  ]);
+});
+
+test("says when a part of the config is in another file", () => {
+  for (const source of [
+    'import base from "./base"; export default base;',
+    'import base from "./base"; export default { ...base, output: "export" };',
+    "module.exports = createConfig();",
+    'export default { [key]: "/docs" };',
+    "export const config = {};",
+  ]) assert.equal(readConfigSettings(source).hasUnreadPart, true, source);
+});
+
+/** The Next.js routes and the unread settings for one config file. The pages have the extension `page.jsx`. */
+async function scanConfig(context: TestContext, file: string, source: string): Promise<{ routes: string[]; unresolved: string[] }> {
+  const component = "export default function Page() { return null; }\n";
+  const model = await scanFiles(context, {
+    "package.json": JSON.stringify({ name: "demo", version: "1.0.0", dependencies: { next: "16.5.3" } }),
+    "app/page.page.jsx": component,
+    [file]: source,
+  });
+  return {
+    routes: model.nodes.filter(({ display_name: name }) => name.startsWith("next:app:")).map(({ display_name: name }) => name),
+    unresolved: model.diagnostics.filter(({ code }) => code === "web.static_config_unresolved").map(({ message }) => message).sort(),
+  };
+}
+
+test("Next.js routes follow the settings of every form of config", async (context) => {
+  for (const [file, source] of [
+    ["next.config.mts", 'const config: NextConfig = { basePath: "/docs", pageExtensions: ["page.jsx"] }; export default config;'],
+    ["next.config.mjs", 'export default { "basePath": "/docs", "pageExtensions": ["page.jsx"] };'],
+    ["next.config.mjs", 'const basePath = "/docs"; const pageExtensions = ["page.jsx"]; export default { basePath, pageExtensions };'],
+    ["next.config.mjs", 'const config = {}; config.basePath = "/docs"; config.pageExtensions = ["page.jsx"]; export default config;'],
+    ["next.config.mjs", 'const ext = ["page.jsx"]; export default { basePath: "/docs", pageExtensions: [...ext] };'],
+  ] as const) assert.deepEqual(await scanConfig(context, file, source), { routes: ["next:app:page:/docs"], unresolved: [] }, source);
+});
+
+test("Next.js settings that are not known have a diagnostic", async (context) => {
+  assert.deepEqual(await scanConfig(context, "next.config.mjs", 'import base, { basePath } from "./base.mjs"; export default { ...base, basePath, pageExtensions: extensions() };'), {
+    routes: [],
+    unresolved: [
+      "A part of the Next.js config is not in this file, so it can have settings that are not known",
+      "Next.js basePath is not a static string literal",
+      "Next.js pageExtensions is not a static string array",
+    ],
+  });
+});

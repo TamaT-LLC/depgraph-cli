@@ -490,3 +490,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## `next.config` の省略記法と引用符つきの設定を読む
+
+- Next.js の `basePath` と `pageExtensions` を、`{ basePath }` の省略記法、`"basePath": "/docs"` のような引用符つきのキー、`config.basePath = "/docs"` のようなあとからの代入でも読みます（#759）。同じファイルの `const` の文字列と配列、スプレッド、`defineConfig(…)` や `withMDX(config)` のように設定を包む関数、設定を返す関数もたどります。これまでは診断もなく読み落とし、ルートが 0 件になったり、`basePath` の抜けた URL になったりしていました。
+- 読むのは、エクスポートした設定そのもののプロパティだけです。`webpack` の中など、別のオブジェクトにある同じ名前の値は使いません。
+- 環境変数や条件で変わる値のように、実行しないと決まらない設定には `web.static_config_unresolved` を出します。設定の一部が別のファイルにあるときも出すので、これまで付いていた `semantic-complete` が付かなくなることがあります。

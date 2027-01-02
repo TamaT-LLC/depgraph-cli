@@ -265,7 +265,7 @@ Safe mode must never:
 - follow configuration into an executable `extends`, plugin, transform, or module-resolution hook; or
 - fall back from the isolated compiler filesystem to the host or repository filesystem.
 
-Framework configuration files may be read as text. Only supported literal fields such as Next.js `basePath`/`pageExtensions`, Astro `base`/`srcDir`, and TanStack `basepath`/`routesDirectory`/`generatedRouteTree` are applied. Dynamic expressions and executable hooks are not evaluated.
+Framework configuration files may be read as text. Only supported literal fields such as Next.js `basePath`/`pageExtensions`, Astro `base`/`srcDir`, and TanStack `basepath`/`routesDirectory`/`generatedRouteTree` are applied. For Next.js, the reader follows variables, spreads, later assignments and wrapping calls inside of the config file. Dynamic expressions and executable hooks are not evaluated.
 
 ## Failure and diagnostic contract
 

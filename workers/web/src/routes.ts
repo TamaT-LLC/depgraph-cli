@@ -1,5 +1,6 @@
 import path from "node:path";
 import { runInNewContext } from "node:vm";
+import { readConfigSettings, type ConfigSetting, type ConfigSettings } from "./config-settings";
 import { isConfigOf, loadedConfigs, TSR_CONFIG_FILE } from "./config-files";
 import { isWithinRoot, normalizeRelative, readJson, readUtf8 } from "./fs";
 import { ASTRO_COMPILER_VERSION, fileBaseCandidates } from "./imports";
@@ -353,16 +354,6 @@ function literalProperty(source: string, key: string): string | null {
   return match[2] ?? null;
 }
 
-function literalStringArrayProperty(source: string, key: string): string[] | null {
-  const body = source.match(new RegExp(`\\b${key}\\s*:\\s*\\[([^\\]]*)\\]`, "u"))?.[1];
-  if (body === undefined) return null;
-  const matches = [...body.matchAll(/(["'`])([^"'`\\]*)\1/gu)];
-  if (matches.some((match) => match[1] === "`" && match[2]?.includes("${"))) return null;
-  const values = matches.map((match) => match[2]!).filter(Boolean);
-  const remainder = body.replace(/(["'`])([^"'`\\]*)\1/gu, "").replace(/[\s,]/gu, "");
-  return remainder === "" ? values : null;
-}
-
 function hasProperty(source: string, key: string): boolean {
   return new RegExp(`\\b${key}\\s*:`, "u").test(source);
 }
@@ -577,6 +568,47 @@ function pathsBelow(routeRoots: readonly string[], fileIndex: RouteFileIndex): s
   }));
 }
 
+/** Collects what a config module says, with a diagnostic for each setting that is applied or not known. */
+interface ConfigReading {
+  config: ConfigSettings;
+  report: (severity: RouteConfigDiagnostic["severity"], code: string, message: string) => void;
+}
+
+/** Reads the value of a Next.js setting. Reports one that only running the config can tell. */
+function nextSetting<Kind extends ConfigSetting["kind"]>({ config, report }: ConfigReading, name: string, kind: Kind, expected: string): Extract<ConfigSetting, { kind: Kind }> | null {
+  const setting = config.settingOf(name);
+  if (setting.kind === kind) return setting as Extract<ConfigSetting, { kind: Kind }>;
+  // `undefined` and `false` leave the default of Next.js.
+  if (!["absent", "constant"].includes(setting.kind)) report("warning", "web.static_config_unresolved", `Next.js ${name} is not ${expected}`);
+  return null;
+}
+
+function nextConfigBasePath(reading: ConfigReading, relativeFile: string, diagnostics: RouteConfigDiagnostic[]): string {
+  const stated = nextSetting(reading, "basePath", "string", "a static string literal");
+  if (!stated) return "";
+  const basePath = canonicalBasePath(stated.value, "basePath", relativeFile, diagnostics);
+  reading.report("info", "web.static_config_literal_applied", `Applied static Next.js basePath=${basePath || "/"}`);
+  return basePath;
+}
+
+function nextConfigPageExtensions(reading: ConfigReading): Set<string> | null {
+  const stated = nextSetting(reading, "pageExtensions", "strings", "a static string array");
+  if (!stated) return null;
+  const extensions = new Set(stated.value.filter(Boolean).map((extension) => `.${extension.replace(/^\./u, "")}`));
+  reading.report("info", "web.static_config_literal_applied", `Applied static Next.js pageExtensions=${[...extensions].sort().join(",")}`);
+  return extensions;
+}
+
+/** Reads the settings that decide the URLs and the route files of Next.js. */
+function nextConfigSettings(source: string, relativeFile: string, diagnostics: RouteConfigDiagnostic[]): { basePath: string; pageExtensions: Set<string> | null } {
+  const reading: ConfigReading = {
+    config: readConfigSettings(source),
+    report: (severity, code, message) => void diagnostics.push({ severity, code, message, path: relativeFile }),
+  };
+  if (reading.config.hasUnreadPart) reading.report("warning", "web.static_config_unresolved", "A part of the Next.js config is not in this file, so it can have settings that are not known");
+  return { basePath: nextConfigBasePath(reading, relativeFile, diagnostics), pageExtensions: nextConfigPageExtensions(reading) };
+}
+
 async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileIndex, workspaceRoot: string): Promise<StaticRouteConfig> {
   const diagnostics: RouteConfigDiagnostic[] = [];
   let nextBasePath = "";
@@ -616,16 +648,7 @@ async function staticRouteConfig(record: PackageRecord, fileIndex: RouteFileInde
       }
     }
     if (name.startsWith("next.config.")) {
-      const configuredBase = literalProperty(source, "basePath");
-      if (configuredBase !== null) {
-        nextBasePath = canonicalBasePath(configuredBase, "basePath", relativeFile, diagnostics);
-        diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static Next.js basePath=${nextBasePath || "/"}`, path: relativeFile });
-      } else if (hasProperty(source, "basePath")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "Next.js basePath is not a static string literal", path: relativeFile });
-      const extensions = literalStringArrayProperty(source, "pageExtensions");
-      if (extensions !== null) {
-        nextPageExtensions = new Set(extensions.map((extension) => extension.startsWith(".") ? extension : `.${extension}`));
-        diagnostics.push({ severity: "info", code: "web.static_config_literal_applied", message: `Applied static Next.js pageExtensions=${[...nextPageExtensions].sort().join(",")}`, path: relativeFile });
-      } else if (hasProperty(source, "pageExtensions")) diagnostics.push({ severity: "warning", code: "web.static_config_unresolved", message: "Next.js pageExtensions is not a static string array", path: relativeFile });
+      ({ basePath: nextBasePath, pageExtensions: nextPageExtensions } = nextConfigSettings(rawSource, relativeFile, diagnostics));
     }
     if (name.startsWith("astro.config.")) {
       const configuredBase = literalProperty(source, "base");
