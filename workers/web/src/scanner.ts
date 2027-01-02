@@ -3364,12 +3364,17 @@ export async function scan(
   const contentProjectOf = contentProjects({
     entries: routeDiscovery.entries.filter((entry) => entry.framework === "astro"),
     files: hasAstroSemantics ? allFiles.map((file) => normalizeRelative(path.relative(root, file))).sort(compareUtf8) : [],
+    packages: workspace.packages,
     owner: (entry) => owningPackage(workspace, entry.absoluteFile),
     packageVersions: (owner, name) => installedVersions(workspace, owner, name),
   });
-  const contentConfigPaths = hasAstroSemantics
-    ? astroEntries.flatMap((entry) => contentProjectOf(owningPackage(workspace, entry.absoluteFile)).configPath ?? [])
-    : [];
+  // An `.astro` file can be in a package without pages.
+  const astroFiles = (analysisUnit === null ? sourceFiles : requestedSourceFiles).filter((file) => path.extname(file).toLowerCase() === ".astro");
+  const contentReaders = hasAstroSemantics ? [...astroEntries.map(({ absoluteFile }) => absoluteFile), ...astroFiles] : [];
+  const contentConfigPaths = [...new Set(contentReaders.map((file) => owningPackage(workspace, file)))]
+    .flatMap((owner) => contentProjectOf(owner).configPath ?? [])
+    // Every batch of a unit compiles the same files.
+    .filter((relativePath) => analysisUnit === null || analysisUnit.context_paths.includes(relativePath));
   const frameworkContextPaths = new Set([...frameworkConfigPaths, ...parentRoutePaths, ...contentConfigPaths]);
   // Parse repository-owned JSON/JSONC without executing it, retain only
   // repository-relative TypeScript 7 `paths` mappings, and feed the normalized

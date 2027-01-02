@@ -2,6 +2,7 @@ import type { AttributeNode, Node as AstroNode } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
 import type { CollectionFiles, ContentFiles } from "./astro-content-config";
 import { dottedName, isNameToken, splitItems, type SyntaxToken } from "./astro-tokens";
+import { MAX_GLOB_MATCHES } from "./glob-imports";
 import { isStringToken, matchingParen, scanTypeScriptSyntaxTokens } from "./imports";
 
 /** One collection or entry that a call of `astro:content` loads. A null name is known only when the code runs. */
@@ -171,11 +172,15 @@ const isKnownEntry = (entry: ContentCall["entry"]): entry is string | undefined 
 
 const unknownFiles = (reason: string): LoadedFiles => ({ paths: [], reason });
 
+const filesOfCollection = (paths: readonly string[]): LoadedFiles => (
+  paths.length > MAX_GLOB_MATCHES ? unknownFiles("glob_match_limit_exceeded") : { paths, reason: null }
+);
+
 /** The files of a collection that one of its entries can come from, or all without an entry. */
 function filesOfEntry(files: ContentFiles | string, entry: string | undefined): LoadedFiles {
   if (typeof files === "string") return unknownFiles(files);
   const { paths, hasEntry } = files;
-  if (entry === undefined) return { paths, reason: null };
+  if (entry === undefined) return filesOfCollection(paths);
   return hasEntry ? { paths: paths.filter((file) => hasEntry(file, entry)), reason: null } : unknownFiles("astro_content_entry_id_not_static");
 }
 

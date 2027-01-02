@@ -10,7 +10,8 @@ import {
   type ObjectLiteralExpression,
   type SourceFile,
 } from "typescript/unstable/ast";
-import { canExpand, MAX_GLOB_MATCHES, matchesGlobWithCase } from "./glob-imports";
+import { canExpand, matchesGlobWithCase } from "./glob-imports";
+import { isWithinRoot } from "./fs";
 import { memoize } from "./memoize";
 import type { RouteEntry } from "./routes";
 import { declaredValue, declaringStatement, exportedNames } from "./tanstack-module-names";
@@ -40,12 +41,19 @@ const isContentFile = (file: string): boolean => CONTENT_EXTENSIONS.has(path.pos
 /** The directory with the `pages` of a route, as `srcDir` can change it. */
 const sourceDirectoryOf = (route: string): string => /^(?:(.*?)\/)?pages\//u.exec(route)?.[1] ?? "";
 
+/** The closest package around a package, or itself, that declares Astro. */
+function declaringPackage(owner: PackageRecord, packages: readonly PackageRecord[]): PackageRecord | undefined {
+  return packages
+    .filter(({ absolutePath, dependencies }) => dependencies.has("astro") && isWithinRoot(absolutePath, owner.absolutePath))
+    .sort((left, right) => right.absolutePath.length - left.absolutePath.length)[0];
+}
+
 /** Whether the version of Astro can take a directory of `src/content` as a collection. v6 dropped it. */
-function hasFolderCollections(owner: PackageRecord, packageVersions: PackageVersions): boolean {
-  const declared = owner.dependencies.get("astro");
-  if (declared === undefined) return true;
-  const versions = packageVersions(owner, "astro").filter((version) => /^v?\d/u.test(version));
-  return (versions.length > 0 ? versions : [declared.installRange]).some((version) => lastMajor(version) < 6);
+function hasFolderCollections(owner: PackageRecord, { packages, packageVersions }: ContentProjectInput): boolean {
+  const declaring = declaringPackage(owner, packages);
+  if (declaring === undefined) return false;
+  const versions = packageVersions(declaring, "astro").filter((version) => /^v?\d/u.test(version));
+  return [...versions, declaring.dependencies.get("astro")!.installRange].some((version) => lastMajor(version) < 6);
 }
 
 export interface ContentProject {
@@ -62,12 +70,14 @@ interface ContentProjectInput {
   /** The routes of Astro in the whole repository. */
   entries: readonly RouteEntry[];
   files: readonly string[];
+  packages: readonly PackageRecord[];
   owner(entry: RouteEntry): PackageRecord;
   packageVersions: PackageVersions;
 }
 
 /** Finds where the package of a page keeps its content collections. */
-export function contentProjects({ entries, files, owner: ownerOf, packageVersions }: ContentProjectInput): (owner: PackageRecord) => ContentProject {
+export function contentProjects(input: ContentProjectInput): (owner: PackageRecord) => ContentProject {
+  const { entries, files, owner: ownerOf } = input;
   const fileSet = new Set(files);
   const projects = new Map<PackageRecord, ContentProject>();
   return (owner) => memoize(projects, owner, () => {
@@ -75,7 +85,7 @@ export function contentProjects({ entries, files, owner: ownerOf, packageVersion
     const route = entries.find((entry) => ownerOf(entry) === owner);
     const sourceDirectory = path.posix.join(root, route ? sourceDirectoryOf(path.posix.relative(root, route.relativeFile)) : "src");
     const configPath = CONFIG_NAMES.map((name) => path.posix.join(sourceDirectory, name)).find((file) => fileSet.has(file)) ?? null;
-    return { root, sourceDirectory, configPath, files, hasFolderCollections: hasFolderCollections(owner, packageVersions) };
+    return { root, sourceDirectory, configPath, files, hasFolderCollections: hasFolderCollections(owner, input) };
   });
 }
 
@@ -118,8 +128,8 @@ function stringsOf(value: Expression | null): string[] | null {
   return strings.every((item) => item !== null) ? strings : null;
 }
 
-/** `[^_]` and `[a-z]` are read, but no other brackets, parentheses or escapes. */
-const isReadablePattern = (pattern: string): boolean => /^(?:\[[!^]?[\w.-]+\]|[^\\[(])*$/u.test(pattern) && canExpand(pattern);
+/** `[^_]` and `[a-z]` are read, but no other brackets, parentheses or escapes. Astro rejects a pattern that leaves the base. */
+const isReadablePattern = (pattern: string): boolean => /^(?!!?(?:\.\.)?\/)(?:\[[!^]?[\w.-]+\]|[^\\[(])*$/u.test(pattern) && canExpand(pattern);
 
 const withoutDot = (pattern: string): string => path.posix.normalize(pattern);
 
@@ -137,10 +147,12 @@ const withoutExtension = (file: string): string => file.slice(0, file.length - p
 const entryIdOf = (file: string): string => withoutExtension(file).split("/").map(slugOf).join("/").replace(/\/index$/u, "");
 
 /** A path that a config states, from the root of the repository. Null for an absolute path. */
-const projectPath = ({ root }: ContentProject, stated: string): string | null => (stated.startsWith("/") ? null : path.posix.join(root, stated));
+const projectPath = ({ root }: ContentProject, stated: string): string | null => (
+  stated.startsWith("/") ? null : path.posix.join(root, stated).replace(/(?<=.)\/$/u, "")
+);
 
 function filesBelow(directory: string, files: readonly string[]): string[] {
-  const prefix = directory === "." ? "" : `${directory.replace(/\/$/u, "")}/`;
+  const prefix = directory === "." ? "" : `${directory}/`;
   return files.filter((file) => file.startsWith(prefix) && isContentFile(file)).map((file) => file.slice(prefix.length));
 }
 
@@ -150,7 +162,6 @@ function globFiles(patterns: readonly string[], base: string, hasOwnIds: boolean
   const inclusions = patterns.filter((pattern) => !pattern.startsWith("!")).map(withoutDot);
   const matched = filesBelow(base, files)
     .filter((file) => inclusions.some((pattern) => matchesGlobWithCase(file, pattern)) && !isExcluded(file, exclusions));
-  if (matched.length > MAX_GLOB_MATCHES) return "glob_match_limit_exceeded";
   return {
     paths: matched.map((file) => path.posix.join(base, file)),
     hasEntry: hasOwnIds ? null : (file, id) => entryIdOf(path.posix.relative(base, file)) === id,

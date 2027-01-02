@@ -1199,6 +1199,20 @@ fn is_astro_path(path: &str) -> bool {
     has_web_extension(path, &["astro"])
 }
 
+/// The config that names the files of the content collections of Astro.
+fn is_content_config_path(path: &str) -> bool {
+    web_config_stem(path) == Some("content")
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(directory, _)| directory.rsplit('/').next() == Some("content"))
+            && web_script_stem(path) == Some("config")
+}
+
+/// Files that the loaders of Astro read.
+fn is_content_entry_path(path: &str) -> bool {
+    has_web_extension(path, &["json", "md", "mdx", "yaml", "yml"])
+}
+
 /// A name such as `.css` has no extension for the worker.
 fn has_web_extension(path: &str, extensions: &[&str]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -1211,8 +1225,12 @@ fn has_web_extension(path: &str, extensions: &[&str]) -> bool {
 }
 
 fn web_config_stem(path: &str) -> Option<&str> {
+    web_script_stem(path)?.strip_suffix(".config")
+}
+
+fn web_script_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let (stem, extension) = name.rsplit_once(".config.")?;
+    let (stem, extension) = name.rsplit_once('.')?;
     matches!(
         extension,
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
@@ -1680,6 +1698,10 @@ fn batch_context_fingerprint_indexed(
     let mut worker_context_paths = Vec::new();
     let mut dependency_witness_paths = Vec::new();
     let has_store_path = file_cache.store_path.is_some();
+    let reads_content = unit
+        .source_paths
+        .iter()
+        .any(|path| is_content_config_path(path));
     for path in inventory {
         if has_store_path {
             let absolute = file_cache.root.join(path);
@@ -1714,6 +1736,14 @@ fn batch_context_fingerprint_indexed(
             && unit.manifest_paths.binary_search(path).is_err()
             && unit.config_paths.binary_search(path).is_err()
         {
+            // A loader can name files outside the unit. Only their paths count.
+            if reads_content && is_content_entry_path(path) {
+                for digest in neutral.iter_mut().chain(std::iter::once(&mut digest)) {
+                    digest.update(b"content-entry");
+                    digest.update((path.len() as u64).to_le_bytes());
+                    digest.update(path.as_bytes());
+                }
+            }
             continue;
         }
         let Some(file_digest) = file_cache.digest_for(path)? else {
@@ -2674,6 +2704,43 @@ mod tests {
         assert_eq!(before, context()?);
         std::fs::write(root.join("shared/data.json"), "1")?;
         assert_ne!(before, context()?);
+        Ok(())
+    }
+
+    #[test]
+    fn content_outside_the_unit_binds_the_context_of_an_astro_content_config() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let write = |path: &str, text: &str| -> Result<()> {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent"))?;
+            Ok(std::fs::write(file, text)?)
+        };
+        write("site/package.json", r#"{"name":"site"}"#)?;
+        write(
+            "site/src/content.config.ts",
+            "export const collections = {};",
+        )?;
+        write("other/package.json", r#"{"name":"other"}"#)?;
+        write("other/index.ts", "export const other = 1;")?;
+        let config = crate::Config::default();
+        let context = |unit_root: &str| -> Result<Value> {
+            let plan = plan_analysis_units(root, &config, None)?;
+            let unit = plan
+                .executable_units()
+                .into_iter()
+                .find(|unit| unit.unit_root == unit_root)
+                .expect("package");
+            let requests = source_batch_requests(root, &config, &plan, unit, "semantic", None)?;
+            Ok(requests[0]["context_fingerprint"].clone())
+        };
+        let before = (context("site")?, context("other")?);
+        write("posts/new.md", "new")?;
+        let added = (context("site")?, context("other")?);
+        assert_ne!(before.0, added.0);
+        assert_eq!(before.1, added.1);
+        write("posts/new.md", "changed")?;
+        assert_eq!(added.0, context("site")?);
         Ok(())
     }
 

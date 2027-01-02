@@ -476,6 +476,9 @@ function importBindings(clause: readonly SyntaxToken[]): ImportBinding[] {
   return splitItems(parts).flatMap((part) => BINDINGS_BY_KIND.get(part[0]!.kind)?.(part) ?? []);
 }
 
+/** `import("…")` and `import.meta` are expressions. */
+const isImportStatement = ([, second]: readonly SyntaxToken[]): boolean => second?.kind !== SyntaxKind.OpenParenToken && second?.kind !== SyntaxKind.DotToken;
+
 /** Reads an import from the tokens of its statement. */
 function importRecord(statement: readonly SyntaxToken[], spanOf: (first: SyntaxToken, last: SyntaxToken) => Span): ImportRecord | null {
   const from = statement.findIndex(({ kind }) => kind === SyntaxKind.FromKeyword);
@@ -503,7 +506,7 @@ function parseCode(source: string, code: string, valueStart: number, jsx = true)
   const statementsOf = (keyword: SyntaxKind): Array<readonly SyntaxToken[]> => tokens.flatMap(({ kind }, index) => (
     kind === keyword ? [tokens.slice(index, statementEnd(tokens, index, code) + 1)] : []
   ));
-  const imports = statementsOf(SyntaxKind.ImportKeyword).flatMap((statement) => importRecord(statement, spanOf) ?? []);
+  const imports = statementsOf(SyntaxKind.ImportKeyword).filter(isImportStatement).flatMap((statement) => importRecord(statement, spanOf) ?? []);
   return {
     imports,
     bindings: new Map(imports.flatMap((record) => record.bindings.map((binding) => [binding.localName, { binding, record }] as const))),

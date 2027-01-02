@@ -38,7 +38,8 @@ const blog = define({ loader: glob({ pattern: "**/[^_]*.{md,mdx}", base }) });
 export const collections = {
   blog,
   authors: define({ loader: file("src/data/authors.json") }),
-  notes: define({ loader: glob({ pattern: ["*.md", "!draft.md"], base: "src/notes" }) }),
+  notes: define({ loader: glob({ pattern: ["*.md", "!draft.md"], base: "src/notes/" }) }),
+  pages: define({ loader: glob({ pattern: "src/notes/one.md", base: "./" }) }),
 };`),
     "src/content/blog/old.md": "old\n",
     "src/data/authors.json": '[{ "id": "amy" }]\n',
@@ -53,6 +54,7 @@ const hello = await getEntry("blog", "hello-world");
 const year = await getEntry({ collection: "blog", id: "2026" });
 const amy = await getEntry({ collection: "authors", id: "amy" });
 const both = await getEntries([{ collection: "authors", id: "amy" }, { collection: "notes", id: "one" }]);
+await getCollection("pages");
 const named = await getCollection({ name: "notes", content: false });
 const lost = await getEntry("blog", "lost");`),
   });
@@ -65,6 +67,7 @@ const lost = await getEntry("blog", "lost");`),
     "index.astro astro:content/blog/lost -> astro_content_entry_not_found",
     "index.astro astro:content/notes -> src/notes/one.md",
     "index.astro astro:content/notes/one -> src/notes/one.md",
+    "index.astro astro:content/pages -> src/notes/one.md",
   ]);
 });
 
@@ -74,6 +77,8 @@ test("finds the calls of templates and endpoints", async (context) => {
     "data/one.md": "one\n",
     "src/pages/feed.json.ts": `import * as content from "astro:content";
 export const GET = async () => Response.json(await content.getCollection("blog"));
+const all = Promise.all([import("../a"), content.getCollection("blog")]);
+export { prerender } from "../b";
 `,
     "src/pages/index.astro": page("", `<p>あ{(await getCollection("blog")).length}</p>
 <List posts={await getCollection("blog")} {...await getEntry("blog", "one")} />
@@ -82,6 +87,7 @@ export const GET = async () => Response.json(await content.getCollection("blog")
   });
   assert.deepEqual(contentLoads(model), [
     "astro:endpoint:/feed.json astro:content/blog -> data/one.md",
+    "astro:endpoint:/feed.json astro:content/blog -> data/one.md",
     "index.astro astro:content/blog -> data/one.md",
     "index.astro astro:content/blog -> data/one.md",
     "index.astro astro:content/blog -> data/one.md",
@@ -89,7 +95,7 @@ export const GET = async () => Response.json(await content.getCollection("blog")
   ]);
   const places = model.sites.filter(({ kind }) => kind === "loads").flatMap(({ evidence }) => evidence.slice(0, 1)).map((found) => `${found.path}:${found.start_line}:${found.start_column}`);
   const index = "src/pages/index.astro";
-  assert.deepEqual(places.sort(), ["src/pages/feed.json.ts:2:52", `${index}:5:13`, `${index}:6:20`, `${index}:6:53`, `${index}:7:9`]);
+  assert.deepEqual(places.sort(), ["src/pages/feed.json.ts:2:52", "src/pages/feed.json.ts:3:42", `${index}:5:13`, `${index}:6:20`, `${index}:6:53`, `${index}:7:9`]);
 });
 
 test("gives the reason where only running the code tells the files", async (context) => {
@@ -101,6 +107,7 @@ export const collections = {
   computed: define({ loader: glob({ pattern: "*.md", base: new URL("./data", import.meta.url) }) }),
   ids: define({ loader: glob({ pattern: "*.md", base: "data", generateId: ({ entry }) => entry }) }),
   folder: define({ schema: {} }),
+  outside: define({ loader: glob({ pattern: "../data/*.md", base: "src" }) }),
 };`),
     "data/one.md": "one\n",
     "src/content/folder/old.md": "old\n",
@@ -111,6 +118,7 @@ await getCollection("ids");
 await getEntry("ids", "one");
 await getCollection("folder");
 await getCollection("other");
+await getCollection("outside");
 await getCollection(Astro.params.name);
 await getEntries(ids);
 await getLiveCollection("live");
@@ -126,6 +134,7 @@ await getLiveEntry("live", "one");`),
     "index.astro astro:content/live -> astro_content_live_loader",
     "index.astro astro:content/live/one -> astro_content_live_loader",
     "index.astro astro:content/other -> astro_content_collection_not_defined",
+    "index.astro astro:content/outside -> glob_pattern_unsupported",
     "index.astro astro:content/own -> astro_content_loader_not_static",
   ]);
 });
@@ -156,4 +165,23 @@ test("reads the content config that another batch owns", async (context) => {
   });
   const model = await scanBatch(root, await walkFiles(root), { source_paths: [pagePath], context_paths: [configPath, pagePath], auxiliary_paths: [] });
   assert.deepEqual(contentLoads(model), ["index.astro astro:content/blog -> data/one.md"]);
+});
+
+test("reads the version and the content config of the package that a component is in", async (context) => {
+  const component = page('await getCollection("blog");');
+  const model = await scanSite(context, {
+    "package.json": '{"name":"root","private":true,"workspaces":["apps/*"],"dependencies":{"astro":"7.5.3"}}',
+    "apps/site/package.json": '{"name":"site"}',
+    "apps/site/astro.config.mjs": "export default {};\n",
+    "apps/site/src/content/blog/old.md": "old\n",
+    "apps/site/src/pages/index.astro": component,
+    "apps/ui/package.json": '{"name":"ui"}',
+    "apps/ui/src/content.config.ts": config('export const collections = { blog: define({ loader: glob({ pattern: "*.md", base: "data" }) }) };'),
+    "apps/ui/data/one.md": "one\n",
+    "apps/ui/src/List.astro": component,
+  });
+  assert.deepEqual(contentLoads(model), [
+    "List.astro astro:content/blog -> apps/ui/data/one.md",
+    "index.astro astro:content/blog -> astro_content_config_not_found",
+  ]);
 });
