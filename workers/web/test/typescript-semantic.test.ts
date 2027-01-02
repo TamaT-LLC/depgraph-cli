@@ -4560,7 +4560,7 @@ test("a method with a literal or a well-known symbol between brackets has that n
 export class Resource {
   [Symbol.dispose]() { close() }
   static [Symbol.hasInstance]() { return close() === 1 }
-  ["lit"]() { close() }
+  ["lit" as const]() { close() }
   [\`template\`]() { close() }
   [1]() { close() }
 }

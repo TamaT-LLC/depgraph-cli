@@ -11,6 +11,7 @@ import {
   SyntaxKind,
   isComputedPropertyName,
   isIdentifier,
+  isNumericLiteral,
   isPropertyAccessExpression,
   isTypeNode,
   type ClassDeclaration,
@@ -31,7 +32,6 @@ import {
   type PropertyAccessExpression,
   type PropertyName,
   type SourceFile,
-  type StringLiteral,
   type TypeAliasDeclaration,
   type TypeNode,
   type TypeParameterDeclaration,
@@ -39,6 +39,7 @@ import {
 } from "typescript/unstable/ast";
 import { memoize, perSourceFile } from "./memoize";
 import { appendAll } from "./semantic-validation-utils";
+import { typedLiteral } from "./tanstack-ast";
 
 export const TYPESCRIPT_SEMANTIC_MAX_SOURCE_FILES = 50_000;
 const MAX_AST_NODES = 1_000_000;
@@ -178,7 +179,7 @@ interface Declaration {
   readonly initialSemanticKind: string;
   readonly displayName: string;
   /** Whether only running the code can tell the name. */
-  readonly hasComputedName?: boolean;
+  readonly hasComputedName: boolean;
   readonly nameNode: Node | null;
   readonly owner: Declaration | null;
   readonly lexicalPath: readonly string[];
@@ -194,7 +195,7 @@ interface Candidate extends Declaration {
   readonly source: TypeScriptSemanticSource;
   readonly owner: Candidate | null;
   displayName: string;
-  hasComputedName?: boolean;
+  hasComputedName: boolean;
   exported: boolean;
   symbol: CompilerSymbol | null;
   type: CompilerType | null;
@@ -468,16 +469,11 @@ function wellKnownSymbol({ expression }: ComputedPropertyName): PropertyAccessEx
   return isPropertyAccessExpression(expression) && isNameOfWellKnownSymbol(expression) ? expression : null;
 }
 
-/** The literals that can be a name between brackets. */
-const LITERAL_NAMES: ReadonlySet<SyntaxKind> = new Set([
-  SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.NumericLiteral,
-]);
-
 /** The name between the brackets of a member. */
 function bracketedName(node: ComputedPropertyName): string | null {
-  if (LITERAL_NAMES.has(node.expression.kind)) return (node.expression as StringLiteral).text;
   const symbol = wellKnownSymbol(node);
-  return symbol && `[Symbol.${symbol.name.text}]`;
+  if (symbol) return `[Symbol.${symbol.name.text}]`;
+  return isNumericLiteral(node.expression) ? node.expression.text : typedLiteral(node.expression);
 }
 
 /** The name of a member. Null for one that only running the code can tell. */
@@ -584,6 +580,7 @@ function declarationCandidate(
     startOffset: nodeStart(node, sourceFile),
     endOffset: nodeEnd(node, sourceFile),
     depth: owner === null ? 0 : owner.depth + 1,
+    hasComputedName: false,
   } as const;
 
   switch (node.kind) {
@@ -656,7 +653,7 @@ function declarationCandidate(
         graphKind: "symbol",
         initialSemanticKind: "method",
         displayName: name ?? ANONYMOUS_FUNCTION,
-        ...(name === null ? { hasComputedName: true } : {}),
+        hasComputedName: name === null,
         nameNode: declaration.name,
       };
     }
@@ -2312,7 +2309,7 @@ async function extractTypeScriptRawDefinitionDeltaUnchecked(
   }
   await applyShadowedSymbols(checker, collection.candidates, sourceByCompilerPath, counter, issueCollector);
 
-  for (const candidate of namedCandidates.filter(({ hasComputedName }) => !hasComputedName)) {
+  for (const candidate of namedCandidates) {
     if (
       (
         candidate.initialSemanticKind === "function_variable"
