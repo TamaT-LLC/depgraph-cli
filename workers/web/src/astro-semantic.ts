@@ -31,7 +31,7 @@ import { sourcePosition, sourceSpan } from "./source-positions";
 import { stableId } from "./ids";
 import type { RouteEntry } from "./routes";
 import type { TypeScriptRawDefinitionDelta } from "./typescript-semantic";
-import type { TypeScriptRawDependencyDelta } from "./typescript-dependencies";
+import type { TypeScriptRawDependencyDelta, TypeScriptRawDependencySite } from "./typescript-dependencies";
 import {
   canonicalizeCondition,
   compareUtf8,
@@ -122,6 +122,7 @@ export interface AstroSemanticInput {
   root: string;
   entries: readonly RouteEntry[];
   sources: ReadonlyMap<string, string>;
+  scriptSources: ReadonlyMap<string, string>;
   inventoryFiles: readonly string[];
   definitions: TypeScriptRawDefinitionDelta;
   dependencies: TypeScriptRawDependencyDelta;
@@ -367,6 +368,21 @@ function frameworkRoute(entry: RouteEntry, owner: PackageRecord): GraphNode {
 
 function exportProofKey(relativePath: string, exportPath: readonly string[]): string {
   return JSON.stringify([relativePath, exportPath]);
+}
+
+type ReexportedName = Pick<ImportedReference, "record" | "importedName">;
+
+const isReexport = ({ kind, typeOnly }: TypeScriptRawDependencySite): boolean => kind === "web_reexport" && !typeOnly;
+
+/** What scripts export from other modules, by the file and the name of the export. */
+function reexportedNames(sites: readonly TypeScriptRawDependencySite[], sources: ReadonlyMap<string, string>): Map<string, ReexportedName> {
+  return new Map(sites.filter(isReexport).flatMap(({ moduleSpecifier, importedName, evidence: { relativePath, startOffset, endOffset } }) => {
+    if (moduleSpecifier === null || importedName === null) return [];
+    const source = sources.get(relativePath)!;
+    // The evidence of the site is the name that the script exports.
+    const exportKey = exportProofKey(relativePath, [source.slice(startOffset, endOffset)]);
+    return [[exportKey, { record: { moduleSpecifier, span: spanFor(source, startOffset, endOffset), bindings: [] }, importedName }]];
+  }));
 }
 
 type SyntaxToken = TypeScriptSyntaxToken;
@@ -853,6 +869,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     }
   }
 
+  const reexports = reexportedNames(input.dependencies.sites, input.scriptSources);
   const resolutionCache = new Map<string, Promise<Resolution>>();
   const resolveRecord = (relativePath: string, record: ImportRecord): Promise<Resolution> => {
     const key = JSON.stringify([relativePath, record.moduleSpecifier]);
@@ -884,6 +901,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     relativePath: string,
     { binding, record, importedName }: ImportedReference,
     environment: string,
+    followed: readonly string[] = [],
   ): Promise<ResolvedTag> => {
     const properties = {
       module_specifier: record.moduleSpecifier,
@@ -928,6 +946,13 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       // The exports of an uncovered file can be unknown.
       const declaringPaths = keys.length === 0 ? [targetPath] : keys.map((key) => definitions.get(key)!.relativePath);
       if (!declaringPaths.every((declaringPath) => input.ensureFileCoverage(declaringPath))) return unresolved(uncoveredReason);
+      const exportKey = exportProofKey(targetPath, [importedName]);
+      const reexport = keys.length === 0 && !followed.includes(exportKey) ? reexports.get(exportKey) : undefined;
+      if (reexport !== undefined) {
+        const exported = await componentTargets(targetPath, { binding, ...reexport }, environment, [...followed, exportKey]);
+        if (exported.status !== "resolved") return { ...exported, properties };
+        targets.push(...exported.targets);
+      }
       for (const key of keys) {
         const component = componentForDefinition(key, environment);
         if (component) targets.push(component);

@@ -118,3 +118,44 @@ import Tabs from "../components/Tabs.svelte";
   // Only one batch of the unit owns the images.
   assert.deepEqual(componentUses(await scanUnit([])), [...withoutLogo, "renders Logo -> astro_component_file_not_covered"].sort());
 });
+
+test("follows the scripts that export the components of other files again", async (context) => {
+  const model = await scanSite(context, {
+    "src/components/Button.astro": "<button />\n",
+    "src/components/Card.astro": "<p />\n",
+    "src/components/logo.svg": "<svg />\n",
+    "src/components/index.ts": `
+      import Card from "./Card.astro";
+      export { default as Button } from "./Button.astro";
+      export { Card, Card as Panel };
+      export { Nested, Loop } from "./nested";
+      export { default as Logo } from "./logo.svg";
+      export { default as LogoUrl } from "./logo.svg?url";
+      export { Widget } from "widgets";
+      export const Computed = [Card][0];
+    `,
+    "src/components/nested.ts": `
+      export { Button as Nested, Loop } from ".";
+    `,
+    "src/pages/index.astro": `---
+import { Button, Card, Panel, Nested, Loop, Logo, LogoUrl, Widget, Computed } from "../components";
+import * as Ui from "../components";
+---
+<Button client:load /><Card /><Panel /><Nested /><Loop /><Logo /><LogoUrl /><Widget /><Computed /><Ui.Card />
+`,
+  });
+  assert.deepEqual(componentUses(model), [
+    "client_boundary Button -> Button.astro",
+    "hydrates Button -> Button.astro",
+    "renders Button -> Button.astro",
+    "renders Card -> Card.astro",
+    "renders Computed -> astro_component_export_unresolved",
+    "renders Logo -> logo.svg",
+    "renders LogoUrl -> astro_component_export_unresolved",
+    "renders Loop -> astro_component_export_unresolved",
+    "renders Nested -> Button.astro",
+    "renders Panel -> Card.astro",
+    "renders Ui.Card -> Card.astro",
+    "renders Widget -> package_not_declared_or_locked,external_package_files_unavailable",
+  ]);
+});

@@ -3946,6 +3946,7 @@ export async function scan(
         root,
         entries: astroEntries,
         sources: astroSources,
+        scriptSources: compilerSources,
         inventoryFiles: allFiles.map((file) => normalizeRelative(path.relative(root, file))).sort(compareUtf8),
         definitions: nativeTypeScript.definitionGraph,
         dependencies: nativeTypeScript.dependencyGraph,
