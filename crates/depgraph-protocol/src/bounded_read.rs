@@ -4,11 +4,11 @@
 use std::{
     fmt,
     fs::{self, File, Metadata},
-    io::Read,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 use std::fs::OpenOptions;
 
 /// Why a bounded repository read was refused. `code` is the stable,
@@ -32,6 +32,23 @@ impl fmt::Display for BoundedReadError {
 }
 
 impl std::error::Error for BoundedReadError {}
+
+/// Reads the text of a regular file below `root` like [`fs::read_to_string`],
+/// where both paths are canonical. What it opens is below `root` even when a
+/// directory was replaced by a symlink after `file` was resolved.
+pub fn read_confined_text(root: &Path, file: &Path) -> io::Result<String> {
+    let mut opened = open_confined(root, file)?;
+    if !opened.metadata()?.is_file() {
+        return Err(unconfined_path_error());
+    }
+    let mut text = String::new();
+    opened.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn unconfined_path_error() -> io::Error {
+    io::Error::other("the path does not lead to a regular file below the root")
+}
 
 pub fn read_bounded_repository_file(
     repository_root: &Path,
@@ -207,8 +224,99 @@ struct OpenedQueryFile {
     _parent_directories: Vec<File>,
 }
 
-#[cfg(unix)]
+#[cfg(not(windows))]
 fn open_query_file(root: &Path, path: &Path) -> Result<OpenedQueryFile, BoundedReadError> {
+    open_confined(root, path)
+        .map(|file| OpenedQueryFile { file })
+        .map_err(|_| query_file_open_error())
+}
+
+/// Opens the directories from `root` on one below the other, without following
+/// a symlink.
+#[cfg(unix)]
+fn open_confined(root: &Path, path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Entering a directory does not take the permission to list it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const DIRECTORY: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(target_vendor = "apple")]
+    const DIRECTORY: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    const DIRECTORY: libc::c_int = libc::O_DIRECTORY;
+
+    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+    let names = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(unconfined_path_error()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let (file, directories) = names.split_last().ok_or_else(unconfined_path_error)?;
+    let root_directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    if !same_file_identity(&fs::metadata(root)?, &root_directory.metadata()?) {
+        return Err(unconfined_path_error());
+    }
+    let parent = directories
+        .iter()
+        .try_fold(root_directory, |parent, name| {
+            open_entry(&parent, name, DIRECTORY)
+        })?;
+    open_regular_file(&parent, file)
+}
+
+/// Opens an entry of a directory if it is a regular file. What else replaced
+/// the file since it was checked is not opened where there is a `/proc`, as that
+/// can wait for a writer or start a device.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_regular_file(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::AsRawFd as _;
+
+    // This only names the entry. The system opens that same one later.
+    let entry = open_entry(parent, name, libc::O_PATH)?;
+    let named = entry.metadata()?;
+    if !named.is_file() {
+        return Err(unconfined_path_error());
+    }
+    let opened = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()));
+    match opened.and_then(|file| Ok((file.metadata()?, file))) {
+        Ok((metadata, file)) if same_file_identity(&named, &metadata) => Ok(file),
+        // There may be no `/proc`, or none that this process may use.
+        _ => open_without_waiting(parent, name),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn open_regular_file(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    open_without_waiting(parent, name)
+}
+
+/// Opens an entry of a directory if it is a regular file. What else it is gets
+/// opened too, but without waiting for a writer.
+#[cfg(unix)]
+fn open_without_waiting(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::AsRawFd as _;
+
+    let file = open_entry(parent, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
+    if !file.metadata()?.is_file() {
+        return Err(unconfined_path_error());
+    }
+    // Reading has to wait as usual.
+    // SAFETY: file remains open for the call, which sets no other flag.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Opens an entry of a directory for reading, unless it is a symlink. With
+/// `O_PATH` alone it only names the entry, which can be a symlink then.
+#[cfg(unix)]
+fn open_entry(parent: &File, name: &std::ffi::OsStr, flags: libc::c_int) -> io::Result<File> {
     use std::{
         ffi::CString,
         os::{
@@ -217,66 +325,66 @@ fn open_query_file(root: &Path, path: &Path) -> Result<OpenedQueryFile, BoundedR
         },
     };
 
-    let relative = path.strip_prefix(root).map_err(|_| {
-        BoundedReadError::new(
-            "query_file_outside_repository",
-            "query file is outside the repository boundary",
-        )
-    })?;
-    let names = relative
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            Component::CurDir => None,
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if names.is_empty() || names.len() != relative.components().count() {
-        return Err(query_file_open_error());
+    let name = CString::new(name.as_bytes())?;
+    let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    loop {
+        // SAFETY: parent remains open for the call, name is NUL-terminated,
+        // and openat returns a new owned descriptor on success.
+        let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if descriptor >= 0 {
+            // SAFETY: descriptor was returned uniquely by libc::openat above.
+            return Ok(unsafe { File::from_raw_fd(descriptor) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
+}
 
-    let root_name =
-        CString::new(root.as_os_str().as_bytes()).map_err(|_| query_file_open_error())?;
-    // SAFETY: root_name is a valid NUL-terminated path and no ownership is
-    // transferred through the open call.
-    let root_fd = unsafe {
-        libc::open(
-            root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+/// Opens the file as the standard library does, and asks the system where it is.
+#[cfg(windows)]
+fn open_confined(root: &Path, path: &Path) -> io::Result<File> {
+    use std::{
+        ffi::OsString,
+        os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+
+    // The longest path that Windows has.
+    const PATH_UNITS: u32 = 32_768;
+
+    let file = File::open(path)?;
+    let mut place = vec![0_u16; PATH_UNITS as usize];
+    // SAFETY: file remains open for the call, and place has room for as many
+    // units as the call is told.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            place.as_mut_ptr(),
+            PATH_UNITS,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
         )
     };
-    if root_fd < 0 {
-        return Err(query_file_open_error());
+    if length == 0 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: root_fd was returned uniquely by libc::open above.
-    let mut directory = unsafe { File::from_raw_fd(root_fd) };
-    let root_path_metadata = fs::metadata(root).map_err(|_| query_file_open_error())?;
-    let root_handle_metadata = directory.metadata().map_err(|_| query_file_open_error())?;
-    if !same_file_identity(&root_path_metadata, &root_handle_metadata) {
-        return Err(query_file_open_error());
+    let place = place.get(..length as usize).map(OsString::from_wide);
+    if place.is_none_or(|place| !Path::new(&place).starts_with(root)) {
+        return Err(unconfined_path_error());
     }
+    Ok(file)
+}
 
-    for (index, name) in names.iter().enumerate() {
-        let name = CString::new(name.as_bytes()).map_err(|_| query_file_open_error())?;
-        let is_file = index + 1 == names.len();
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | if is_file { 0 } else { libc::O_DIRECTORY };
-        // SAFETY: directory remains open for the call, name is NUL-terminated,
-        // and openat returns a new owned descriptor on success.
-        let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-        if descriptor < 0 {
-            return Err(query_file_open_error());
-        }
-        // SAFETY: descriptor was returned uniquely by libc::openat above.
-        let opened = unsafe { File::from_raw_fd(descriptor) };
-        if is_file {
-            return Ok(OpenedQueryFile { file: opened });
-        }
-        directory = opened;
+#[cfg(not(any(unix, windows)))]
+fn open_confined(root: &Path, path: &Path) -> io::Result<File> {
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(root) {
+        return Err(unconfined_path_error());
     }
-    Err(query_file_open_error())
+    File::open(canonical)
 }
 
 #[cfg(windows)]
@@ -358,20 +466,6 @@ fn open_query_file(root: &Path, path: &Path) -> Result<OpenedQueryFile, BoundedR
     })
 }
 
-#[cfg(not(any(unix, windows)))]
-fn open_query_file(root: &Path, path: &Path) -> Result<OpenedQueryFile, BoundedReadError> {
-    let canonical = fs::canonicalize(path).map_err(|_| query_file_open_error())?;
-    if !canonical.starts_with(root) {
-        return Err(query_file_open_error());
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(false)
-        .open(&canonical)
-        .map(|file| OpenedQueryFile { file })
-        .map_err(|_| query_file_open_error())
-}
-
 fn query_file_open_error() -> BoundedReadError {
     BoundedReadError::new(
         "query_file_open_failed",
@@ -410,11 +504,10 @@ fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
 fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
 
-    // Rust 1.93 does not expose by-handle volume serial and file index
-    // accessors on stable. Replacement is already prevented by the
-    // non-delete-shared root/parent handles and the non-write/delete-shared
-    // final handle, so this baseline-stable metadata comparison corroborates
-    // the read snapshot without relying on a newer standard library.
+    // Stable Rust does not expose by-handle volume serial and file index
+    // accessors. Replacement is already prevented by the non-delete-shared
+    // root/parent handles and the non-write/delete-shared final handle, so this
+    // comparison of stable metadata corroborates the read snapshot.
     left.file_attributes() == right.file_attributes()
         && left.creation_time() == right.creation_time()
         && left.last_write_time() == right.last_write_time()
@@ -430,9 +523,119 @@ fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
 mod tests {
     use std::{fs, path::Path};
 
-    use super::{bounded_file_snapshot_is_stable, read_bounded_repository_file};
+    use super::{
+        bounded_file_snapshot_is_stable, read_bounded_repository_file, read_confined_text,
+    };
+    #[cfg(unix)]
+    use super::{open_confined, open_without_waiting, unconfined_path_error};
 
     const MAX_TEST_BYTES: u64 = 64 * 1024;
+
+    #[test]
+    fn confined_text_is_what_the_standard_library_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let file = root.join("a/b/text.rs");
+        fs::write(&file, "fn text() {}\n").unwrap();
+        assert_eq!(read_confined_text(&root, &file).unwrap(), "fn text() {}\n");
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        for unreadable in [file, root.join("a/b/missing.rs")] {
+            let error = read_confined_text(&root, &unreadable).unwrap_err();
+            let expected = fs::read_to_string(&unreadable).unwrap_err();
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        for refused in [root.join("a/b"), root.clone(), root.join("../outside.rs")] {
+            assert!(read_confined_text(&root, &refused).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_text_is_not_read_through_a_replaced_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("root");
+        let outside = directory.path().join("outside");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(root.join("src/nested/lib.rs"), "inside").unwrap();
+        fs::write(outside.join("nested/lib.rs"), "outside").unwrap();
+        let file = root.join("src/nested/lib.rs").canonicalize().unwrap();
+        assert_eq!(read_confined_text(&root, &file).unwrap(), "inside");
+
+        fs::rename(root.join("src"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src")).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "outside");
+        assert!(read_confined_text(&root, &file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_replaced_a_regular_file_is_refused_without_waiting() {
+        use std::{
+            ffi::{CString, OsStr},
+            os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let pipe = CString::new(root.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: pipe is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        fs::create_dir(root.join("directory")).unwrap();
+        fs::write(root.join("text"), "text").unwrap();
+        std::os::unix::fs::symlink("text", root.join("link")).unwrap();
+        let devices = Path::new("/dev").canonicalize().unwrap();
+        let refused = [(&root, "pipe"), (&root, "directory"), (&devices, "zero")];
+        for (parent, name) in refused {
+            let (sender, receiver) = mpsc::channel();
+            let parent = parent.clone();
+            std::thread::spawn(move || {
+                let directory = fs::File::open(&parent).unwrap();
+                let errors = [
+                    open_confined(&parent, &parent.join(name)),
+                    open_without_waiting(&directory, OsStr::new(name)),
+                ];
+                sender.send(errors.map(|opened| opened.unwrap_err().to_string()))
+            });
+            let errors = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                errors,
+                [(); 2].map(|()| unconfined_path_error().to_string())
+            );
+        }
+        for refused in ["pipe/text", "link"] {
+            assert!(read_confined_text(&root, &root.join(refused)).is_err());
+        }
+
+        let directory = fs::File::open(&root).unwrap();
+        let mut file = open_without_waiting(&directory, OsStr::new("text")).unwrap();
+        // SAFETY: file remains open for the call, which changes nothing.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        assert_eq!(text, "text");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn confined_text_is_read_below_a_directory_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let hidden = root.join("hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("lib.rs"), "text").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o100)).unwrap();
+        let text = read_confined_text(&root, &hidden.join("lib.rs"));
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(text.unwrap(), "text");
+    }
 
     #[test]
     fn snapshot_change_is_detected() {

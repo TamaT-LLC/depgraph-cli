@@ -26,8 +26,9 @@ use depgraph_core::{
     CancellationToken, ChangedSetImpactRequest, CycleLevel, DEFAULT_INTERACTIVE_QUERY_MAX_BYTES,
     DEFAULT_INTERACTIVE_QUERY_MAX_ITEMS, DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL,
     DepgraphResourceLimit, GraphQueryFilter, ImpactFilters, InteractiveQueryPage,
-    InteractiveQueryPageRequest, TraversalPageItem, deleted_paths, paginate_interactive_query,
-    read_git_changed_set, traversal_summary, unresolved_summary, validate_interactive_query_bounds,
+    InteractiveQueryPageRequest, TraversalPageItem, deleted_paths, interactive_query_offset,
+    paginate_interactive_query, paginate_interactive_query_window, read_git_changed_set,
+    traversal_summary, validate_interactive_query_bounds,
 };
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -488,40 +489,42 @@ pub(crate) fn unresolved(
         kind,
         max_traversal.unwrap_or(DEFAULT_INTERACTIVE_QUERY_MAX_TRAVERSAL),
     )?;
-    // A page returns at most --max-items sites, so only those count
-    // against --max-traversal; --all returns every match.
-    let request = if output.all {
-        request
-    } else {
-        request.with_page_items(max_items)?
-    };
-    let result = service.unresolved(&mut snapshot, &request, &CancellationToken::new())?;
     if output.all {
+        let result = service.unresolved(&mut snapshot, &request, &CancellationToken::new())?;
         print_graph_structured("unresolved", &snapshot, &result.items(), json)?;
         if !json {
             print_unresolved_items(result.items());
         }
     } else {
-        let snapshot_id = result.snapshot_id().as_str();
-        let scan_id = result.scan_id();
+        // A page returns at most --max-items sites, so only those count
+        // against --max-traversal; --all returns every match.
+        let request = request.with_page_items(max_items)?;
+        let command = "unresolved";
+        let cursor = output.cursor.as_deref();
         let context = serde_json::json!({
-            "query":"unresolved",
+            "query": command,
             "kinds": request.kinds(),
             "max_traversal": request.max_traversal(),
         });
-        let page = paginate_interactive_query(
-            result.items(),
-            unresolved_summary(result.items()),
+        let result = service.unresolved_page(
+            &mut snapshot,
+            &request,
+            interactive_query_offset(cursor),
+            &CancellationToken::new(),
+        )?;
+        let page = paginate_interactive_query_window(
+            result.window(),
+            result.summary().clone(),
             InteractiveQueryPageRequest {
-                command: "unresolved",
-                scan_id,
-                snapshot_id,
+                command,
+                scan_id: result.scan_id(),
+                snapshot_id: result.snapshot_id().as_str(),
                 context: &context,
-                cursor: output.cursor.as_deref(),
+                cursor,
                 max_items,
                 max_bytes: partial_page_budget(&snapshot, max_bytes)?,
                 traversal_complete: true,
-                traversed_items: result.items().len().try_into().unwrap_or(u64::MAX),
+                traversed_items: result.summary().total_items,
                 root: None,
                 diagnostics: Vec::new(),
             },

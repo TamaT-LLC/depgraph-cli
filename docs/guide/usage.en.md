@@ -48,6 +48,7 @@ completed snapshots.
 | What depends on this node? | `dependents <SELECTOR>` | Incoming dependencies to the selected node |
 | Why does this dependency exist? | `why <FROM> <TO>` | Paths, conditions, and source locations between two nodes |
 | What does a change affect? | `impact <SELECTOR>`, `impact --changed <GIT_REF>` | Reverse dependency paths and affected nodes. Without a selector, returns the impact of the whole changed file set in one run |
+| Which tests does a change affect? | `affected-tests --changed <GIT_REF>` | Test files, distance from the change, origins, and run hints |
 | Are there dependency cycles? | `cycles` | Package-, file-, or symbol-level cycles |
 | What could not be analyzed? | `unresolved` | The unresolved ledger with reasons and source locations |
 | What is the analysis state? | `doctor` | Worker, toolchain, coverage, and cache state |
@@ -298,6 +299,22 @@ Exit codes:
 - `2` when neither a selector nor `--changed` is given.
 - `2` when the scan `source_revision` does not match HEAD.
 - `3` when a traversal limit is exceeded.
+
+## Tests affected by a change
+
+`affected-tests` takes a selector, `--changed`, or `--paths-from` like `impact`
+and lists the tests a change reaches. It does not run them; `data.run_hints`
+holds candidate ways to run them. `data.file_paths` lists every selected file;
+files whose path cannot be shown, such as new tests that are not in the graph,
+appear in `data.unmapped_test_files` instead of `data.tests`. Affected
+test helpers, and a `conftest.py` with no test to select below it, are listed
+there too, without a run hint, because they cannot run by themselves.
+
+pytest loads `conftest.py` even when a test does not import it. When a change
+reaches a `conftest.py`, every test in the same directory and below is selected,
+whether or not it uses the fixtures. `match_reason` is
+`conftest` when graph edges alone do not reach the test, or reach it by a longer
+path than through `conftest.py`.
 
 ## CLI examples
 

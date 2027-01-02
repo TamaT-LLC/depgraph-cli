@@ -33,8 +33,8 @@ use crate::{
         is_explicitly_excluded, supplemental_go_sources,
     },
     worker::{
-        self, AdapterKind, WorkerSpec, repository::AdapterKind as RepositoryAdapter,
-        resolve_safe_executable, sanitized_path,
+        self, AdapterKind, WorkerSpec, path_outside_root,
+        repository::AdapterKind as RepositoryAdapter, resolve_safe_executable, sanitized_path,
     },
 };
 
@@ -54,9 +54,9 @@ pub const COMPILER_PRECISE_CACHE_ENTRY_SCHEMA_VERSION: &str =
 const CACHE_MAX_FILES: usize = 100_000;
 const CACHE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const CACHE_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-const RUST_TOOLCHAIN_BASELINE: &str = "1.93.1";
-const RUSTC_BASELINE_COMMIT: &str = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf";
-const CARGO_BASELINE_COMMIT: &str = "083ac5135f967fd9dc906ab057a2315861c7a80d";
+const RUST_TOOLCHAIN_BASELINE: &str = crate::RUST_SYSROOT_TOOLCHAIN_VERSION;
+const RUSTC_BASELINE_COMMIT: &str = crate::RUST_SYSROOT_TOOLCHAIN_COMMIT;
+const CARGO_BASELINE_COMMIT: &str = "6b5fa4792519f6f5da5af5cc67d7f00ae8170532";
 const CACHE_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_TOOL_OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -413,6 +413,7 @@ pub(crate) fn validate_scan_cache_hit_inputs(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCacheInput {
     pub base_snapshot_id: String,
+    pub root_in_scan: String,
     pub adapter: String,
     pub adapter_version: String,
     pub adapter_artifact_digest: String,
@@ -431,6 +432,7 @@ pub struct BuildCacheInput {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CompilerPreciseCacheInput {
     pub base_snapshot_id: String,
+    pub root_in_scan: String,
     pub profile_selection_plan_id: String,
     pub repository_content_digest: String,
     pub source_root_digest: String,
@@ -461,6 +463,10 @@ pub struct CompilerPreciseCachedEvidence {
     pub validated_output_digest: String,
 }
 
+fn root_in_scan_digest(root_in_scan: &str) -> String {
+    digest_bytes("build-root-in-scan-v1", root_in_scan.as_bytes())
+}
+
 pub fn build_cache_key(input: &BuildCacheInput) -> CacheKey {
     CacheKey::new(
         CacheLayer::Build,
@@ -483,6 +489,10 @@ pub fn build_cache_key(input: &BuildCacheInput) -> CacheKey {
             ),
             ("profile".to_owned(), input.profile_id.clone()),
             ("protocol".to_owned(), input.protocol_version.clone()),
+            (
+                "root_in_scan".to_owned(),
+                root_in_scan_digest(&input.root_in_scan),
+            ),
             ("source".to_owned(), input.source_root_digest.clone()),
             (
                 "staging_metadata".to_owned(),
@@ -564,6 +574,10 @@ pub fn compiler_precise_cache_key(input: &CompilerPreciseCacheInput) -> CacheKey
             (
                 "repository_content".to_owned(),
                 input.repository_content_digest.clone(),
+            ),
+            (
+                "root_in_scan".to_owned(),
+                root_in_scan_digest(&input.root_in_scan),
             ),
             (
                 "rustc".to_owned(),
@@ -1012,6 +1026,17 @@ fn fingerprint_inventory_inner(
         symlink_proofs,
         witness,
     })
+}
+
+/// The paths and content hashes of the repository inputs as they are now, or
+/// `None` when the cache does not cover the repository.
+pub(crate) fn capture_input_witness(
+    root: &Path,
+    store_path: Option<&Path>,
+) -> Option<PreflightInventorySnapshot> {
+    fingerprint_inventory_inner(root, store_path, None, true)
+        .ok()?
+        .witness
 }
 
 /// Fast verification of repository inputs against a preflight witness for
@@ -2186,15 +2211,10 @@ fn copy_safe_tool_environment(command: &mut Command, root: &Path) -> Result<(), 
         "GOPATH",
         "GOMODCACHE",
     ] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(&value);
-            let safe = path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|canonical| !canonical.starts_with(root));
-            if safe {
-                command.env(key, value);
-            }
+        if let Some(value) = std::env::var_os(key)
+            && path_outside_root(root, Path::new(&value)).is_some()
+        {
+            command.env(key, value);
         }
     }
     for key in ["LANG", "LC_ALL"] {
@@ -2253,7 +2273,7 @@ fn update_inventory_entry_digest(hasher: &mut Sha256, file: &InventoryFile, byte
     hasher.update(bytes);
 }
 
-fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
+pub(crate) fn update_entry_digest(hasher: &mut Sha256, path: &str, bytes: &[u8]) {
     hasher.update((path.len() as u64).to_be_bytes());
     hasher.update(path.as_bytes());
     hasher.update((bytes.len() as u64).to_be_bytes());
@@ -2284,6 +2304,7 @@ mod tests {
     fn build_input() -> BuildCacheInput {
         BuildCacheInput {
             base_snapshot_id: "snapshot:base".to_owned(),
+            root_in_scan: "apps/app".to_owned(),
             adapter: "rust-build-observer".to_owned(),
             adapter_version: "1.0".to_owned(),
             adapter_artifact_digest: "sha256:adapter".to_owned(),
@@ -2303,6 +2324,7 @@ mod tests {
     fn compiler_cache_input() -> CompilerPreciseCacheInput {
         CompilerPreciseCacheInput {
             base_snapshot_id: "snapshot:safe".to_owned(),
+            root_in_scan: "apps/app".to_owned(),
             profile_selection_plan_id: "profile-plan:sha256:plan".to_owned(),
             repository_content_digest: "sha256:repository".to_owned(),
             source_root_digest: "sha256:source-closure".to_owned(),
@@ -2337,8 +2359,9 @@ mod tests {
         assert!(!original.dimensions.contains_key("run_id"));
         assert!(!original.dimensions.contains_key("validated_output"));
 
-        let mutations: [fn(&mut BuildCacheInput); 14] = [
+        let mutations: [fn(&mut BuildCacheInput); 15] = [
             |value| value.base_snapshot_id.push_str("-changed"),
+            |value| value.root_in_scan.push_str("-changed"),
             |value| value.adapter.push_str("-changed"),
             |value| value.adapter_version.push_str("-changed"),
             |value| value.adapter_artifact_digest.push_str("-changed"),
@@ -2762,8 +2785,9 @@ mod tests {
         assert!(!original.dimensions.contains_key("run_id"));
         assert!(!original.dimensions.contains_key("validated_output"));
 
-        let mutations: [fn(&mut CompilerPreciseCacheInput); 21] = [
+        let mutations: [fn(&mut CompilerPreciseCacheInput); 22] = [
             |value| value.base_snapshot_id.push_str("-changed"),
+            |value| value.root_in_scan.push_str("-changed"),
             |value| value.profile_selection_plan_id.push_str("-changed"),
             |value| value.repository_content_digest.push_str("-changed"),
             |value| value.source_root_digest.push_str("-changed"),
