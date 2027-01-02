@@ -50,6 +50,11 @@ const stated = {
   "a later variable of a declaration": 'const isProd = true, config = { basePath: "/docs" }; module.exports = config;',
   "a wrapper that adds other settings": 'import path from "node:path"; const wrap = (c) => ({ ...c, root: path.join("a") }); export default wrap({ basePath: "/docs" });',
   "a callback with a parameter of the same name": 'const config = { basePath: "/docs", webpack: (config) => config }; export default config;',
+  "a wrapper that calls a plugin": 'import withA from "a"; const wrap = (c) => withA({ ...c }); export default wrap({ basePath: "/docs" });',
+  "a wrapper without a use of its options": 'const make = (options) => ({ basePath: "/docs" }); export default make({ basePath: "/no" });',
+  "both branches of a condition": 'const c = { basePath: "/docs" }; if (process.env.ANALYZE) { module.exports = withA(c); } else { module.exports = c; }',
+  "variables of the same name": 'const config = { basePath: "/docs" }; const base = withA(config); export default () => { const config = withB(base); return config; };',
+  "a plugin with other arguments": 'module.exports = withA("x", { basePath: "/docs" }, 3, !isProd, process.env.A === "y");',
   "a list of plugins in a variable": 'const plugins = [withA]; export default withPlugins(plugins, { basePath: "/docs" });',
   "a method whose type has an object": 'export default async () => { const config = { basePath: "/docs", async headers(): Promise<{ source: string; }[]> { return []; } }; return config; };',
   "the same key deeper in the config": 'export default { vite: { basePath: "/no" }, webpack: (c) => { c.basePath = "/no"; return c; }, basePath: "/docs" };',
@@ -80,6 +85,11 @@ test("knows which settings only running the config can tell", () => {
     'const extra = { basePath: "/x" }; const wrap = (c) => ({ ...c, ...extra }); export default wrap({ basePath: "/docs" });',
     'const inner = (c) => ({ ...c, basePath: "/x" }); const wrap = (c) => inner(c); export default wrap({ basePath: "/docs" });',
     'const key = "basePath"; const wrap = (c) => ({ ...c, [key]: "/x" }); export default wrap({ basePath: "/docs" });',
+    'const wrap = (c) => ({ ...c, ...require("./base") }); module.exports = wrap({ basePath: "/docs" });',
+    'const pick = (c) => c.prod; module.exports = pick({ basePath: "/no", prod: { output: "x" } });',
+    'const config = { basePath: "/docs" }; config[key] = "/x"; export default config;',
+    'const config = { basePath: "/docs" }; delete config.basePath; export default config;',
+    'let config = { basePath: "/docs" }; [config] = load(); export default config;',
     'const basePath = "/outer"; export default (phase, { basePath }) => ({ basePath });',
     'let basePath = "/a"; ({ basePath } = loadEnv()); export default { basePath };',
     'const withDocs = (options) => (config) => ({ ...config, basePath: "/docs" }); export default withDocs({})({ basePath: "/old" });',
@@ -112,6 +122,7 @@ test("tells constants and lists from strings", () => {
   for (const source of [
     'const list = ["tsx"]; list.push("mdx"); export default { list };',
     'const list = ["tsx"]; list!.push("mdx"); export default { list };',
+    'const config = { list: ["tsx"] }; config["list"].push("mdx"); export default config;',
     'const list = ["tsx"]; list[0] = "mdx"; export default { list };',
     'const list = ["tsx"]; list.length = 0; export default { list };',
     'const config = { list: ["tsx"] }; config.list.push("mdx"); export default config;',
@@ -136,6 +147,11 @@ test("says when a part of the config is in another file", () => {
   ]) assert.equal(configReader(source)("basePath").canBeSetElsewhere, true, source);
   // What follows the imported part wins.
   assert.deepEqual(configReader('import base from "./base"; export default { ...base, basePath: "/docs" };')("basePath"), { setting: docs, canBeSetElsewhere: false });
+});
+
+test("reads the first of two calls, whose second one gets other values", () => {
+  const source = 'const config = { basePath: "/docs" }; module.exports = (phase, context) => withPlugins([withA], config)(phase, context);';
+  assert.deepEqual(configReader(source)("basePath"), { setting: docs, canBeSetElsewhere: true });
 });
 
 test("stops at objects that name themselves or double the work", () => {

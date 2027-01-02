@@ -27,7 +27,7 @@ const TYPE_STARTS: Kinds = new Set([
   SyntaxKind.ColonToken, SyntaxKind.LessThanToken, SyntaxKind.CommaToken, SyntaxKind.BarToken, SyntaxKind.AmpersandToken,
 ]);
 export const ALTERNATIVES: Kinds = new Set([SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken, SyntaxKind.QuestionToken]);
-const CONDITIONS: Kinds = new Set([...ALTERNATIVES, SyntaxKind.AmpersandAmpersandToken]);
+export const CONDITIONS: Kinds = new Set([...ALTERNATIVES, SyntaxKind.AmpersandAmpersandToken]);
 export const QUESTION: Kinds = new Set([SyntaxKind.QuestionToken]);
 export const AND: Kinds = new Set([SyntaxKind.AmpersandAmpersandToken]);
 /** The keywords with an operand behind them. Any other one can end a value or a type, as `true` and `string` do. */

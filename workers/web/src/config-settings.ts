@@ -3,6 +3,7 @@ import {
   AND,
   argumentTokens,
   commaParts,
+  CONDITIONS,
   functionBody,
   hasMatchingBrackets,
   isDynamicMember,
@@ -70,6 +71,9 @@ const UNREAD: ConfigSetting = { kind: "unread" };
 const NOTHING: SettingReading = { setting: ABSENT, canBeSetElsewhere: false };
 const ELSEWHERE: SettingReading = { setting: ABSENT, canBeSetElsewhere: true };
 
+/** What is left of a reading when something that is not read can override it. */
+const overriddenElsewhere = ({ setting }: SettingReading): SettingReading => ({ setting: setting.kind === "absent" ? ABSENT : UNREAD, canBeSetElsewhere: true });
+
 const MAX_READS = 2_000;
 /** `module.exports` as one name. Assignments fill it like a variable. */
 const MODULE_EXPORTS = "module.exports";
@@ -78,6 +82,11 @@ const BINDING_PREFIXES: Kinds = new Set([...DECLARATION_KEYWORDS, SyntaxKind.Ope
 /** The tokens before the brace of an object or a pattern. A block has other ones. */
 const OBJECT_PREFIXES: Kinds = new Set([...DECLARATION_KEYWORDS, SyntaxKind.OpenParenToken, SyntaxKind.OpenBracketToken, SyntaxKind.CommaToken, SyntaxKind.ColonToken, SyntaxKind.EqualsToken]);
 const ASSIGNMENTS: Kinds = new Set([SyntaxKind.EqualsToken, SyntaxKind.BarBarEqualsToken, SyntaxKind.AmpersandAmpersandEqualsToken, SyntaxKind.QuestionQuestionEqualsToken, SyntaxKind.PlusEqualsToken]);
+/** The tokens after a name of which only a part is used. */
+const CONTINUATIONS: Kinds = new Set([...MEMBER_ACCESS, SyntaxKind.OpenBracketToken]);
+/** The tokens in front of the bracket of a member. */
+const MEMBER_OWNERS: Kinds = new Set([SyntaxKind.Identifier, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.ExclamationToken, SyntaxKind.QuestionDotToken]);
+const NAMES: Kinds = new Set([SyntaxKind.Identifier, SyntaxKind.RequireKeyword]);
 const CONDITION_PARTS: Kinds = new Set([SyntaxKind.QuestionToken, SyntaxKind.ColonToken]);
 const FALLBACKS: Kinds = new Set([SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken]);
 const STATEMENT_SEPARATORS: Kinds = new Set([undefined, SyntaxKind.SemicolonToken, SyntaxKind.CloseBraceToken, SyntaxKind.OpenBraceToken]);
@@ -242,10 +251,17 @@ const isCertainUpdate = ({ tokens, scopes }: ConfigModule, use: TypeScriptSyntax
   isStatement(tokens, index) && tokens[index]!.start <= use.start && isBesideDeclaration(tokens, scopes.declarationOf(use) ?? 0, index)
 );
 
+/** Whether nothing is exported yet. A module always exports something, so that is never the config. */
+const isFirstExport = ({ text }: TypeScriptSyntaxToken, earlier: SettingReading): boolean => text === MODULE_EXPORTS && earlier === NOTHING;
+
+const replaces = (module: ConfigModule, use: TypeScriptSyntaxToken, earlier: SettingReading, update: Update): boolean => (
+  isFirstExport(use, earlier) || isCertainUpdate(module, use, update)
+);
+
 /** What a variable holds after an update. */
 function afterUpdate(module: ConfigModule, use: TypeScriptSyntaxToken, earlier: SettingReading, update: Update, later: SettingReading): SettingReading {
   const result = update.isMerge || update.property !== null ? followedBy(earlier, later) : later;
-  return isCertainUpdate(module, use, update) ? result : oneOf([earlier, result]);
+  return replaces(module, use, earlier, update) ? result : oneOf([earlier, result]);
 }
 
 /** What a variable holds before its first update. An import and a parameter are not known. */
@@ -262,9 +278,12 @@ interface VariableReader {
   read: (module: ConfigModule, update: Pick<Update, "values" | "property" | "isPlain">) => SettingReading;
 }
 
+/** Tells a variable from another one of the same name. */
+const variableKey = ({ scopes }: ConfigModule, use: TypeScriptSyntaxToken): string => `${use.text}:${scopes.declarationOf(use)}`;
+
 /** Follows a variable from its declaration through its updates. Null for a variable that the file does not declare. */
 function readVariable(module: ConfigModule, use: TypeScriptSyntaxToken, { empty, isRelevant, read }: VariableReader): SettingReading | null {
-  const holding = (reading: SettingReading): ConfigModule => ({ ...module, resolving: new Map([...module.resolving, [use.text, reading]]) });
+  const holding = (reading: SettingReading): ConfigModule => ({ ...module, resolving: new Map([...module.resolving, [variableKey(module, use), reading]]) });
   const initial = initialReading(module, use, (value) => read(holding(NOTHING), { values: [value], property: null, isPlain: true }), empty);
   return initial && module.updatesOf(use.text)
     .filter(isRelevant)
@@ -305,9 +324,11 @@ function literalSetting(expression: Tokens): ConfigSetting | null {
   return literal ? { kind: "string", value: literal.value } : constantOf(expression);
 }
 
-/** The index behind the `!` and the parentheses that can follow a name. */
+const NAME_ENDS: Kinds = new Set([SyntaxKind.ExclamationToken, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken]);
+
+/** The index behind the `!` and the brackets that can follow a name. */
 function indexAfterName(tokens: Tokens, index: number): number {
-  const length = tokens.slice(index + 1).findIndex(({ kind }) => kind !== SyntaxKind.ExclamationToken && kind !== SyntaxKind.CloseParenToken);
+  const length = tokens.slice(index + 1).findIndex(({ kind }) => !NAME_ENDS.has(kind));
   return index + 1 + Math.max(0, length);
 }
 
@@ -322,21 +343,22 @@ function changesMember(tokens: Tokens, index: number): boolean {
   return kindAt(tokens, member) === SyntaxKind.OpenBracketToken && changesElement(tokens, member);
 }
 
-/** Whether the pattern around a name gets a value, as in `({ name } = value)`. */
-function isInAssignedPattern(tokens: Tokens, index: number): boolean {
-  return enclosingIndexes(tokens, index).some((opener) => (
-    kindAt(tokens, opener) !== SyntaxKind.OpenParenToken
-    && kindAt(tokens, opener + 2 + argumentTokens(tokens, opener).length) === SyntaxKind.EqualsToken
-  ));
+/** Whether a bracket opens a pattern that gets a value. That of `name[key] = value` takes a member instead. */
+function opensAssignedPattern(tokens: Tokens, opener: number): boolean {
+  const isMember = kindAt(tokens, opener) === SyntaxKind.OpenBracketToken && MEMBER_OWNERS.has(kindAt(tokens, opener - 1));
+  return !isMember && kindAt(tokens, opener) !== SyntaxKind.OpenParenToken && kindAt(tokens, opener + 2 + argumentTokens(tokens, opener).length) === SyntaxKind.EqualsToken;
 }
+
+/** Whether the pattern around a name gets a value, as in `({ name } = value)`. */
+const isInAssignedPattern = (tokens: Tokens, index: number): boolean => enclosingIndexes(tokens, index).some((opener) => opensAssignedPattern(tokens, opener));
 
 /** Whether the file changes the value or the list that a name holds in a way that `updatesOf` does not read. */
 function isMutated(tokens: Tokens, name: string): boolean {
-  return tokens.some(({ text }, index) => text === name && (changesMember(tokens, index) || isInAssignedPattern(tokens, index)));
+  return tokens.some((token, index) => textOf(token) === name && (changesMember(tokens, index) || isInAssignedPattern(tokens, index)));
 }
 
 function readVariableValue(module: ConfigModule, use: TypeScriptSyntaxToken, depth: number): ConfigSetting {
-  if (module.resolving.has(use.text) || isMutated(module.tokens, use.text)) return UNREAD;
+  if (module.resolving.has(variableKey(module, use)) || isMutated(module.tokens, use.text)) return UNREAD;
   const reading = readVariable(module, use, {
     empty: certain({ kind: "constant", value: undefined }),
     isRelevant: ({ property }) => property === null,
@@ -376,9 +398,19 @@ function readMerged(module: ConfigModule, parts: readonly Tokens[], depth: numbe
   return parts.map((part) => readConfig(module, part, depth)).reduce(followedBy, NOTHING);
 }
 
+/** Whether the file changes a config variable in a way that only running it shows: `name[key] = value`, `delete name.key` or `[name] = value`. */
+function isChangedUnseen(tokens: Tokens, name: string): boolean {
+  const isDynamic = (index: number): boolean => (
+    kindAt(tokens, index + 1) === SyntaxKind.OpenBracketToken && !literalOf(tokens[index + 2]) && changesElement(tokens, index + 1)
+  );
+  return tokens.some(({ text }, index) => text === name && (
+    isDynamic(index) || kindAt(tokens, index - 1) === SyntaxKind.DeleteKeyword || isInAssignedPattern(tokens, index)
+  ));
+}
+
 /** Reads the config that a variable holds, with the properties that it gets later. */
 function readConfigVariable(module: ConfigModule, use: TypeScriptSyntaxToken, depth: number): SettingReading {
-  const held = module.resolving.get(use.text);
+  const held = module.resolving.get(variableKey(module, use));
   if (held) return held;
   const reading = readVariable(module, use, {
     empty: NOTHING,
@@ -390,7 +422,8 @@ function readConfigVariable(module: ConfigModule, use: TypeScriptSyntaxToken, de
         : certain(readValue(inner, values[0]!, depth));
     },
   });
-  return reading ?? ELSEWHERE;
+  if (!reading) return ELSEWHERE;
+  return isChangedUnseen(module.tokens, use.text) ? overriddenElsewhere(reading) : reading;
 }
 
 /** The value of a name that the file declares with `function` or a keyword such as `const`. */
@@ -429,11 +462,11 @@ function readArguments(module: ConfigModule, parts: readonly Tokens[], depth: nu
   return { ...oneOf(readings), setting: stated.length > 0 ? agreed : ABSENT };
 }
 
-/** The tokens of a result that can bring in settings: the spread members of an object, or all of another expression. */
-function sourcesOf(result: Tokens): Tokens {
+/** The parts of a result that can bring in settings: the spread members of an object, or all of another expression. */
+function sourcesOf(result: Tokens): Tokens[] {
   const object = objectAtStart(plainExpression(result));
-  if (!object) return result;
-  return commaParts(argumentTokens(object, 0)).filter((member) => kindAt(member, 0) === SyntaxKind.DotDotDotToken || isDynamicMember(withPlainKey(member))).flat();
+  if (!object) return isObjectAssign(result, 3) ? [] : [result];
+  return commaParts(argumentTokens(object, 0)).filter((member) => kindAt(member, 0) === SyntaxKind.DotDotDotToken || isDynamicMember(withPlainKey(member)));
 }
 
 /** The results of a function, and of the functions that it gives, as in `(options) => (config) => config`. */
@@ -444,21 +477,54 @@ function finalResults(called: Tokens, depth: number): Tokens[] {
   });
 }
 
-/** Whether the config that a function makes can have settings of an object, or of a function, outside of it. */
-function takesFromOutside({ scopes }: ConfigModule, called: Tokens): boolean {
-  const merged = called.flatMap((_, index) => (isObjectAssign(called, index) ? argumentTokens(called, index) : []));
-  return [...finalResults(called, 0).flatMap(sourcesOf), ...merged].some((token) => kindAt([token], 0) === SyntaxKind.OpenBracketToken || scopes.isFromOutside(token, called));
+type Passing = "nothing" | "argument" | "more";
+
+/** What a name brings in that stands for a value, and not for a function that is called. */
+function passedByValue({ scopes }: ConfigModule, token: TypeScriptSyntaxToken, next: SyntaxKind | undefined): Passing {
+  return scopes.isParameter(token) && !CONTINUATIONS.has(next) ? "argument" : "more";
 }
 
-/** What is left of a reading when something that is not read can override it. */
-const overriddenElsewhere = ({ setting }: SettingReading): SettingReading => ({ setting: setting.kind === "absent" ? ABSENT : UNREAD, canBeSetElsewhere: true });
+/** What a name in the result of a function brings in: an argument as a whole, or something that is not in the arguments. */
+function passedBy(module: ConfigModule, source: Tokens, index: number): Passing {
+  const token = source[index]!;
+  const next = kindAt(source, index + 1);
+  if (next !== SyntaxKind.OpenParenToken) return passedByValue(module, token, next);
+  // A plugin of another file gives back the config that it gets, as one that is called directly.
+  return module.scopes.isImported(token.text) ? "nothing" : "more";
+}
 
-/** Reads the config that a function of the file makes out of its arguments. It can state the setting too. */
+/** The indexes of the names that are no member of another one. */
+const independentNames = (source: Tokens): number[] => source.flatMap(({ kind }, index) => (NAMES.has(kind) && !MEMBER_ACCESS.has(kindAt(source, index - 1)) ? [index] : []));
+
+/** What the config that a function makes takes from its arguments and from outside of them. */
+function passedThrough(module: ConfigModule, called: Tokens): ReadonlySet<Passing> {
+  const merged = called.flatMap((_, index) => (isObjectAssign(called, index) ? [argumentTokens(called, index)] : []));
+  const sources = [...finalResults(called, 0).flatMap(sourcesOf), ...merged];
+  return new Set(sources.flatMap((source) => independentNames(source).map((index) => passedBy(module, source, index))));
+}
+
+/** Reads the config that a function of the file makes. Its arguments count only when a result has one of them. */
 function readLocalCall(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number): SettingReading {
   if (parts.length === 0) return readConfig(module, called, depth);
+  const passed = passedThrough(module, called);
+  return passed.has("argument") ? readPassedArguments(module, called, parts, depth, passed.has("more")) : readConfig(module, called, depth);
+}
+
+/** Reads the config that a function gives back with changes. It can state the setting too. */
+function readPassedArguments(module: ConfigModule, called: Tokens, parts: readonly Tokens[], depth: number, hasMore: boolean): SettingReading {
   const reading = readArguments(module, parts, depth);
   if (called.some((token) => textOf(token) === module.name)) return { ...reading, setting: UNREAD };
-  return takesFromOutside(module, called) ? overriddenElsewhere(reading) : reading;
+  return hasMore ? overriddenElsewhere(reading) : reading;
+}
+
+/** Reads the config that a plugin of another file gives. In `withPlugins([], config)(phase)`, only the first call gets it. */
+function readPluginCall(module: ConfigModule, callee: Tokens, parts: readonly Tokens[], depth: number): SettingReading {
+  const reading = readArguments(module, parts, depth);
+  const opener = lastCall(callee);
+  const isElsewhere = reading.setting.kind === "absent" && reading.canBeSetElsewhere;
+  return opener !== null && isElsewhere
+    ? { ...readPluginCall(module, callee.slice(0, opener), commaParts(argumentTokens(callee, opener)), depth), canBeSetElsewhere: true }
+    : reading;
 }
 
 /** Reads the config that the call at the end of an expression gives. */
@@ -468,7 +534,7 @@ function readCall(module: ConfigModule, expression: Tokens, opener: number, dept
   // In `withOptions(options)(config)`, the name of the function is in front of the first call.
   const firstOpener = expression.findIndex(({ kind }) => kind === SyntaxKind.OpenParenToken);
   const called = localFunction(module, expression.slice(0, firstOpener > 0 ? firstOpener : opener));
-  return called ? readLocalCall(module, called, parts, depth) : readArguments(module, parts, depth);
+  return called ? readLocalCall(module, called, parts, depth) : readPluginCall(module, expression.slice(0, opener), parts, depth);
 }
 
 /** The expressions of which one gives the value: the results of a condition or of a function. Null for other expressions. */
@@ -486,7 +552,21 @@ function readSingleConfig(module: ConfigModule, expression: Tokens, depth: numbe
   return opener === null ? ELSEWHERE : readCall(module, expression, opener, depth);
 }
 
-const hasNoSettings = (expression: Tokens): boolean => expression.length === 0 || constantOf(expression) !== null;
+const COMPARISONS: Kinds = new Set([SyntaxKind.EqualsEqualsToken, SyntaxKind.EqualsEqualsEqualsToken, SyntaxKind.ExclamationEqualsToken, SyntaxKind.ExclamationEqualsEqualsToken]);
+
+const SCALAR_STARTS: Kinds = new Set([SyntaxKind.ExclamationToken, SyntaxKind.NumericLiteral]);
+
+const hasOuter = (expression: Tokens, kinds: Kinds): boolean => outerIndexes(expression, kinds).length > 0;
+
+const givesScalar = (expression: Tokens): boolean => SCALAR_STARTS.has(kindAt(expression, 0)) || hasOuter(expression, COMPARISONS);
+
+/** Whether an expression is a string or a constant, or has an operator that gives a number or a boolean. */
+function isScalar(expression: Tokens): boolean {
+  const isLiteral = expression.length === 1 && literalSetting(expression) !== null;
+  return isLiteral || (!hasOuter(expression, CONDITIONS) && givesScalar(expression));
+}
+
+const hasNoSettings = (expression: Tokens): boolean => expression.length === 0 || isScalar(expression);
 
 /** Reads what an expression that gives a config, or a part of one, says about the setting. */
 function readConfig(module: ConfigModule, source: Tokens, startDepth: number): SettingReading {

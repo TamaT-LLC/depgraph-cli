@@ -49,8 +49,8 @@ export interface Scopes {
   declarationOf: (use: TypeScriptSyntaxToken) => number | null;
   /** The value of that declaration. */
   valueOf: (use: TypeScriptSyntaxToken) => Tokens | null;
-  /** Whether a name in a function comes from the file around it, or from another file. */
-  isFromOutside: (use: TypeScriptSyntaxToken, inner: Tokens) => boolean;
+  isParameter: (use: TypeScriptSyntaxToken) => boolean;
+  isImported: (name: string) => boolean;
 }
 
 const contains = ([start, end]: [number, number], index: number): boolean => start <= index && index < end;
@@ -112,20 +112,14 @@ export function scopesOf(tokens: Tokens): Scopes {
     const index = indexOf(use);
     return isParameter(use.text, index) ? null : innermost(visibleDeclarations(use.text, index));
   };
-  const outerNames = new Set([
-    ...importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end)),
-    ...tokens.filter((_, index) => kindAt(tokens, index - 1) === SyntaxKind.FunctionKeyword),
-  ].map(({ text }) => text));
+  const imported = new Set(importClauses(tokens).flatMap(({ start, end }) => tokens.slice(start, end).map(({ text }) => text)));
   return {
     declarationOf,
     valueOf: (use) => {
       const declaration = declarationOf(use);
       return declaration === null ? null : valueAfterName(tokens, declaration);
     },
-    isFromOutside: (use, inner) => {
-      const declaration = declarationOf(use);
-      if (declaration !== null) return !inner.includes(tokens[declaration]!);
-      return outerNames.has(use.text) && !isParameter(use.text, indexOf(use));
-    },
+    isParameter: (use) => isParameter(use.text, indexOf(use)),
+    isImported: (name) => imported.has(name),
   };
 }
