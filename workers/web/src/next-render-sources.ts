@@ -111,10 +111,19 @@ function referencesIn(nodes: readonly Node[]): ReadonlySet<string | null> {
   return names;
 }
 
+/** The variables of a file without JSX that hold a component, as in `export const Menu = dynamic(...)`. */
+function componentVariables(sourceFile: SourceFile, definitions: readonly TypeScriptRawDefinition[]): FileComponent[] {
+  const holders = declaringNodes(sourceFile).filter(wrapsComponent);
+  return definitions.filter(({ semanticKind }) => semanticKind === "variable").flatMap(({ key, endOffset }) => {
+    const holder = holders.find((node) => isInside(endOffset - 1, node));
+    return holder ? [{ key, tags: [], ownsCall: (call: Node) => isInside(call.pos, holder) }] : [];
+  });
+}
+
 /** Splits the tags of a file between its components. The definitions are those at the outside of the file. */
 export function fileComponents(sourceFile: SourceFile, definitions: readonly TypeScriptRawDefinition[], defaultKeysOf: () => readonly string[]): FileComponent[] {
   const allTags = renderingTags(sourceFile);
-  if (allTags.length === 0) return [];
+  if (allTags.length === 0) return componentVariables(sourceFile, definitions);
   const defaultKeys = defaultKeysOf();
   const parts = declaringNodes(sourceFile).map((node) => filePart(node, allTags, definitions, defaultKeys));
   const components = componentParts(parts);

@@ -122,3 +122,18 @@ test("a component of two routes that a file imports too has its renders at every
     "components/home.jsx": 'import Menu from "./menu";\nexport default function Home() { return <Menu />; }\n',
   }), ["client_boundary Home -> Menu", "client_boundary Home -> Menu", "client_boundary Home -> Menu", "renders B -> Home", "renders Home -> Menu", "renders Home -> Menu", "renders Home -> Menu"]);
 });
+
+test("a file that only exports a dynamic component renders what it loads", async (context) => {
+  assert.deepEqual(await componentEdges(context, {
+    "app/page.tsx": 'import { Menu } from "../components/lazy";\nexport default function Page() { return <Menu />; }\n',
+    "components/lazy.ts": 'import dynamic from "next/dynamic";\nexport const Menu: unknown = dynamic(() => import("./menu"));\n',
+  }), ["renders Menu -> Menu", "renders Page -> Menu"]);
+});
+
+test("a component that only dynamic imports and a route load has its renders at both nodes", async (context) => {
+  assert.deepEqual(await componentEdges(context, {
+    "app/page.jsx": 'export { default } from "../components/home";\n',
+    "app/b/page.jsx": 'import dynamic from "next/dynamic";\nconst Lazy = dynamic(() => import("../../components/home"));\nexport default function B() { return <Lazy />; }\n',
+    "components/home.jsx": 'import Menu from "./menu";\nexport default function Home() { return <Menu />; }\n',
+  }), ["client_boundary Home -> Menu", "client_boundary Home -> Menu", "renders B -> Home", "renders Home -> Menu", "renders Home -> Menu"]);
+});

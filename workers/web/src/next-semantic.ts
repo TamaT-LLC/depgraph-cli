@@ -886,6 +886,9 @@ export function collectNextSemanticDelta(input: NextSemanticInput): NextSemantic
     for (const target of targets) if (target.kind === "definition") importedKeys.add(target.key);
     appendGroupedItem(importedNames, relativePath, localName);
   }
+  for (const { targets } of input.dependencies.sites.filter((site) => site.evidence.occurrenceKind === "dynamic_import")) {
+    for (const target of targets) if (target.kind === "file") for (const key of exportedDefinitionKeys(target.relativePath, "default")) importedKeys.add(key);
+  }
   /** The nodes of a component: one for each route that has it, and one for the files that import it. */
   const sourceComponents = (key: string): GraphNode[] => {
     const ofRoutes = entryComponents.get(key) ?? [];
