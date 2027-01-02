@@ -1976,12 +1976,16 @@ interface ScopeMembers {
   members: (scopeRoot: string) => readonly string[];
 }
 
+/** The directories that the lockfile of the workspace locks, or `undefined` for one that can lock every package. */
+function sharedImporters(scope: WorkspaceScope, isShared: boolean | null, importers: ScopeMembers["importers"]): ReadonlySet<string> | undefined {
+  if (isShared === true) return undefined;
+  return isShared === false || scope.lockfile === null ? new Set() : importers.get(scope.root);
+}
+
 /** The workspace packages that the lockfile of their workspace does not lock. */
 async function separatelyLocked(root: string, scope: WorkspaceScope, { files, importers, members }: ScopeMembers): Promise<string[]> {
   const source = await pnpmWorkspaceSource(root, scope.root, files);
-  const isSplit = scope.lockfile === null || pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile") === false;
-  const shared = isSplit ? new Set() : importers.get(scope.root);
-  // A lockfile whose importers cannot be read can lock every package.
+  const shared = sharedImporters(scope, pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile"), importers);
   if (shared === undefined) return [];
   return members(scope.root).filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))));
 }
@@ -2368,14 +2372,21 @@ function scopeLockFiles(relativeFiles: ReadonlySet<string>, workspaceRoot: strin
 
 const workspaceScopeIndex = new WeakMap<Workspace, Map<string, WorkspaceScope>>();
 
-/**
- * The locked instances that the package can mean by the name. Node.js finds one
- * that the package does not declare in the `node_modules` of the workspace.
- */
+/** The scopes of the lockfiles that can hold the package, the one that wins first. */
+function lockingScopes(workspace: Workspace, owner: PackageRecord, name: string): (WorkspaceScope | undefined)[] {
+  const own = lockfileScopeOf(workspace, owner);
+  const dependency = owner.dependencies.get(name);
+  if (dependency?.isPeerOnly === false) return [own];
+  const shared = workspaceScopeForRoot(workspace, owner.workspaceRoot);
+  // Node.js finds what the package does not declare in the `node_modules` of the workspace.
+  return dependency === undefined ? [shared, own] : [own, shared];
+}
+
+/** The locked instances that the package can mean by the name. */
 export function lockedInstancesOf(workspace: Workspace, owner: PackageRecord, name: string): readonly LockInstance[] {
-  const scopes = [lockfileScopeOf(workspace, owner)];
-  if (!owner.dependencies.has(name)) scopes.push(workspaceScopeForRoot(workspace, owner.workspaceRoot));
-  return scopes.map((scope) => (scope ?? workspace).lockInstances.get(name)).find((instances) => instances !== undefined) ?? [];
+  return lockingScopes(workspace, owner, name)
+    .map((scope) => (scope ?? workspace).lockInstances.get(name))
+    .find((instances) => instances !== undefined) ?? [];
 }
 
 /** The scope of the lockfile that locks what the package declares. */
