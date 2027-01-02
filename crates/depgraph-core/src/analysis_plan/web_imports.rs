@@ -651,7 +651,11 @@ fn code_tokens<'a>(
             }
             b'/' if bytes.get(*at) == Some(&b'*') && start >= text_until => {
                 *at += 1;
-                let end = text[*at..].find("*/").map_or(bytes.len(), |end| *at + end);
+                let end = text[*at..].find("*/").map(|end| *at + end);
+                if has_jsx && end.is_none() {
+                    bail!("unclosed comment in code beside JSX");
+                }
+                let end = end.unwrap_or(bytes.len());
                 if bytes.get(*at) == Some(&b'*') {
                     let mut comment_tokens = Vec::new();
                     let comment = &text[*at..end];
@@ -717,7 +721,10 @@ fn code_tokens<'a>(
                 });
             }
             b'`' if has_jsx => bail!("unclosed template in code beside JSX"),
-            b'/' if regex_can_start(tokens.last()) => {
+            b'/' if has_jsx && is_ambiguous_slash(&text[*at..], tokens) => {
+                bail!("a regex or a division in code beside JSX");
+            }
+            b'/' if slash_starts_regex(&text[*at..], tokens, has_jsx) => {
                 let mut class = false;
                 while *at < bytes.len() {
                     let ch = bytes[*at];
@@ -767,6 +774,32 @@ fn code_tokens<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether the line goes on to another `/`, without which the last one starts no regex.
+fn has_slash(rest: &str) -> bool {
+    rest.lines().next().is_some_and(|line| line.contains('/'))
+}
+
+fn slash_starts_regex(rest: &str, tokens: &[Token<'_>], has_jsx: bool) -> bool {
+    if !has_jsx {
+        return regex_can_start(tokens.last());
+    }
+    has_slash(rest) && (follows_arrow(tokens) || regex_can_start(tokens.last()))
+}
+
+fn follows_arrow(tokens: &[Token<'_>]) -> bool {
+    matches!(tokens, [.., Token::Punct(b'='), Token::Punct(b'>')])
+}
+
+/// Whether the `/` before `rest` can both start a regex and divide. A `)` can end a
+/// condition or a value, and a `!` can come before or after one.
+fn is_ambiguous_slash(rest: &str, tokens: &[Token<'_>]) -> bool {
+    let can_be_both = matches!(
+        tokens.last(),
+        Some(Token::Punct(b')' | b'}' | b'>' | b'!' | b'+' | b'-'))
+    );
+    can_be_both && !follows_arrow(tokens) && has_slash(rest)
 }
 
 /// Whether the `<` before `rest` starts a JSX element. After a value, it compares or
@@ -1362,6 +1395,10 @@ mod tests {
             r#"const a = `${<p>it's {require.resolve("lib")}</p>}`;"#,
             r#"export default <p>// {require.resolve("lib")}</p>;"#,
             r#"const a = () => <p>// {require.resolve("lib")}</p >;"#,
+            r#"const a = <p>ok</p>, b = (c) => /\/\//.test(c) ? require.resolve("lib") : d;"#,
+            "const a = <p>ok</p>, b = (c) => /\\/*$/.test(c);\nrequire.resolve('lib');",
+            r#"const a = <p>ok</p>, b = c! / 2, d = require.resolve("lib");"#,
+            r#"const a = <p>ok</p>, b = (c + d) / 2, e = require.resolve("lib");"#,
         ] {
             assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
         }
@@ -1376,6 +1413,9 @@ mod tests {
             r#"const a = <List<Item> x={1}>// {require.resolve("lib")}</List>;"#,
             r#"const a = <p /* it's */>// {require.resolve("lib")}</p>;"#,
             r#"if (a) /[`]/.test(b); const c = <p>ok</p>; require.resolve("lib");"#,
+            r#"const a = <p>ok</p>; if (b) /\/\//.test(c) ? require.resolve("lib") : d;"#,
+            "const a = <p>ok</p>; if (b) /\\/*$/.test(c);\nrequire.resolve('lib');",
+            r#"const a = <p>ok</p>; const b = c! / 2, d = require.resolve("lib") / 2;"#,
         ] {
             assert_eq!(jsx_modules(text)?, ["lib"], "{text}");
         }
