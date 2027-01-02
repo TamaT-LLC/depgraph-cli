@@ -955,6 +955,7 @@ impl DepgraphService {
             return Err(DepgraphServiceError::Cancelled);
         }
         let mut changed_nodes = BTreeSet::new();
+        let mut changed_node_paths = BTreeMap::new();
         let before_for_blast = scope
             .before
             .as_ref()
@@ -978,6 +979,14 @@ impl DepgraphService {
                     },
                 )?;
             for mapping in mappings {
+                let path = mapping.change.new_path.or(mapping.change.old_path);
+                for node_id in mapping.new_node_ids.iter().chain(&mapping.old_node_ids) {
+                    if let Some(path) = &path {
+                        changed_node_paths
+                            .entry(node_id.clone())
+                            .or_insert_with(|| path.clone());
+                    }
+                }
                 changed_nodes.extend(mapping.new_node_ids);
                 changed_nodes.extend(mapping.old_node_ids);
                 changed_nodes.extend(mapping.correlated_node_ids);
@@ -994,6 +1003,7 @@ impl DepgraphService {
                 &scope.comparability,
                 AuditAnalysisOptions {
                     changed_paths: &changed_paths,
+                    changed_node_paths: &changed_node_paths,
                     new_boundary_violations: &scope.new_boundary_violations,
                     maximum_findings: MAX_HEALTH_FINDINGS,
                     maximum_work: MAX_GRAPH_SERVICE_PREPROCESSING_WORK_ITEMS,

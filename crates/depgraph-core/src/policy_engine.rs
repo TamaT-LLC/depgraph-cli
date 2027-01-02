@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    health::{NewBoundaryViolations, audit::evidence_location},
+    health::NewBoundaryViolations,
     policy::{
         AppliedPolicySuppression, PolicyCondition, PolicyConfig, PolicyEntity,
         PolicyEvidenceRequirement, PolicyEvidenceSpan, PolicyMatchKind, PolicyPathStep,
@@ -732,8 +732,7 @@ pub(crate) fn evaluate_policy_diff_cancellable<'a>(
 /// pinned snapshot), so giving each side an independent ceiling would double
 /// the service's intended bound.
 ///
-/// Returns the IDs of the new violations, each with the place of its evidence.
-/// Evidence in the source comes first.
+/// Returns the IDs of the new violations, each with its evidence.
 pub(crate) fn evaluate_new_boundary_violations_cancellable(
     before_snapshot_id: &str,
     before: &GraphSnapshot,
@@ -771,28 +770,12 @@ pub(crate) fn evaluate_new_boundary_violations_cancellable(
         &mut work,
         &mut is_cancelled,
     )?;
-    let mut new_violations = BTreeMap::new();
-    for violation in &after_result.violations {
-        work.step(&mut is_cancelled)?;
-        if new_ids.contains(&violation.id) {
-            // The evidence is sorted with the build before the source.
-            let location = violation
-                .evidence
-                .iter()
-                .filter_map(|span| {
-                    let location = evidence_location(
-                        &span.path,
-                        (span.start_line.into(), span.start_column.into()),
-                        (span.end_line.into(), span.end_column.into()),
-                    )?;
-                    Some((span.kind != EvidenceKind::Source, location))
-                })
-                .min_by_key(|(is_observed, _)| *is_observed)
-                .map(|(_, location)| location);
-            new_violations.insert(violation.id.clone(), location);
-        }
-    }
-    Ok(new_violations)
+    Ok(after_result
+        .violations
+        .into_iter()
+        .filter(|violation| new_ids.contains(&violation.id))
+        .map(|violation| (violation.id, violation.evidence))
+        .collect())
 }
 
 fn boundary_policy_config_bounded(
@@ -9126,23 +9109,11 @@ mod tests {
     }
 
     #[test]
-    fn new_boundary_violations_are_located_in_the_source() -> Result<()> {
-        let (mut after, policy) = runtime_boundary_broad_fixture(1, 1);
+    fn new_boundary_violations_carry_their_evidence() -> Result<()> {
+        let (after, policy) = runtime_boundary_broad_fixture(1, 1);
         let mut before = after.clone();
         before.edges.clear();
         before.evidence.clear();
-        // The build names its output, which sorts before the source.
-        let mut built = after
-            .evidence
-            .iter()
-            .find(|evidence| evidence.owner_id == "chain-crosses-boundary")
-            .expect("the boundary edge has evidence")
-            .clone();
-        built.ordinal += 1;
-        built.kind = "build".to_owned();
-        built.path = "dist/chain.js".to_owned();
-        after.evidence.push(built);
-
         let violations = evaluate_new_boundary_violations_cancellable(
             "snapshot:before",
             &before,
@@ -9152,12 +9123,11 @@ mod tests {
             usize::MAX,
             || false,
         )?;
-        let located = violations
-            .values()
-            .map(|location| location.as_ref().expect("the violation is located"))
-            .map(|location| (location.path.as_str(), location.start_line))
-            .collect::<Vec<_>>();
-        assert_eq!(located, [("src/source.ts", Some(1))]);
+        let evidence = violations.values().collect::<Vec<_>>();
+        let [evidence] = evidence.as_slice() else {
+            panic!("expected one violation, got {violations:?}");
+        };
+        assert_eq!(evidence[0].path, "src/source.ts");
         Ok(())
     }
 

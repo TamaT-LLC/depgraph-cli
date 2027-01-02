@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use depgraph_protocol::EvidenceKind;
 use depgraph_store::{GraphSnapshot, NodeRecord};
 use serde_json::json;
 
 use crate::{
-    impact::node_paths,
+    policy::PolicyEvidenceSpan,
     query::{CycleLevel, cycles},
     service::{DepgraphServiceError, RepositoryRelativePath},
     service_graph::{CyclesRequest, cycles_bounded_with_cancellation},
@@ -27,8 +28,8 @@ pub const DEFAULT_WIDE_BLAST_RADIUS_MIN_ADDITIONAL_NODES: usize = 2;
 /// was impossible.
 const DEGRADED_SUBJECT_PREFIX: &str = "degraded:";
 
-/// The IDs of the policy violations that the change adds, with their locations.
-pub type NewBoundaryViolations = BTreeMap<String, Option<SourceLocation>>;
+/// The IDs of the policy violations that the change adds, with their evidence.
+pub type NewBoundaryViolations = BTreeMap<String, Vec<PolicyEvidenceSpan>>;
 
 /// The finding reports no problem in the code. It says that the audit could not
 /// look for one because there is no comparable base snapshot.
@@ -40,6 +41,8 @@ pub(crate) fn is_degraded_comparison(finding: &HealthFinding) -> bool {
 pub struct AuditAnalysisOptions<'a> {
     /// The paths of the changed files. Findings point at these files first.
     pub changed_paths: &'a BTreeSet<&'a str>,
+    /// For each changed node, a changed file that it belongs to.
+    pub changed_node_paths: &'a BTreeMap<String, String>,
     pub new_boundary_violations: &'a NewBoundaryViolations,
     pub maximum_findings: usize,
     pub maximum_work: usize,
@@ -181,6 +184,7 @@ pub fn analyze_changed_code_cancellable(
         comparability,
         AuditAnalysisOptions {
             changed_paths: &BTreeSet::new(),
+            changed_node_paths: &BTreeMap::new(),
             new_boundary_violations: &new_boundary_violations,
             maximum_findings,
             maximum_work,
@@ -235,7 +239,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                 ),
             )?;
         }
-        for (identity, location) in options.new_boundary_violations {
+        for (identity, evidence) in options.new_boundary_violations {
             budget.step(&mut is_cancelled)?;
             push_finding(
                 &mut findings,
@@ -244,7 +248,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
                     FindingKind::NewBoundaryViolation,
                     identity.clone(),
                     vec![identity.clone()],
-                    location.clone(),
+                    boundary_location(evidence, options.changed_paths),
                     "boundary-violation semantic-path multiplicity increased; subject is a deterministic after-side policy-violation representative",
                     &shared_blockers,
                     new_checks_indeterminate,
@@ -316,7 +320,7 @@ pub fn analyze_changed_code_with_boundary_ids_cancellable(
         let location = changed_location(
             std::iter::once(after).chain(before),
             &changed,
-            options.changed_paths,
+            &options,
             &mut is_cancelled,
         )?;
         let blast_blockers = shared_blockers
@@ -411,7 +415,7 @@ pub(super) fn file_location(path: &str) -> Option<SourceLocation> {
 
 /// The place that a record of evidence names, from its start and end as lines
 /// and columns. Evidence of a run or a build can have no path in the repository.
-pub(crate) fn evidence_location(
+fn evidence_location(
     path: &str,
     (start_line, start_column): (u64, u64),
     (end_line, end_column): (u64, u64),
@@ -425,41 +429,68 @@ pub(crate) fn evidence_location(
     })
 }
 
-/// Where a changed node is. A node can count as changed because of a file that
-/// only describes it, such as the manifest of its module. Then that file is the
-/// location, not the file of the node.
+/// How little a place says about the change. A build can name a file that it
+/// generated, so observations come after what was read from the source.
+fn evidence_rank(is_observed: bool, path: &str, changed_paths: &BTreeSet<&str>) -> (bool, bool) {
+    (is_observed, !changed_paths.contains(path))
+}
+
+fn boundary_location(
+    evidence: &[PolicyEvidenceSpan],
+    changed_paths: &BTreeSet<&str>,
+) -> Option<SourceLocation> {
+    evidence
+        .iter()
+        .filter_map(|span| {
+            let is_observed = matches!(span.kind, EvidenceKind::Build | EvidenceKind::Runtime);
+            let location = evidence_location(
+                &span.path,
+                (span.start_line.into(), span.start_column.into()),
+                (span.end_line.into(), span.end_column.into()),
+            )?;
+            Some((
+                evidence_rank(is_observed, &span.path, changed_paths),
+                location,
+            ))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, location)| location)
+}
+
+/// Where a changed node is. A node that only the base snapshot has can be in a
+/// deleted file, so it comes last. A node can also count as changed because of
+/// a file that only describes it, such as the manifest of its module. Then that
+/// file is the location, not the file of the node.
 fn changed_location<'a>(
     snapshots: impl IntoIterator<Item = &'a GraphSnapshot>,
     changed: &BTreeSet<&str>,
-    changed_paths: &BTreeSet<&str>,
+    options: &AuditAnalysisOptions<'_>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Option<SourceLocation>, HealthAnalysisError> {
-    let mut first = None;
     for snapshot in snapshots {
+        let mut first = None;
         for node in &snapshot.nodes {
             check_cancelled(is_cancelled)?;
-            if !changed.contains(node.id.as_str()) {
+            let id = node.id.as_str();
+            if !changed.contains(id) {
                 continue;
             }
             let own = node_location(node)
-                .filter(|location| changed_paths.contains(location.path.as_str()));
+                .filter(|location| options.changed_paths.contains(location.path.as_str()));
             let is_description = own.is_none();
-            let Some(location) = own.or_else(|| {
-                node_paths(&node.properties)
-                    .filter(|path| changed_paths.contains(path))
-                    .find_map(file_location)
-            }) else {
-                continue;
-            };
-            let order = (is_description, node.id.as_str());
-            if first.as_ref().is_none_or(|(known, _)| order < *known) {
+            let location = own.or_else(|| file_location(options.changed_node_paths.get(id)?));
+            let order = (is_description, id);
+            if let Some(location) = location
+                && first.as_ref().is_none_or(|(known, _)| order < *known)
+            {
                 first = Some((order, location));
             }
         }
+        if let Some((_, location)) = first {
+            return Ok(Some(location));
+        }
     }
-    Ok(first
-        .map(|(_, location)| location)
-        .or_else(|| changed_paths.iter().copied().find_map(file_location)))
+    Ok(None)
 }
 
 /// Where a dependency of each cycle is written, in the order of `cycles`. The
@@ -508,11 +539,10 @@ fn cycle_locations(
         ) else {
             continue;
         };
+        let is_observed = matches!(evidence.kind.as_str(), "build" | "runtime");
         for &(cycle, place) in *steps {
-            // A build can name the file that it generated.
             let order = (
-                evidence.kind != "source",
-                !changed_paths.contains(location.path.as_str()),
+                evidence_rank(is_observed, &evidence.path, changed_paths),
                 place,
                 evidence.path.as_str(),
                 evidence.start_line,
@@ -1079,6 +1109,7 @@ mod tests {
                 &AuditComparability::default(),
                 AuditAnalysisOptions {
                     changed_paths: &BTreeSet::from([path]),
+                    changed_node_paths: &BTreeMap::from([(changed.to_owned(), path.to_owned())]),
                     new_boundary_violations: &NewBoundaryViolations::new(),
                     maximum_findings: usize::MAX,
                     maximum_work: usize::MAX,
@@ -1162,15 +1193,28 @@ mod tests {
         );
 
         let policy_id = "policy-violation:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let location = file_location("src/changed.rs");
-        let violations = NewBoundaryViolations::from([(policy_id.to_owned(), location.clone())]);
+        let span = |kind, path: &str, line| PolicyEvidenceSpan {
+            kind,
+            path: path.to_owned(),
+            start_line: line,
+            start_column: 1,
+            end_line: line,
+            end_column: 2,
+        };
+        let evidence = vec![
+            span(EvidenceKind::Build, "dist/changed.js", 1),
+            span(EvidenceKind::Source, "src/a.ts", 2),
+            span(EvidenceKind::Semantic, "src/changed.ts", 3),
+        ];
+        let violations = NewBoundaryViolations::from([(policy_id.to_owned(), evidence)]);
         let with_policy = analyze_changed_code_with_boundary_ids_cancellable(
             &after,
             Some(&before),
             &changed,
             &AuditComparability::default(),
             AuditAnalysisOptions {
-                changed_paths: &BTreeSet::new(),
+                changed_paths: &BTreeSet::from(["dist/changed.js", "src/changed.ts"]),
+                changed_node_paths: &BTreeMap::new(),
                 new_boundary_violations: &violations,
                 maximum_findings: usize::MAX,
                 maximum_work: usize::MAX,
@@ -1183,7 +1227,10 @@ mod tests {
             .find(|finding| finding.kind == FindingKind::NewBoundaryViolation)
             .expect("pinned policy violation becomes an audit finding");
         assert_eq!(boundary.subject_id, policy_id);
-        assert_eq!(boundary.location, location);
+        assert_eq!(
+            boundary.location,
+            evidence_location("src/changed.ts", (3, 1), (3, 2))
+        );
         assert!(boundary.id.starts_with("finding:sha256:"));
     }
 
