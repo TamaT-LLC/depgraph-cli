@@ -414,9 +414,9 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## pnpm がブランチごとに書く lockfile を読む
 
 - リポジトリのルートの `pnpm-workspace.yaml` に `gitBranchLockfile: true` があるとき、`.git/HEAD` のブランチから `pnpm-lock.<ブランチ名>.yaml` を選んで読みます（#722）。そのブランチの lockfile がなければ `pnpm-lock.yaml` を読みます。これまではブランチの lockfile を知らず、ほかに手がかりがないリポジトリを npm と判定していました。
-- `.git/HEAD` がブランチを指さないとき（特定のコミットの checkout）と、`.git/HEAD` を読めないとき（`git worktree` で足した作業ディレクトリや、リポジトリのルートより下を scan したとき）は、どの lockfile も選ばず、ブランチの lockfile に診断 `web.lockfile_unsupported` を出します。pnpm は HEAD のコミットを含むブランチを探しますが、scan は git の履歴を読みません。
+- `.git/HEAD` がブランチを指さないとき（特定のコミットの checkout）と、`.git/HEAD` を読めないとき（`git worktree` で足した作業ディレクトリや、リポジトリのルートより下を scan したとき）は、どの lockfile も選ばず、ブランチの lockfile に診断 `web.lockfile_unsupported` を出します。pnpm 11.28.1 以降は HEAD のコミットを含むブランチを探しますが、scan は git の履歴を読みません。
 - 設定がなく `pnpm-lock.yaml` もないときも、ブランチの lockfile に同じ診断を出します。設定がなく `pnpm-lock.yaml` があれば、それを読み、診断は出しません。
-- この設定があるリポジトリでは、ブランチを変えると TypeScript と JavaScript の解析をやり直します。
+- この設定があるリポジトリでは、ブランチを変えると TypeScript と JavaScript の解析をやり直します。ただし daemon は `.git` の中を監視しないため、ほかのファイルを変えないブランチの切り替えには気づきません。次の scan か、ほかのファイルの変更で反映します。
 - lockfile も宣言もないとき、`pnpm-workspace.yaml` があれば pnpm と判定します。これまでは npm と判定していたため、ワークスペースのパッケージの識別子が `package://npm:workspace:…` から `package://pnpm:workspace:…` に変わります。
 
 ## npm、Yarn、Bun の lockfile が指す workspace のパッケージを 1 件に決める

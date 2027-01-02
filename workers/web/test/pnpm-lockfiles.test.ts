@@ -112,6 +112,8 @@ const BRANCH = {
 
 test("gitBranchLockfile takes the lockfile of the current branch", async (context) => {
   assert.deepEqual(await select(context, BRANCH, ".", "ms"), ["pnpm:ms@2.1.3 exact"]);
+  const wide = { ...BRANCH, ".git/HEAD": "ref: refs/heads/feat/\u{1f680}\n", "pnpm-lock.feat!!!.yaml": pnpmLock({ ".": { ms: ["^2.1.0", "2.1.4"] } }) };
+  assert.deepEqual(await select(context, wide, ".", "ms"), ["pnpm:ms@2.1.4 exact"]);
   const shared = { ...BRANCH, "pnpm-lock.yaml": pnpmLock({ ".": { ms: ["^2.1.0", "2.1.2"] } }) };
   assert.deepEqual(await select(context, shared, ".", "ms"), ["pnpm:ms@2.1.3 exact"]);
   const other = { ...shared, ".git/HEAD": "ref: refs/heads/other\n" };
@@ -131,6 +133,7 @@ test("branch lockfiles that are not read are reported, and still tell the packag
     issues: ["pnpm-lock.feature!one!2.yaml", "pnpm-lock.main.yaml"].map((file) => ["web.lockfile_unsupported", file, reason]),
   });
   assert.deepEqual(await found({ ".git/HEAD": "0123456789abcdef0123456789abcdef01234567\n" }), unread(".git/HEAD cannot be read or names no branch"));
+  assert.deepEqual(await found({ ".git/HEAD": "ref: refs/heads/.invalid\n" }), unread(".git/HEAD cannot be read or names no branch"));
   assert.deepEqual(await found({ ".git/HEAD": "ref: refs/heads/new\n" }), unread("the current branch uses pnpm-lock.new.yaml"));
   assert.deepEqual(
     await found({ "pnpm-workspace.yaml": "packages: []\n" }),
@@ -142,6 +145,8 @@ test("a leftover branch lockfile does not hide the lockfile of another manager",
   const { "pnpm-workspace.yaml": _, ".git/HEAD": __, ...leftover } = BRANCH;
   const { manager, lockfile } = await discoverRepository(context, { ...leftover, "package-lock.json": '{"lockfileVersion":3,"packages":{}}' });
   assert.deepEqual([manager, lockfile], ["npm", "package-lock.json"]);
+  const both = await discoverRepository(context, { ...BRANCH, ".git/HEAD": "0123\n", "package-lock.json": '{"lockfileVersion":3,"packages":{}}' });
+  assert.equal(both.manager, "ambiguous");
 });
 
 test("gitBranchLockfile applies to the lockfiles of the packages too", async (context) => {

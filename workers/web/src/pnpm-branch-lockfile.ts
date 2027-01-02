@@ -12,6 +12,8 @@ export const NONE_UNREAD: UnreadLockfiles = { files: [], reason: "" };
 
 interface PnpmLockfile {
   readonly lockfile: string | null;
+  /** A lockfile that shows that pnpm is used, which may be one that is not read. */
+  readonly evidence: string | null;
   readonly unread: UnreadLockfiles;
 }
 
@@ -20,42 +22,53 @@ export function isPnpmBranchLockfile(name: string): boolean {
   return /^pnpm-lock\.[^/]+\.yaml$/u.test(name);
 }
 
+/** As in pnpm, each UTF-16 code unit that is not allowed becomes one `!`. */
 function branchLockfileName(branch: string): string {
-  return `pnpm-lock.${branch.replaceAll(/[^\w.-]/gu, "!").toLowerCase()}.yaml`;
+  return `pnpm-lock.${branch.replaceAll(/[^\w.-]/g, "!").toLowerCase()}.yaml`;
 }
 
+/** No branch name starts with a dot. With reftable, HEAD always has `refs/heads/.invalid`. */
 async function currentBranch(repository: string): Promise<string | null> {
   const head = await readUtf8(repository, path.join(repository, ".git", "HEAD"));
-  return head?.match(/^ref: refs\/heads\/(.+?)\s*$/u)?.[1] ?? null;
+  return head?.match(/^ref: refs\/heads\/([^.].*?)\s*$/u)?.[1] ?? null;
 }
 
-/** Whether pnpm keeps a lockfile for each branch. The analysis plan binds `.git/HEAD` for the root of the repository only. */
-async function usesBranchLockfiles(repository: string, workspace: string): Promise<boolean> {
-  if (workspace !== ".") return false;
+/** How the repository uses the lockfiles of branches. */
+export interface BranchSetting {
+  readonly enabled: boolean;
+  /** `null` when it is not known. */
+  readonly branch: string | null;
+}
+
+/** Reads `gitBranchLockfile`, and the branch where it is set. */
+export async function readBranchSetting(repository: string): Promise<BranchSetting> {
   const sources = await Promise.all(["pnpm-workspace.yaml", "pnpm-workspace.yml"].map((name) => readUtf8(repository, path.join(repository, name))));
-  return pnpmWorkspaceFlag(sources.find((source) => source !== null) ?? "", "gitBranchLockfile") === true;
+  const enabled = pnpmWorkspaceFlag(sources.find((source) => source !== null) ?? "", "gitBranchLockfile") === true;
+  return { enabled, branch: enabled ? await currentBranch(repository) : null };
 }
 
-/** The names of the lockfile that pnpm can read, the one that wins first, or why none of the branch lockfiles is known to be it. */
-async function readableNames(repository: string, workspace: string): Promise<{ names: string[]; reason: string }> {
-  if (!await usesBranchLockfiles(repository, workspace)) {
-    return { names: ["pnpm-lock.yaml"], reason: "the pnpm-workspace.yaml at the root of the repository does not set gitBranchLockfile" };
-  }
-  const branch = await currentBranch(repository);
-  if (branch === null) return { names: [], reason: ".git/HEAD cannot be read or names no branch" };
-  const name = branchLockfileName(branch);
-  return { names: [name, "pnpm-lock.yaml"], reason: `the current branch uses ${name}` };
+/** The setting for a workspace. The analysis plan binds `.git/HEAD` for the root of the repository only. */
+function settingOf(workspace: string, setting: BranchSetting): BranchSetting {
+  return workspace === "." ? setting : { enabled: false, branch: null };
 }
 
-function selectedLockfile(files: ReadonlySet<string>, names: readonly string[], unread: UnreadLockfiles): PnpmLockfile {
+function selectedLockfile(files: ReadonlySet<string>, names: readonly string[], unselected: Omit<PnpmLockfile, "lockfile">): PnpmLockfile {
   const lockfile = names.find((name) => files.has(name));
-  return lockfile === undefined ? { lockfile: null, unread } : { lockfile, unread: NONE_UNREAD };
+  return lockfile === undefined ? { lockfile: null, ...unselected } : { lockfile, evidence: lockfile, unread: NONE_UNREAD };
 }
 
 /** The lockfile of pnpm in a directory that has `files` and belongs to the workspace in the directory `workspace` of the repository. */
-export async function findPnpmLockfile(repository: string, workspace: string, files: ReadonlySet<string>): Promise<PnpmLockfile> {
+export function findPnpmLockfile(repository: BranchSetting, workspace: string, files: ReadonlySet<string>): PnpmLockfile {
   const branchLockfiles = [...files].filter(isPnpmBranchLockfile).sort();
-  if (branchLockfiles.length === 0) return selectedLockfile(files, ["pnpm-lock.yaml"], NONE_UNREAD);
-  const { names, reason } = await readableNames(repository, workspace);
-  return selectedLockfile(files, names, { files: branchLockfiles, reason: `no pnpm lockfile was selected: ${reason}` });
+  if (branchLockfiles.length === 0) return selectedLockfile(files, ["pnpm-lock.yaml"], { evidence: null, unread: NONE_UNREAD });
+  const unread = (reason: string): UnreadLockfiles => ({ files: branchLockfiles, reason: `no pnpm lockfile was selected: ${reason}` });
+  const { enabled, branch } = settingOf(workspace, repository);
+  if (!enabled) {
+    const reason = "the pnpm-workspace.yaml at the root of the repository does not set gitBranchLockfile";
+    return selectedLockfile(files, ["pnpm-lock.yaml"], { evidence: null, unread: unread(reason) });
+  }
+  const evidence = branchLockfiles[0]!;
+  if (branch === null) return { lockfile: null, evidence, unread: unread(".git/HEAD cannot be read or names no branch") };
+  const name = branchLockfileName(branch);
+  return selectedLockfile(files, [name, "pnpm-lock.yaml"], { evidence, unread: unread(`the current branch uses ${name}`) });
 }

@@ -166,18 +166,12 @@ fn is_project_metadata_path(path: &str) -> bool {
             | "go.work"
             | "go.work.sum"
             | "package.json"
-            | "package-lock.json"
-            | "npm-shrinkwrap.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "bun.lock"
-            | "bun.lockb"
             | "tsr.config.json"
             | "jsconfig.json"
             | "tsconfig.json"
             | "pyproject.toml"
             | "setup.cfg"
-    ) || crate::analysis_plan::is_pnpm_branch_lockfile(file_name)
+    ) || crate::analysis_plan::is_web_lockfile(file_name)
         || file_name.starts_with("tsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("jsconfig.") && file_name.ends_with(".json")
         || file_name.starts_with("requirements") && file_name.ends_with(".txt")

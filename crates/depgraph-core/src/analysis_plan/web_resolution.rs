@@ -120,7 +120,7 @@ impl WebInputs {
             projects: BTreeMap::new(),
         };
         let mut locked = BTreeMap::new();
-        let mut branch_locked = Vec::new();
+        let mut branch_locked = BTreeMap::<String, BTreeSet<String>>::new();
         for path in files.keys() {
             let name = path.rsplit('/').next().unwrap_or(path);
             if matches!(name, "tsconfig.json" | "jsconfig.json") {
@@ -136,7 +136,10 @@ impl WebInputs {
                 // One that cannot be read may belong to another branch.
                 if let Ok(bytes) = read_bounded(root, path, MAX_MANIFEST_BYTES) {
                     let packages = pnpm_packages(&String::from_utf8_lossy(&bytes));
-                    branch_locked.push((parent_directory(path).to_owned(), packages));
+                    branch_locked
+                        .entry(parent_directory(path).to_owned())
+                        .or_default()
+                        .extend(packages);
                 }
             } else if matches!(name, "package-lock.json" | "npm-shrinkwrap.json") {
                 let bytes = read_bounded(root, path, MAX_MANIFEST_BYTES)?;
@@ -160,14 +163,12 @@ impl WebInputs {
                 }
             }
         }
-        // The worker picks one by the branch. Any of them tells what is external.
-        for (directory, packages) in branch_locked {
-            locked
-                .entry(directory)
-                .or_insert_with(BTreeSet::new)
-                .extend(packages);
-        }
         lockfiles::add_yarn_and_bun(root, files, &mut locked);
+        // The worker picks one by the branch. Any of them tells what is external,
+        // and none hides the lockfile of another manager.
+        for (directory, packages) in branch_locked {
+            locked.entry(directory).or_default().extend(packages);
+        }
         Ok(Self {
             project_groups,
             locked,

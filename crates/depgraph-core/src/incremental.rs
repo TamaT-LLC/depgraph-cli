@@ -508,13 +508,7 @@ fn classify_control_path(path: &str) -> ControlPath {
         "go.sum" | "go.work" | "go.work.sum" => ControlPath::Lockfile("go"),
         // Holds the catalogs that `catalog:` ranges read.
         ".yarnrc.yml" => ControlPath::Config(Some("web")),
-        "package-lock.json"
-        | "npm-shrinkwrap.json"
-        | "pnpm-lock.yaml"
-        | "yarn.lock"
-        | "bun.lock"
-        | "bun.lockb" => ControlPath::Lockfile("web"),
-        _ if crate::analysis_plan::is_pnpm_branch_lockfile(name) => ControlPath::Lockfile("web"),
+        _ if crate::analysis_plan::is_web_lockfile(name) => ControlPath::Lockfile("web"),
         ".depgraph.toml" => ControlPath::Config(None),
         "rust-toolchain" | "rust-toolchain.toml" => ControlPath::Config(Some("rust")),
         // Others often reference or extend a config with a longer name. One

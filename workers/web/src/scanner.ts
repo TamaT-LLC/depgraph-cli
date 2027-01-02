@@ -1,4 +1,5 @@
 import { compilerModuleRequests, externalDeclarationRequests, loadExternalDeclarations } from "./external-declarations";
+import { isManagerEvidence } from "./package-manager";
 import { isTypeUseTargetKind, MAX_BINDING_NAME_CHARS } from "./typescript-dependency-contract";
 import path from "node:path";
 import ts from "typescript";
@@ -2028,8 +2029,8 @@ function metadataFiles(allFiles: string[], root: string): string[] {
   return allFiles
     .filter((file) => {
       const name = path.basename(file);
-      return name === "package.json"
-        || /^(?:pnpm-workspace\.(?:yaml|yml)|pnpm-lock(?:\..+)?\.yaml|yarn\.lock|bun\.lock|bun\.lockb|package-lock\.json|npm-shrinkwrap\.json|\.pnp\.data\.json|\.pnp\.cjs)$/u.test(name)
+      return isManagerEvidence(name)
+        || /^(?:package\.json|\.pnp\.(?:data\.json|cjs))$/u.test(name)
         || isTypeScriptConfigPath(name)
         || isMetadataConfig(name);
     })

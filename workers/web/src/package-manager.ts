@@ -1,6 +1,6 @@
 import path from "node:path";
 import { readJson } from "./fs";
-import { findPnpmLockfile, isPnpmBranchLockfile, NONE_UNREAD, type UnreadLockfiles } from "./pnpm-branch-lockfile";
+import { type BranchSetting, findPnpmLockfile, isPnpmBranchLockfile, NONE_UNREAD, type UnreadLockfiles } from "./pnpm-branch-lockfile";
 import { npmReadsShrinkwrap } from "./npm-shrinkwrap";
 import { isJsonObject } from "./static-jsonc";
 
@@ -35,7 +35,7 @@ interface PresentLockfile {
   lockfile: string;
 }
 
-/** One lockfile of each manager. `pnpmLockfile` is the one that pnpm reads. */
+/** One lockfile of each manager. `pnpmLockfile` is the one that shows that pnpm is used. */
 function presentLockfiles(files: ReadonlySet<string>, pnpmLockfile: string | null): PresentLockfile[] {
   return MANAGER_LOCKFILES.flatMap(([manager, lockfiles]) => {
     const lockfile = manager === "pnpm" ? pnpmLockfile : lockfiles.find((file) => files.has(file));
@@ -185,11 +185,12 @@ export async function detectManager(
   directory: string,
   manifest: Record<string, unknown> | null,
   files: ReadonlySet<string>,
+  branches: BranchSetting,
 ): Promise<ManagerDetection> {
   const pinned = pinnedManager(manifest);
   const engines = engineManagers(manifest);
-  const { lockfile, unread } = await findPnpmLockfile(repository, directory, files);
-  const present = presentLockfiles(files, lockfile);
+  const { lockfile, evidence, unread } = findPnpmLockfile(branches, directory, files);
+  const present = presentLockfiles(files, evidence);
   const detection = chooseManager(namesOf(pinned)[0] ?? null, namesOf(engines), present, assumedManager(files));
   if (detection.manager === "pnpm") return { ...detection, lockfile, unread };
   return withNpmLockfile(path.join(repository, directory), detection, files, npmReadsShrinkwrap([npmVersions(pinned), npmVersions(engines)]));

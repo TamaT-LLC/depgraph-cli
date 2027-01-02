@@ -294,7 +294,7 @@ pub(crate) fn is_pnpm_branch_lockfile(name: &str) -> bool {
         .is_some_and(|branch| !branch.is_empty())
 }
 
-fn is_web_lockfile(path: &str) -> bool {
+pub(crate) fn is_web_lockfile(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     WEB_LOCKFILES.contains(&name) || is_pnpm_branch_lockfile(name)
 }
@@ -1033,36 +1033,14 @@ fn classify_file(path: &str) -> FileKind {
         "go.work" => FileKind::GoWorkspace,
         "package.json" => FileKind::WebManifest,
         "pnpm-workspace.yaml" | "pnpm-workspace.yml" => FileKind::WebWorkspace,
-        ".depgraph.toml"
-        | ".npmrc"
-        | ".pnpmfile.cjs"
-        | ".pnpmfile.js"
-        | ".pnp.cjs"
-        | ".pnp.data.json"
-        | ".yarnrc"
-        | ".yarnrc.yml"
-        | ".yarnrc.yaml"
-        | "go.sum"
-        | "go.work.sum"
-        | "Cargo.lock"
-        | "pnpm-lock.yaml"
-        | "package-lock.json"
-        | "npm-shrinkwrap.json"
-        | "yarn.lock"
-        | "bun.lock"
-        | "bun.lockb"
-        | "tsconfig.json"
-        | "jsconfig.json"
-        | "lerna.json"
-        | "nx.json"
-        | "project.json"
-        | "rush.json"
-        | "turbo.json"
-        | "workspace.json"
+        ".depgraph.toml" | ".npmrc" | ".pnpmfile.cjs" | ".pnpmfile.js" | ".pnp.cjs"
+        | ".pnp.data.json" | ".yarnrc" | ".yarnrc.yml" | ".yarnrc.yaml" | "go.sum"
+        | "go.work.sum" | "Cargo.lock" | "tsconfig.json" | "jsconfig.json" | "lerna.json"
+        | "nx.json" | "project.json" | "rush.json" | "turbo.json" | "workspace.json"
         | "wrangler.toml" => FileKind::Config,
         _ if name.starts_with("tsconfig.")
             || name.starts_with("jsconfig.")
-            || is_pnpm_branch_lockfile(name) =>
+            || is_web_lockfile(name) =>
         {
             FileKind::Config
         }

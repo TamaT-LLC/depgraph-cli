@@ -3,7 +3,7 @@ import { percentDecoded } from "./percent-encoding";
 import { readUtf8, normalizeRelative } from "./fs";
 import { stableId } from "./ids";
 import { LockfileReadRecorder } from "./lockfile-witness";
-import { findPnpmLockfile } from "./pnpm-branch-lockfile";
+import { type BranchSetting, findPnpmLockfile, readBranchSetting } from "./pnpm-branch-lockfile";
 import { detectManager, isManagerEvidence, LOCKFILE_MANAGERS, type ManagerDetection } from "./package-manager";
 import { isJsonObject, parseStaticJsonc } from "./static-jsonc";
 import { parseYarnCatalogs, resolvedYarnRange, yarnDescriptors, yarnInstallDescriptors, yarnInstallsOf, yarnWorkspaceName, withParentDirectories, type ResolvedRange, type YarnResolutions } from "./yarn-installs";
@@ -1975,6 +1975,7 @@ interface ScopeMembers {
   files: ReadonlySet<string>;
   /** The names of the files in a directory that tell its package manager or lockfile. */
   evidenceIn: (directory: string) => ReadonlySet<string>;
+  branches: BranchSetting;
   /** By the root of a scope, the directories that its lockfile has, if they can be read. */
   importers: ReadonlyMap<string, ReadonlySet<string> | undefined>;
   members: (scopeRoot: string) => readonly string[];
@@ -1986,26 +1987,27 @@ function sharedImporters(scope: WorkspaceScope, isShared: boolean | null, import
   return isShared === false || scope.lockfile === null ? new Set() : importers.get(scope.root);
 }
 
-/** The workspace packages that the lockfile of their workspace does not lock. */
-async function separatelyLocked(root: string, scope: WorkspaceScope, { files, importers, members }: ScopeMembers): Promise<Array<{ member: string; workspace: string }>> {
+/** The lockfiles of the workspace packages that the lockfile of their workspace does not lock. */
+async function separateLockfiles(root: string, scope: WorkspaceScope, { files, evidenceIn, branches, importers, members }: ScopeMembers) {
   const source = await pnpmWorkspaceSource(root, scope.root, files);
   const shared = sharedImporters(scope, pnpmWorkspaceFlag(source, "sharedWorkspaceLockfile"), importers);
   if (shared === undefined) return [];
   return members(scope.root)
     .filter((member) => member !== scope.root && !shared.has(normalizeRelative(path.relative(scope.root, member))))
-    .map((member) => ({ member, workspace: scope.root }));
+    .map((member) => ({ member, ...findPnpmLockfile(branches, scope.root, evidenceIn(member)) }));
+}
+
+async function loadPackageLockfile(root: string, member: string, name: string | null): Promise<PackageLockfile[]> {
+  if (name === null) return [];
+  const lockfile = `${member}/${name}`;
+  return [{ member, lockfile, loaded: await loadLockInstances(root, "pnpm", lockfile) }];
 }
 
 /** The lockfile of each workspace package that the lockfile of its workspace does not lock. */
 async function packageLockfiles(root: string, scopes: readonly WorkspaceScope[], scopeMembers: ScopeMembers): Promise<PackageLockfiles> {
   const pnpmScopes = scopes.filter(({ manager }) => manager === "pnpm");
-  const found = await Promise.all(pnpmScopes.map((scope) => separatelyLocked(root, scope, scopeMembers)));
-  const selected = await Promise.all(found.flat().map(async ({ member, workspace }) => (
-    { member, ...await findPnpmLockfile(root, workspace, scopeMembers.evidenceIn(member)) }
-  )));
-  const locks = await Promise.all(selected.flatMap(({ member, lockfile }) => (lockfile === null ? [] : [`${member}/${lockfile}`].map(async (file) => (
-    { member, lockfile: file, loaded: await loadLockInstances(root, "pnpm", file) }
-  )))));
+  const selected = (await Promise.all(pnpmScopes.map((scope) => separateLockfiles(root, scope, scopeMembers)))).flat();
+  const locks = (await Promise.all(selected.map(({ member, lockfile }) => loadPackageLockfile(root, member, lockfile)))).flat();
   const unread = selected.flatMap(({ member, unread: { files, reason } }) => filesIssues("web.lockfile_unsupported", member, files, reason));
   return { locks, issues: [...unread, ...locks.flatMap(({ lockfile, loaded }) => lockfileIssues(lockfile, loaded))] };
 }
@@ -2123,7 +2125,8 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   const repository = await repositoryIdentity(root, rootManifest, allFiles);
   const evidence = Map.groupBy([...relativeFiles].filter((file) => isManagerEvidence(path.posix.basename(file))), path.posix.dirname);
   const evidenceIn = (directory: string): Set<string> => new Set((evidence.get(directory) ?? []).map((file) => path.posix.basename(file)));
-  const rootDetection = await detectManager(root, ".", rootManifest, evidenceIn("."));
+  const branches = await readBranchSetting(root);
+  const rootDetection = await detectManager(root, ".", rootManifest, evidenceIn("."), branches);
   const { manager, lockfile } = rootDetection;
   issues.push(...managerIssues(rootDetection, "."));
   if (lockfile === "bun.lockb") {
@@ -2182,7 +2185,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
       continue;
     }
     const scopeManifest = manifestLoads.get(workspaceRoot)?.manifest ?? null;
-    const detected = await detectManager(root, workspaceRoot, scopeManifest, evidenceIn(workspaceRoot));
+    const detected = await detectManager(root, workspaceRoot, scopeManifest, evidenceIn(workspaceRoot), branches);
     const scopeIssuesPath = (value: string): string => normalizeRelative(path.join(workspaceRoot, value));
     issues.push(...managerIssues(detected, workspaceRoot));
     if (detected.lockfile === "bun.lockb") {
@@ -2211,6 +2214,7 @@ export async function discoverWorkspace(root: string, allFiles: string[]): Promi
   const { locks: packageLocks, issues: packageLockIssues } = await packageLockfiles(root, scopes, {
     files: relativeFiles,
     evidenceIn,
+    branches,
     importers: lockedImportersByScope,
     members: (scopeRoot) => (packagesByScope.get(scopeRoot) ?? []).map(([relative]) => relative),
   });
