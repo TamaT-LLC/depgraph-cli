@@ -31,7 +31,70 @@ pub(crate) struct Package {
     pub proc_macro: bool,
     pub cfg_profile_overrides: BTreeSet<String>,
     pub workspace_member: bool,
+    /// Every workspace that uses the package, its own included. One that only
+    /// patches it in does not count, so that a copy of a registry package cannot
+    /// keep the workspace out of the project model. Set once all are known.
+    pub user_workspaces: Vec<usize>,
+    /// The workspace that has the package as a member, or else the first one
+    /// that uses it. Set once all workspaces are known.
+    pub workspace_index: usize,
+    /// No workspace has the package for itself, so all packages that depend on
+    /// it decide its features. Not set when the primary workspace builds it,
+    /// unless it is the root of that workspace. Set with `workspace_index`.
+    pub is_shared: bool,
+    /// All targets are analyzed with the features of the package itself.
+    /// Otherwise only the library is, as an active dependent builds it. Set with
+    /// `workspace_index`.
+    pub is_analysis_root: bool,
+    /// The primary workspace builds the package. Only such packages identify the
+    /// repository and the profile, and no other workspace changes how they are
+    /// read, so that the IDs of the graph stay the same. Set with
+    /// `workspace_index`.
+    pub is_in_primary_workspace: bool,
     pub from_metadata: bool,
+}
+
+/// What the root manifest of a workspace decides for all packages it builds.
+#[derive(Default)]
+pub(crate) struct WorkspaceBuildSettings {
+    pub feature_resolver: Option<u8>,
+    pub cfg_profile_overrides: BTreeSet<String>,
+}
+
+pub(crate) fn workspace_build_settings(
+    workspace_root: &ManifestDocument,
+) -> WorkspaceBuildSettings {
+    WorkspaceBuildSettings {
+        feature_resolver: workspace_document_resolver(workspace_root),
+        cfg_profile_overrides: workspace_cfg_profile_overrides(workspace_root),
+    }
+}
+
+impl Package {
+    pub fn built_with(&self, settings: &WorkspaceBuildSettings) -> Package {
+        Package {
+            feature_resolver: settings.feature_resolver.unwrap_or(self.feature_resolver),
+            cfg_profile_overrides: settings.cfg_profile_overrides.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The name in the locators of its modules. Independent workspaces can
+    /// repeat a package name, so only the primary one uses it as it is.
+    pub fn module_package_name(&self) -> String {
+        if self.is_in_primary_workspace {
+            self.name.clone()
+        } else {
+            format!("{}#{}", self.name, self.rel_dir)
+        }
+    }
+
+    pub fn path_dependency_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.dependencies
+            .iter()
+            .filter_map(|dependency| dependency.path.as_deref())
+            .map(normalize_path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +138,12 @@ pub(crate) struct Dependency {
     pub locked: bool,
 }
 
+/// Cargo checks a `cdylib` or `staticlib` root like any library crate, but
+/// only a `lib` target can be linked by other crates.
+pub(crate) fn is_library_kind(kind: &str) -> bool {
+    matches!(kind, "lib" | "cdylib" | "staticlib")
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Target {
     pub name: String,
@@ -92,86 +161,89 @@ struct WorkspaceDependency {
     dir: PathBuf,
 }
 
+/// Parses every package manifest with the settings of the workspace that Cargo
+/// looks for the package in, or else of the package itself.
 pub(crate) fn parse_packages(documents: &[ManifestDocument]) -> Vec<Package> {
     let workspace_dependencies = workspace_dependencies(documents);
-    let workspace_resolver = workspace_feature_resolver(documents);
-    let cfg_profile_overrides = workspace_cfg_profile_overrides(documents);
     documents
         .iter()
         .filter_map(|document| {
             let workspace_document = workspace_document_for_package(document, documents);
-            let workspace_package = workspace_package_values(workspace_document);
+            let workspace_root = workspace_document.unwrap_or(document);
             parse_package(
                 document,
                 &workspace_dependencies,
                 workspace_document.map(|workspace| workspace.dir.as_path()),
-                &workspace_package,
-                workspace_resolver,
-                &cfg_profile_overrides,
+                &workspace_package_values(workspace_document),
+                workspace_document_resolver(workspace_root),
+                &workspace_cfg_profile_overrides(workspace_root),
             )
         })
         .collect()
 }
 
-/// Selects the manifests that Cargo's static workspace fallback would own.
-/// An explicit `members` list is authoritative, while `exclude` is applied to
-/// both direct paths and wildcard members. The workspace manifest itself is
-/// retained as evidence even when it is virtual.
-pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<ManifestDocument> {
-    let Some(workspace_document) = documents
+/// The packages in `dirs` and all their path dependencies, apart from
+/// `packages`. A workspace builds them with its own settings, but not as
+/// members. The second value has the directories without a usable manifest.
+pub(crate) fn non_member_packages(
+    packages: &[Package],
+    dirs: impl IntoIterator<Item = PathBuf>,
+    static_packages: &BTreeMap<PathBuf, Package>,
+    settings: &WorkspaceBuildSettings,
+) -> (Vec<Package>, Vec<PathBuf>) {
+    let mut known_dirs: BTreeSet<_> = packages
         .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-        .or_else(|| {
-            documents
-                .iter()
-                .find(|document| document.value.get("workspace").is_some())
-        })
-    else {
-        return documents.to_vec();
-    };
-    let Some(workspace) = workspace_document
-        .value
-        .get("workspace")
-        .and_then(Value::as_table)
-    else {
-        return documents.to_vec();
-    };
-    let members: Vec<_> = workspace
-        .get("members")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(normalize_pattern)
+        .map(|package| normalize_path(&package.dir))
         .collect();
-    let excludes: Vec<_> = workspace
-        .get("exclude")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(normalize_pattern)
-        .collect();
-    let base = Path::new(&workspace_document.rel_dir);
-    let mut selected_paths = BTreeSet::new();
-    for document in documents {
-        if document.rel_path == workspace_document.rel_path {
-            selected_paths.insert(document.rel_path.clone());
+    let mut pending: Vec<_> = dirs.into_iter().collect();
+    let mut non_members = Vec::new();
+    let mut missing = Vec::new();
+    while let Some(dir) = pending.pop() {
+        if known_dirs.contains(&dir) {
             continue;
         }
-        let candidate = Path::new(&document.rel_dir)
-            .strip_prefix(base)
-            .map(slash_path)
-            .unwrap_or_else(|_| document.rel_dir.clone());
-        let included = members.is_empty()
-            || members
-                .iter()
-                .any(|pattern| wildcard_match(pattern, &candidate));
-        let excluded = excludes
+        if let Some(package) = static_packages.get(&dir) {
+            pending.extend(package.path_dependency_dirs());
+            non_members.push(Package {
+                workspace_member: false,
+                ..package.built_with(settings)
+            });
+        } else {
+            missing.push(dir.clone());
+        }
+        known_dirs.insert(dir);
+    }
+    (non_members, missing)
+}
+
+pub(crate) fn parse_packages_by_dir(documents: &[ManifestDocument]) -> BTreeMap<PathBuf, Package> {
+    parse_packages(documents)
+        .into_iter()
+        .map(|package| (normalize_path(&package.dir), package))
+        .collect()
+}
+
+/// Selects the manifests that the workspace of a root manifest would own when
+/// Cargo cannot tell. `exclude` applies to members and to path dependencies.
+/// The root manifest itself is retained as evidence even when it is virtual.
+pub(crate) fn select_static_documents(
+    workspace_root: &ManifestDocument,
+    documents: &[ManifestDocument],
+) -> Vec<ManifestDocument> {
+    // The directory of the workspace is no pattern itself.
+    let base = escape_wildcards(&workspace_root.rel_dir);
+    let base = Path::new(&base);
+    let members: Vec<_> = workspace_patterns(workspace_root, "members")
+        .map(|pattern| slash_path(&normalize_path(&base.join(normalize_pattern(pattern)))))
+        .collect();
+    let mut selected_paths = BTreeSet::from([workspace_root.rel_path.as_str()]);
+    for document in documents {
+        if members
             .iter()
-            .any(|pattern| wildcard_match(pattern, &candidate));
-        if included && !excluded {
-            selected_paths.insert(document.rel_path.clone());
+            .any(|pattern| wildcard_match(pattern, &document.rel_dir))
+            && !is_excluded_from_workspace(workspace_root, document)
+        {
+            selected_paths.insert(&document.rel_path);
         }
     }
     // Cargo automatically promotes in-workspace path dependencies to members,
@@ -181,11 +253,11 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
         let mut added = false;
         let selected_documents: Vec<_> = documents
             .iter()
-            .filter(|document| selected_paths.contains(&document.rel_path))
+            .filter(|document| selected_paths.contains(document.rel_path.as_str()))
             .collect();
         for document in selected_documents {
             for (dependency_base, dependency_path) in
-                manifest_dependency_paths(document, workspace_document)
+                manifest_dependency_paths(document, workspace_root_of(document, documents))
             {
                 let dependency_dir = normalize_path(&dependency_base.join(dependency_path));
                 let Some(dependency_document) = documents
@@ -194,14 +266,9 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
                 else {
                     continue;
                 };
-                let candidate = Path::new(&dependency_document.rel_dir)
-                    .strip_prefix(base)
-                    .map(slash_path)
-                    .unwrap_or_else(|_| dependency_document.rel_dir.clone());
-                let excluded = excludes
-                    .iter()
-                    .any(|pattern| wildcard_match(pattern, &candidate));
-                if !excluded && selected_paths.insert(dependency_document.rel_path.clone()) {
+                if !is_excluded_from_workspace(workspace_root, dependency_document)
+                    && selected_paths.insert(&dependency_document.rel_path)
+                {
                     added = true;
                 }
             }
@@ -212,11 +279,41 @@ pub(crate) fn select_static_documents(documents: &[ManifestDocument]) -> Vec<Man
     }
     let mut selected: Vec<_> = documents
         .iter()
-        .filter(|document| selected_paths.contains(&document.rel_path))
+        .filter(|document| selected_paths.contains(document.rel_path.as_str()))
         .cloned()
         .collect();
     selected.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     selected
+}
+
+/// Whether `[workspace] exclude` keeps a package out of the workspace. As in
+/// Cargo, an entry is a literal path, not a glob, and also excludes everything
+/// below its directory, unless `members` names the package itself.
+fn is_excluded_from_workspace(
+    workspace_document: &ManifestDocument,
+    document: &ManifestDocument,
+) -> bool {
+    let names_directory = |pattern: &str| {
+        document
+            .dir
+            .starts_with(normalize_path(&workspace_document.dir.join(pattern)))
+    };
+    workspace_patterns(workspace_document, "exclude").any(names_directory)
+        && !workspace_patterns(workspace_document, "members").any(names_directory)
+}
+
+fn workspace_patterns<'a>(
+    workspace_document: &'a ManifestDocument,
+    key: &str,
+) -> impl Iterator<Item = &'a str> {
+    workspace_document
+        .value
+        .get("workspace")
+        .and_then(|workspace| workspace.get(key))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 fn manifest_dependency_paths<'a>(
@@ -274,11 +371,35 @@ fn collect_dependency_paths<'a>(
     }
 }
 
+/// The directories of the local packages that replace a registry dependency
+/// through `[patch]` or `[replace]` of a workspace root.
+pub(crate) fn patched_package_dirs(workspace_root: &ManifestDocument) -> BTreeSet<PathBuf> {
+    let table = |key| workspace_root.value.get(key).and_then(Value::as_table);
+    table("patch")
+        .into_iter()
+        .flat_map(|sources| sources.values())
+        .filter_map(Value::as_table)
+        .chain(table("replace"))
+        .flat_map(|dependencies| dependencies.values())
+        .filter_map(|dependency| dependency.get("path").and_then(Value::as_str))
+        .map(|path| normalize_path(&workspace_root.dir.join(path)))
+        .collect()
+}
+
 fn normalize_pattern(pattern: &str) -> String {
     pattern
         .trim_start_matches("./")
         .trim_end_matches('/')
         .replace('\\', "/")
+}
+
+fn escape_wildcards(path: &str) -> String {
+    path.chars()
+        .map(|character| match character {
+            '*' | '?' | '[' => format!("[{character}]"),
+            _ => character.to_string(),
+        })
+        .collect()
 }
 
 fn wildcard_match(pattern: &str, candidate: &str) -> bool {
@@ -294,7 +415,10 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
         let result = match pattern {
             [] => candidate.is_empty(),
             [b'*', b'*', rest @ ..] => {
-                matches(rest, candidate, cache)
+                // `**/` also stands for no directory at all.
+                rest.strip_prefix(b"/")
+                    .is_some_and(|rest| matches(rest, candidate, cache))
+                    || matches(rest, candidate, cache)
                     || (!candidate.is_empty() && matches(pattern, &candidate[1..], cache))
             }
             [b'*', rest @ ..] => {
@@ -308,6 +432,17 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
                     && candidate[0] != b'/'
                     && matches(rest, &candidate[1..], cache)
             }
+            [b'[', rest @ ..] => {
+                let (is_match, rest) = match (character_class(rest), candidate.first()) {
+                    (_, None) => (false, rest),
+                    (Some((class, rest)), Some(byte)) => {
+                        (*byte != b'/' && matches_class(class, *byte), rest)
+                    }
+                    // Without a `]`, the bracket stands for itself.
+                    (None, Some(byte)) => (*byte == b'[', rest),
+                };
+                is_match && matches(rest, &candidate[1..], cache)
+            }
             [literal, rest @ ..] => {
                 candidate.first() == Some(literal) && matches(rest, &candidate[1..], cache)
             }
@@ -320,6 +455,39 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
         candidate.as_bytes(),
         &mut BTreeMap::new(),
     )
+}
+
+/// Splits what follows a `[` into the class and the rest after its `]`. A `]`
+/// that comes first in the class stands for itself.
+fn character_class(pattern: &[u8]) -> Option<(&[u8], &[u8])> {
+    let first = usize::from(pattern.first() == Some(&b'!')) + 1;
+    let length = first
+        + pattern
+            .get(first..)?
+            .iter()
+            .position(|byte| *byte == b']')?;
+    Some((&pattern[..length], &pattern[length + 1..]))
+}
+
+fn matches_class(class: &[u8], byte: u8) -> bool {
+    let (is_negated, mut class) = match class {
+        [b'!', rest @ ..] => (true, rest),
+        _ => (false, class),
+    };
+    let mut is_in_class = false;
+    while let [start, rest @ ..] = class {
+        class = match rest {
+            [b'-', end, rest @ ..] => {
+                is_in_class |= (*start..=*end).contains(&byte);
+                rest
+            }
+            _ => {
+                is_in_class |= *start == byte;
+                rest
+            }
+        };
+    }
+    is_in_class != is_negated
 }
 
 fn parse_package(
@@ -470,37 +638,13 @@ fn parse_package(
         proc_macro,
         cfg_profile_overrides: cfg_profile_overrides.clone(),
         workspace_member: true,
+        user_workspaces: Vec::new(),
+        workspace_index: 0,
+        is_shared: false,
+        is_analysis_root: true,
+        is_in_primary_workspace: false,
         from_metadata: false,
     })
-}
-
-pub(crate) fn workspace_feature_resolver(documents: &[ManifestDocument]) -> Option<u8> {
-    let entry = match documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-    {
-        Some(root)
-            if root.value.get("workspace").is_some() || root.value.get("package").is_some() =>
-        {
-            Some(root)
-        }
-        Some(_) => None,
-        None => documents
-            .iter()
-            .find(|document| document.value.get("workspace").is_some()),
-    }?;
-    let workspace = workspace_document_for_package(entry, documents).unwrap_or(entry);
-    workspace_document_resolver(workspace)
-}
-
-pub(crate) fn workspace_feature_resolver_at(
-    documents: &[ManifestDocument],
-    workspace_root: &Path,
-) -> Option<u8> {
-    documents
-        .iter()
-        .find(|document| normalize_path(&document.dir) == normalize_path(workspace_root))
-        .and_then(workspace_document_resolver)
 }
 
 fn workspace_document_resolver(workspace: &ManifestDocument) -> Option<u8> {
@@ -573,43 +717,8 @@ pub(crate) fn edition_feature_resolver(edition: &str) -> u8 {
     }
 }
 
-pub(crate) fn workspace_cfg_profile_overrides(documents: &[ManifestDocument]) -> BTreeSet<String> {
-    let entry = match documents
-        .iter()
-        .find(|document| document.rel_path == "Cargo.toml")
-    {
-        Some(root)
-            if root.value.get("workspace").is_some() || root.value.get("package").is_some() =>
-        {
-            Some(root)
-        }
-        Some(_) => None,
-        None => documents
-            .iter()
-            .find(|document| document.value.get("workspace").is_some()),
-    };
-    let workspace =
-        entry.and_then(|entry| workspace_document_for_package(entry, documents).or(Some(entry)));
-    workspace_cfg_profile_overrides_for_document(workspace)
-}
-
-pub(crate) fn workspace_cfg_profile_overrides_at(
-    documents: &[ManifestDocument],
-    workspace_root: &Path,
-) -> BTreeSet<String> {
-    let workspace = documents
-        .iter()
-        .find(|document| normalize_path(&document.dir) == normalize_path(workspace_root));
-    workspace_cfg_profile_overrides_for_document(workspace)
-}
-
-fn workspace_cfg_profile_overrides_for_document(
-    workspace: Option<&ManifestDocument>,
-) -> BTreeSet<String> {
-    let Some(profile) = workspace
-        .and_then(|document| document.value.get("profile"))
-        .and_then(Value::as_table)
-    else {
+fn workspace_cfg_profile_overrides(workspace: &ManifestDocument) -> BTreeSet<String> {
+    let Some(profile) = workspace.value.get("profile").and_then(Value::as_table) else {
         return BTreeSet::new();
     };
     ["dev", "test"]
@@ -653,21 +762,49 @@ fn inherited_string(
     }
 }
 
+/// Each kind of target that a package can have more than one of, with the flag
+/// that lets Cargo look for unlisted ones, and the directory where it does.
+pub(crate) const TARGET_KINDS: [(&str, &str, &str); 4] = [
+    ("bin", "autobins", "src/bin"),
+    ("example", "autoexamples", "examples"),
+    ("test", "autotests", "tests"),
+    ("bench", "autobenches", "benches"),
+];
+
+/// Whether Cargo looks for targets of a kind that the manifest does not list.
+/// In the 2015 edition a listed target of the kind turns this off.
+pub(crate) fn finds_unlisted_targets(
+    manifest: &Value,
+    is_edition_2015: bool,
+    kind: &str,
+    flag: &str,
+) -> bool {
+    manifest
+        .get("package")
+        .and_then(|package| package.get(flag))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !is_edition_2015 || manifest.get(kind).is_none())
+}
+
+/// Whether the package has a library when `src/lib.rs` exists.
+pub(crate) fn finds_library(manifest: &Value) -> bool {
+    manifest.get("lib").is_some()
+        || manifest
+            .get("package")
+            .and_then(|package| package.get("autolib"))
+            .and_then(Value::as_bool)
+            != Some(false)
+}
+
+fn has_library(document: &ManifestDocument) -> bool {
+    document.value.get("lib").is_some()
+        || (finds_library(&document.value) && document.dir.join("src/lib.rs").is_file())
+}
+
 fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str) -> Vec<Target> {
     let mut targets = Vec::new();
-    let package = document.value.get("package").and_then(Value::as_table);
-    let has_manual_target = ["lib", "bin", "example", "test", "bench"]
-        .iter()
-        .any(|key| document.value.get(*key).is_some());
-    let auto_enabled = |flag: &str| {
-        package
-            .and_then(|package| package.get(flag))
-            .and_then(Value::as_bool)
-            .unwrap_or(!(edition == "2015" && has_manual_target))
-    };
     let lib_table = document.value.get("lib").and_then(Value::as_table);
-    if lib_table.is_some() || (auto_enabled("autolib") && document.dir.join("src/lib.rs").is_file())
-    {
+    if has_library(document) {
         let name = lib_table
             .and_then(|table| table.get("name"))
             .and_then(Value::as_str)
@@ -720,74 +857,99 @@ fn parse_targets(document: &ManifestDocument, package_name: &str, edition: &str)
             proc_macro,
         });
     }
-    if auto_enabled("autobins") && document.dir.join("src/main.rs").is_file() {
-        targets.push(Target {
-            name: package_name.into(),
-            kind: "bin".into(),
-            src_path: relative_to_root(document, "src/main.rs"),
-            edition: String::new(),
-            required_features: Vec::new(),
-            test: true,
-            proc_macro: false,
-        });
-    }
-    parse_target_array(document, package_name, "bin", "src/bin", &mut targets);
-    parse_target_array(document, package_name, "example", "examples", &mut targets);
-    parse_target_array(document, package_name, "test", "tests", &mut targets);
-    parse_target_array(document, package_name, "bench", "benches", &mut targets);
-
-    if auto_enabled("autobins") {
-        discover_implicit_targets(document, "bin", "src/bin", &mut targets);
-    }
-    if auto_enabled("autoexamples") {
-        discover_implicit_targets(document, "example", "examples", &mut targets);
-    }
-    if auto_enabled("autotests") {
-        discover_implicit_targets(document, "test", "tests", &mut targets);
-    }
-    if auto_enabled("autobenches") {
-        discover_implicit_targets(document, "bench", "benches", &mut targets);
+    for (kind, flag, default_dir) in TARGET_KINDS {
+        let mut found = targets_in_directory(document, default_dir);
+        if kind == "bin" && document.dir.join("src/main.rs").is_file() {
+            found.push((package_name.to_owned(), "src/main.rs".to_owned()));
+        }
+        let mut of_kind =
+            listed_targets(document, package_name, edition, kind, default_dir, &found);
+        if finds_unlisted_targets(&document.value, edition == "2015", kind, flag) {
+            for (name, path) in found {
+                let src_path = relative_to_root(document, &path);
+                // A listed target takes the place of the one that is found.
+                if !of_kind
+                    .iter()
+                    .any(|target| target.name == name || target.src_path == src_path)
+                {
+                    of_kind.push(Target {
+                        name,
+                        kind: kind.into(),
+                        src_path,
+                        edition: String::new(),
+                        required_features: Vec::new(),
+                        test: matches!(kind, "bin" | "test"),
+                        proc_macro: false,
+                    });
+                }
+            }
+        }
+        targets.extend(of_kind);
     }
     targets
 }
 
-fn parse_target_array(
+/// The targets of a kind that the manifest lists. `found` has the name and path
+/// of those on disk, where Cargo looks for the source of one without a path.
+fn listed_targets(
     document: &ManifestDocument,
     package_name: &str,
-    key: &str,
+    edition: &str,
+    kind: &str,
     default_dir: &str,
-    targets: &mut Vec<Target>,
-) {
-    let Some(entries) = document.value.get(key).and_then(Value::as_array) else {
-        return;
-    };
-    for entry in entries.iter().filter_map(Value::as_table) {
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(package_name);
-        let default_path = format!("{default_dir}/{name}.rs");
-        let path = entry
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_path);
-        targets.push(Target {
-            name: name.into(),
-            kind: key.into(),
-            src_path: relative_to_root(document, path),
-            edition: entry
-                .get("edition")
+    found: &[(String, String)],
+) -> Vec<Target> {
+    let entries = document.value.get(kind).and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().filter_map(Value::as_table);
+    entries
+        .map(|entry| {
+            let name = entry
+                .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            required_features: target_required_features(Some(entry)),
-            test: entry
-                .get("test")
-                .and_then(Value::as_bool)
-                .unwrap_or(matches!(key, "bin" | "test")),
-            proc_macro: false,
-        });
-    }
+                .unwrap_or(package_name);
+            let default_path = || {
+                let mut same_name = found.iter().filter(|(found_name, _)| found_name == name);
+                match (same_name.next(), same_name.next()) {
+                    (Some((_, path)), None) => path.clone(),
+                    // The 2015 edition has older places to fall back to.
+                    _ if kind == "bin"
+                        && edition == "2015"
+                        && !has_library(document)
+                        && document.dir.join(format!("src/{name}.rs")).is_file() =>
+                    {
+                        format!("src/{name}.rs")
+                    }
+                    _ if kind == "bin"
+                        && edition == "2015"
+                        && document.dir.join("src/main.rs").is_file() =>
+                    {
+                        "src/main.rs".to_owned()
+                    }
+                    _ => format!("{default_dir}/{name}.rs"),
+                }
+            };
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map_or_else(default_path, str::to_owned);
+            Target {
+                name: name.into(),
+                kind: kind.into(),
+                src_path: relative_to_root(document, &path),
+                edition: entry
+                    .get("edition")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                required_features: target_required_features(Some(entry)),
+                test: entry
+                    .get("test")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(matches!(kind, "bin" | "test")),
+                proc_macro: false,
+            }
+        })
+        .collect()
 }
 
 fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Vec<String> {
@@ -808,37 +970,29 @@ fn target_required_features(table: Option<&toml::map::Map<String, Value>>) -> Ve
     features
 }
 
-fn discover_implicit_targets(
-    document: &ManifestDocument,
-    kind: &str,
-    relative_dir: &str,
-    targets: &mut Vec<Target>,
-) {
-    let dir = document.dir.join(relative_dir);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let (Some(extension), Some(stem)) = (path.extension(), path.file_stem()) else {
-            continue;
-        };
-        if extension != "rs" {
-            continue;
-        }
-        targets.push(Target {
-            name: stem.to_string_lossy().into_owned(),
-            kind: kind.into(),
-            src_path: relative_to_root(
-                document,
-                &format!("{relative_dir}/{}", entry.file_name().to_string_lossy()),
-            ),
-            edition: String::new(),
-            required_features: Vec::new(),
-            test: matches!(kind, "bin" | "test"),
-            proc_macro: false,
-        });
-    }
+/// The name and path of each `<name>.rs` and `<name>/main.rs` in a directory of
+/// the package.
+fn targets_in_directory(document: &ManifestDocument, relative_dir: &str) -> Vec<(String, String)> {
+    std::fs::read_dir(document.dir.join(relative_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name().into_string().ok()?;
+            if file_name.starts_with('.') {
+                return None;
+            }
+            let path = format!("{relative_dir}/{file_name}");
+            if let Some(name) = file_name.strip_suffix(".rs") {
+                return Some((name.to_owned(), path));
+            }
+            entry
+                .path()
+                .join("main.rs")
+                .is_file()
+                .then(|| (file_name, format!("{path}/main.rs")))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1088,12 +1242,16 @@ pub(crate) fn expanded_named_features(
 /// Unions package-local feature expansions for the workspace-level profile
 /// display. Keeping expansion package-scoped prevents identically named
 /// features in different crates from affecting one another's cfg options.
-pub(crate) fn expanded_features(packages: &[Package], requested: &[String]) -> BTreeSet<String> {
+pub(crate) fn expanded_features<'a>(
+    packages: impl IntoIterator<Item = &'a Package>,
+    requested: &[String],
+) -> BTreeSet<String> {
     let mut expanded = BTreeSet::new();
     for package in packages {
         expanded.extend(expanded_named_features(package, requested, true));
     }
-    if packages.is_empty() {
+    // Every package has at least its `default` feature.
+    if expanded.is_empty() {
         expanded.insert("default".to_owned());
         expanded.extend(
             requested
@@ -1185,6 +1343,8 @@ fn workspace_dependencies(
     dependencies
 }
 
+/// The workspace that Cargo looks for a package in, whether or not it lists
+/// the package. A package that every workspace above it excludes has none.
 fn workspace_document_for_package<'a>(
     package_document: &ManifestDocument,
     documents: &'a [ManifestDocument],
@@ -1216,8 +1376,18 @@ fn workspace_document_for_package<'a>(
         .filter(|workspace_document| {
             workspace_document.value.get("workspace").is_some()
                 && package_document.dir.starts_with(&workspace_document.dir)
+                && !is_excluded_from_workspace(workspace_document, package_document)
         })
         .max_by_key(|workspace_document| workspace_document.dir.components().count())
+}
+
+/// The root manifest of the workspace of a package, which is that of the
+/// package itself when no workspace is above it.
+pub(crate) fn workspace_root_of<'a>(
+    document: &'a ManifestDocument,
+    documents: &'a [ManifestDocument],
+) -> &'a ManifestDocument {
+    workspace_document_for_package(document, documents).unwrap_or(document)
 }
 
 fn workspace_package_values(
@@ -1327,7 +1497,7 @@ pub(crate) fn workspace_identity(packages: &[Package], documents: &[ManifestDocu
 mod tests {
     use super::{
         ManifestDocument, expanded_features, expanded_named_features, parse_packages,
-        relative_to_root, wildcard_match, workspace_feature_resolver,
+        relative_to_root, wildcard_match,
     };
     use depgraph_protocol::Condition;
     use serde_json::Value as JsonValue;
@@ -1444,7 +1614,6 @@ mod tests {
             document_at("vendor", "[workspace]\nmembers = []\nresolver = '3'\n"),
         ];
 
-        assert_eq!(workspace_feature_resolver(&documents), Some(1));
         assert_eq!(parse_packages(&documents)[0].feature_resolver, 1);
     }
 
@@ -1510,7 +1679,7 @@ mod tests {
             .unwrap();
         assert_eq!(member.version, "2.0.0");
         assert_eq!(member.edition, "2024");
-        assert_eq!(member.feature_resolver, 2);
+        assert_eq!(member.feature_resolver, 3);
         assert_eq!(member.dependencies[0].version.as_deref(), Some("2.0.0"));
         assert_eq!(
             member.dependencies[0].path,
@@ -1543,8 +1712,12 @@ mod tests {
         let legacy = parse_packages(&[make_document(
             "[package]\nname='legacy'\nversion='1.0.0'\nedition='2015'\n\n[[bin]]\nname='manual'\npath='src/main.rs'\n",
         )]);
-        assert_eq!(legacy[0].targets.len(), 1);
-        assert_eq!(legacy[0].targets[0].name, "manual");
+        let legacy_targets: Vec<_> = legacy[0]
+            .targets
+            .iter()
+            .map(|target| (target.kind.as_str(), target.name.as_str()))
+            .collect();
+        assert_eq!(legacy_targets, [("bin", "manual"), ("lib", "legacy")]);
 
         let explicit_lib = parse_packages(&[make_document(
             "[package]\nname='explicit'\nversion='1.0.0'\nedition='2021'\nautolib=false\n\n[lib]\npath='src/lib.rs'\n",
@@ -1559,11 +1732,19 @@ mod tests {
         let rlib = parse_packages(&[make_document(
             "[package]\nname='rlib'\nversion='1.0.0'\n\n[lib]\npath='src/lib.rs'\ncrate-type=['rlib']\n",
         )]);
-        assert_eq!(rlib[0].targets[0].kind, "lib");
+        // The kind of the library, beside the binaries that Cargo also finds.
+        let library_kind = |package: &crate::manifest::Package| {
+            let library = package
+                .targets
+                .iter()
+                .find(|target| target.src_path == "src/lib.rs");
+            library.unwrap().kind.clone()
+        };
+        assert_eq!(library_kind(&rlib[0]), "lib");
         let cdylib = parse_packages(&[make_document(
             "[package]\nname='cdylib'\nversion='1.0.0'\n\n[lib]\npath='src/lib.rs'\ncrate-type=['cdylib']\n",
         )]);
-        assert_eq!(cdylib[0].targets[0].kind, "cdylib");
+        assert_eq!(library_kind(&cdylib[0]), "cdylib");
     }
 
     #[test]
@@ -1578,7 +1759,6 @@ mod tests {
             );
             let documents = [root, member];
 
-            assert_eq!(workspace_feature_resolver(&documents), Some(resolver));
             assert!(
                 parse_packages(&documents)
                     .iter()
@@ -1595,11 +1775,10 @@ mod tests {
             ))];
 
             assert_eq!(
-                workspace_feature_resolver(&documents),
-                Some(resolver),
+                parse_packages(&documents)[0].feature_resolver,
+                resolver,
                 "edition {edition}"
             );
-            assert_eq!(parse_packages(&documents)[0].feature_resolver, resolver);
         }
     }
 
@@ -1612,7 +1791,6 @@ mod tests {
             )
         };
         let default_documents = [document("[workspace]\nmembers = ['member']\n"), member()];
-        assert_eq!(workspace_feature_resolver(&default_documents), Some(1));
         assert_eq!(parse_packages(&default_documents)[0].feature_resolver, 1);
 
         for resolver in 1..=3 {
@@ -1623,7 +1801,6 @@ mod tests {
                 member(),
             ];
 
-            assert_eq!(workspace_feature_resolver(&documents), Some(resolver));
             assert_eq!(parse_packages(&documents)[0].feature_resolver, resolver);
         }
     }
@@ -1633,6 +1810,15 @@ mod tests {
         assert!(wildcard_match("crates/*", "crates/member"));
         assert!(!wildcard_match("crates/*", "crates/group/member"));
         assert!(wildcard_match("crates/**", "crates/group/member"));
+        assert!(wildcard_match("crates/**/*", "crates/member"));
+        assert!(wildcard_match("crates/**/*", "crates/group/member"));
+        assert!(!wildcard_match("crates/**/member", "crates/other"));
+        assert!(wildcard_match("crates/[a-m]*", "crates/app"));
+        assert!(!wildcard_match("crates/[a-m]*", "crates/tool"));
+        assert!(wildcard_match("crates/[!a-m]*", "crates/tool"));
+        assert!(!wildcard_match("crates[!a]app", "crates/app"));
+        assert!(wildcard_match("crates/[]x]", "crates/]"));
+        assert!(wildcard_match("crates/[a", "crates/[a"));
     }
 
     #[test]

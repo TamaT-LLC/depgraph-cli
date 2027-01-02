@@ -321,6 +321,23 @@ pub enum PolicyRuleKind {
     RuntimeBoundary,
 }
 
+impl PolicyRuleKind {
+    /// Whether a rule of this kind reads the snapshot that the evaluated one is
+    /// compared with. The others never see it.
+    pub(crate) const fn compares_snapshots(&self) -> bool {
+        match self {
+            Self::PublicApiChange => true,
+            Self::LayerBoundary
+            | Self::ForbiddenDependency
+            | Self::Cycle
+            | Self::DependencyDepth
+            | Self::FanIn
+            | Self::FanOut
+            | Self::RuntimeBoundary => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicySeverity {

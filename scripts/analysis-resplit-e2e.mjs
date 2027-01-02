@@ -86,12 +86,18 @@ function scan(store, target = root) {
 function graph(store, scanId) {
   const db = new DatabaseSync(store, { readOnly: true });
   try {
+    // A scan that repeats a snapshot has the rows of the scan that stored it.
+    const { scan_id: storedScanId } = db.prepare(`
+      SELECT s.scan_id FROM completed_snapshots s
+      JOIN snapshot_sources o ON o.snapshot_id = s.id
+      WHERE o.source_kind = 'scan' AND o.source_attempt_id = ?
+    `).get(scanId);
     const result = {};
     for (const table of ["nodes", "edges", "sites"]) {
-      result[table] = db.prepare(`SELECT raw_json FROM ${table} WHERE scan_id = ? ORDER BY id`).all(scanId).map(row => JSON.parse(row.raw_json));
+      result[table] = db.prepare(`SELECT raw_json FROM ${table} WHERE scan_id = ? ORDER BY id`).all(storedScanId).map(row => JSON.parse(row.raw_json));
     }
-    result.evidence = db.prepare("SELECT owner_type, owner_id, ordinal, raw_json FROM evidence WHERE scan_id = ? ORDER BY owner_type, owner_id, ordinal").all(scanId);
-    result.coverage = JSON.parse(db.prepare("SELECT json FROM coverage WHERE scan_id = ?").get(scanId).json);
+    result.evidence = db.prepare("SELECT owner_type, owner_id, ordinal, raw_json FROM evidence WHERE scan_id = ? ORDER BY owner_type, owner_id, ordinal").all(storedScanId);
+    result.coverage = JSON.parse(db.prepare("SELECT json FROM coverage WHERE scan_id = ?").get(storedScanId).json);
     return result;
   } finally { db.close(); }
 }

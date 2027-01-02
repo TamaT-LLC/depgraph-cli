@@ -226,22 +226,28 @@ impl DepgraphService {
 
     /// 呼び出し元が許可していれば、build の対象は基準のスキャンの root の配下で
     /// もよい。モノレポの root をスキャンした Store で、各パッケージを build できる。
-    /// それ以外は、サービスの root に固定する。
+    /// それ以外は、サービスの root に固定する。返り値は、基準のスキャンの root から
+    /// 見た build の対象のパス（`/` 区切り）で、同じ root なら空になる。
     pub(crate) fn bind_build_base(
         &self,
         store: &mut depgraph_store::Store,
         base_scan_id: Option<&str>,
-    ) -> DepgraphServiceResult<()> {
+    ) -> DepgraphServiceResult<String> {
         if self.config().enclosing_build_base()
             && let Some(scan_id) = base_scan_id
             && self.config().repository_root_seal().matches_live_root()
-            && store
+            && let Some(relative) = store
                 .try_restrict_to_enclosing_scan_root(scan_id, self.config().canonical_root())
                 .map_err(DepgraphServiceError::store_operation)?
         {
-            return Ok(());
+            return Ok(relative
+                .iter()
+                .map(|component| component.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"));
         }
-        self.bind_snapshot_root(store)
+        self.bind_snapshot_root(store)?;
+        Ok(String::new())
     }
 
     pub(crate) fn open_snapshot_store(

@@ -30,7 +30,12 @@ use crate::{
         fingerprint_adapters_with, fingerprint_scan_inputs, fingerprint_toolchains_with,
         prepare_scan_cache_with, verify_inputs_against_preflight_witness,
     },
+    go_dependency_witness::{
+        GoDependencyWitness, compute_go_dependency_witness, compute_go_module_witness,
+    },
+    go_module_cache::GoModuleCache,
     repository_inventory::build_repository_file_inventory,
+    rust_unit_inputs::{current_rust_input_digest, is_rust_input_digest},
     scan::ScanCacheMode,
     worker::{
         AdapterKind, WorkerSpec, probe_worker_version_with_cancellation_and_memo,
@@ -169,12 +174,26 @@ fn shared_metadata_digest(
     (!shared.is_empty()).then(|| format!("{:x}", Sha256::digest(json!(shared).to_string())))
 }
 
-fn bind_shared_metadata(input_digest: String, shared_digest: Option<&str>) -> String {
-    let Some(shared) = shared_digest else {
-        return input_digest;
-    };
-    let payload = format!("analysis-shared-metadata-v1\0{input_digest}\0{shared}");
-    format!("{:x}", Sha256::digest(payload))
+/// The part of a key that holds the external Go modules a unit is loaded with.
+const GO_MODULES_PART: &str = "go-modules";
+
+fn bind_go_modules(context_fingerprint: &str, modules: Option<&str>) -> String {
+    bind_part("analysis-go-modules-v1", context_fingerprint, modules)
+}
+
+fn bind_shared_metadata(input_digest: &str, shared_digest: Option<&str>) -> String {
+    bind_part("analysis-shared-metadata-v1", input_digest, shared_digest)
+}
+
+/// An input digest that holds one more part, or the same one without the part.
+fn bind_part(contract: &str, input_digest: &str, part: Option<&str>) -> String {
+    part.map_or_else(
+        || input_digest.to_owned(),
+        |part| {
+            let payload = format!("{contract}\0{input_digest}\0{part}");
+            format!("{:x}", Sha256::digest(payload))
+        },
+    )
 }
 
 /// Every work item of one source-batch adapter under `split_plan`, with the
@@ -215,9 +234,16 @@ fn source_batch_work_items(
                     stage.as_str(),
                     request["chunk_id"].as_str().unwrap_or_default()
                 );
+                // Parsing reads no external module.
+                let go_modules = batch_context
+                    .go_modules
+                    .as_deref()
+                    .filter(|_| stage != AnalysisStage::Syntax);
                 let input_digest =
                     if stage == AnalysisStage::Syntax || batch_context.semantic_reusable {
-                        request["context_fingerprint"].as_str().map(str::to_owned)
+                        request["context_fingerprint"]
+                            .as_str()
+                            .map(|context| bind_go_modules(context, go_modules))
                     } else {
                         None
                     };
@@ -233,8 +259,7 @@ fn source_batch_work_items(
                         .map(|(input, execution)| UnitCheckpointKey {
                             unit_id: unit_id.clone(),
                             input_digest: bind_shared_metadata(
-                                read_witness
-                                    .map_or(input, |witness| witness.neutral_context.clone()),
+                                read_witness.map_or(&input, |witness| &witness.neutral_context),
                                 shared_digest.as_deref(),
                             ),
                             execution_digest: execution.to_owned(),
@@ -269,6 +294,9 @@ fn source_batch_work_items(
                 let mut key_parts = unit.checkpoint_parts.0.clone();
                 key_parts
                     .extend(shared_digest.map(|digest| ("shared-metadata".to_owned(), digest)));
+                key_parts.extend(
+                    go_modules.map(|modules| (GO_MODULES_PART.to_owned(), modules.to_owned())),
+                );
                 work.push((
                     execution_unit_id,
                     AnalysisWorkItem {
@@ -295,6 +323,8 @@ pub(crate) struct AnalysisInputProof {
     expected_content_digest: String,
     preflight_witness: Option<PreflightInventorySnapshot>,
     preflight_reuse_valid: OnceLock<bool>,
+    /// The external modules the keys of Go units were derived from.
+    module_cache: OnceLock<GoModuleCache>,
 }
 
 impl AnalysisInputProof {
@@ -311,11 +341,26 @@ impl AnalysisInputProof {
             expected_content_digest,
             preflight_witness,
             preflight_reuse_valid: OnceLock::new(),
+            module_cache: OnceLock::new(),
         }
     }
 
     pub(crate) fn expected_content_digest(&self) -> &str {
         &self.expected_content_digest
+    }
+
+    fn matches(
+        &self,
+        root: &Path,
+        store_path: Option<&Path>,
+        validation: AnalysisInputValidation,
+    ) -> bool {
+        match validation {
+            AnalysisInputValidation::Reuse => self.matches_before_reuse(root, store_path),
+            AnalysisInputValidation::CheckpointWrite => {
+                self.matches_checkpoint_write(root, store_path)
+            }
+        }
     }
 
     /// Validate the repository content once before any checkpoint can be
@@ -333,6 +378,25 @@ impl AnalysisInputProof {
     pub(crate) fn matches_postflight(&self, root: &Path, store_path: Option<&Path>) -> bool {
         fingerprint_scan_inputs(root, store_path)
             .is_ok_and(|digest| digest == self.expected_content_digest)
+    }
+
+    /// Whether the external modules still are what the key of a Go unit says.
+    /// The repository's content can't tell: the module cache is outside of it.
+    fn matches_go_modules(&self, modules: &str, validation: AnalysisInputValidation) -> bool {
+        self.module_cache
+            .get()
+            .is_some_and(|module_cache| match validation {
+                AnalysisInputValidation::Reuse => module_cache.held_lately(modules),
+                AnalysisInputValidation::CheckpointWrite => module_cache.still_holds(modules),
+            })
+    }
+
+    /// Whether the external modules still are what the results that were used
+    /// again were made from. Checked before the scan is published.
+    pub(crate) fn reused_go_modules_still_match(&self) -> bool {
+        self.module_cache
+            .get()
+            .is_none_or(GoModuleCache::reused_still_hold)
     }
 
     /// Validate a newly produced checkpoint against a fresh repository
@@ -463,12 +527,21 @@ pub(crate) async fn prepare_analysis_schedule(
                 }
                 input_proof.is_some()
             };
+        let rust_inputs = (adapter == AdapterKind::Rust
+            && context.cache_mode == ScanCacheMode::Enabled)
+            .then(|| {
+                let known = preflight_inventory.as_ref();
+                current_rust_input_digest(context.root, store_path, known)
+            })
+            .flatten();
         // Source batches use their context fingerprint and execution digest,
-        // never this whole-repository cache key. Preparing it would hash the
-        // runtime and probe its version again for no reusable result. Keep the
-        // per-unit execution/input checks and the scan's postflight proof.
+        // and the Rust unit its own inputs, never this whole-repository cache
+        // key. Preparing it would hash the runtime and probe its version again
+        // for no reusable result. Keep the per-unit execution/input checks and
+        // the scan's postflight proof.
         let cache = if context.cache_mode == ScanCacheMode::Enabled
             && !(supports_units && supports_batches)
+            && rust_inputs.is_none()
         {
             match prepare_scan_cache_with(
                 context.tool_fingerprints,
@@ -494,19 +567,22 @@ pub(crate) async fn prepare_analysis_schedule(
         let execution_digest = execution_digest(context, &spec, profile_plan_id);
         if !supports_units {
             let unit_id = format!("{}:repository", adapter.name());
-            let checkpoint_key = cache
-                .as_ref()
-                .and_then(|plan| plan.semantic.as_ref())
-                .zip(execution_digest.as_ref())
-                .map(|(cache, execution)| UnitCheckpointKey {
-                    unit_id: unit_id.clone(),
-                    input_digest: cache.key.clone(),
-                    execution_digest: execution.clone(),
-                    root_digest: root_digest(context.root),
-                    reference_digest: None,
-                    lockfile_digest: None,
-                    declaration_digest: None,
-                });
+            let input_digest = rust_inputs.or_else(|| {
+                let semantic = cache.as_ref()?.semantic.as_ref()?;
+                Some(semantic.key.clone())
+            });
+            let checkpoint_key =
+                input_digest
+                    .zip(execution_digest.as_ref())
+                    .map(|(input_digest, execution)| UnitCheckpointKey {
+                        unit_id: unit_id.clone(),
+                        input_digest,
+                        execution_digest: execution.clone(),
+                        root_digest: root_digest(context.root),
+                        reference_digest: None,
+                        lockfile_digest: None,
+                        declaration_digest: None,
+                    });
             work.push(AnalysisWorkItem {
                 read_witness: None,
                 key_parts: BTreeMap::new(),
@@ -541,6 +617,13 @@ pub(crate) async fn prepare_analysis_schedule(
             let file_cache = batch_file_cache
                 .as_mut()
                 .expect("batch file cache initialized");
+            // Without an execution digest, no unit gets a key.
+            if adapter == AdapterKind::Go
+                && context.cache_mode == ScanCacheMode::Enabled
+                && execution_digest.is_some()
+            {
+                file_cache.module_cache = Some(GoModuleCache::of_worker(context.root));
+            }
             let adapter_kind = analysis_adapter(adapter);
             let owner_index = UnitOwnerIndex::new(plan, adapter_kind);
             let mut auxiliary_by_unit =
@@ -786,6 +869,10 @@ pub(crate) async fn prepare_analysis_schedule(
             resplit.refinement_cache = Some((cache, key));
         }
     }
+    let module_cache = batch_file_cache.and_then(|files| files.module_cache);
+    if let (Some(proof), Some(module_cache)) = (&input_proof, module_cache) {
+        proof.module_cache.get_or_init(|| module_cache);
+    }
     Ok(AnalysisSchedule {
         plan,
         plan_matches_preflight_inventory,
@@ -811,6 +898,9 @@ struct SourceBatchContext {
     /// Web only: what a checkpoint key binding the worker's reads holds.
     read_witness: Option<BatchReadWitness>,
     semantic_reusable: bool,
+    /// Go only: the external modules in the module cache, when it takes them
+    /// to prove the typed and semantic inputs.
+    go_modules: Option<String>,
     // The fingerprint includes manifests and other inputs, but worker
     // context_paths contains source files only. Keep this source-only closure
     // separately so workers can resolve imports owned by another unit without
@@ -955,29 +1045,41 @@ fn prepare_source_batch_context_indexed(
         read_witness,
     } = batch_context_fingerprint_indexed(plan, unit, inventory, owner_index, file_cache)?;
     // Compiler inputs outside the repository need their own content proof.
-    // Go's conservative witness permits local/workspace/vendor dependencies
-    // and declines reuse for unproved module-cache inputs. Web's compiler host
+    // Go's conservative witness permits local and workspace dependencies
+    // and declines reuse for unproved module-cache inputs. Those are proved
+    // by their bytes, for the unit's own closure: no other module takes part
+    // in its load, whether it can be proved or not.
+    // Web's compiler host
     // resolves from the repository inventory and its bundled standard library.
-    let (context_fingerprint, semantic_reusable) = if unit.adapter.as_str() == "go" {
-        let witness = crate::go_dependency_witness::compute_go_dependency_witness(
-            root,
-            &dependency_witness_paths,
-        );
+    let (context_fingerprint, semantic_reusable, go_modules) = if unit.adapter.as_str() == "go" {
+        let witness = compute_go_dependency_witness(root, &dependency_witness_paths);
         let payload = serde_json::to_vec(&json!({
             "contract":"analysis-go-context-v1", "context":context_fingerprint,
             "dependencies":witness.fingerprint(),
         }))?;
+        let go_modules = file_cache
+            .module_cache
+            .as_mut()
+            .filter(|_| !witness.is_cacheable() && !has_go_workspace(root))
+            .map(|modules| {
+                let paths = go_module_witness_paths(unit, inventory, owner_index);
+                compute_go_module_witness(root, &paths, modules)
+            })
+            .filter(GoDependencyWitness::is_cacheable)
+            .map(|witness| witness.fingerprint().to_owned());
         (
             format!("{:x}", Sha256::digest(payload)),
-            witness.is_cacheable(),
+            witness.is_cacheable() || go_modules.is_some(),
+            go_modules,
         )
     } else {
-        (context_fingerprint, true)
+        (context_fingerprint, true, None)
     };
     Ok(SourceBatchContext {
         context_fingerprint,
         read_witness,
         semantic_reusable,
+        go_modules,
         source_context_paths,
         auxiliary_paths,
     })
@@ -1058,7 +1160,7 @@ fn is_web_framework_config_path(path: &str) -> bool {
     matches!(
         web_config_stem(path),
         Some("next" | "astro" | "vite" | "tanstack" | "router")
-    )
+    ) || path.rsplit('/').next() == Some("tsr.config.json")
 }
 
 /// Configs that can also declare virtual routes, which are semantic output.
@@ -1069,7 +1171,11 @@ fn is_web_route_config_path(path: &str) -> bool {
 fn web_config_stem(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, extension) = name.rsplit_once(".config.")?;
-    matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs").then_some(stem)
+    matches!(
+        extension,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts"
+    )
+    .then_some(stem)
 }
 
 fn source_batch_auxiliary_paths(
@@ -1090,12 +1196,38 @@ fn source_batch_auxiliary_paths(
     // Static virtual-route declarations belong to semantic output. Assign
     // their already-fingerprinted config witnesses to the first semantic
     // batch as well; other auxiliary dependencies remain syntax-owned.
+    web_route_config_paths(context).cloned().collect()
+}
+
+fn web_route_config_paths(context: &SourceBatchContext) -> impl Iterator<Item = &String> {
     context
         .auxiliary_paths
         .iter()
         .filter(|path| is_web_route_config_path(path))
-        .cloned()
-        .collect()
+}
+
+/// The files a batch may read without emitting them. The Go typed stage
+/// currently receives its own sources; the loader scope in `split` describes
+/// the module the worker actually loads. Every Web batch also receives the
+/// route configs that one of them emits, because only batches that compiled the
+/// same project can be joined. A unit without sources keeps an empty context.
+fn source_batch_context_paths(
+    unit: &AnalysisUnit,
+    stage: AnalysisStage,
+    context: &SourceBatchContext,
+) -> Vec<String> {
+    match (unit.adapter, stage) {
+        (AnalysisAdapter::Web, _) if !unit.source_paths.is_empty() => {
+            let mut paths = context.source_context_paths.clone();
+            paths.extend(web_route_config_paths(context).cloned());
+            paths.sort();
+            paths.dedup();
+            paths
+        }
+        (AnalysisAdapter::Go, AnalysisStage::Typed) => unit.source_paths.clone(),
+        (AnalysisAdapter::Go | AnalysisAdapter::Web, _) => context.source_context_paths.clone(),
+        _ => unit.source_paths.clone(),
+    }
 }
 
 /// Turn the execution units the split plan decided for one logical unit and
@@ -1112,6 +1244,7 @@ fn source_batch_requests_for_stage(
     loader_scope_negotiated: bool,
 ) -> Vec<(String, serde_json::Value)> {
     let stage_name = stage.as_str();
+    let context_paths = source_batch_context_paths(unit, stage, context);
     split_plan
         .execution_units_for(&unit.id, stage)
         .into_iter()
@@ -1121,16 +1254,6 @@ fn source_batch_requests_for_stage(
                 "analysis-chunk",
                 &json!({"contract":SOURCE_BATCH_CONTRACT,"unit":unit.id,"stage":stage_name,"paths":paths}),
             );
-            // The Go typed stage currently receives its own sources as the
-            // context; the loader scope in `split` describes the module the
-            // worker actually loads.
-            let context_paths = if matches!(unit.adapter, AnalysisAdapter::Go | AnalysisAdapter::Web)
-                && !(unit.adapter == AnalysisAdapter::Go && stage == AnalysisStage::Typed)
-            {
-                &context.source_context_paths
-            } else {
-                &unit.source_paths
-            };
             let index = execution_unit.batch_index;
             let mut request = json!({
                 "contract_version":SOURCE_BATCH_CONTRACT,"unit_id":unit.id,"adapter":unit.adapter.as_str(),
@@ -1256,6 +1379,8 @@ struct BatchFileDigestCache {
     store_shm: Option<OsString>,
     digests: HashMap<String, Option<[u8; 32]>>,
     buffer: Vec<u8>,
+    /// Absent when no checkpoint can use a proof of the external Go modules.
+    module_cache: Option<GoModuleCache>,
 }
 
 impl BatchFileDigestCache {
@@ -1302,6 +1427,7 @@ impl BatchFileDigestCache {
             store_shm,
             digests,
             buffer: Vec::new(),
+            module_cache: None,
         })
     }
 
@@ -1351,22 +1477,11 @@ impl BatchFileDigestCache {
     }
 }
 
-/// Bind syntax reuse to the logical unit and its dependency context, including
-/// assembly, embedded assets and unclassified inputs. An unrelated module can
-/// change without discarding an otherwise valid unit checkpoint.
-fn batch_context_fingerprint_indexed(
-    plan: &AnalysisPlan,
-    unit: &AnalysisUnit,
-    inventory: &[String],
-    owner_index: &UnitOwnerIndex<'_>,
-    file_cache: &mut BatchFileDigestCache,
-) -> Result<BatchContextFingerprint> {
-    // Keep the worker's compiler context separate from the conservative
-    // fingerprint context. An unknown dependency invalidates every same
-    // adapter checkpoint, but it does not prove that every same-adapter
-    // module belongs in the worker's local module closure. Passing that
-    // conservative superset as Go context_paths makes the worker reject the
-    // request before it can emit the owned source graph.
+/// The unit, its local dependencies, and the units around their roots.
+fn worker_closure_ids<'a>(
+    unit: &'a AnalysisUnit,
+    owner_index: &UnitOwnerIndex<'a>,
+) -> BTreeSet<&'a str> {
     let mut worker_ids = BTreeSet::from([unit.id.as_str()]);
     let mut pending = crate::analysis_plan::input_dependency_ids(unit)
         .map(String::as_str)
@@ -1386,6 +1501,56 @@ fn batch_context_fingerprint_indexed(
         .map(|owner| owner.id.as_str())
         .collect::<Vec<_>>();
     worker_ids.extend(owned_contexts);
+    worker_ids
+}
+
+/// The manifests that decide which external modules a Go unit is loaded with:
+/// those of its closure. The worker loads with `-mod=readonly`, so files in
+/// `vendor` directories take no part.
+fn go_module_witness_paths(
+    unit: &AnalysisUnit,
+    inventory: &[String],
+    owner_index: &UnitOwnerIndex<'_>,
+) -> Vec<String> {
+    let closure = worker_closure_ids(unit, owner_index);
+    inventory
+        .iter()
+        .filter(|path| {
+            matches!(path.rsplit('/').next(), Some("go.mod" | "go.sum"))
+                && !path.split('/').any(|part| part == "vendor")
+                && (unit.manifest_paths.binary_search(path).is_ok()
+                    || unit.config_paths.binary_search(path).is_ok()
+                    || (owner_index.owner(path))
+                        .is_some_and(|owner| closure.contains(owner.id.as_str())))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether the worker may load modules of `root` as a Go workspace. Go also
+/// loads modules there that no checksum file lists, so nothing names all that
+/// it may read. The worker finds the file whether the inventory has it or not.
+fn has_go_workspace(root: &Path) -> bool {
+    !matches!(root.join("go.work").try_exists(), Ok(false))
+}
+
+/// Bind syntax reuse to the logical unit and its dependency context, including
+/// assembly, embedded assets and unclassified inputs. An unrelated module can
+/// change without discarding an otherwise valid unit checkpoint.
+fn batch_context_fingerprint_indexed(
+    plan: &AnalysisPlan,
+    unit: &AnalysisUnit,
+    inventory: &[String],
+    owner_index: &UnitOwnerIndex<'_>,
+    file_cache: &mut BatchFileDigestCache,
+) -> Result<BatchContextFingerprint> {
+    // Keep the worker's compiler context separate from the conservative
+    // fingerprint context. An unknown dependency invalidates every same
+    // adapter checkpoint, but it does not prove that every same-adapter
+    // module belongs in the worker's local module closure. Passing that
+    // conservative superset as Go context_paths makes the worker reject the
+    // request before it can emit the owned source graph.
+    let worker_ids = worker_closure_ids(unit, owner_index);
     let mut fingerprint_ids = worker_ids.clone();
     if unit.unknown_dependencies {
         fingerprint_ids.extend(
@@ -1586,20 +1751,18 @@ fn validate_work_inputs_with_execution_digest(
         // during execution, while keys remain selective across separate scans.
         // A key binding the worker's reads holds the witness-neutral digest
         // the schedule derived next to the request's context fingerprint.
+        let go_modules = item.key_parts.get(GO_MODULES_PART).map(String::as_str);
         let request_matches = item.read_witness.is_some()
             || item
                 .request
                 .as_ref()
                 .and_then(|request| request["context_fingerprint"].as_str())
-                == Some(key.input_digest.as_str());
+                .is_some_and(|context| bind_go_modules(context, go_modules) == key.input_digest);
         return request_matches
-            && input_proof.is_some_and(|proof| match validation {
-                AnalysisInputValidation::Reuse => {
-                    proof.matches_before_reuse(context.root, store_path)
-                }
-                AnalysisInputValidation::CheckpointWrite => {
-                    proof.matches_checkpoint_write(context.root, store_path)
-                }
+            && input_proof.is_some_and(|proof| {
+                proof.matches(context.root, store_path, validation)
+                    && go_modules
+                        .is_none_or(|modules| proof.matches_go_modules(modules, validation))
             });
     }
     if item.spec.adapter == AdapterKind::Go
@@ -1612,15 +1775,7 @@ fn validate_work_inputs_with_execution_digest(
         let Some(input_proof) = input_proof else {
             return false;
         };
-        let input_matches = match validation {
-            AnalysisInputValidation::Reuse => {
-                input_proof.matches_before_reuse(context.root, store_path)
-            }
-            AnalysisInputValidation::CheckpointWrite => {
-                input_proof.matches_checkpoint_write(context.root, store_path)
-            }
-        };
-        if !input_matches {
+        if !input_proof.matches(context.root, store_path, validation) {
             return false;
         }
         let Some(unit_id) = item
@@ -1638,6 +1793,18 @@ fn validate_work_inputs_with_execution_digest(
                 ) == key.input_digest
             })
         });
+    }
+    if is_rust_input_digest(&key.input_digest) {
+        // While the repository is still the one of the preflight, its files
+        // need not be read again.
+        let known = input_proof.and_then(|proof| {
+            let inventory = proof.preflight_witness.as_ref()?;
+            proof
+                .matches(context.root, store_path, validation)
+                .then_some(inventory)
+        });
+        let observed = current_rust_input_digest(context.root, store_path, known);
+        return observed.as_ref() == Some(&key.input_digest);
     }
     matches!(
         prepare_scan_cache_with(
@@ -1760,6 +1927,10 @@ mod tests {
                 .unwrap()
                 .contains(&json!("vite.config.ts"))
         }));
+        // Only batches that compiled the same project can be joined.
+        assert!(syntax.iter().chain(&semantic).all(|request| {
+            request["context_paths"] == json!(["a.ts", "b.ts", "c.ts", "vite.config.ts"])
+        }));
         Ok(())
     }
 
@@ -1791,6 +1962,8 @@ mod tests {
                 r#"{"extends":"../../tsconfig.base.json"}"#,
             ),
             ("packages/b/astro.config.ts", "export default {};\n"),
+            ("packages/b/vite.config.mts", "export default {};\n"),
+            ("packages/b/tsr.config.json", "{}"),
             ("packages/b/src/index.ts", "export const b = 1;\n"),
         ] {
             let path = root.join(path);
@@ -1824,6 +1997,8 @@ mod tests {
             ("packages/a/next.config.mjs", "packages/a"),
             ("packages/a/tsconfig.json", "packages/a"),
             ("packages/b/astro.config.ts", "packages/b"),
+            ("packages/b/vite.config.mts", "packages/b"),
+            ("packages/b/tsr.config.json", "packages/b"),
             ("packages/b/tsconfig.json", "packages/b"),
         ] {
             assert_eq!(owner_of(path), [owner], "{path}");
@@ -1835,7 +2010,13 @@ mod tests {
         ] {
             assert_eq!(owner_of(path).len(), 1, "{path}: {syntax:?}");
         }
-        assert_eq!(assigned("semantic")?, []);
+        assert_eq!(
+            assigned("semantic")?,
+            [(
+                "packages/b/vite.config.mts".to_owned(),
+                "packages/b".to_owned()
+            )]
+        );
         Ok(())
     }
 
@@ -2027,6 +2208,176 @@ mod tests {
         )?;
         assert!(!context()?.semantic_reusable);
         Ok(())
+    }
+
+    fn go_context(
+        root: &Path,
+        unit: &str,
+        module_cache: Option<&Path>,
+    ) -> Result<SourceBatchContext> {
+        let plan = plan_analysis_units(root, &crate::Config::default(), None)?;
+        let unit = plan
+            .executable_units()
+            .into_iter()
+            .find(|candidate| candidate.unit_root == unit)
+            .unwrap();
+        let inventory = build_repository_file_inventory(root)?.paths;
+        let mut files = BatchFileDigestCache::new(root, None, None)?;
+        files.module_cache = module_cache.map(GoModuleCache::at);
+        let owners = UnitOwnerIndex::new(&plan, unit.adapter);
+        prepare_source_batch_context_indexed(
+            root,
+            &plan,
+            unit,
+            &inventory,
+            &owners,
+            &mut files,
+            Vec::new(),
+        )
+    }
+
+    /// A module `example.test/<name>` that imports and requires `dependency`,
+    /// with the checksums of the one that tests install.
+    fn write_go_module(root: &Path, name: &str, dependency: &str) -> Result<()> {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(
+            directory.join("go.mod"),
+            format!("module example.test/{name}\n\ngo 1.26\nrequire {dependency} v1.0.0\n"),
+        )?;
+        std::fs::write(
+            directory.join("file.go"),
+            format!("package {name}\n\nimport _ \"{dependency}\"\n"),
+        )?;
+        std::fs::write(
+            directory.join("go.sum"),
+            crate::go_module_cache::tests::go_sum(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_modules_prove_a_unit_beside_one_that_nothing_proves() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = temp.path();
+        write_go_module(root, "app", "example.test/Dep")?;
+        write_go_module(root, "other", "example.test/missing")?;
+
+        let unread = go_context(root, "app", None)?;
+        assert!(!unread.semantic_reusable);
+        let absent = go_context(root, "app", Some(cache.path()))?;
+        assert!(!absent.semantic_reusable);
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let proved = go_context(root, "app", Some(cache.path()))?;
+        assert!(proved.semantic_reusable);
+        assert!(proved.go_modules.is_some());
+        // Requests, syntax keys and output hold the context, not the proof.
+        for other in [&unread, &absent] {
+            assert_eq!(other.go_modules, None);
+            assert_eq!(other.context_fingerprint, proved.context_fingerprint);
+        }
+        assert!(!go_context(root, "app", None)?.semantic_reusable);
+        assert!(!go_context(root, "other", Some(cache.path()))?.semantic_reusable);
+
+        // The worker loads with `-mod=readonly`, which leaves `vendor` out.
+        std::fs::create_dir_all(root.join("app/vendor"))?;
+        std::fs::write(
+            root.join("app/vendor/modules.txt"),
+            "# example.test/Dep v1.0.0\n## explicit\nexample.test/Dep\n",
+        )?;
+        assert!(
+            go_context(root, "app", Some(cache.path()))?
+                .go_modules
+                .is_some()
+        );
+
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        assert!(!go_context(root, "app", Some(cache.path()))?.semantic_reusable);
+        Ok(())
+    }
+
+    /// In a workspace Go also loads modules without a checksum of their source.
+    #[test]
+    fn cached_modules_prove_nothing_beside_a_go_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = temp.path();
+        crate::go_module_cache::tests::install_module(cache.path());
+        write_go_module(root, "member", "example.test/Dep")?;
+        let context = || go_context(root, "member", Some(cache.path()));
+        assert!(context()?.go_modules.is_some());
+        // The worker reads the file even if the inventory leaves it out.
+        for ignored in ["", "go.work\n"] {
+            std::fs::write(root.join(".gitignore"), ignored)?;
+            std::fs::write(root.join("go.work"), "go 1.26\n\nuse \"./member\"\n")?;
+            let beside = context()?;
+            assert_eq!(beside.go_modules, None, "{ignored:?}");
+            assert!(!beside.semantic_reusable, "{ignored:?}");
+            std::fs::remove_file(root.join("go.work"))?;
+            assert!(context()?.go_modules.is_some(), "{ignored:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_that_changes_after_the_plan_stops_reuse_and_storing() -> Result<()> {
+        use AnalysisInputValidation::{CheckpointWrite, Reuse};
+        let cache = tempfile::tempdir()?;
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let listed = crate::go_module_cache::tests::listed();
+        let proof = || {
+            let mut modules = GoModuleCache::at(cache.path());
+            modules.states(&listed);
+            modules.note_witness("modules", &listed);
+            let proof = AnalysisInputProof::new(String::new());
+            proof.module_cache.get_or_init(|| modules);
+            proof
+        };
+        let [reused, stored] = [proof(), proof()];
+        // The next result to store is checked however late the last check was.
+        assert!(stored.matches_go_modules("modules", Reuse));
+        assert!(stored.matches_go_modules("modules", CheckpointWrite));
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        assert!(!stored.matches_go_modules("modules", CheckpointWrite));
+        assert!(!reused.matches_go_modules("modules", Reuse));
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_that_changes_after_a_result_was_reused_is_noticed() -> Result<()> {
+        use AnalysisInputValidation::Reuse;
+        let cache = tempfile::tempdir()?;
+        let source = crate::go_module_cache::tests::install_module(cache.path());
+        let listed = crate::go_module_cache::tests::listed();
+        let mut modules = GoModuleCache::at(cache.path());
+        modules.states(&listed);
+        modules.note_witness("modules", &listed);
+        let proof = AnalysisInputProof::new(String::new());
+        assert!(proof.reused_go_modules_still_match());
+        proof.module_cache.get_or_init(|| modules);
+        assert!(proof.matches_go_modules("modules", Reuse));
+        assert!(proof.reused_go_modules_still_match());
+        std::fs::write(source.join("dep.go"), "package dep // edited\n")?;
+        // The next reuse may share the check of the first. The scan is not
+        // published with either.
+        let _ = proof.matches_go_modules("modules", Reuse);
+        assert!(!proof.reused_go_modules_still_match());
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_with_go_modules_differs_from_one_without_them() {
+        assert_eq!(bind_go_modules("context", None), "context");
+        let bound = bind_go_modules("context", Some("a"));
+        for other in [
+            "context".to_owned(),
+            bind_go_modules("context", Some("b")),
+            bind_go_modules("other", Some("a")),
+            bind_shared_metadata("context", Some("a")),
+        ] {
+            assert_ne!(bound, other);
+        }
     }
 
     /// Issue #538: without a root go.work or a local replace, a sibling module

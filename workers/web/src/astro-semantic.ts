@@ -115,6 +115,8 @@ export interface AstroSemanticInput {
   dependencies: TypeScriptRawDependencyDelta;
   definitionNode(key: string): GraphNode | null;
   fileNode(relativePath: string): GraphNode | null;
+  /** Only a covered file can be evidence. Another analysis unit or source batch can cover the file instead. */
+  isFileCovered(relativePath: string): boolean;
   owner(entry: RouteEntry): PackageRecord;
   ownerForPath(relativePath: string): PackageRecord;
   resolveImport(relativePath: string, dependency: RawDependency): Promise<Resolution>;
@@ -621,14 +623,18 @@ function directiveFor(node: AstroComponentNode): { directive: AstroDirective | n
   };
 }
 
+function distinctNodes(nodes: readonly GraphNode[]): GraphNode[] {
+  return [...new Map(nodes.map((node) => [node.id, node])).values()]
+    .sort((left, right) => compareUtf8(left.id, right.id));
+}
+
 function hasKnownTargets(tag: ResolvedTag | null): tag is ResolvedTag {
   return tag?.status === "resolved" || tag?.status === "candidates";
 }
 
 /** What a frontmatter value leads to when it is one of several components. */
 function closedFlow(tags: readonly ResolvedTag[]): Omit<ResolvedTag, "properties"> {
-  const targets = [...new Map(tags.flatMap((tag) => tag.targets).map((target) => [target.id, target])).values()]
-    .sort((left, right) => compareUtf8(left.id, right.id));
+  const targets = distinctNodes(tags.flatMap((tag) => tag.targets));
   // Only an uncertain target has a reason.
   const reasons = tags.flatMap(({ reason }) => reason ?? []);
   if (targets.length === 1 && reasons.length === 0) {
@@ -842,6 +848,19 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     importedName: string,
     environment: string,
   ): Promise<ResolvedTag> => {
+    const properties = {
+      module_specifier: record.moduleSpecifier,
+      imported_name: importedName,
+      local_name: binding.localName,
+    };
+    const unresolved = (reason: string): ResolvedTag => ({
+      status: "unresolved",
+      precision: "heuristic",
+      targets: [input.unknownTarget()],
+      reason,
+      algorithm: null,
+      properties,
+    });
     const resolution = await resolveRecord(relativePath, record);
     if (resolution.status === "external" && resolution.targets.length === 1) {
       return {
@@ -850,13 +869,11 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
         targets: [input.targetNode(resolution.targets[0]!)],
         reason: resolution.reason,
         algorithm: null,
-        properties: {
-          module_specifier: record.moduleSpecifier,
-          imported_name: importedName,
-          local_name: binding.localName,
-        },
+        properties,
       };
     }
+    // Every component needs a `declared_in` edge, whose evidence is its file.
+    const uncoveredReason = "astro_component_file_not_covered";
     const targets: GraphNode[] = [];
     for (const target of resolution.targets) {
       if (target.kind !== "file") continue;
@@ -864,41 +881,28 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       if (targetPath === "") continue;
       const extension = path.posix.extname(targetPath).toLowerCase();
       if (ASTRO_COMPONENT_EXTENSIONS.has(extension)) {
-        if (importedName === "default") targets.push(componentForFile(targetPath, environment));
+        if (importedName !== "default") continue;
+        if (!input.isFileCovered(targetPath)) return unresolved(uncoveredReason);
+        targets.push(componentForFile(targetPath, environment));
         continue;
       }
       if (!ASTRO_SCRIPT_EXTENSIONS.has(extension)) continue;
-      for (const key of exportedDefinitionKeys(targetPath, importedName)) {
+      const keys = exportedDefinitionKeys(targetPath, importedName);
+      // The exports of an uncovered file can be unknown.
+      const declaringPaths = keys.length === 0 ? [targetPath] : keys.map((key) => definitions.get(key)!.relativePath);
+      if (!declaringPaths.every((declaringPath) => input.isFileCovered(declaringPath))) return unresolved(uncoveredReason);
+      for (const key of keys) {
         const component = componentForDefinition(key, environment);
         if (component) targets.push(component);
       }
     }
-    const unique = [...new Map(targets.map((target) => [target.id, target])).values()]
-      .sort((left, right) => compareUtf8(left.id, right.id));
+    const unique = distinctNodes(targets);
     if (unique.length === 0) {
-      return {
-        status: "unresolved",
-        precision: "heuristic",
-        targets: [input.unknownTarget()],
-        reason: resolution.reason ?? "astro_component_export_unresolved",
-        algorithm: null,
-        properties: {
-          module_specifier: record.moduleSpecifier,
-          imported_name: importedName,
-          local_name: binding.localName,
-        },
-      };
+      return unresolved(resolution.reason ?? "astro_component_export_unresolved");
     }
     const status = normalizedStatus(resolution.status, unique.length);
     if (status !== "resolved" && status !== "candidates") {
-      return {
-        status: "unresolved",
-        precision: "heuristic",
-        targets: [input.unknownTarget()],
-        reason: "astro_component_target_set_not_closed",
-        algorithm: null,
-        properties: { module_specifier: record.moduleSpecifier, imported_name: importedName, local_name: binding.localName },
-      };
+      return unresolved("astro_component_target_set_not_closed");
     }
     return {
       status,
@@ -906,11 +910,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       targets: unique,
       reason: status === "candidates" ? resolution.reason ?? "multiple_astro_component_targets" : null,
       algorithm: status === "candidates" ? "astro-static-import-targets-v1" : null,
-      properties: {
-        module_specifier: record.moduleSpecifier,
-        imported_name: importedName,
-        local_name: binding.localName,
-      },
+      properties,
     };
   };
 

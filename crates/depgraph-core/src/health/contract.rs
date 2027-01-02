@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use super::hotspot::HotspotFindingScores;
 
 pub const HEALTH_FINDING_CONTRACT_VERSION: &str = "depgraph-health-finding-v1";
-pub const HEALTH_ANALYZER_VERSION: &str = "1.0.4";
+pub const HEALTH_ANALYZER_VERSION: &str = "1.0.5";
 pub const BASIS_POINTS_MAX: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -649,15 +649,13 @@ pub fn rank_normalize_basis_points(values: &[u64]) -> Vec<u32> {
             let rank = unique
                 .binary_search(value)
                 .unwrap_or_else(|index| index.saturating_sub(1));
-            if max_rank == 0 {
-                0
-            } else {
-                u32::try_from(
-                    rank.saturating_mul(usize::try_from(BASIS_POINTS_MAX).unwrap_or(0)) / max_rank,
-                )
+            let points = rank
+                .saturating_mul(usize::try_from(BASIS_POINTS_MAX).unwrap_or(0))
+                .checked_div(max_rank)
+                .unwrap_or(0);
+            u32::try_from(points)
                 .unwrap_or(BASIS_POINTS_MAX)
                 .min(BASIS_POINTS_MAX)
-            }
         })
         .collect()
 }

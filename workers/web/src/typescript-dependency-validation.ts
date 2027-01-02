@@ -13,6 +13,7 @@ import {
   LanguageVariant,
   type NewExpression,
   type Node,
+  type Scanner,
   type SourceFile,
   SyntaxKind,
   type TaggedTemplateExpression,
@@ -753,19 +754,32 @@ function isPlainAsciiIdentifier(sourceText: string, startOffset: number, endOffs
   return true;
 }
 
-function identifierValueAt(sourceText: string, startOffset: number, endOffset: number): string | null {
+function identifierValueAt(
+  sourceText: string,
+  startOffset: number,
+  endOffset: number,
+  scanName: (scanner: Scanner) => SyntaxKind = (scanner) => scanner.scan(),
+): string | null {
   if (startOffset < 0 || endOffset <= startOffset || endOffset > sourceText.length) return null;
   if (isPlainAsciiIdentifier(sourceText, startOffset, endOffset)) {
     return sourceText.slice(startOffset, endOffset);
   }
   const scanner = createScanner(true, LanguageVariant.Standard, sourceText, startOffset, endOffset - startOffset);
   if (
-    !tokenIsIdentifierOrKeyword(scanner.scan() as SyntaxKind)
+    !tokenIsIdentifierOrKeyword(scanName(scanner))
     || scanner.getTokenStart() !== startOffset
     || scanner.getTokenEnd() !== endOffset
   ) return null;
   const value = scanner.getTokenValue();
   return scanner.scan() === SyntaxKind.EndOfFile ? value : null;
+}
+
+/** In JSDoc tags such as `@see aria-pressed` and `@augments some-base`, the parser reads hyphens as part of a name. */
+function typeUseNameAt(sourceText: string, startOffset: number, endOffset: number): string | null {
+  return identifierValueAt(sourceText, startOffset, endOffset, (scanner) => {
+    scanner.scan();
+    return scanner.scanJsxIdentifier();
+  });
 }
 
 function resolutionModeProofCorrelates(
@@ -1931,7 +1945,7 @@ function buildTypeUseSpanIndex(
       || spanValue.terminalName.length === 0
       || spanValue.terminalName.length > 512
       || hasUnpairedSurrogate(spanValue.terminalName)
-      || identifierValueAt(source.text, spanValue.startOffset, spanValue.endOffset) !== spanValue.terminalName
+      || typeUseNameAt(source.text, spanValue.startOffset, spanValue.endOffset) !== spanValue.terminalName
       || !(
         (spanValue.inlineImportModuleStartOffset === null && spanValue.inlineImportModuleEndOffset === null)
         || (

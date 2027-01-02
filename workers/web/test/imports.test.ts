@@ -2875,7 +2875,22 @@ snapshots:
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
+    ["space before the colon of an application section", `---\n${peer1.replace("dependencies:", "dependencies :")}`],
+    ["space before the colon of a quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies" :')}`],
   ]) assert.deepEqual(await select(lock!), single, label);
+
+  // A key without a value reads the same with a comment or in quotes.
+  for (const [key, rewritten] of [
+    ["importers:", "importers: # all"],
+    ["  .:", "  .: # root"],
+    ["  .:", "  packages/empty: {} # none\n\n  .:"],
+    ["  .:", "  'a # b':"],
+    ["  .:", "  'it''s':"],
+    ["  .:", '  "a\\"b" : # quoted'],
+  ] as const) {
+    const lock = `---\n${environment.replace(key, rewritten)}\n---\n${peer1}`;
+    assert.deepEqual(await select(lock), single, rewritten);
+  }
 
   // A reformatted application document keeps its locked instances.
   const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
@@ -2886,6 +2901,8 @@ snapshots:
   for (const importer of [
     `  .: {dependencies: ${lib}}\n`,
     `  .: {dependencies:\n      ${lib}}\n`,
+    `  .: {dependencies: # locked\n      ${lib}}\n`,
+    `  'a: # b': {dependencies: ${lib}}\n`,
     `  .:\n    {\n      dependencies:\n        ${lib},\n    }\n`,
     `  .:\n    dependenciesMeta: {}\n  packages/a:\n      dependencies:\n        ${lib}\n`,
   ]) {
@@ -2902,7 +2919,7 @@ snapshots:
 
   // An environment document alone locks nothing for the application.
   // pnpm ends that document with a marker even when nothing follows.
-  for (const lock of [beforeApplication, `---\n${environment}`]) {
+  for (const lock of [beforeApplication, `---\n${environment}`, `---\n${environment.replace("  .:", "  .: # root")}`]) {
     const environmentOnly = await select(lock);
     assert.deepEqual(environmentOnly.instances, []);
     assert.deepEqual(environmentOnly.issues, []);
@@ -2915,18 +2932,83 @@ snapshots:
 
   // Duplicate keys inside one document, and more than one application
   // document, leave the selection open instead of picking the first or last.
-  const everyInstance = ["pnpm:lib@1.0.0", "pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
+  const everyInstance = ["pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
   const duplicated = application("1.0.0(peer@1.0.0)\n        version: 1.0.0(peer@2.0.0)");
-  for (const [label, lock] of [
+  for (const [label, lock, instances = everyInstance] of [
     ["duplicate version", `${beforeApplication}${duplicated}`],
     ["two application documents", `---\n${peer1}\n---\n${peer2}`],
     ["two application documents after the environment", `${beforeApplication}${peer1}\n---\n${peer2}`],
-    ["trailing environment document", `${peer1}\n---\n${environment}`],
-  ]) {
-    const ambiguous = await select(lock!);
+    ["trailing environment document", `${peer1}\n---\n${environment}`, ["pnpm:lib@1.0.0", ...everyInstance]],
+  ] as [string, string, string[]?][]) {
+    const ambiguous = await select(lock);
     assert.equal(ambiguous.status, "candidates", label);
-    assert.deepEqual(ambiguous.locators, everyInstance, label);
+    assert.deepEqual(ambiguous.locators, instances, label);
   }
+});
+
+test("pnpm snapshots, not the registry metadata in packages, are the installed instances", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-snapshots-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const packages = `packages:
+
+  react-dom@18.3.1:
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      react: ^18.3.1
+
+  '@types/react@18.3.1':
+    resolution: {integrity: sha512-b}
+
+  react@18.3.1:
+    resolution: {integrity: sha512-c}
+`;
+  const snapshots = `
+snapshots:
+
+  react-dom@18.3.1(react@18.3.1):
+    dependencies:
+      react: 18.3.1
+
+  '@types/react@18.3.1': {}
+
+  react@18.3.1: {} # no dependencies
+`;
+  const files = ["package.json", "pnpm-lock.yaml"].map((name) => path.join(root, name));
+  await writeFile(files[0]!, JSON.stringify({ name: "app", packageManager: "pnpm@12.29.0" }));
+  const instances = async (lock: string) => {
+    await writeFile(files[1]!, lock);
+    const { lockInstances } = await discoverWorkspace(root, files);
+    return [...lockInstances.values()].flat().map(({ locator }) => locator).sort();
+  };
+  const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // The value of a snapshot can be on the line of its key.
+  const reformatted = snapshots.replace(/ {2}react-dom.*:\n {4}dependencies:\n {6}react: 18.3.1\n/u, "  react-dom@18.3.1(react@18.3.1): {dependencies: {react: 18.3.1}}\n");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A description stays when no install of its version can be read.
+  const unread = snapshots.replace("react-dom@18.3.1(react@18.3.1):", "react-dom@18.3.1(react@18.3.1): &anchor");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unread}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
+  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> branch\n  '@types");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // An install without the optional peer stays beside the one that has it.
+  const both = snapshots.replace("  react-dom", "  react-dom@18.3.1: {}\n\n  react-dom");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${both}`), [others[0], "pnpm:react-dom@18.3.1", "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A patched version is named in `patchedDependencies` without its peers.
+  const patched = snapshots.replace("react-dom@18.3.1(", "react-dom@18.3.1(patch_hash=abc)(");
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\npatchedDependencies:\n  react-dom@18.3.1:\n    hash: abc\n    path: patches/react-dom.patch\n\n${packages}${patched}`),
+    [others[0], "pnpm:react-dom@18.3.1(patch_hash=abc)(react@18.3.1)", others[1]],
+  );
+  // js-yaml writes a long key as `? key`.
+  const longPeer = `(${"p".repeat(1_024)}@1.0.0)`;
+  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer} # long\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\n${packages}${long}`),
+    [others[0], `pnpm:react-dom@18.3.1${longPeer}`, "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]],
+  );
+  // Before version 9, `packages` lists the installs.
+  assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });
 
 /** Package targets of `name` from `app`, beside a sibling that locks another version. */
@@ -2936,6 +3018,7 @@ async function pnpmAppSelection(context: TestContext, options: {
   packages: string[];
   overrides?: string;
   name?: string;
+  manifests?: Record<string, Record<string, unknown>>;
 }): Promise<ReturnType<typeof selectPackageInstallCandidates>> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-specifier-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -2959,6 +3042,7 @@ ${options.app}
 packages:
 
 ${options.packages.map((key) => `  ${key}:\n    resolution: {integrity: sha512-a}\n`).join("\n")}`,
+    ...Object.fromEntries(Object.entries(options.manifests ?? {}).map(([directory, manifest]) => [`${directory}/package.json`, JSON.stringify(manifest)])),
   };
   for (const [relative, source] of Object.entries(sources)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -2981,6 +3065,14 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["2.1.0 - 2.9.0", "2.1.3"],
     ["work:^2.1.0", "work:2.1.3"],
     ["^3.0.0-beta.1", "3.0.0-canary.1"],
+    // pnpm 11 reads a range after `npm:` as a version of the alias itself.
+    ["npm:^2.1.0", "2.1.3"],
+    ["npm:2.x", "2.1.3"],
+    ["npm:2||3", "2.1.3"],
+    ["npm:x", "2.1.3"],
+    ["npm:2.1.x-0", "2.1.3"],
+    ["npm:", "2.1.3"],
+    ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
@@ -2994,6 +3086,183 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
       precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     }, specifier);
+  }
+});
+
+test("pnpm importers link to the packages of the workspace", async (context) => {
+  const importer = "package_instance_from_lockfile_importer";
+  const override = "package_instance_from_lockfile_override";
+  const missing = "explicit_local_package_target_not_found";
+  const linked = "pnpm:workspace:lib@1.0.0#packages/lib";
+  for (const [declared, specifier, version, targets, reason] of [
+    ["^1.0.0", "^1.0.0", "link:../lib", [linked], importer],
+    ["catalog:", "catalog:", "link:../lib", [linked], importer],
+    ["^5.0.0", "workspace:*", "link:../lib", [linked], override],
+    ["catalog:", "catalog:", "file:packages/lib(ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", "lib@file:packages/lib(@scope/ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", `file:packages/lib(${"0123abcd".repeat(4)})`, [linked], importer],
+    ["catalog:", "catalog:", "file:packages/lib(patch_hash=0123abcd)", [linked], importer],
+    // The analysis plan does not know another name of the package, or a package of another workspace.
+    ["catalog:", "catalog:", "renamed@file:packages/other(ms@2.0.0)", ["pnpm:renamed@file:packages/other(ms@2.0.0)"], importer],
+    ["catalog:", "catalog:", "link:../../nested/lib", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../gone", [], missing],
+    ["catalog:", "catalog:", "link:../other/dist", [], missing],
+    ["^1.0.0", "^1.0.0", "link:../moved", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../../../outside", [], missing],
+    // An archive is an instance of the lockfile.
+    ["catalog:", "catalog:", "file:lib.tgz", ["pnpm:lib@file:lib.tgz"], importer],
+    // The lockfile is older than the manifest of the package or of the importer.
+    ["^2.0.0", "^2.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    ["^2.0.0", "^2.0.0", "file:packages/lib(ms@2.0.0)", ["pnpm:lib@file:packages/lib(ms@2.0.0)"], null],
+    ["^2.0.0", "^1.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    // `publishConfig.directory` links to a directory inside the package.
+    ["^1.0.0", "^1.0.0", "link:../lib/dist", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: declared } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.includes("file:") ? [version.startsWith("file:") ? `lib@${version}` : version] : [],
+      overrides: "overrides:\n  lib: workspace:*\n",
+      manifests: { "packages/lib": { name: reason === missing ? "unrelated" : "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" }, nested: { name: "nested", workspaces: ["lib"] }, "nested/lib": { name: "lib", version: "1.0.0" } },
+    });
+    const label = `${declared} ${version}`;
+    assert.deepEqual([...selection.workspacePackages, ...selection.externalInstances].map(({ locator }) => locator), targets, label);
+    assert.equal(selection.reason, reason, label);
+    assert.equal(selection.precision === "exact", reason === importer || reason === override, label);
+  }
+});
+
+test("a pnpm link stands for the package that its specifier and the lockfile name", async (context) => {
+  for (const [specifier, version, lib, isLinked] of [
+    // pnpm writes these links, whether or not the version fits.
+    ["workspace:^1.0.0", "link:../lib", "1.2.0", true],
+    ["workspace:^2.0.0", "link:../lib", "1.0.0", true],
+    ["workspace:lib@^2.0.0", "link:../lib", "1.0.0", true],
+    ["workspace:1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
+    ["workspace:latest", "link:../lib", "1.0.0", true],
+    ["workspace:^", "link:../lib", "1.0.0", true],
+    ["workspace:../lib", "link:../lib", "1.0.0", true],
+    // The lockfile or the specifier names another package, which was at that path.
+    ["catalog:", "renamed@file:packages/lib(ms@2.0.0)", "1.0.0", false],
+    ["npm:other@^1.0.0", "link:../lib", "1.0.0", false],
+    ["workspace:other@*", "link:../lib", "1.0.0", false],
+    ["workspace:@scope/lib@*", "link:../lib", "1.0.0", false],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: "^5.0.0" } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.startsWith("renamed@") ? [version] : [],
+      overrides: `overrides:\n  lib: '${specifier}'\n`,
+      manifests: { "packages/lib": { name: "lib", version: lib } },
+    });
+    const label = `${specifier} ${version} ${lib}`;
+    assert.equal(selection.workspacePackages.length === 1 && selection.precision === "exact", isLinked, label);
+    if (version.startsWith("renamed@")) assert.deepEqual(selection.externalInstances.map(({ locator }) => locator), [`pnpm:${version}`]);
+  }
+});
+
+test("a pnpm importer can link to the published directory of the workspace root", async (context) => {
+  const selection = await pnpmAppSelection(context, {
+    name: "root",
+    manifest: { dependencies: { root: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "root", "'catalog:'", "link:../../dist"),
+    packages: [],
+  });
+  assert.deepEqual(selection.workspacePackages.map(({ relativePath }) => relativePath), ["."]);
+});
+
+test("pnpm importers name the package behind an alias", async (context) => {
+  for (const [specifier, version, name, installed, alias = "ms"] of [
+    ["npm:semver@^6.3.0", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@latest", "semver@7.8.6", "semver", "7.8.6"],
+    ["npm:semver", "/semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@<=6", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
+    ["npm:2.js@^1.0.0", "2.js@1.0.0", "2.js", "1.0.0"],
+    ["npm:2.4-lib@^1", "2.4-lib@1.0.0", "2.4-lib", "1.0.0"],
+    ["npm:x", "x@1.0.0", "x", "1.0.0"],
+    ["1.2.3-other.tgz", "other@file:1.2.3-other.tgz", "other", "file:1.2.3-other.tgz"],
+    ["~/pkgs/other.tgz", "other@file:../pkgs/other.tgz", "other", "file:../pkgs/other.tgz"],
+    ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],
+    ["catalog:", "@scope/other-core@8.4.0(@scope/peer@1.0.0)", "@scope/other-core", "8.4.0"],
+    ["work:semver@^6", "semver@work:6.3.2", "semver", "work:6.3.2"],
+    ["https://example.test/other.tgz", "other@https://example.test/other.tgz", "other", "https://example.test/other.tgz"],
+  ] as const) {
+    const lockKey = version.replace(/^\//u, "");
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { [alias]: specifier } },
+      app: pnpmLockedImport("dependencies", `'${alias}'`, `'${specifier}'`, `'${version}'`),
+      packages: ["ms@2.1.3", "semver@5.7.2", `'${lockKey}'`],
+      name: alias,
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: installed, locator: `pnpm:${lockKey}`, name }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, `${specifier} ${version}`);
+  }
+  // An override of a catalog entry replaces the declared range in the lockfile.
+  const overridden = await pnpmAppSelection(context, {
+    manifest: { dependencies: { ms: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "ms", "npm:@scope/other-core@8.4.0", "'@scope/other-core@8.4.0'"),
+    packages: ["ms@2.1.3", "'@scope/other-core@8.4.0'"],
+    overrides: "overrides:\n  ms: npm:@scope/other-core@8.4.0\n",
+  });
+  assert.deepEqual(overridden.externalInstances, [{ version: "8.4.0", locator: "pnpm:@scope/other-core@8.4.0", name: "@scope/other-core" }]);
+  assert.equal(overridden.reason, "package_instance_from_lockfile_override");
+});
+
+test("pnpm importers reject an alias that the lockfile contradicts", async (context) => {
+  for (const [specifier, version, packages] of [
+    ["npm:semver@^6.3.0", "semver@7.8.6", ["semver@7.8.6"]],
+    ["npm:semver@^6.3.0", "semver@6.3.2", ["semver@7.8.6"]],
+    ["npm:kleur@^4", "3.0.3", ["kleur@3.0.3"]],
+    // The version fits the range, but it belongs to another package.
+    ["npm:semver@^6", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:semver", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:@scope/semver@^6", "@other/semver@6.3.2", ["'@other/semver@6.3.2'"]],
+    ["npm:semver@^6", "6.3.2", ["kleur@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__fs@1.1.6", ["'@jsr/std__fs@1.1.6'"]],
+    ["^6", "other@6.3.2", ["other@6.3.2"]],
+    ["6||7", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:^6", "other@6.3.2", ["other@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@0.9.0", ["'@jsr/std__path@0.9.0'"]],
+    // pnpm 8 writes this for a private repository. It has no package named `git`.
+    ["git@example.test:org/kleur.git", "git@example.test+org/kleur/0a1b2c3", ["git@example.test+org/kleur/0a1b2c3"]],
+    ["git@192.0.2.1:org/kleur.git", "git@192.0.2.1+org/kleur/0a1b2c3", ["git@192.0.2.1+org/kleur/0a1b2c3"]],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { kleur: specifier } },
+      app: pnpmLockedImport("dependencies", "kleur", `'${specifier}'`, `'${version}'`),
+      packages: [...packages],
+      name: "kleur",
+    });
+    assert.notEqual(selection.precision, "exact", `${specifier} ${version}`);
+    assert.ok(selection.externalInstances.every((instance) => instance.name === undefined), `${specifier} ${version}`);
+  }
+});
+
+test("pnpm importers settle the version in every install section", async (context) => {
+  for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { [section]: { ms: "^2.1.0" } },
+      app: pnpmLockedImport(section, "ms", "^2.1.0", "2.1.3"),
+      // The range alone allows both versions.
+      packages: ["ms@2.0.0", "ms@2.1.3", "ms@2.2.0"],
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: "2.1.3", locator: "pnpm:ms@2.1.3" }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, section);
   }
 });
 
@@ -3078,10 +3347,19 @@ test("pnpm importers reject a version that contradicts its specifier", async (co
     ["^0", "0.5.0", false],
     ["^0.0", "0.0.5", false],
     ["^0.3", "0.4.0", true],
+    ["<=2", "2.5.0", false],
+    ["<=2", "3.0.0", true],
+    [">2", "2.5.0", true],
+    [">2 <=4.1", "4.1.7", false],
+    [">2 <=4.1", "4.2.0", true],
+    [">=2", "2.5.0", false],
+    ["<=2.5.0", "2.5.0", false],
+    ["npm:ms@<=2", "2.5.0", false],
+    ["npm:ms@^2", "3.0.0", true],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
-      app: pnpmLockedImport("dependencies", "ms", specifier, locked),
+      app: pnpmLockedImport("dependencies", "ms", `'${specifier}'`, locked),
       packages: [`ms@${locked}`, "ms@2.1.3"],
     });
     assert.equal(selection.reason === "package_instance_from_lockfile_importer", !contradicts, `${specifier} ${locked}`);

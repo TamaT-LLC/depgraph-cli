@@ -539,13 +539,13 @@ impl RepositoryWatcher {
 }
 
 fn ingest_rename_pairs(paths: Vec<Option<String>>, coalescer: &mut EventCoalescer) {
-    for pair in paths.chunks_exact(2) {
-        match (&pair[0], &pair[1]) {
-            (Some(from), Some(to)) if from != to => {
+    for pair in paths.as_chunks::<2>().0 {
+        match pair {
+            [Some(from), Some(to)] if from != to => {
                 coalescer.push(IncrementalFileChange::renamed(from.clone(), to.clone()));
             }
-            (Some(path), None) => coalescer.push(IncrementalFileChange::deleted(path.clone())),
-            (None, Some(path)) => coalescer.push(IncrementalFileChange::added(path.clone())),
+            [Some(path), None] => coalescer.push(IncrementalFileChange::deleted(path.clone())),
+            [None, Some(path)] => coalescer.push(IncrementalFileChange::added(path.clone())),
             _ => {}
         }
     }
