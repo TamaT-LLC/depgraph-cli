@@ -346,6 +346,13 @@ schedules for removal in February 2027. To move an entry that an earlier
 `agent-config` generated for those files, generate it again and merge it into
 one of the files above.
 
+Claude Code reads the same workspace `.mcp.json`, and
+`depgraph mcp setup --host claude` manages the `depgraph` entry in it. That
+command recognizes only an entry with exactly `command` and `args`, so it
+refuses to replace this one, and `mcp status`, `update`, and `uninstall` refuse
+it too. In a repository that uses that command, merge this entry into the user
+file instead.
+
 <!-- depgraph-agent-config:vscode -->
 ```json
 {
