@@ -64,9 +64,12 @@ const COMPONENT_KIND_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
 /** The queries that make an import the text or the URL of a file. */
 const ASSET_QUERY = /[?&](?:raw|url|inline|no-inline)(?:[&=]|$)/u;
 const ASTRO_SCRIPT_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+/** The assets that `client.d.ts` of `astro` 7.5.3 declares, and `.bmp`. */
 const ASTRO_ASSET_EXTENSIONS = new Set([
-  ".avif", ".bmp", ".css", ".gif", ".ico", ".jpeg", ".jpg", ".less", ".png",
-  ".sass", ".scss", ".svg", ".tiff", ".ttf", ".webp", ".woff", ".woff2",
+  ".aac", ".apng", ".avif", ".bmp", ".css", ".eot", ".flac", ".gif", ".ico", ".jfif", ".jpeg", ".jpg",
+  ".less", ".mp3", ".mp4", ".ogg", ".opus", ".otf", ".pcss", ".pdf", ".pjp", ".pjpeg", ".png", ".sass",
+  ".scss", ".sss", ".styl", ".stylus", ".svg", ".tiff", ".ttf", ".txt", ".wav", ".webm", ".webmanifest",
+  ".webp", ".woff", ".woff2",
 ]);
 const ASTRO_CONTENT_EXTENSIONS = new Set([".json", ".md", ".mdx", ".yaml", ".yml"]);
 

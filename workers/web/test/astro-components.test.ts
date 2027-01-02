@@ -173,3 +173,21 @@ test("keeps the known components of an import that leads to several files", asyn
   assert.equal(site?.resolution_status, "candidates");
   assert.deepEqual(site?.target_ids.map((id) => names.get(id)), ["Card"]);
 });
+
+test("loads every kind of asset that Astro declares", async (context) => {
+  const declared = [
+    "aac", "apng", "avif", "css", "eot", "flac", "gif", "ico", "jfif", "jpeg", "jpg", "less", "mp3", "mp4", "ogg", "opus",
+    "otf", "pcss", "pdf", "pjp", "pjpeg", "png", "sass", "scss", "sss", "styl", "stylus", "svg", "tiff", "ttf", "txt", "wav",
+    "webm", "webmanifest", "webp", "woff", "woff2",
+  ].map((extension) => `src/assets/x.${extension}`);
+  const imports = declared.map((file, index) => `import asset${index} from "../../${file}?url";`);
+  const model = await scanSite(context, {
+    ...Object.fromEntries(declared.map((file) => [file, "x"])),
+    "src/assets/x.zip": "x",
+    "src/pages/index.astro": `---\n${imports.join("\n")}\nimport other from "../assets/x.zip?url";\n---\n<p />\n`,
+  });
+  const paths = new Map(model.nodes.map((node) => [node.id, node.properties.path]));
+  const loads = model.edges.filter(({ kind }) => kind === "loads");
+  assert.deepEqual(loads.map(({ target }) => paths.get(target)).sort(), declared);
+  assert.ok(loads.every(({ resolution_status: status }) => status === "resolved"));
+});

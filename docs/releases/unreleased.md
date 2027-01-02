@@ -456,6 +456,10 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - `export { default as Button } from "./Button.astro"` や、import した名前の `export { Card }` を `index.ts` などにまとめ、それをテンプレートで使うと未解決になっていた誤りを直しました（#777）。いくつかのスクリプトを通しても、コンポーネントのファイルまでたどります。
 - `export default Card`、`export * from "…"` の先の `.astro`、計算した値は、これまでどおり未解決です。
 
+## Astro が宣言するすべてのアセットの `loads` を出す
+
+- `.astro` が `.apng`、`.otf`、`.eot`、`.jfif`、`.pcss`、`.styl`、`.mp4`、`.mp3`、`.pdf`、`.webmanifest`、`.txt` などを import しても `loads` が出なかった誤りを直しました（#778）。対象は、Astro 7.5.3 の `client.d.ts` がアセットとして宣言する拡張子です。
+
 ## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
 
 - `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。
