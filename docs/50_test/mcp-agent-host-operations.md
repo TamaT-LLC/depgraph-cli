@@ -333,13 +333,23 @@ default_tools_approval_mode = "approve"
 ```
 
 For Claude Desktop, use `--host claude-desktop`; the exact read-only output is
-the read-only `mcpServers` JSON above. For VS Code, use `--host vscode` and merge
-the following entry into the user or workspace `mcp.json` `servers` object.
+the read-only `mcpServers` JSON above.
+
+For GitHub Copilot in VS Code, use `--host vscode` and merge the following entry
+into the `mcpServers` object of user `~/.copilot/mcp-config.json`
+(`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set) or `.mcp.json` at
+the workspace root. Do not add it to `.vscode/mcp.json` or the profile
+`mcp.json`. They use a top-level `servers` object and belong to the Local
+harness, which the
+[VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+schedules for removal in February 2027. To move an entry that an earlier
+`agent-config` generated for those files, generate it again and merge it into
+one of the files above.
 
 <!-- depgraph-agent-config:vscode -->
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "depgraph": {
       "type": "stdio",
       "command": "/absolute/path/to/depgraph-0.8.0-TARGET_TRIPLE/bin/depgraph-mcp",

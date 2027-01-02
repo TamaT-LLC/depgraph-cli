@@ -996,7 +996,7 @@ fn parse_generated_configuration(
         AgentHostFormat::VsCode => {
             let value: Value = serde_json::from_str(configuration)
                 .context("generated VS Code config is invalid JSON")?;
-            let server = &value["servers"]["depgraph"];
+            let server = &value["mcpServers"]["depgraph"];
             if server["type"] != "stdio" {
                 bail!("generated VS Code config is not a stdio server");
             }

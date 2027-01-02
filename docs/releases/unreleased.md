@@ -490,3 +490,8 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 
 - `health list` と `cleanup` が返した `next_cursor` を `--cursor` に渡すと、`interactive query cursor does not match this snapshot and query` で失敗していた誤りを直しました。カーソルが、最大メモリのように実行のたびに変わる値にも結び付いていたためです。
 - カーソルは、スナップショット、指摘の集まり、`--kind`、`--severity`、`--confidence` に結び付きます。どれかが変わったときは、これまでどおりエラーになります。直す前に取得したカーソルは使えないので、最初のページから取り直してください。
+
+## `agent-config --host vscode` が、VS Code の新しい MCP 設定の形を出す
+
+- `depgraph agent-config --host vscode` の出力の最上位を、`servers` から `mcpServers` に変えました（#836）。`type`、`command`、`args` は変わりません。
+- 出力は、ワークスペースのルートの `.mcp.json` か、利用者ごとの `~/.copilot/mcp-config.json`（`COPILOT_HOME` を設定しているときは `$COPILOT_HOME/mcp-config.json`）の `mcpServers` に足してください。`servers` を使う `.vscode/mcp.json` とプロファイルの `mcp.json` には、この出力をそのまま足せません。VS Code は、この 2 つを読む Local harness を 2027 年 2 月に削除すると告知しています。

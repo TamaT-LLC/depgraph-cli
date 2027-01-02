@@ -163,7 +163,7 @@ pub fn render_agent_host_configuration(
         }))
         .map_err(|error| error.to_string()),
         AgentHostFormat::VsCode => serde_json::to_string_pretty(&json!({
-            "servers": {
+            "mcpServers": {
                 "depgraph": {
                     "type": "stdio",
                     "command": executable,
@@ -272,6 +272,37 @@ mod tests {
             assert!(!rendered.contains("store-write"));
             assert!(!rendered.contains("project-exec"));
         }
+    }
+
+    #[test]
+    fn vscode_renders_a_portable_copilot_configuration() {
+        let rendered = render_agent_host_configuration(
+            AgentHostFormat::VsCode,
+            AgentHostCapabilityProfile::Read,
+            EXECUTABLE,
+            ROOT,
+            STORE,
+            REQUIREMENT,
+        )
+        .unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            actual,
+            json!({
+                "mcpServers": {
+                    "depgraph": {
+                        "type": "stdio",
+                        "command": EXECUTABLE,
+                        "args": agent_host_launch_arguments(
+                            AgentHostCapabilityProfile::Read,
+                            ROOT,
+                            STORE,
+                            REQUIREMENT,
+                        )
+                    }
+                }
+            })
+        );
     }
 
     #[test]
