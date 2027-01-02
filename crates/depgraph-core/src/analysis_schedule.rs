@@ -1301,7 +1301,9 @@ fn component_image_batch(unit: &AnalysisUnit, batches: &[&AnalysisExecutionUnit]
 /// How likely an Astro file is a page, where 0 is the most likely. Without the
 /// config, a `srcDir` shows only in the names of the directories.
 fn astro_page_rank(path: &str, default_pages: &str) -> u8 {
-    if path.split('/').any(|part| part.starts_with('_')) {
+    let is_private =
+        |name: &str| name.starts_with('_') || (name.starts_with('.') && name != ".well-known");
+    if path.split('/').any(is_private) {
         2
     } else if crate::analysis_plan::is_within(path, default_pages) {
         0
@@ -2623,6 +2625,7 @@ mod tests {
             ),
             ("app/package.json", r#"{"name":"app"}"#),
             ("app/src/components/pages/Hero.astro", "<p />"),
+            ("app/src/pages/.drafts/new.astro", "<p />"),
             (
                 "app/src/pages/index.astro",
                 "---\nimport Logo from '../../logo.svg';\n---\n<Logo />",
@@ -2662,10 +2665,10 @@ mod tests {
             )
         };
         let none = Vec::<String>::new;
-        assert_eq!(images("app", "syntax")?, [none(), none(), none()]);
+        assert_eq!(images("app", "syntax")?, [none(), none(), none(), none()]);
         assert_eq!(
             images("app", "semantic")?,
-            [none(), none(), vec!["app/logo.svg".to_owned()]]
+            [none(), none(), none(), vec!["app/logo.svg".to_owned()]]
         );
         assert_eq!(images("lib", "semantic")?, [none()]);
         Ok(())
