@@ -1872,10 +1872,19 @@ func TestImportedPackagesInIgnoredDirectoriesAreAnalyzed(t *testing.T) {
 
 func TestPackageScopeLoaderAcceptsIgnoredDirectories(t *testing.T) {
 	root := ignoredDirectoryFixture(t, "./static")
-	for target, wantPackages := range map[string]string{"static": "1", "static/unused": "0"} {
+	// Only an external test imports this one, so go list has no plain variant.
+	writeTestFile(t, filepath.Join(root, "static", "testutil", "testutil.go"), "package testutil\n\nimport \"myapp/p\"\n\nfunc Check() { p.P() }\n")
+	writeTestFile(t, filepath.Join(root, "p", "p.go"), "package p\n\nfunc P() {}\n")
+	writeTestFile(t, filepath.Join(root, "p", "p_internal_test.go"), "package p\n")
+	writeTestFile(t, filepath.Join(root, "p", "p_test.go"), "package p_test\n\nimport (\n\t\"testing\"\n\n\t\"myapp/static/testutil\"\n)\n\nfunc TestP(t *testing.T) { testutil.Check() }\n")
+	for target, wantPackages := range map[string]string{"static": "1", "static/testutil": "1", "static/unused": "0"} {
 		result := goLoaderScanUnit(t, root, scanOptions{loaderMode: goLoaderModePackage, loaderTargets: []goLoaderTargetSpec{{Dir: target}}})
 		if got := result.Profile.Properties["go_loader_target_packages"]; got != wantPackages {
 			t.Fatalf("%s: target packages = %s, want %s", target, got, wantPackages)
+		}
+		wantReferences := map[string]string{"static": "0", "static/testutil": "1", "static/unused": "0"}[target]
+		if got := result.Profile.Properties["go_reference_fingerprint_packages"]; got != wantReferences {
+			t.Fatalf("%s: fingerprinted references = %s, want %s", target, got, wantReferences)
 		}
 	}
 }

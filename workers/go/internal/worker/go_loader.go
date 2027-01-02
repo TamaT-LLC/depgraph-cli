@@ -9,9 +9,11 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -541,11 +543,9 @@ func (r *goLoaderRun) execute() {
 		}
 		matched[dir] = true
 		ignoredTargets++
-		for _, pkg := range r.byID {
-			if pkg.ID == pkg.PkgPath && r.canonDirs.canonicalDir(pkg.Dir) == dir {
-				r.targets[pkg.ID] = pkg
-				targetOrder = append(targetOrder, pkg)
-			}
+		if pkg := r.importedPackageIn(dir); pkg != nil {
+			r.targets[pkg.ID] = pkg
+			targetOrder = append(targetOrder, pkg)
 		}
 	}
 	for dir, spec := range targetDirs {
@@ -664,6 +664,25 @@ func (r *goLoaderRun) execute() {
 		r.addDiagnostic("go_packages_errors_truncated", "warning", fmt.Sprintf("go/packages diagnostics were limited to %d entries", maxGoPackagesErrors))
 	}
 	r.finish()
+}
+
+// importedPackageIn returns the listed package of a directory that no pattern
+// names, or nil when nothing imports it. Without the plain package, a variant
+// recompiled for the test of a package it imports stands in; its files are the same.
+func (r *goLoaderRun) importedPackageIn(directory string) *packages.Package {
+	var found *packages.Package
+	for _, pkg := range r.byID {
+		if r.canonDirs.canonicalDir(pkg.Dir) == directory && (found == nil || pkg.ID < found.ID) {
+			// The ID of a variant is the ID of the plain package and a suffix.
+			found = pkg
+		}
+	}
+	if found == nil || found.ForTest == "" {
+		return found
+	}
+	plain := *found
+	plain.ForTest = ""
+	return &plain
 }
 
 // collectExportPatterns records the import paths that must come from export
@@ -1151,7 +1170,7 @@ func (r *goLoaderRun) finish() {
 		}
 	}
 	r.result.Metrics.Witness = goLoaderWitnessCached(root, r.result.Targets, r.canonDirs, r.goRoot)
-	r.result.ReferenceFingerprint = computeGoReferenceFingerprint(root, r.scope.Modules, targetListing(r.result.Listing, r.targets), r.session.digests)
+	r.result.ReferenceFingerprint = computeGoReferenceFingerprint(root, r.scope.Modules, slices.Collect(maps.Values(r.targets)), r.session.digests)
 	if r.incomplete {
 		return
 	}
@@ -1180,16 +1199,6 @@ func (r *goLoaderRun) finish() {
 	r.result.TypedPackages = typedPackages
 	r.result.SSAInput = ssaInput
 	r.result.Status = "loaded"
-}
-
-func targetListing(listing []*packages.Package, targets map[string]*packages.Package) []*packages.Package {
-	result := make([]*packages.Package, 0, len(targets))
-	for _, pkg := range listing {
-		if pkg != nil && targets[pkg.ID] != nil {
-			result = append(result, pkg)
-		}
-	}
-	return result
 }
 
 // goLoaderWitness digests exactly which packages and files took part in the
