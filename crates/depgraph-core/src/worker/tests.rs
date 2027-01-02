@@ -8460,3 +8460,87 @@ fn issue_578_checkpoint_replay_bounds_compact_evidence_by_the_configured_budget(
     );
     Ok(())
 }
+
+#[test]
+fn the_events_of_a_large_stream_arrive_before_it_ends() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    // The nodes stand before the sites and edges of the golden stream.
+    let golden = String::from_utf8(issue_578_stream("rust", &root, true)?)?;
+    let mut events = (golden.lines())
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let node = (events.iter())
+        .position(|event| event["event"] == "node_upsert")
+        .context("a node")?;
+    let nodes = (0..500).map(|number| {
+        let mut event = events[node].clone();
+        event["node"]["id"] = serde_json::json!(format!("node:{number}"));
+        event
+    });
+    let nodes = nodes.collect::<Vec<_>>();
+    events.splice(node..node, nodes);
+    let lines = |events: &[Value]| {
+        let numbered = events.iter().enumerate().map(|(place, event)| {
+            let mut event = event.clone();
+            event["seq"] = serde_json::json!(place + 1);
+            format!("{event}\n")
+        });
+        numbered.collect::<String>()
+    };
+    let parse = |stream: &str| {
+        let (sender, blocks) = mpsc::channel();
+        sender.send(stream.as_bytes().to_vec())?;
+        drop(sender);
+        let (announce, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        let parsed = parse_received_events(
+            &blocks,
+            "scan-golden",
+            "rust",
+            &root,
+            MAX_EVENT_LINE_BYTES,
+            None,
+            None,
+            usize::MAX,
+            Some(LargeStreams { index: 7, announce }),
+        );
+        let arrived = announced.try_recv().ok().map(|(index, arriving)| {
+            assert_eq!(arriving.stream.strong_count(), 0);
+            let events = arriving.batches.iter().flatten();
+            let events = events.map(|event| event.whole(&mut String::new()));
+            (index, events.collect::<Vec<_>>())
+        });
+        assert!(announced.try_recv().is_err(), "a stream is announced once");
+        anyhow::Ok((parsed, arrived))
+    };
+
+    let (parsed, arrived) = parse(&lines(&events))?;
+    assert_eq!(parsed.error, None);
+    let (index, arrived) = arrived.context("a large stream")?;
+    assert_eq!(index, 7);
+    // That includes the edges that the worker wrote without their evidence.
+    let edges = arrived
+        .iter()
+        .filter(|event| event.name() == Some("edge_upsert"));
+    assert!(edges.clone().count() > 0);
+    assert!(
+        edges
+            .into_iter()
+            .all(|edge| !edge.as_json().contains("\"evidence\":[]"))
+    );
+    assert_eq!(arrived, parsed.events.as_encoded());
+
+    // Of a stream that is refused, only events before that arrive.
+    let refused = format!("{}{{}}\n", lines(&events[..390]));
+    let (parsed, arrived) = parse(&refused)?;
+    assert!(parsed.error.is_some());
+    let (_, arrived) = arrived.context("a large stream")?;
+    let accepted = parsed.events.as_encoded();
+    assert!(accepted.len() == 390 && arrived.len() < 390);
+    assert_eq!(arrived, accepted[..arrived.len()]);
+
+    let (parsed, arrived) = parse(&golden)?;
+    assert_eq!(parsed.error, None);
+    assert!(arrived.is_none(), "a small stream is not announced");
+    Ok(())
+}

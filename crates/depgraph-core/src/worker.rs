@@ -32,12 +32,14 @@ use tokio::{
 };
 use walkdir::WalkDir;
 
+mod arriving;
 mod events;
 mod kept;
 mod stream;
+pub(crate) use arriving::{ArrivingEvents, LargeStreams};
 pub use events::WorkerEvents;
+pub(crate) use events::{AcceptedEvent, EncodedEvent, encoded_event_name};
 use events::{AcceptedEvents, EventPreparation, PreparedEvent};
-pub(crate) use events::{EncodedEvent, encoded_event_name};
 pub(crate) use kept::{KeptWorker, KeptWorkers};
 use kept::{UNIT_REQUESTS_ENV, UNIT_REQUESTS_ON_STDIN, UnitOutput, WorkerProcess, send_request};
 
@@ -2113,6 +2115,8 @@ pub(crate) struct WorkerUnitInput {
     pub scan_cache: Option<(&'static str, PathBuf)>,
     /// Scan-scoped cache of verified runtime `--version` probes (e.g. `node --version`).
     pub runtime_versions: Option<Arc<RuntimeVersionCache>>,
+    /// Where to announce the events of a large stream before it ends.
+    pub large_streams: Option<LargeStreams>,
 }
 
 /// What one run of a unit came to.
@@ -2189,6 +2193,7 @@ async fn execute_worker_unit_in(
         more_units: input.more_units,
         scan_cache: input.scan_cache.as_ref(),
         runtime_versions: input.runtime_versions.as_deref(),
+        large_streams: input.large_streams.as_ref(),
     };
     let mut cancellation = std::pin::pin!(async {
         input.cancellation.cancelled().await;
@@ -2325,6 +2330,7 @@ struct WorkerRequestFiles<'a> {
     more_units: bool,
     scan_cache: Option<&'a (&'static str, PathBuf)>,
     runtime_versions: Option<&'a RuntimeVersionCache>,
+    large_streams: Option<&'a LargeStreams>,
 }
 
 /// Starts a worker on its first unit.
@@ -2595,21 +2601,30 @@ where
     // Keep that synchronous work off the async executor so another worker's
     // pipe reader and deadline can still run while this output is validated.
     // It goes on while the worker writes.
-    let validate = || protocol_validation(spec, root, scan_id, config, delta_request);
+    let validate = |large_streams| {
+        protocol_validation(spec, root, scan_id, config, delta_request, large_streams)
+    };
     let (blocks, received_blocks) = mpsc::channel();
+    let time_limit = Duration::from_secs(config.worker_timeout_seconds);
+    let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
+    let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
+    let room = stream::WaitingRoom::new(time_limit / 10, progress_sender.clone());
+    if !observe_progress {
+        // Its time limit cannot take account of being held up.
+        room.open();
+    }
     let validation = run_protocol_validation({
-        let validate = validate();
+        let validate = validate(input.large_streams.cloned());
         move || validate(received_blocks)
     });
     let stdout_task = tokio::spawn(stream::send_blocks(
         stdout,
         config.max_protocol_bytes,
         blocks,
+        room.clone(),
     ));
     let request = std::mem::take(&mut process.next_request);
     let requests = process.requests.as_mut();
-    let (progress_sender, progress_receiver) = tokio::sync::watch::channel(0_u64);
-    let observe_progress = input.inventory.is_some() && adapter != RepositoryAdapter::Python;
     let stderr_task = if observe_progress {
         tokio::spawn(crate::worker_progress::read_progress_stderr(
             stderr,
@@ -2629,7 +2644,6 @@ where
     }
     let wait_result = tokio::select! {
         result = async {
-            let budget = Duration::from_secs(config.worker_timeout_seconds);
             let given_back = async {
                 match tokio::join!(stdout_back, stderr_back) {
                     (Ok(stdout), Ok(stderr)) => UnitEnd::Finished(stdout, stderr),
@@ -2647,9 +2661,9 @@ where
                 }
             };
             if observe_progress {
-                crate::worker_progress::wait_with_progress(end, budget, progress_receiver).await
+                crate::worker_progress::wait_with_progress(end, time_limit, progress_receiver).await
             } else {
-                timeout(budget, end).await.map_err(|_| ())
+                timeout(time_limit, end).await.map_err(|_| ())
             }
         } => {
             WaitResult::Unit(result)
@@ -2657,6 +2671,8 @@ where
         signal = cancellation.as_mut() => WaitResult::Cancelled(signal),
         memory = process_guard.wait_for_memory_limit(config.max_worker_memory_bytes) => WaitResult::Memory(memory),
     };
+    // The rest of the output is in the pipe.
+    room.open();
     let mut finished = None;
     match wait_result {
         WaitResult::Unit(Ok(UnitEnd::Finished(stdout, stderr))) => {
@@ -2755,7 +2771,7 @@ where
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let (parsed, delta) = if stdout_abandoned {
         // What arrived of the output does not count then.
-        validate()(mpsc::channel().1)
+        validate(None)(mpsc::channel().1)
     } else {
         validation.await?
     };
@@ -2823,8 +2839,10 @@ fn protocol_validation(
     scan_id: &str,
     config: &ScanConfig,
     delta_request: Option<&WorkerDeltaRequest>,
-) -> impl FnOnce(mpsc::Receiver<Vec<u8>>) -> (ParsedProtocol, Option<ValidatedDelta>) + Send + 'static
-{
+    large_streams: Option<LargeStreams>,
+) -> impl FnOnce(mpsc::Receiver<stream::LineBlock>) -> (ParsedProtocol, Option<ValidatedDelta>)
++ Send
++ 'static {
     let adapter = spec.adapter.into();
     let root = root.to_path_buf();
     let scan_id = scan_id.to_owned();
@@ -2837,7 +2855,7 @@ fn protocol_validation(
         if let Some(request) = delta_request.as_ref() {
             let mut output = Vec::new();
             for block in blocks {
-                output.extend_from_slice(&block);
+                output.extend_from_slice(block.as_ref());
             }
             let parsed = parse_delta_events(
                 &output,
@@ -2865,6 +2883,7 @@ fn protocol_validation(
             expected_version.as_deref(),
             Some(release_attested),
             max_protocol_bytes,
+            large_streams,
         );
         (parsed, None)
     }
@@ -3625,6 +3644,7 @@ pub(crate) fn replay_analysis_checkpoint_raw(
                         spec.expected_version.as_deref(),
                         Some(spec.release_attested),
                         config.max_protocol_bytes,
+                        None,
                     )
                 },
             );
@@ -3851,6 +3871,7 @@ fn parse_events_with_expansion_limit(
         expected_adapter_version,
         release_attested,
         expansion_limit,
+        None,
     )
 }
 
@@ -3881,6 +3902,7 @@ fn parse_received_events<B: AsRef<[u8]> + Send>(
     expected_adapter_version: Option<&str>,
     release_attested: Option<bool>,
     expansion_limit: usize,
+    large_streams: Option<LargeStreams>,
 ) -> ParsedProtocol {
     let line_limit = configured_line_limit.min(MAX_EVENT_LINE_BYTES);
     let preparation = event_preparation(expected_adapter, release_attested);
@@ -3911,6 +3933,7 @@ fn parse_received_events<B: AsRef<[u8]> + Send>(
                 expected_adapter_version,
                 release_attested,
                 expansion_limit,
+                large_streams,
             )
         },
     )
@@ -3927,6 +3950,7 @@ fn validate_parsed_protocol_events(
     expected_adapter_version: Option<&str>,
     release_attested: Option<bool>,
     expansion_limit: usize,
+    large_streams: Option<LargeStreams>,
 ) -> ParsedProtocol {
     let mut compact_evidence = requests_compact_evidence(expected_adapter)
         .then(|| CompactEvidenceDecoder::with_expansion_limit(expansion_limit));
@@ -3945,7 +3969,7 @@ fn validate_parsed_protocol_events(
     } else {
         ProtocolValidator::for_safe_scan().without_graph_event_retention()
     };
-    let mut accepted = AcceptedEvents::default();
+    let mut accepted = AcceptedEvents::handed_to(large_streams);
     let mut buffer = Vec::new();
     let mut web_profiles = BTreeSet::new();
     let mut web_definition_profiles = BTreeSet::new();
@@ -4603,6 +4627,7 @@ fn validate_parsed_protocol_events(
     // The typed events of a Web stream.
     let mut prefix = Vec::new();
     if parse_error.is_none() {
+        accepted.finish_handover();
         if !matches!(
             validator.validated_events().last(),
             Some(ProtocolEvent::ScanCompleted(_))

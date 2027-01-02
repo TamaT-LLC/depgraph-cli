@@ -64,6 +64,7 @@ use crate::{
     repository_inventory::{
         InventoryFilter, SCAN_FILTER, build_repository_file_inventory, with_inventory_filter,
     },
+    results_ahead::{EventsAhead, ResultsAhead},
     service_limits::MAX_GRAPH_SNAPSHOT_SCAN_WORK_ITEMS,
     worker::{
         AdapterKind, EncodedEvent, WorkerEvents, WorkerFailureKind, WorkerOutput, WorkerSpec,
@@ -1291,7 +1292,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     // failed retry restores the full-mode prefix instead of merging with it.
     let defer_rust_retry_failures = AtomicBool::new(false);
     let mut rust_syntax_only_fallback_applied = false;
+    // The results that a copied graph may hold already are compared first.
+    let may_ingest_ahead = repeated.is_none();
+    let results_ahead = ResultsAhead::default();
     let mut ingest = |store: &mut Store, unit_id: &str, output: WorkerOutput| -> Result<bool> {
+        let ahead = results_ahead.take_of(store, &output)?;
         let adapter = output.adapter;
         let failure_kind = output.failure_kind;
         let security_violation = output.security_violation;
@@ -1340,10 +1345,11 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             ))
         } else {
             match bind_worker_output_to_profile_plan(output, &profile_plan) {
-                Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested),
+                Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested, ahead),
                 // Ingestion retains worker stderr as an adapter log; a binding
                 // rejection must keep that diagnosis trail available too.
                 Err(binding) => {
+                    store.discard_rows_ahead()?;
                     store.save_adapter_log(
                         &scan_id,
                         adapter.name(),
@@ -1463,15 +1469,19 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
     };
     let mut superseded_indices = BTreeSet::new();
     let execution = async {
-        let mut analysis = execute_analysis_units_with_known(
+        let executed = execute_analysis_units_with_known(
             store,
             &execution_context,
             schedule.work,
             &mut consume,
             &validate,
             known_checkpoints.as_ref(),
+            may_ingest_ahead.then_some(&results_ahead),
         )
-        .await?;
+        .await;
+        // An executor that failed may leave rows of a result that never came.
+        store.discard_rows_ahead()?;
+        let mut analysis = executed?;
         let mut consume = |store: &mut Store, unit_id: &str, output: WorkerOutput| {
             consume(store, unit_id, UnitOutput::Read(output, None), None)
         };
@@ -1868,7 +1878,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
             let ingest = |store: &mut Store, output| {
                 let output = bind_worker_output_to_profile_plan(output, &profile_plan)
                     .map_err(|rejection| rejection.error)?;
-                ingest_unit_output(store, &scan_id, output, &mut taken)
+                ingest_unit_output(store, &scan_id, output, &mut taken, None)
             };
             let finished = scan
                 .finish_copy(store, &scan_id, &cancellation, python, ingest)
@@ -1984,7 +1994,7 @@ async fn run_scan_with_cache_mode_and_cancellation_inner(
                 }
             } else {
                 match bind_worker_output_to_profile_plan(output, &profile_plan) {
-                    Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested),
+                    Ok(output) => ingest_unit_output(store, &scan_id, output, &mut ingested, None),
                     Err(binding) => {
                         store.save_adapter_log(
                             &scan_id,
@@ -3561,7 +3571,7 @@ fn check_profile_upsert(
 
 /// A graph event with the identity of its record, once it is finished.
 pub(crate) struct GraphEvent {
-    encoded: EncodedEvent,
+    pub(crate) encoded: EncodedEvent,
     /// Its place among the graph events of the worker.
     position: usize,
     pub(crate) record: GraphRecordIdentity,
@@ -3571,9 +3581,28 @@ pub(crate) struct GraphEvent {
 }
 
 impl GraphEvent {
+    /// An event for [`finish_graph_event`].
+    pub(crate) fn new(encoded: EncodedEvent) -> Self {
+        Self {
+            encoded,
+            position: 0,
+            record: GraphRecordIdentity::default(),
+            merged: false,
+            failure: None,
+        }
+    }
+
     pub(crate) fn kind(&self) -> Option<GraphEventKind> {
         self.encoded.kind()
     }
+}
+
+/// Notes the places of all graph events of a worker, given in its order.
+pub(crate) fn in_worker_order(mut events: Vec<GraphEvent>) -> Vec<GraphEvent> {
+    for (position, event) in events.iter_mut().enumerate() {
+        event.position = position;
+    }
+    events
 }
 
 /// Finishes `events` in place, on several threads when there are many.
@@ -3583,16 +3612,7 @@ pub(crate) fn finish_graph_events(
     aliases: Option<&SourceBatchAliases>,
     previous_web_nodes: &HashMap<String, Value>,
 ) -> (Vec<GraphEvent>, Result<()>) {
-    let mut events = events
-        .enumerate()
-        .map(|(position, encoded)| GraphEvent {
-            encoded,
-            position,
-            record: GraphRecordIdentity::default(),
-            merged: false,
-            failure: None,
-        })
-        .collect::<Vec<_>>();
+    let mut events = in_worker_order(events.map(GraphEvent::new).collect());
     depgraph_protocol::parallel::update_all(&mut events, JsonTape::default, |tape, event| {
         event.failure = finish_graph_event(event, aliases, previous_web_nodes, tape).err();
     });
@@ -3606,7 +3626,7 @@ pub(crate) fn finish_graph_events(
 
 /// Applies `aliases` to a graph event, merges its node with what an earlier
 /// worker stored of it, and identifies its record.
-fn finish_graph_event(
+pub(crate) fn finish_graph_event(
     event: &mut GraphEvent,
     aliases: Option<&SourceBatchAliases>,
     previous_web_nodes: &HashMap<String, Value>,
@@ -3721,20 +3741,33 @@ fn conflicting_upsert<'a>(
 fn ingest_unit_output(
     store: &mut Store,
     scan_id: &str,
-    output: WorkerOutput<impl Into<RepositoryAdapter>>,
+    mut output: WorkerOutput<impl Copy + Into<RepositoryAdapter>>,
     ingested: &mut IngestedResults,
+    ahead: Option<EventsAhead>,
 ) -> Result<()> {
-    ingest_worker_output(
+    let adapter = output.adapter.into();
+    let stderr = std::mem::take(&mut output.stderr);
+    let stderr_truncated = output.stderr_truncated;
+    store.save_adapter_log(scan_id, adapter.name(), &stderr, stderr_truncated)?;
+    let result = store_worker_output(
         store,
         scan_id,
         output,
+        ahead,
         Some(&mut ingested.global_upserts),
         Some(&mut ingested.file_coverage_ledgers),
         Some(&mut ingested.unit_file_paths),
         Some(&mut ingested.pending_unit_completions),
-    )
+    );
+    if result.is_err() && store.has_rows_ahead() {
+        // The log of a refused result stays, unlike what else came after the rows.
+        store.discard_rows_ahead()?;
+        store.save_adapter_log(scan_id, adapter.name(), &stderr, stderr_truncated)?;
+    }
+    result
 }
 
+#[cfg(test)]
 fn ingest_worker_output(
     store: &mut Store,
     scan_id: &str,
@@ -3744,13 +3777,32 @@ fn ingest_worker_output(
     unit_file_paths: Option<&mut AnalysisUnitFilePaths>,
     pending_analysis_unit_completions: Option<&mut PendingAnalysisUnitCompletions>,
 ) -> Result<()> {
-    let adapter = output.adapter.into();
-    store.save_adapter_log(
+    store_worker_output(
+        store,
         scan_id,
-        adapter.name(),
-        &output.stderr,
-        output.stderr_truncated,
-    )?;
+        output,
+        None,
+        global_upserts,
+        file_coverage_ledgers,
+        unit_file_paths,
+        pending_analysis_unit_completions,
+    )
+}
+
+/// Stores a result. The Store holds the rows of its graph events already if
+/// they are `ahead`.
+#[allow(clippy::too_many_arguments)]
+fn store_worker_output(
+    store: &mut Store,
+    scan_id: &str,
+    output: WorkerOutput<impl Into<RepositoryAdapter>>,
+    ahead: Option<EventsAhead>,
+    global_upserts: Option<&mut BTreeMap<(String, String), [u8; 32]>>,
+    file_coverage_ledgers: Option<&mut BTreeMap<(String, String), FileCoverageLedger>>,
+    unit_file_paths: Option<&mut AnalysisUnitFilePaths>,
+    pending_analysis_unit_completions: Option<&mut PendingAnalysisUnitCompletions>,
+) -> Result<()> {
+    let adapter = output.adapter.into();
     let worker_error = output.error.clone();
     // Node, site, edge, and diagnostic events stay JSON text; a large stream
     // held as JSON values dominated the core's memory (#598). They are finished
@@ -3941,8 +3993,17 @@ fn ingest_worker_output(
     let graph_events = [nodes_bucket, sites_bucket, edges_bucket, diagnostics_bucket]
         .into_iter()
         .flatten();
-    let (mut graph_events, finished) =
-        finish_graph_events(graph_events, aliases.as_ref(), &previous_web_nodes);
+    let is_ahead = ahead.is_some();
+    let (mut graph_events, finished) = match ahead {
+        Some(ahead) => {
+            // Building the indexes takes memory, and the Store has the rows.
+            drop(graph_events);
+            let mut events = ahead.into_events();
+            events.sort_by_cached_key(GraphEvent::kind);
+            (events, Ok(()))
+        }
+        None => finish_graph_events(graph_events, aliases.as_ref(), &previous_web_nodes),
+    };
     for events in
         graph_events.chunk_by_mut(|left, right| left.encoded.name() == right.encoded.name())
     {
@@ -3959,12 +4020,6 @@ fn ingest_worker_output(
         }
     }
     finished?;
-    let mut graph_events = graph_events
-        .into_iter()
-        .map(|event| event.encoded.into_json())
-        .collect::<Vec<_>>();
-    // The list still has the room of the larger events.
-    graph_events.shrink_to_fit();
     let ledger = match &ledger_identity {
         Some((unit_id, unit_root, stage, chunk_id))
             if store
@@ -3990,7 +4045,18 @@ fn ingest_worker_output(
         // fallback cannot make an unplanned unit complete an attempt.
         _ => None,
     };
-    store.ingest_graph_events(scan_id, &head, graph_events, &tail, ledger.as_ref())?;
+    if is_ahead {
+        drop(graph_events);
+        store.finish_rows_ahead(&head, &tail, ledger.as_ref())?;
+    } else {
+        let mut graph_events = graph_events
+            .into_iter()
+            .map(|event| event.encoded.into_json())
+            .collect::<Vec<_>>();
+        // The list still has the room of the larger events.
+        graph_events.shrink_to_fit();
+        store.ingest_graph_events(scan_id, &head, graph_events, &tail, ledger.as_ref())?;
+    }
 
     // The Store transaction is the commit point for the in-memory indexes as
     // well.  A failed event batch must not leave a global upsert, file
@@ -4553,6 +4619,7 @@ fn analysis_contract_version(records: &[AnalysisUnitLedgerRecord]) -> &str {
 mod tests {
     use super::*;
     use crate::cache::prepare_scan_cache;
+    use crate::{results_ahead::FinishedEvents, worker::ArrivingEvents};
     use depgraph_store::{CACHE_CONTRACT_VERSION, CacheKey};
 
     #[test]
@@ -6611,6 +6678,195 @@ mod tests {
         assert!(detail.contains("restore partial analysis result for corrupt"));
         assert_eq!(restored, [("kept".to_owned(), json!("kept"))]);
         assert!(lock_failures(&deferred).is_empty());
+        Ok(())
+    }
+
+    /// The stream of a Go source batch with `nodes` nodes, each with a site, an
+    /// edge and a diagnostic. It names its profile by the wire ID.
+    fn batch_stream(nodes: std::ops::Range<usize>) -> Vec<Value> {
+        let logical = depgraph_protocol::stable_id_from_value(
+            "profile",
+            &json!({
+                "kind":"profile","workspace":"go-analysis-unit-v2-logical",
+                "parts":["go:base","unit","typed"],
+            }),
+        );
+        let evidence = json!([{
+            "kind":"syntax","extractor":"test","extractor_version":"1","path":"a.go",
+            "start_line":1,"start_column":1,"end_line":1,"end_column":2,"properties":{}
+        }]);
+        let shared = json!({
+            "source":"file:0","profile_id":"go:wire","resolution_status":"resolved",
+            "precision":"exact","condition":{"all":[]},"evidence":evidence,"properties":{},
+        });
+        let with = |fields: Value| {
+            let mut record = shared.clone();
+            let fields = fields.as_object().cloned().unwrap_or_default();
+            record.as_object_mut().expect("an object").extend(fields);
+            record
+        };
+        let mut graph = Vec::new();
+        graph.extend(nodes.clone().map(|number| {
+            ("node_upsert", "node", json!({
+                "id":format!("file:{number}"),"kind":"file","locator":format!("file://{number}.go"),
+                "properties":{"profile_ids":["go:wire"]}
+            }))
+        }));
+        graph.extend(nodes.clone().map(|number| {
+            (
+                "dependency_site",
+                "site",
+                with(json!({
+                    "id":format!("site:{number}"),"kind":"import","specifier":"x",
+                    "target_ids":[format!("file:{number}")],"reason":null
+                })),
+            )
+        }));
+        graph.extend(nodes.clone().map(|number| {
+            (
+                "edge_upsert",
+                "edge",
+                with(json!({
+                    "id":format!("edge:{number}"),"site_id":format!("site:{number}"),
+                    "target":format!("file:{number}"),"kind":"imports","phase":"source",
+                    "environment":"host","generated":false
+                })),
+            )
+        }));
+        // Some come more than once.
+        graph.extend(nodes.map(|number| number * 7 % 31).map(|number| {
+            (
+                "diagnostic",
+                "diagnostic",
+                json!({
+                    "id":format!("diagnostic:{number}"),"severity":"warning","code":"c",
+                    "message":format!("message {number}"),"profile_id":"go:wire"
+                }),
+            )
+        }));
+        let coverage = json!({
+            "files_discovered":0,"files_analyzed":0,"files_skipped":0,"dependency_sites":0,
+            "resolved":0,"candidates":0,"external":0,"unresolved":0,"unsupported_syntax":0,
+            "project_code_executed":false,"completeness":["syntax-complete"],"reasons":[]
+        });
+        let profile = json!({
+            "id":"go:wire","language":"go","features":[],"environment":{},"properties":{
+                "analysis_unit_contract":"depgraph-analysis-unit-v2","analysis_unit_id":"unit",
+                "analysis_unit_root":".","analysis_stage":"typed","analysis_chunk_id":"chunk",
+                "analysis_base_profile_id":"go:base","analysis_logical_profile_id":logical,
+            }
+        });
+        let mut events = vec![
+            json!({"event":"scan_started","root":"/fixture","project_code_executed":false}),
+            json!({"event":"profile_declared","profile":profile}),
+        ];
+        events.extend(graph.into_iter().map(|(name, key, record)| {
+            let mut event = json!({"event":name});
+            event[key] = record;
+            event
+        }));
+        events.push(json!({
+            "event":"profile_completed","profile_id":"go:wire","coverage":coverage.clone()
+        }));
+        events.push(json!({"event":"scan_completed","coverage":coverage}));
+        for (seq, event) in events.iter_mut().enumerate() {
+            for (key, value) in [
+                ("protocol_version", json!("1.0")),
+                ("scan_id", json!("scan")),
+                ("adapter", json!("go")),
+                ("adapter_version", json!("0.1.0")),
+                ("seq", json!(seq + 1)),
+            ] {
+                event[key] = value;
+            }
+        }
+        events
+    }
+
+    fn output_of(events: impl Into<WorkerEvents>) -> WorkerOutput {
+        WorkerOutput {
+            events: events.into(),
+            stderr: "worker log".into(),
+            ..WorkerOutput::empty(AdapterKind::Go)
+        }
+    }
+
+    /// What the Store holds of a scan in progress.
+    fn stored(store: &Store) -> Result<Value> {
+        let mut snapshot = serde_json::to_value(store.load_snapshot("scan")?)?;
+        snapshot["scan"]["started_at"] = Value::Null;
+        Ok(snapshot)
+    }
+
+    #[test]
+    fn a_result_stored_ahead_is_stored_like_a_complete_one() -> Result<()> {
+        let after_an_earlier_result = || -> Result<(Store, IngestedResults)> {
+            let mut store = Store::open_in_memory()?;
+            store.start_scan("scan", Path::new("/fixture"), false)?;
+            let mut ingested = IngestedResults::default();
+            let earlier = output_of(batch_stream(0..3));
+            ingest_unit_output(&mut store, "scan", earlier, &mut ingested, None)?;
+            Ok((store, ingested))
+        };
+        let values = batch_stream(0..200);
+        let mut conflict = values.clone();
+        conflict[3]["node"]["locator"] = json!("file://elsewhere.go");
+        let failure = WorkerEvents::from(values[..100].to_vec());
+        let conflict = WorkerEvents::from(conflict);
+        let first_try = WorkerEvents::from(values.clone());
+        let second_try = WorkerEvents::from(values);
+        let all = |events: &WorkerEvents| events.as_encoded().to_vec();
+        let part = all(&first_try)[..300].to_vec();
+        // The streams that arrived, what the worker returned in the end, and its
+        // error. Only the rows of the stream that it returned are kept until the
+        // result is refused.
+        for (arrived, returned, error, is_kept) in [
+            (vec![all(&first_try)], &first_try, None, true),
+            (vec![part], &first_try, None, false),
+            (
+                vec![all(&failure)],
+                &failure,
+                Some("the worker ended early"),
+                false,
+            ),
+            (vec![all(&conflict)], &conflict, None, true),
+            (vec![all(&first_try)], &second_try, None, false),
+            (
+                vec![all(&first_try), all(&second_try)],
+                &second_try,
+                None,
+                true,
+            ),
+        ] {
+            let output = || WorkerOutput {
+                error: error.map(str::to_owned),
+                ..output_of(returned.clone())
+            };
+            let (mut complete, mut ingested) = after_an_earlier_result()?;
+            let expected = ingest_unit_output(&mut complete, "scan", output(), &mut ingested, None)
+                .map_err(|error| format!("{error:#}"));
+            assert_eq!(
+                expected.is_ok(),
+                error.is_none() && *returned != conflict,
+                "{expected:?}"
+            );
+
+            let (mut ahead, mut ingested) = after_an_earlier_result()?;
+            let results = ResultsAhead::default();
+            for stream in &arrived {
+                let finished = FinishedEvents::of(ArrivingEvents::of(stream, 37));
+                while results.ingest(&mut ahead, "scan", &finished) {}
+            }
+            assert!(ahead.has_rows_ahead());
+            let events = results.take_of(&mut ahead, &output())?;
+            assert_eq!(events.is_some(), is_kept);
+            assert_eq!(ahead.has_rows_ahead(), is_kept);
+            let result = ingest_unit_output(&mut ahead, "scan", output(), &mut ingested, events)
+                .map_err(|error| format!("{error:#}"));
+            assert_eq!(result, expected);
+            assert!(!ahead.has_rows_ahead());
+            assert_eq!(stored(&ahead)?, stored(&complete)?);
+        }
         Ok(())
     }
 

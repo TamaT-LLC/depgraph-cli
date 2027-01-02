@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, BufWriter, Lines, Seek, Write},
-    sync::{PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,8 @@ use depgraph_protocol::{
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use tempfile::NamedTempFile;
+
+use super::arriving::{Handover, LargeStreams};
 
 /// Every protocol 1.0 event name, so an encoded event can carry its name
 /// without owning a copy of it.
@@ -48,7 +50,8 @@ pub struct WorkerEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedEvent {
     name: Option<&'static str>,
-    json: Box<str>,
+    /// Shared with the thread that stores the event while others still arrive.
+    json: Arc<str>,
 }
 
 impl EncodedEvent {
@@ -57,7 +60,7 @@ impl EncodedEvent {
             name: event_name(event),
             json: serde_json::to_string(event)
                 .expect("JSON values always serialize")
-                .into_boxed_str(),
+                .into(),
         }
     }
 
@@ -67,7 +70,7 @@ impl EncodedEvent {
     }
 
     /// An event that was written as `json` before.
-    pub(crate) fn from_json(json: Box<str>) -> Self {
+    pub(crate) fn from_json(json: Arc<str>) -> Self {
         Self {
             name: encoded_event_name(&json),
             json,
@@ -111,10 +114,20 @@ impl EncodedEvent {
 
     /// Replaces the text of this event with one of the same name.
     pub(crate) fn replace_json(&mut self, json: String) {
-        self.json = json.into_boxed_str();
+        self.json = json.into();
     }
 
-    pub(crate) fn into_json(self) -> Box<str> {
+    /// Whether both are copies of one event, not only equal.
+    pub(crate) fn is_copy_of(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.json, &other.json)
+    }
+
+    /// Takes the text out and leaves only the name.
+    pub(crate) fn take_json(&mut self) -> Arc<str> {
+        std::mem::take(&mut self.json)
+    }
+
+    pub(crate) fn into_json(self) -> Arc<str> {
         self.json
     }
 
@@ -262,7 +275,7 @@ impl WorkerEvents {
         let (count, lines) = counted_lines(reader)?;
         let mut events = Vec::new();
         for line in lines {
-            let json = line?.into_boxed_str();
+            let json = Arc::from(line?);
             serde_json::from_str::<IgnoredAny>(&json)
                 .context("retained worker event is not valid JSON")?;
             events.push(EncodedEvent::from_json(json));
@@ -357,6 +370,7 @@ pub(crate) struct PreparedEvent {
 
 /// The text of a graph event, as [`EncodedEvent::from_protocol`] writes it. An
 /// edge that stands for the evidence of its site has none.
+#[derive(Clone)]
 struct GraphEventText {
     event: EncodedEvent,
     /// Where the evidence of a dependency site starts.
@@ -532,58 +546,99 @@ pub(crate) struct AcceptedEvents {
     sites: Vec<GraphEventText>,
     /// Where the first event of each dependency site is in `sites`.
     site_places: HashMap<String, usize>,
+    /// Who takes the events of a large stream before it ends.
+    handover: Option<Handover>,
 }
 
-enum AcceptedEvent {
-    Whole(EncodedEvent),
-    /// The next of the sites.
-    Site,
-    /// An edge that stands for the evidence of the site at this place.
-    EdgeOfSite(EncodedEvent, usize),
+/// An event with the site whose evidence it stands for, if it is an edge that
+/// lacks its own.
+#[derive(Clone)]
+pub(crate) struct AcceptedEvent {
+    event: EncodedEvent,
+    evidence_of: Option<GraphEventText>,
+}
+
+impl AcceptedEvent {
+    /// The kind of its record. `None` for an event that is no graph event.
+    pub(crate) fn kind(&self) -> Option<GraphEventKind> {
+        self.event.kind()
+    }
+
+    /// The event with its own evidence, which is written through `buffer`.
+    pub(crate) fn whole(&self, buffer: &mut String) -> EncodedEvent {
+        let Some(site) = &self.evidence_of else {
+            return self.event.clone();
+        };
+        let start = self.event.as_json().strip_suffix(NO_EVIDENCE_END);
+        buffer.clear();
+        buffer.push_str(start.expect("the edge was written without evidence"));
+        buffer.push_str(site.site_evidence());
+        buffer.push_str(EVENT_END);
+        EncodedEvent {
+            name: self.event.name,
+            json: buffer.as_str().into(),
+        }
+    }
+}
+
+impl From<EncodedEvent> for AcceptedEvent {
+    fn from(event: EncodedEvent) -> Self {
+        Self {
+            event,
+            evidence_of: None,
+        }
+    }
 }
 
 impl AcceptedEvents {
+    /// Accepted events that `streams` learns of early when there are many.
+    pub(crate) fn handed_to(streams: Option<LargeStreams>) -> Self {
+        Self {
+            handover: streams.map(Handover::new),
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, event: &ProtocolEvent, text: Option<GraphEventText>, site: Option<usize>) {
-        self.events.push(match (event, text, site) {
-            (_, None, _) => AcceptedEvent::Whole(EncodedEvent::from_protocol(event)),
-            (ProtocolEvent::DependencySite(event), Some(text), _) => {
-                let place = self.sites.len();
-                self.site_places
-                    .entry(event.site.id.clone())
-                    .or_insert(place);
-                self.sites.push(text);
-                AcceptedEvent::Site
+        let accepted = match text {
+            None => EncodedEvent::from_protocol(event).into(),
+            Some(text) => {
+                if let ProtocolEvent::DependencySite(event) = event {
+                    let place = self.sites.len();
+                    (self.site_places.entry(event.site.id.clone())).or_insert(place);
+                    self.sites.push(text.clone());
+                }
+                AcceptedEvent {
+                    event: text.event,
+                    evidence_of: site.map(|site| self.sites[site].clone()),
+                }
             }
-            (_, Some(text), Some(site)) => AcceptedEvent::EdgeOfSite(text.event, site),
-            (_, Some(text), None) => AcceptedEvent::Whole(text.event),
-        });
+        };
+        if let Some(handover) = &mut self.handover {
+            handover.push(accepted.clone());
+        }
+        self.events.push(accepted);
+    }
+
+    /// Hands on the last events of a stream that nothing was refused of.
+    pub(crate) fn finish_handover(&mut self) {
+        if let Some(handover) = self.handover.take() {
+            handover.finish();
+        }
     }
 
     /// Gives every edge the evidence that it stands for.
     pub(crate) fn finish(self) -> WorkerEvents {
-        let Self {
-            mut events, sites, ..
-        } = self;
-        depgraph_protocol::parallel::update_all(
-            &mut events,
-            || (),
-            |(), event| {
-                if let AcceptedEvent::EdgeOfSite(edge, site) = event {
-                    let start = edge.as_json().strip_suffix(NO_EVIDENCE_END);
-                    let start = start.expect("the edge was written without evidence");
-                    let whole = [start, sites[*site].site_evidence(), EVENT_END].concat();
-                    edge.replace_json(whole);
-                }
-            },
-        );
-        let mut sites = sites.into_iter().map(|site| site.event);
-        let events = events.into_iter().map(|event| match event {
-            AcceptedEvent::Whole(event) | AcceptedEvent::EdgeOfSite(event, _) => event,
-            AcceptedEvent::Site => sites.next().expect("every site has its text"),
+        let mut events = self.events;
+        depgraph_protocol::parallel::update_all(&mut events, String::new, |buffer, event| {
+            if event.evidence_of.is_some() {
+                *event = event.whole(buffer).into();
+            }
         });
-        WorkerEvents {
-            events: events.collect(),
-        }
+        let mut events = (events.into_iter().map(|event| event.event)).collect::<Vec<_>>();
+        // Collecting may keep the room of the larger elements.
+        events.shrink_to_fit();
+        WorkerEvents { events }
     }
 }
 

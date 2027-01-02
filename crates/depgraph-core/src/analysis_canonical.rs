@@ -45,6 +45,7 @@ pub(crate) fn normalize_source_batch_profiles(events: &mut [Value]) -> Result<()
 /// The logical profile aliases a stream's source-batch profile declarations
 /// establish. Collecting them reads only the declarations, so a caller that
 /// keeps graph events compact can normalize each event separately (#598).
+#[derive(PartialEq, Eq)]
 pub(crate) struct SourceBatchAliases {
     aliases: BTreeMap<String, String>,
     web_profiles: BTreeSet<String>,

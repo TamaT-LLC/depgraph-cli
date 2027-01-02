@@ -386,6 +386,7 @@ mod tests {
             more_units: true,
             scan_cache: None,
             runtime_versions: None,
+            large_streams: None,
         };
         let spec = web_worker("no such worker");
         let blocked = async || -> Result<(KeptWorker, i32)> {

@@ -60,6 +60,7 @@ mod release_health;
 mod repeated_scan;
 pub mod report;
 pub(crate) mod repository_inventory;
+mod results_ahead;
 pub mod runtime_trace;
 pub mod rust_build_observer;
 mod rust_unit_inputs;
