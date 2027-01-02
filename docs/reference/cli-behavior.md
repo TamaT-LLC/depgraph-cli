@@ -273,10 +273,10 @@ CLI で `--allow-partial` を指定すると、探索を打ち切った時点の
 
 - `test/`、`tests/`、`__tests__/` の下にある。
 - 名前に `.test.`、`.spec.`、`_test.` を含む。
-- JavaScript と TypeScript（`.js`、`.jsx`、`.mjs`、`.cjs`、`.ts`、`.tsx`、`.mts`、`.cts`）では、拡張子を除いた名前が `test` か `spec` であるか、`test-` で始まるか、`-test`、`_spec`、`.cy`、`.test-d`、`.spec-d` で終わる。
+- JavaScript と TypeScript（`.js`、`.jsx`、`.mjs`、`.cjs`、`.ts`、`.tsx`、`.mts`、`.cts`）では、拡張子を除いた名前が `test` か `spec` であるか、`-test`、`_spec`、`.cy`、`.test-d`、`.spec-d` で終わる。`.jsx` と `.tsx` のほかでは、`test-` で始まる名前も当たる。`.d.ts` などの型の宣言は除く。
 - Python では、名前が `test_*.py`、`*_test.py`、`tests.py` のどれかである。
 
-名前が当たらない JavaScript と TypeScript のファイルも、`node:test`、`bun:test`、`vitest`、`@jest/globals`、`@playwright/test` のどれかを import していれば選びます。`match_reason` は `test_runner_import` です。`vitest.config.ts` のように、名前に `.config.` を含むファイルは除きます。テストのための補助モジュールも、これらを import していれば選びます。グラフの辺で判断するため、スキャンした後に追加したファイルは名前だけで決めます。
+名前が当たらない JavaScript と TypeScript のファイルも、`node:test`、`bun:test`、`vitest`、`@jest/globals`、`@playwright/test` のどれかを `import`、`require()`、`import()` で読んでいれば選びます。`match_reason` は `test_runner_import` です。型だけの import、再エクスポート、`vitest/config` のような別の入口の import は数えません。`playwright.config.ts` のように、名前に `.config.` を含むファイルも除きます。テストを宣言しない補助モジュールも、これらを読んでいれば選びます。スキャンの結果で判断するため、スキャンした後に追加したファイルは名前だけで決めます。
 
 `vitest.config.ts` や `jest.config.js` などの設定で変えたファイル名は読みません。
 

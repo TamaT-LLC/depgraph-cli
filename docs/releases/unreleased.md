@@ -494,5 +494,5 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 ## `affected-tests` が選ぶテストのファイル名を増やす
 
 - Node.js、Bun、Jest、Vitest、Cypress、Django が既定でテストとみなすファイル名を、`affected-tests` もテストとみなします（#841）。JavaScript と TypeScript の `foo-test.js`、`test-foo.js`、`test.js`、`spec.ts`、`foo_spec.ts`、`foo.cy.ts`、`foo.test-d.ts`、`foo.spec-d.ts` と、Python の `tests.py` です。これまでは、変更したファイルを import していても、`tests` にも `unmapped_test_files` にも出ませんでした。
-- 名前が当たらない JavaScript と TypeScript のファイルも、`node:test`、`bun:test`、`vitest`、`@jest/globals`、`@playwright/test` を import していれば選びます。`match_reason` は、新しい値の `test_runner_import` です。名前に `.config.` を含む設定ファイルは除きます。
+- 名前が当たらない JavaScript と TypeScript のファイルも、`node:test`、`bun:test`、`vitest`、`@jest/globals`、`@playwright/test` を読んでいれば選びます。`match_reason` は、新しい値の `test_runner_import` です。型だけの import と、名前に `.config.` を含む設定ファイルは除きます。
 - 選ぶテストが増えるので、CI でテストを絞り込んでいるときは、実行するテストも増えます。

@@ -870,6 +870,9 @@ mod tests {
             if event["event"] == "edge_upsert" && random.chance(15) {
                 event["edge"]["environment"] = json!("test");
             }
+            if event["event"] == "dependency_site" && random.chance(50) {
+                event["site"]["specifier"] = json!("vitest");
+            }
             if event["event"] != "node_upsert" {
                 continue;
             }
@@ -902,10 +905,6 @@ mod tests {
                 }
             } else if node["kind"] == "file" && random.chance(50) {
                 node["properties"]["path"] = json!(random_path(random));
-            }
-            if node["kind"] == "external_system" && random.chance(50) {
-                let version = node["id"].as_str().expect("a node has an ID");
-                node["locator"] = json!(format!("package://npm:vitest@{version}"));
             }
             if random.chance(50) {
                 node["properties"]["package_id"] =

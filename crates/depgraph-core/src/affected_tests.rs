@@ -1,7 +1,9 @@
 //! 逆方向の影響経路からテストを選ぶ。実行コマンドは生成しない。
 use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 
-use depgraph_store::{EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource, merge_nodes};
+use depgraph_store::{
+    EdgeAxes, EdgeIndex, EdgeReach, NodeRecord, QueryGraphSource, SiteRecord, merge_nodes,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -20,8 +22,7 @@ use crate::{
 const TEST_ENVIRONMENT: &str = "test";
 const BUILD_UNIT: &str = "build_unit";
 const CONTAINS: &str = "contains";
-const EXTERNAL_SYSTEM: &str = "external_system";
-const IMPORTS: &str = "imports";
+const EXTERNAL: &str = "external";
 const PACKAGE_KINDS: [&str; 2] = ["package", "package_instance"];
 /// テストを宣言する関数を import させるモジュール。
 const WEB_TEST_RUNNERS: [&str; 5] = [
@@ -173,12 +174,15 @@ fn python_support_file(path: &str) -> bool {
 /// `node --test`、Bun、Jest、Vitest、Cypress が既定でテストとみなすファイル名。
 /// ディレクトリと、`.test.` などを途中に含む名前は [`test_path`] が見る。
 fn web_test_file_name(name: &str) -> bool {
-    let Some((stem, _)) = name.rsplit_once('.') else {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
     };
     is_web_language(path_language(Some(name)))
+        // `.d.ts` などの型の宣言は実行できない。
+        && !stem.ends_with(".d")
         && (matches!(stem, "test" | "spec")
-            || stem.starts_with("test-")
+            // この名前を集めるのは `node --test` だけで、JSX は対象にしない。
+            || (stem.starts_with("test-") && !extension.ends_with('x'))
             || ["-test", "_spec", ".cy", ".test-d", ".spec-d"]
                 .iter()
                 .any(|suffix| stem.ends_with(suffix)))
@@ -200,30 +204,23 @@ fn test_path(path: &str) -> bool {
         || name == "tests.py"
 }
 
-/// `package://npm:vitest@4.0.0` や `package://node:test` のようなノード。
-fn is_web_test_runner(node: &NodeRecord) -> bool {
-    let Some(package) = node
-        .locator
-        .strip_prefix("package://")
-        .filter(|_| node.kind == EXTERNAL_SYSTEM)
-    else {
-        return false;
-    };
-    let name = match package.split_once(':') {
-        Some((_, name)) if !WEB_TEST_RUNNERS.contains(&package) => name,
-        _ => package,
-    };
-    WEB_TEST_RUNNERS.iter().any(|runner| {
-        name.strip_prefix(runner)
-            .is_some_and(|version| version.is_empty() || version.starts_with('@'))
-    })
+/// テストランナーの関数を import している。型だけの import と、`vitest/config` のような
+/// 別の入口の import は含まない。
+fn imports_test_runner(site: &SiteRecord) -> bool {
+    site.resolution_status == EXTERNAL
+        && matches!(site.kind.as_str(), "import" | "require" | "dynamic_import")
+        && site
+            .specifier
+            .as_deref()
+            .is_some_and(|specifier| WEB_TEST_RUNNERS.contains(&specifier))
 }
 
-/// `vitest.config.ts` などの設定も同じパッケージを import するが、テストではない。
-fn may_import_test_runner(node: &NodeRecord) -> bool {
-    node.kind == "file"
-        && path_of(node)
-            .is_some_and(|path| !fixture_path(path) && !file_name(path).contains(".config."))
+/// テストランナーを import していれば、テストとみなすファイル。
+/// `playwright.config.ts` などの設定も同じモジュールを import するが、テストではない。
+fn may_be_test_by_import(path: &str) -> bool {
+    is_web_language(path_language(Some(path)))
+        && !fixture_path(path)
+        && !file_name(path).contains(".config.")
 }
 
 /// 環境による判定はテスト環境の辺の依存元だけに適用する。
@@ -687,8 +684,8 @@ pub(crate) fn add_test_records(
     }
     if let Some(index) = index {
         add_test_edges(source, index, graph, &reached, mappings, cancellation)?;
-        add_test_runner_imports(source, index, graph, &reached)?;
     }
+    add_test_runner_imports(source, graph, &reached)?;
     add_cargo_packages(source, index, graph, &reached, mappings)?;
     add_pytest_files(source, graph, &reached, mappings, cancellation)?;
     let packages = graph.nodes.iter().filter_map(package_id);
@@ -731,31 +728,29 @@ fn add_test_edges(
     source.add_edges(graph, index, &edges)
 }
 
-/// 影響を受けたファイルがテストランナーを import しているかを決める行を足す。
+/// 影響を受けたファイルやシンボルが、テストランナーを import するファイルのものかを決める行を足す。
 fn add_test_runner_imports(
     source: &QueryGraphSource<'_>,
-    index: &EdgeIndex,
     graph: &mut GraphSnapshot,
     reached: &HashSet<String>,
 ) -> anyhow::Result<()> {
-    let importers = reached_nodes(graph, reached)
-        .filter(|node| may_import_test_runner(node))
-        .map(|node| node.id.as_str())
-        .collect::<HashSet<_>>();
-    if importers.is_empty() {
+    if !reached_nodes(graph, reached)
+        .filter_map(path_of)
+        .any(may_be_test_by_import)
+    {
         return Ok(());
     }
-    let mut runners = source.nodes_of_kinds(&[EXTERNAL_SYSTEM])?;
-    runners.retain(is_web_test_runner);
-    let one_step_back = EdgeReach {
-        reverse: true,
-        depth: Some(1),
-        ..EdgeReach::default()
-    };
-    let runner_ids = runners.iter().map(|runner| runner.id.as_str());
-    let mut edges = index.reachable(runner_ids, one_step_back, |axes| axes.kind == IMPORTS);
-    edges.retain(|&edge| importers.contains(index.source(edge)));
-    source.add_edges(graph, index, &edges)
+    let mut sites = source.sites_naming(EXTERNAL, &WEB_TEST_RUNNERS)?;
+    sites.retain(imports_test_runner);
+    source.add_nodes(
+        graph,
+        sites
+            .iter()
+            .map(|site| site.source.as_str())
+            .collect::<BTreeSet<_>>(),
+    )?;
+    graph.sites = sites;
+    Ok(())
 }
 
 /// Rust のテストが、同じ名前のパッケージのどれのものかを決める行を足す。テストのノードを含む
@@ -868,7 +863,13 @@ pub fn select_affected_tests(
     }
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
-    let mut test_runners = HashSet::new();
+    let runner_importers: HashSet<_> = snapshot
+        .sites
+        .iter()
+        .filter(|site| imports_test_runner(site))
+        .map(|site| site.source.as_str())
+        .collect();
+    let mut runner_files = BTreeSet::new();
     let mut packages = BTreeMap::new();
     // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
     // 足した) は None のまま残り、上のパッケージを引かせない。消した `Cargo.toml` は使わない。
@@ -902,8 +903,8 @@ pub fn select_affected_tests(
                 }
             }
         }
-        if is_web_test_runner(node) {
-            test_runners.insert(node.id.as_str());
+        if runner_importers.contains(node.id.as_str()) {
+            runner_files.extend(path_of(node).filter(|path| may_be_test_by_import(path)));
         }
         if !removed.is_empty()
             && node.kind == "file"
@@ -914,16 +915,12 @@ pub fn select_affected_tests(
         }
     }
     let mut test_sources = BTreeSet::new();
-    let mut runner_importers = HashSet::new();
     let mut go_unit_has_tests = BTreeMap::new();
     let mut containers = BTreeMap::new();
     for edge in &snapshot.edges {
         check_impact_cancellation(cancellation)?;
         if edge.environment == TEST_ENVIRONMENT && candidates.contains_key(edge.source.as_str()) {
             test_sources.insert(edge.source.as_str());
-        }
-        if edge.kind == IMPORTS && test_runners.contains(edge.target.as_str()) {
-            runner_importers.insert(edge.source.as_str());
         }
         if edge.kind == CONTAINS
             && (candidates.contains_key(edge.target.as_str())
@@ -952,7 +949,7 @@ pub fn select_affected_tests(
             reached_support.push(path);
             continue;
         }
-        let imports_runner = runner_importers.contains(id) && may_import_test_runner(node);
+        let imports_runner = path_of(node).is_some_and(|path| runner_files.contains(path));
         let Some(match_reason) = test_match_reason(node, test_sources.contains(id))
             .or_else(|| imports_runner.then_some(TestMatchReason::TestRunnerImport))
         else {
@@ -1177,6 +1174,8 @@ mod tests {
         }
         for path in [
             "src/b-test.py",
+            "src/test-utils.tsx",
+            "src/test-env.d.ts",
             "src/test-d.rs",
             "src/test.py",
             "src/tests.js",
@@ -1196,33 +1195,33 @@ mod tests {
     #[test]
     fn files_that_import_a_test_runner_are_tests() -> anyhow::Result<()> {
         let _guard = lock_impact_counters();
-        for (package, is_runner) in [
-            ("package://node:test", true),
-            ("package://npm:bun:test@unknown", true),
-            ("package://npm:vitest@^4.0.0", true),
-            ("package://pnpm:@jest/globals@30.0.0", true),
-            ("package://npm:@playwright/test@1.60.0", true),
-            ("package://npm:test@unknown", false),
-            ("package://node:test/reporters", false),
-            ("package://npm:vitest-mock-extended@3.0.0", false),
-            ("external://typescript/node%3Atest", false),
+        for (kind, specifier, is_runner) in [
+            ("import", "node:test", true),
+            ("require", "node:test", true),
+            ("dynamic_import", "node:test", true),
+            ("import", "bun:test", true),
+            ("import", "vitest", true),
+            ("import", "@jest/globals", true),
+            ("import", "@playwright/test", true),
+            ("import", "vitest/config", false),
+            ("import", "node:test/reporters", false),
+            ("import", "test", false),
+            ("type_import", "vitest", false),
+            ("reexport", "@playwright/test", false),
         ] {
             let mut graph = fixture();
-            graph.nodes = vec![
-                node("core", "file", Some("src/lib.js")),
-                NodeRecord {
-                    locator: package.into(),
-                    ..node("runner", EXTERNAL_SYSTEM, None)
-                },
-            ];
+            graph.nodes = vec![node("core", "file", Some("src/lib.js"))];
             graph.edges.clear();
-            for path in ["checks/lib.js", "vitest.config.ts", "fixtures/lib.js"] {
+            for path in ["checks/lib.js", "playwright.config.ts", "fixtures/lib.js"] {
                 graph.nodes.push(node(path, "file", Some(path)));
-                for target in ["core", "runner"] {
-                    let mut import = edge(&format!("{path} {target}"), path, target, "web");
-                    import.kind = IMPORTS.into();
-                    graph.edges.push(import);
-                }
+                let symbol = format!("{path} initializer");
+                graph.nodes.push(node(&symbol, "symbol", Some(path)));
+                graph.edges.push(edge(&symbol, &symbol, "core", "web"));
+                graph.sites.push(serde_json::from_value(json!({
+                    "id": path, "source": path, "kind": kind, "specifier": specifier,
+                    "profile_id": "web", "resolution_status": "external", "precision": "exact",
+                    "condition": {}, "target_ids": [], "reason": null
+                }))?);
             }
             let result = impact(
                 &graph,
@@ -1238,10 +1237,14 @@ mod tests {
             let selected: Vec<_> = selection
                 .tests
                 .iter()
-                .map(|test| (test.node_id.as_str(), test.match_reason))
+                .map(|test| (test.file_path.as_deref(), test.match_reason))
                 .collect();
-            let expected = [("checks/lib.js", TestMatchReason::TestRunnerImport)];
-            assert_eq!(selected, expected[..usize::from(is_runner)], "{package}");
+            let expected = [(Some("checks/lib.js"), TestMatchReason::TestRunnerImport)];
+            assert_eq!(
+                selected,
+                expected[..usize::from(is_runner)],
+                "{kind} {specifier}"
+            );
         }
         Ok(())
     }
