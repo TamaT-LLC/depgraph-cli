@@ -392,8 +392,9 @@ fn codex_trust_hint(user_configuration: &Path, root: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} does not mark this repository as trusted, so Codex skips its project configuration; trust this folder in Codex, then restart Codex",
-        user_configuration.display()
+        "{} does not mark {} as trusted, and Codex skips the project configuration of a folder that it does not trust; if the depgraph tools do not appear, trust this folder in Codex and restart it",
+        user_configuration.display(),
+        root.display()
     ))
 }
 
@@ -3940,7 +3941,7 @@ mod tests {
             (vec![(linked.as_path(), "trusted")], &main),
         ] {
             let hint = hint(&entries, root).expect("the repository is not trusted");
-            assert!(hint.contains("does not mark this repository as trusted"));
+            assert!(hint.contains(" does not mark "));
         }
 
         fs::write(&configuration, "not toml").unwrap();
@@ -3948,7 +3949,7 @@ mod tests {
         assert!(unreadable.starts_with("cannot read "), "{unreadable}");
         fs::remove_file(&configuration).unwrap();
         let absent = codex_trust_hint(&configuration, &main).expect("nothing is trusted");
-        assert!(absent.contains("does not mark this repository as trusted"));
+        assert!(absent.contains(" does not mark "));
     }
 
     #[test]
