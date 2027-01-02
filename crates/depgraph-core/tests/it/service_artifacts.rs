@@ -623,6 +623,9 @@ fn inline_exports_are_safe_deterministic_bounded_and_content_addressed() -> Resu
         assert_eq!(first.node_count, 3);
         assert_eq!(first.edge_count, 2);
         assert_eq!(first.output_bytes, first.content.len() as u64);
+        let size = first.text_size();
+        assert_eq!(size.characters, first.content.encode_utf16().count());
+        assert_eq!(size.edges, 2);
         assert_eq!(
             first.content_sha256,
             hex::encode(Sha256::digest(first.content.as_bytes()))

@@ -269,6 +269,7 @@ pub struct ExportFileResult {
     format: crate::service::GraphExportFormat,
     output_bytes: u64,
     content_sha256: String,
+    text_size: Option<crate::service::ExportTextSize>,
 }
 
 #[derive(Clone)]
@@ -352,6 +353,13 @@ impl DeferredExportFileCompletion {
 }
 
 impl ExportFileResult {
+    /// The size of the graph, if this result comes from the export itself and not
+    /// from a file that an earlier export left.
+    #[must_use]
+    pub const fn text_size(&self) -> Option<crate::service::ExportTextSize> {
+        self.text_size
+    }
+
     #[must_use]
     pub const fn output_path(&self) -> &RepositoryRelativePath {
         &self.output_path
@@ -501,6 +509,7 @@ impl DepgraphService {
             format: recovery.format,
             output_bytes: recovery.output_bytes,
             content_sha256: recovery.content_sha256.to_owned(),
+            text_size: None,
         };
         let staging_path = export_staging_path(recovery.output_path, recovery.operation_id)?;
         validate_repository_output_not_persistent_state(self, &staging_path)?;
@@ -592,6 +601,7 @@ impl DepgraphService {
             format: rendered.format,
             output_bytes: rendered.output_bytes,
             content_sha256: rendered.content_sha256,
+            text_size: None,
         };
         let mut staging = match create_repository_output(self, &staging_path) {
             Ok(staging) => staging,
@@ -683,6 +693,7 @@ impl DepgraphService {
             format: rendered.format,
             output_bytes: rendered.output_bytes,
             content_sha256: rendered.content_sha256,
+            text_size: None,
         };
         remove_staged_export_if_owned(self, &staging_path, &result)
     }
@@ -725,6 +736,7 @@ impl DepgraphService {
         } else {
             self.graph_export(request.graph(), cancellation)?
         };
+        let text_size = rendered.text_size();
         self.execute_mutating(ExportFilePublicationUseCase {
             service: self,
             output_path: request.output_path(),
@@ -738,6 +750,7 @@ impl DepgraphService {
             format: rendered.format,
             output_bytes: rendered.output_bytes,
             content_sha256: rendered.content_sha256,
+            text_size: Some(text_size),
         })
     }
 
@@ -779,6 +792,7 @@ impl DepgraphService {
             output_bytes: u64::try_from(content.len())
                 .map_err(|_| DepgraphServiceError::ResourceExhausted)?,
             content_sha256: hex::encode(Sha256::digest(content)),
+            text_size: None,
         })
     }
 
@@ -4371,6 +4385,7 @@ mod tests {
             format: crate::service::GraphExportFormat::Json,
             output_bytes: 11,
             content_sha256: hex::encode(Sha256::digest(b"owned-stage")),
+            text_size: None,
         };
 
         let error = remove_staged_export_after_validation(&service, &staging_path, &result, || {

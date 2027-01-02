@@ -337,6 +337,30 @@ pub(crate) fn run_parallel_phases(phases: &[ParallelPhase<'_>]) -> Result<()> {
     first_error.map_or(Ok(()), Err)
 }
 
+/// What the Mermaid export writes for `value` in a label.
+pub(crate) fn mermaid_escape(value: &str) -> String {
+    value
+        .replace('#', "#35;")
+        .replace('&', "&amp;")
+        .replace('|', "#124;")
+        .replace('`', "#96;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', " ")
+}
+
+/// The short name that a comment of the Mermaid export gives to a profile.
+pub(crate) fn mermaid_profile_name<'a>(mermaid: &'a str, profile_id: &str) -> Result<&'a str> {
+    mermaid
+        .lines()
+        .find_map(|line| {
+            let (name, id) = line.strip_prefix("  %% ")?.split_once(" = ")?;
+            (id == profile_id).then_some(name)
+        })
+        .with_context(|| format!("Mermaid export does not name the profile {profile_id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

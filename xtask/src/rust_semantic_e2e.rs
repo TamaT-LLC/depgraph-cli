@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::timed;
+use crate::util::{mermaid_escape, mermaid_profile_name};
 
 const RUST_ANALYZER_VERSION: &str = "0.0.373";
 const RUST_ANALYZER_REVISION: &str = "93f48034d8e96a3428438ad77da548025550bf84";
@@ -1092,7 +1093,8 @@ fn assert_visual_exports(graph: &Value, ids: &FixtureIds, dot: &str, mermaid: &s
             .with_context(|| format!("visual export edge {edge_id} is missing from JSON"))?;
         let source = required_str(edge, "source", "visual export edge")?;
         let target = required_str(edge, "target", "visual export edge")?;
-        let label = visual_edge_label(edge)?;
+        let profile_id = required_str(edge, "profile_id", "visual export edge")?;
+        let label = visual_edge_label(edge, profile_id)?;
         let dot_line = format!(
             "  \"{}\" -> \"{}\" [label=\"{}\"];",
             dot_escape(source),
@@ -1109,6 +1111,7 @@ fn assert_visual_exports(graph: &Value, ids: &FixtureIds, dot: &str, mermaid: &s
         let target_index = indexes
             .get(target)
             .with_context(|| format!("Mermaid target alias is missing for {target}"))?;
+        let label = visual_edge_label(edge, mermaid_profile_name(mermaid, profile_id)?)?;
         let mermaid_line = format!(
             "  n{source_index} -->|\"{}\"| n{target_index}",
             mermaid_escape(&label)
@@ -1121,14 +1124,14 @@ fn assert_visual_exports(graph: &Value, ids: &FixtureIds, dot: &str, mermaid: &s
     Ok(())
 }
 
-fn visual_edge_label(edge: &Value) -> Result<String> {
+fn visual_edge_label(edge: &Value, profile: &str) -> Result<String> {
     Ok(format!(
         "{} [{}; {}; {}; {}; {}]",
         required_str(edge, "kind", "visual export edge")?,
         required_str(edge, "phase", "visual export edge")?,
         required_str(edge, "resolution_status", "visual export edge")?,
         required_str(edge, "precision", "visual export edge")?,
-        required_str(edge, "profile_id", "visual export edge")?,
+        profile,
         required_str(edge, "condition_text", "visual export edge")?
     ))
 }
@@ -1138,17 +1141,6 @@ fn dot_escape(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
-}
-
-fn mermaid_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('|', "&#124;")
-        .replace('`', "&#96;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', " ")
 }
 
 fn graph_array<'a>(graph: &'a Value, field: &str) -> Result<&'a [Value]> {

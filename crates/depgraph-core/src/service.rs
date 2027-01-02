@@ -27,16 +27,16 @@ pub use crate::service_agent::{
 };
 pub use crate::service_artifacts::{
     ClosedChangedRecord, ClosedRecordDiff, DEFAULT_GRAPH_EXPORT_MAX_EDGES,
-    DEFAULT_GRAPH_EXPORT_MAX_NODES, GRAPH_EXPORT_SERVICE_SCHEMA_VERSION, GraphExportFormat,
-    GraphExportRequest, GraphExportResult, MAX_GRAPH_EXPORT_EDGES, MAX_GRAPH_EXPORT_NODES,
-    MAX_LOCAL_GRAPH_EXPORT_EDGES, MAX_LOCAL_GRAPH_EXPORT_NODES, MAX_SHARED_ARTIFACT_ITEMS,
-    MAX_SHARED_ARTIFACT_WORK_ITEMS, POLICY_EVALUATION_SERVICE_SCHEMA_VERSION,
-    PolicyEvaluateRequest, PolicyEvaluationResult, RecordChangeSummary, RenameSummary,
-    SNAPSHOT_DIFF_SERVICE_SCHEMA_VERSION, ServicePolicyAnnotation, ServicePolicyApiChange,
-    ServicePolicyResult, ServicePolicySuppression, ServicePolicyViolation, SnapshotDiffCoverage,
-    SnapshotDiffEdge, SnapshotDiffEvidence, SnapshotDiffFilters, SnapshotDiffNode,
-    SnapshotDiffProfile, SnapshotDiffRename, SnapshotDiffRequest, SnapshotDiffResult,
-    SnapshotDiffSite, SnapshotDiffSummary,
+    DEFAULT_GRAPH_EXPORT_MAX_NODES, ExportTextSize, GRAPH_EXPORT_SERVICE_SCHEMA_VERSION,
+    GraphExportFormat, GraphExportRequest, GraphExportResult, MAX_GRAPH_EXPORT_EDGES,
+    MAX_GRAPH_EXPORT_NODES, MAX_LOCAL_GRAPH_EXPORT_EDGES, MAX_LOCAL_GRAPH_EXPORT_NODES,
+    MAX_SHARED_ARTIFACT_ITEMS, MAX_SHARED_ARTIFACT_WORK_ITEMS,
+    POLICY_EVALUATION_SERVICE_SCHEMA_VERSION, PolicyEvaluateRequest, PolicyEvaluationResult,
+    RecordChangeSummary, RenameSummary, SNAPSHOT_DIFF_SERVICE_SCHEMA_VERSION,
+    ServicePolicyAnnotation, ServicePolicyApiChange, ServicePolicyResult, ServicePolicySuppression,
+    ServicePolicyViolation, SnapshotDiffCoverage, SnapshotDiffEdge, SnapshotDiffEvidence,
+    SnapshotDiffFilters, SnapshotDiffNode, SnapshotDiffProfile, SnapshotDiffRename,
+    SnapshotDiffRequest, SnapshotDiffResult, SnapshotDiffSite, SnapshotDiffSummary,
 };
 pub use crate::service_bounded::{
     BoundedQueryMode, BoundedQueryRequest, BoundedQueryServiceResult,

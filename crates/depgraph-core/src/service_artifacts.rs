@@ -680,6 +680,24 @@ pub struct GraphExportResult {
     pub edge_count: u64,
 }
 
+/// The size of a graph as a renderer sees it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportTextSize {
+    /// The length of the text in UTF-16 units, as JavaScript counts it.
+    pub characters: usize,
+    pub edges: u64,
+}
+
+impl GraphExportResult {
+    #[must_use]
+    pub fn text_size(&self) -> ExportTextSize {
+        ExportTextSize {
+            characters: self.content.encode_utf16().count(),
+            edges: self.edge_count,
+        }
+    }
+}
+
 impl DepgraphService {
     pub fn snapshot_diff(
         &self,
