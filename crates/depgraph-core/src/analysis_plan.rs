@@ -651,20 +651,19 @@ fn discover_analysis_plan_with_exclusions(
     }
     let mut digests = BTreeMap::new();
     let mut read_buffer = Vec::new();
-    let mut digest_file = |path: &str| -> Result<String> {
-        if let Some(witness) = preflight
+    for path in files.keys() {
+        let digest = if let Some(witness) = preflight
             .and_then(|snapshot| snapshot.files.get(path))
             .filter(|witness| !witness.is_symlink)
         {
-            return Ok(format!("sha256:{}", hex::encode(witness.sha256)));
-        }
-        if read_buffer.is_empty() {
-            read_buffer.resize(64 * 1024, 0);
-        }
-        hash_repository_file(&canonical_root, path, &mut read_buffer)
-    };
-    for path in files.keys() {
-        digests.insert(path.clone(), digest_file(path)?);
+            format!("sha256:{}", hex::encode(witness.sha256))
+        } else {
+            if read_buffer.is_empty() {
+                read_buffer.resize(64 * 1024, 0);
+            }
+            hash_repository_file(&canonical_root, path, &mut read_buffer)?
+        };
+        digests.insert(path.clone(), digest);
     }
 
     let manifest_paths = files
@@ -672,16 +671,10 @@ fn discover_analysis_plan_with_exclusions(
         .filter(|(_, kind)| kind.is_manifest())
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
+    // Every YAML file is among `files`.
     let parsed = parse_manifests(&canonical_root, &manifest_paths, |file| {
-        !excluded_paths.contains(file) && inventory_paths.iter().any(|path| path == file)
+        files.contains_key(file)
     })?;
-    // Their names tell nothing, so only the manifest that includes them makes them inputs.
-    for path in parsed.iter().flat_map(|manifest| &manifest.included_paths) {
-        if !files.contains_key(path) {
-            digests.insert(path.clone(), digest_file(path)?);
-            files.insert(path.clone(), FileKind::Config);
-        }
-    }
     let mut units = build_drafts(&files, &parsed)
         .into_iter()
         .map(UnitDraft::into_unit)

@@ -35,7 +35,8 @@ const FLOW_END = new RegExp(String.raw`^\]${GAP}$`, "u");
 
 const DOCUMENT_START = new RegExp(String.raw`^${GAP}(?:---(?=[ \t\n])${GAP})?`, "u");
 /** The first line that is no part of the value: a key or a document marker. */
-const NEXT_KEY = /(?<=\n)(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)/u;
+const KEY_START = String.raw`(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)`;
+const NEXT_KEY = new RegExp(String.raw`(?<=\n)${KEY_START}`, "u");
 const VALUE_START = new RegExp(String.raw`^${GAP}(?:${ANCHOR}(?=[ \t\n])${GAP})?`, "u");
 
 /** The source of an included setting, and what follows it. */
@@ -120,8 +121,7 @@ function readInclude(value: string): string[] | null {
   if (entries === "") return [];
   const indent = value.slice(0, value.length - entries.length).match(/\n([ \t]*)$/u)?.[1];
   if (indent === undefined) return null;
-  // As `NEXT_KEY`, for the keys of this mapping.
-  const nextEntry = new RegExp(String.raw`(?<=\n)${indent}(?![ \t\n#\]]|-(?:[ \t\n]|$)|$)`, "u");
+  const nextEntry = new RegExp(String.raw`(?<=\n)${indent}${KEY_START}`, "u");
   return packagesSources(entries.split(nextEntry).map(readIncludeEntry));
 }
 

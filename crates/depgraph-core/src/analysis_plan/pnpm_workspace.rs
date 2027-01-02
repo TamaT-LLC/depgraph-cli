@@ -21,32 +21,30 @@ pub(super) fn pnpm_packages(
     is_input: impl Fn(&str) -> bool,
     read: impl Fn(&str) -> Option<String>,
 ) -> PnpmPackages {
-    let sources = pnpm_packages_sources(source);
+    let own = pnpm_workspace_packages(source);
+    let Some(sources) = pnpm_packages_sources(source) else {
+        // pnpm accepts no second file that defines them, so only a workspace
+        // without its own depends on the others.
+        return PnpmPackages {
+            patterns: own.filter(|own| !own.is_empty()),
+            included: Vec::new(),
+        };
+    };
     let included = sources
         .iter()
-        .flatten()
         .map(|source| included_file(workspace_file, source).filter(|file| is_input(file)))
         .collect::<Vec<_>>();
     let workspace = parent_directory(workspace_file);
     let read_included = |file: &String| -> Option<Vec<String>> {
-        let found = pnpm_workspace_packages(&read(file)?)?;
-        let patterns = found.iter();
-        Some(
-            patterns
-                .map(|pattern| pattern_of_workspace(workspace, file, pattern))
-                .collect(),
-        )
+        let patterns = pnpm_workspace_packages(&read(file)?)?;
+        let of_workspace = |pattern: &String| pattern_of_workspace(workspace, file, pattern);
+        Some(patterns.iter().map(of_workspace).collect())
     };
-    let own = pnpm_workspace_packages(source);
-    // pnpm accepts no second file that defines them, so only a workspace
-    // without its own depends on the others.
-    let is_known = sources.is_some() || own.as_ref().is_some_and(|own| !own.is_empty());
-    let lists = std::iter::once(own.filter(|_| is_known))
-        .chain(
-            included
-                .iter()
-                .map(|file| file.as_ref().and_then(read_included)),
-        )
+    let included_lists = included
+        .iter()
+        .map(|file| file.as_ref().and_then(read_included));
+    let lists = std::iter::once(own)
+        .chain(included_lists)
         .collect::<Option<Vec<_>>>();
     PnpmPackages {
         patterns: lists.and_then(only_list),
@@ -211,9 +209,8 @@ fn read_include(value: &str) -> Option<Vec<String>> {
     }
     let starts = line_starts(entries)
         .filter(|line| {
-            line.strip_prefix(indent).is_some_and(|key| {
-                !key.is_empty() && !is_item(key) && !key.starts_with([' ', '\t', '\n', '#', ']'])
-            })
+            line.strip_prefix(indent)
+                .is_some_and(|key| !key.is_empty() && is_next_key(key))
         })
         .map(|line| entries.len() - line.len())
         .collect::<Vec<_>>();
