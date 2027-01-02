@@ -1324,6 +1324,10 @@ const unreadRouterOption = ({ relativeFile }: RouterSource, problem: string): Ro
   { severity: "warning", code: "web.static_config_unresolved", message: `TanStack router ${problem}`, path: relativeFile }
 );
 
+const appliedRouterBase = ({ relativeFile }: RouterSource, base: string): RouteConfigDiagnostic => (
+  { severity: "info", code: "web.static_config_literal_applied", message: `Applied static TanStack basepath=${base || "/"}`, path: relativeFile }
+);
+
 /** What is wrong with the base paths of some routers, if anything. */
 function routerBaseProblem(routers: readonly RouterSource[], bases: readonly string[]): RouteConfigDiagnostic | null {
   const unread = routers.find(({ basepath }) => basepath === null);
@@ -1338,8 +1342,7 @@ function sharedRouterBase(routers: readonly RouterSource[], diagnostics: RouteCo
   const bases = routers.map(({ basepath, relativeFile }) => canonicalBasePath(basepath ?? "", "basepath", relativeFile, diagnostics));
   const base = bases[0]!;
   const problem = routerBaseProblem(routers, bases);
-  const applied = `Applied static TanStack basepath=${base || "/"}`;
-  diagnostics.push(problem ?? { severity: "info", code: "web.static_config_literal_applied", message: applied, path: routers[0]!.relativeFile });
+  diagnostics.push(problem ?? appliedRouterBase(routers[0]!, base));
   return problem ? null : base;
 }
 
