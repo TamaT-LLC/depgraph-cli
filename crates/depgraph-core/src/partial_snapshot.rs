@@ -903,6 +903,10 @@ mod tests {
             } else if node["kind"] == "file" && random.chance(50) {
                 node["properties"]["path"] = json!(random_path(random));
             }
+            if node["kind"] == "external_system" && random.chance(50) {
+                let version = node["id"].as_str().expect("a node has an ID");
+                node["locator"] = json!(format!("package://npm:vitest@{version}"));
+            }
             if random.chance(50) {
                 node["properties"]["package_id"] =
                     json!(random.pick(&["package_instance:6", "file:0", "missing",]));
@@ -1225,6 +1229,7 @@ mod tests {
         let (hotspot_pages, unresolved_pages) = (Cell::new(0), Cell::new(0));
         let answers = RefCell::default();
         let (selections, removals, conftests) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let runner_imports = Cell::new(0);
         check("partial-snapshot", 12, |random| {
             let directory = tempfile::tempdir()?;
             let events = if random.chance(30) {
@@ -1341,6 +1346,11 @@ mod tests {
                         |test: &AffectedTest| test.match_reason == TestMatchReason::Conftest;
                     let through_conftest = tests.tests.iter().any(is_conftest);
                     conftests.set(conftests.get() + usize::from(through_conftest));
+                    let imports_runner = |test: &AffectedTest| {
+                        test.match_reason == TestMatchReason::TestRunnerImport
+                    };
+                    let by_runner_import = tests.tests.iter().any(imports_runner);
+                    runner_imports.set(runner_imports.get() + usize::from(by_runner_import));
                     Ok(tests)
                 });
             }
@@ -1407,6 +1417,11 @@ mod tests {
         });
         assert!(selections.get() > 20, "{} with tests", selections.get());
         assert!(conftests.get() > 5, "{} by a conftest", conftests.get());
+        assert!(
+            runner_imports.get() > 5,
+            "{} by a runner import",
+            runner_imports.get()
+        );
         assert!(removals.get() > 0, "{} without a unit", removals.get());
         for pages in [&hotspot_pages, &unresolved_pages] {
             assert!(pages.get() > 10, "{} later pages with items", pages.get());

@@ -20,7 +20,17 @@ use crate::{
 const TEST_ENVIRONMENT: &str = "test";
 const BUILD_UNIT: &str = "build_unit";
 const CONTAINS: &str = "contains";
+const EXTERNAL_SYSTEM: &str = "external_system";
+const IMPORTS: &str = "imports";
 const PACKAGE_KINDS: [&str; 2] = ["package", "package_instance"];
+/// テストを宣言する関数を import させるモジュール。
+const WEB_TEST_RUNNERS: [&str; 5] = [
+    "node:test",
+    "bun:test",
+    "vitest",
+    "@jest/globals",
+    "@playwright/test",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +39,8 @@ pub enum TestMatchReason {
     TestTarget,
     TestPath,
     TestEnvironment,
+    /// 名前ではテストと分からないが、テストランナーのモジュールを import している。
+    TestRunnerImport,
     /// 影響を受けた conftest.py の適用範囲にある。経路は conftest.py から始まる。
     Conftest,
 }
@@ -158,6 +170,20 @@ fn python_support_file(path: &str) -> bool {
     file_name(path) == "conftest.py" || path.ends_with(".pyi")
 }
 
+/// `node --test`、Bun、Jest、Vitest、Cypress が既定でテストとみなすファイル名。
+/// ディレクトリと、`.test.` などを途中に含む名前は [`test_path`] が見る。
+fn web_test_file_name(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    is_web_language(path_language(Some(name)))
+        && (matches!(stem, "test" | "spec")
+            || stem.starts_with("test-")
+            || ["-test", "_spec", ".cy", ".test-d", ".spec-d"]
+                .iter()
+                .any(|suffix| stem.ends_with(suffix)))
+}
+
 fn test_path(path: &str) -> bool {
     if fixture_path(path) || python_support_file(path) {
         return false;
@@ -169,6 +195,35 @@ fn test_path(path: &str) -> bool {
         || name.contains(".spec.")
         || name.contains("_test.")
         || pytest_file_name(path)
+        || web_test_file_name(name)
+        // Django の startapp が作る。
+        || name == "tests.py"
+}
+
+/// `package://npm:vitest@4.0.0` や `package://node:test` のようなノード。
+fn is_web_test_runner(node: &NodeRecord) -> bool {
+    let Some(package) = node
+        .locator
+        .strip_prefix("package://")
+        .filter(|_| node.kind == EXTERNAL_SYSTEM)
+    else {
+        return false;
+    };
+    let name = match package.split_once(':') {
+        Some((_, name)) if !WEB_TEST_RUNNERS.contains(&package) => name,
+        _ => package,
+    };
+    WEB_TEST_RUNNERS.iter().any(|runner| {
+        name.strip_prefix(runner)
+            .is_some_and(|version| version.is_empty() || version.starts_with('@'))
+    })
+}
+
+/// `vitest.config.ts` などの設定も同じパッケージを import するが、テストではない。
+fn may_import_test_runner(node: &NodeRecord) -> bool {
+    node.kind == "file"
+        && path_of(node)
+            .is_some_and(|path| !fixture_path(path) && !file_name(path).contains(".config."))
 }
 
 /// 環境による判定はテスト環境の辺の依存元だけに適用する。
@@ -209,6 +264,13 @@ pub fn test_match_reason(
     } else {
         has_outgoing_test_edge.then_some(TestMatchReason::TestEnvironment)
     }
+}
+
+fn is_web_language(language: &str) -> bool {
+    matches!(
+        language,
+        "web" | "typescript" | "javascript" | "astro" | "js" | "ts"
+    )
 }
 
 fn path_language(path: Option<&str>) -> &'static str {
@@ -273,7 +335,7 @@ fn hint(
                 })?;
             Some(TestRunHint::Go { package_path })
         }
-        "web" | "typescript" | "javascript" | "astro" | "js" | "ts" => Some(TestRunHint::Web {
+        language if is_web_language(language) => Some(TestRunHint::Web {
             workspace: workspace.map(str::to_owned),
             file_path: path?.to_owned(),
         }),
@@ -625,6 +687,7 @@ pub(crate) fn add_test_records(
     }
     if let Some(index) = index {
         add_test_edges(source, index, graph, &reached, mappings, cancellation)?;
+        add_test_runner_imports(source, index, graph, &reached)?;
     }
     add_cargo_packages(source, index, graph, &reached, mappings)?;
     add_pytest_files(source, graph, &reached, mappings, cancellation)?;
@@ -665,6 +728,33 @@ fn add_test_edges(
     if !removed_test_paths(mappings, cancellation)?.is_empty() {
         edges.extend(edges_from(Some(BUILD_UNIT), |axes| axes.kind == CONTAINS));
     }
+    source.add_edges(graph, index, &edges)
+}
+
+/// 影響を受けたファイルがテストランナーを import しているかを決める行を足す。
+fn add_test_runner_imports(
+    source: &QueryGraphSource<'_>,
+    index: &EdgeIndex,
+    graph: &mut GraphSnapshot,
+    reached: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let importers = reached_nodes(graph, reached)
+        .filter(|node| may_import_test_runner(node))
+        .map(|node| node.id.as_str())
+        .collect::<HashSet<_>>();
+    if importers.is_empty() {
+        return Ok(());
+    }
+    let mut runners = source.nodes_of_kinds(&[EXTERNAL_SYSTEM])?;
+    runners.retain(is_web_test_runner);
+    let one_step_back = EdgeReach {
+        reverse: true,
+        depth: Some(1),
+        ..EdgeReach::default()
+    };
+    let runner_ids = runners.iter().map(|runner| runner.id.as_str());
+    let mut edges = index.reachable(runner_ids, one_step_back, |axes| axes.kind == IMPORTS);
+    edges.retain(|&edge| importers.contains(index.source(edge)));
     source.add_edges(graph, index, &edges)
 }
 
@@ -778,6 +868,7 @@ pub fn select_affected_tests(
     }
     let removed = removed_test_paths(mappings, cancellation)?;
     let mut go_test_files = BTreeMap::new();
+    let mut test_runners = HashSet::new();
     let mut packages = BTreeMap::new();
     // パッケージのノードがない `Cargo.toml` (読み飛ばした、[workspace] だけ、スキャンの後に
     // 足した) は None のまま残り、上のパッケージを引かせない。消した `Cargo.toml` は使わない。
@@ -811,6 +902,9 @@ pub fn select_affected_tests(
                 }
             }
         }
+        if is_web_test_runner(node) {
+            test_runners.insert(node.id.as_str());
+        }
         if !removed.is_empty()
             && node.kind == "file"
             && let Some(path) = path_of(node)
@@ -820,12 +914,16 @@ pub fn select_affected_tests(
         }
     }
     let mut test_sources = BTreeSet::new();
+    let mut runner_importers = HashSet::new();
     let mut go_unit_has_tests = BTreeMap::new();
     let mut containers = BTreeMap::new();
     for edge in &snapshot.edges {
         check_impact_cancellation(cancellation)?;
         if edge.environment == TEST_ENVIRONMENT && candidates.contains_key(edge.source.as_str()) {
             test_sources.insert(edge.source.as_str());
+        }
+        if edge.kind == IMPORTS && test_runners.contains(edge.target.as_str()) {
+            runner_importers.insert(edge.source.as_str());
         }
         if edge.kind == CONTAINS
             && (candidates.contains_key(edge.target.as_str())
@@ -854,7 +952,10 @@ pub fn select_affected_tests(
             reached_support.push(path);
             continue;
         }
-        let Some(match_reason) = test_match_reason(node, test_sources.contains(id)) else {
+        let imports_runner = runner_importers.contains(id) && may_import_test_runner(node);
+        let Some(match_reason) = test_match_reason(node, test_sources.contains(id))
+            .or_else(|| imports_runner.then_some(TestMatchReason::TestRunnerImport))
+        else {
             continue;
         };
         let match_reason = if candidate.via_conftest {
@@ -1056,6 +1157,93 @@ mod tests {
         assert!(!matches("contests/api.rs"));
         assert!(!matches("test_helpers.rs"));
         assert!(!matches("my.test.dir/production.ts"));
+    }
+
+    #[test]
+    fn default_file_names_of_test_runners_are_tests() {
+        let matches = |p| test_match_reason(&node("id", "file", Some(p)), false).is_some();
+        for path in [
+            "src/b-test.js",
+            "src/test-d.mjs",
+            "src/test.js",
+            "src/spec.tsx",
+            "src/e_spec.ts",
+            "src/f.cy.jsx",
+            "src/g.test-d.ts",
+            "src/h.spec-d.mts",
+            "app/shop/tests.py",
+        ] {
+            assert!(matches(path), "{path}");
+        }
+        for path in [
+            "src/b-test.py",
+            "src/test-d.rs",
+            "src/test.py",
+            "src/tests.js",
+            "src/latest.js",
+            "src/contest.ts",
+            "src/testing.js",
+            "src/inspec.ts",
+            "src/f.cy.json",
+            "src/fancy.ts",
+            "src/fixtures/test.js",
+            "app/shop/mytests.py",
+        ] {
+            assert!(!matches(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn files_that_import_a_test_runner_are_tests() -> anyhow::Result<()> {
+        let _guard = lock_impact_counters();
+        for (package, is_runner) in [
+            ("package://node:test", true),
+            ("package://npm:bun:test@unknown", true),
+            ("package://npm:vitest@^4.0.0", true),
+            ("package://pnpm:@jest/globals@30.0.0", true),
+            ("package://npm:@playwright/test@1.60.0", true),
+            ("package://npm:test@unknown", false),
+            ("package://node:test/reporters", false),
+            ("package://npm:vitest-mock-extended@3.0.0", false),
+            ("external://typescript/node%3Atest", false),
+        ] {
+            let mut graph = fixture();
+            graph.nodes = vec![
+                node("core", "file", Some("src/lib.js")),
+                NodeRecord {
+                    locator: package.into(),
+                    ..node("runner", EXTERNAL_SYSTEM, None)
+                },
+            ];
+            graph.edges.clear();
+            for path in ["checks/lib.js", "vitest.config.ts", "fixtures/lib.js"] {
+                graph.nodes.push(node(path, "file", Some(path)));
+                for target in ["core", "runner"] {
+                    let mut import = edge(&format!("{path} {target}"), path, target, "web");
+                    import.kind = IMPORTS.into();
+                    graph.edges.push(import);
+                }
+            }
+            let result = impact(
+                &graph,
+                "file:src/lib.js",
+                None,
+                ImpactFilters::new(None, vec![], vec![], 10, 10)?,
+            )?;
+            let selection = select_affected_tests(
+                &graph,
+                TestImpact::Selector(&result),
+                &CancellationToken::new(),
+            )?;
+            let selected: Vec<_> = selection
+                .tests
+                .iter()
+                .map(|test| (test.node_id.as_str(), test.match_reason))
+                .collect();
+            let expected = [("checks/lib.js", TestMatchReason::TestRunnerImport)];
+            assert_eq!(selected, expected[..usize::from(is_runner)], "{package}");
+        }
+        Ok(())
     }
 
     #[test]
