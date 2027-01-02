@@ -1353,6 +1353,7 @@ test("the base path of the router of the app wins over a config, and over router
     "src/router.tsx": routerFile('{ routeTree, basepath: "/app" }'),
     "src/router.test.tsx": routerFile('{ routeTree, basepath: "/test" }'),
     "src/test/render.tsx": routerFile("{ routeTree }"),
+    "src/server.ts": 'import type { Router } from "@tanstack/react-router"; import express from "express"; export const api = express.Router();',
     "src/trpc.ts": 'import { createRouter } from "./server"; export const api = createRouter({ basepath: "/api" });',
   })));
   assert.deepEqual(routerBase(tested), { urls: ["/app", "/app/about"], reports: [] });
@@ -1362,6 +1363,8 @@ test("a base path that the source does not settle is reported", async (context) 
   const unread = ["src/router.tsx: TanStack router basepath is not a static string literal"];
   const cases: Array<[Files, string[]]> = [
     [{ "src/router.tsx": routerFile("{ routeTree, ...shared }", 'import { shared } from "./shared";') }, unread],
+    [{ "src/router.tsx": routerFile('{ basepath: "/app", ...shared }', 'import { shared } from "./shared";') }, unread],
+    [{ "src/router.tsx": routerFile("{ basepath: location.pathname }"), "vite.config.ts": 'export default { basepath: "/config" };' }, unread],
     [{ "src/router.tsx": routerFile("{ routeTree, basepath: import.meta.env.BASE_URL }") }, unread],
     [
       { "src/a.tsx": routerFile('{ routeTree, basepath: "/a" }'), "src/b.tsx": routerFile("{ routeTree }") },

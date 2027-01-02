@@ -1340,14 +1340,14 @@ function routerBaseProblem(routers: readonly RouterSource[], bases: readonly str
   return different ? unreadRouterOption(different, "basepath differs between the routers of the package") : null;
 }
 
-/** The base path that the routers of a package share. Null when they state none or do not settle one. */
-function sharedRouterBase(routers: readonly RouterSource[], diagnostics: RouteConfigDiagnostic[]): string | null {
-  if (routers.every(({ basepath }) => basepath === undefined)) return null;
+/** The base path that the routers of a package share, or that of its config when they state none. */
+function sharedRouterBase(routers: readonly RouterSource[], configured: string, diagnostics: RouteConfigDiagnostic[]): string {
+  if (routers.every(({ basepath }) => basepath === undefined)) return configured;
   const bases = routers.map(({ basepath, relativeFile }) => canonicalBasePath(basepath ?? "", "basepath", relativeFile, diagnostics));
   const base = bases[0]!;
   const problem = routerBaseProblem(routers, bases);
   diagnostics.push(problem ?? appliedRouterBase(routers[0]!, base));
-  return problem ? null : base;
+  return problem ? "" : base;
 }
 
 const isPackageOfUnit = (record: PackageRecord, unitRoot: string | null): boolean => unitRoot === null || record.relativePath === unitRoot;
@@ -1357,7 +1357,7 @@ async function withRouterBase(record: PackageRecord, fileIndex: RouteFileIndex, 
   const routers = await packageRouters(record, fileIndex, workspace);
   const diagnostics = [...config.diagnostics, ...routers.filter(({ hasRewrite }) => hasRewrite)
     .map((router) => unreadRouterOption(router, "rewrite changes the URLs in a way that only running it can tell"))];
-  return { ...config, tanstackBasePath: sharedRouterBase(routers, diagnostics) ?? config.tanstackBasePath, diagnostics };
+  return { ...config, tanstackBasePath: sharedRouterBase(routers, config.tanstackBasePath, diagnostics), diagnostics };
 }
 
 /** What the configs and the router of a package state. Only the units of a package search it for the router, because that reads all of its files. */

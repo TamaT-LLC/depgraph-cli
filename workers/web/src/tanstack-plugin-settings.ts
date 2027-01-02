@@ -393,15 +393,21 @@ interface SettingReading {
   hasUnread: boolean;
   /** Whether such a part shows the setting, as in `isPreview ? { name: value } : {}`. */
   isPossible: boolean;
+  /** Whether an unread part is the last one that can set the property. */
+  endsUnread: boolean;
 }
 
-const NO_READING: SettingReading = { isStated: false, value: undefined, hasUnread: false, isPossible: false };
+const NO_READING: SettingReading = { isStated: false, value: undefined, hasUnread: false, isPossible: false, endsUnread: false };
+const UNREAD: SettingReading = { ...NO_READING, hasUnread: true, endsUnread: true };
 
 /** The value of the later part, or else that of the earlier one, which a later part that only shows the setting hides. */
 function lastValue(earlier: SettingReading, later: SettingReading): SettingReading["value"] {
   if (later.isStated || earlier.value === undefined) return later.value;
   return later.isPossible ? null : earlier.value;
 }
+
+/** Whether the last part that can set the property is an unread one. */
+const lastEndsUnread = (earlier: SettingReading, later: SettingReading): boolean => later.endsUnread || (earlier.endsUnread && !later.isStated);
 
 /** What two parts of an object say together. */
 function bothReadings(earlier: SettingReading, later: SettingReading): SettingReading {
@@ -410,6 +416,7 @@ function bothReadings(earlier: SettingReading, later: SettingReading): SettingRe
     value: lastValue(earlier, later),
     hasUnread: earlier.hasUnread || later.hasUnread,
     isPossible: earlier.isPossible || later.isPossible,
+    endsUnread: lastEndsUnread(earlier, later),
   };
 }
 
@@ -449,7 +456,7 @@ function stringOf(expression: Tokens): string | null {
 /** What misread tokens say about a setting. */
 function looseReading(tokens: Tokens, name: string): SettingReading {
   const value = looseSettings(tokens).stringOf(name);
-  return { isStated: value !== undefined, value, hasUnread: true, isPossible: false };
+  return { ...UNREAD, isStated: value !== undefined, value };
 }
 
 /** Reads one setting from the options of a call, as running them would do. `holder` is the option whose object holds it. */
@@ -469,7 +476,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     const value = depth < MAX_DEPTH ? resolvedValue(lookup, source) : [];
     if (!hasMatchingBrackets(value)) return looseReading(value, name);
     const object = objectAtStart(value);
-    return object ? readObject(object, depth + 1) : { ...NO_READING, hasUnread: true, isPossible: showsSetting(lookup, withoutCondition(source), [name, holder]) };
+    return object ? readObject(object, depth + 1) : { ...UNREAD, isPossible: showsSetting(lookup, withoutCondition(source), [name, holder]) };
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === holder) return { ...readSetting(lookup, value, name, null, depth), isStated: true };
@@ -477,7 +484,7 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
   };
   const readMember = (member: Tokens, depth: number): SettingReading => {
     if (kindAt(member, 0) === SyntaxKind.DotDotDotToken) return readExpression(member.slice(1), depth);
-    if (isDynamicMember(member)) return { ...NO_READING, hasUnread: true };
+    if (isDynamicMember(member)) return UNREAD;
     const value = valueOfMember(member);
     return value ? readProperty(textOf(member[0]!), value, depth) : NO_READING;
   };
@@ -555,7 +562,7 @@ function routerFactoryNames(tokens: Tokens): ReadonlySet<string> {
 /** The first argument of each call of the functions with some names, with or without type arguments. */
 function firstArguments(tokens: Tokens, names: ReadonlySet<string>): Tokens[] {
   const typeEnds = new Map(typeArguments(tokens));
-  const calls = tokens.flatMap(({ text }, index) => (names.has(text) ? [(typeEnds.get(index + 1) ?? index) + 1] : []))
+  const calls = tokens.flatMap(({ text }, index) => (names.has(text) && !MEMBER_ACCESS.has(kindAt(tokens, index - 1)) ? [(typeEnds.get(index + 1) ?? index) + 1] : []))
     .filter((index) => kindAt(tokens, index) === SyntaxKind.OpenParenToken);
   return calls.map((index) => commaParts(argumentTokens(tokens, index))[0] ?? []);
 }
@@ -565,11 +572,6 @@ export interface RouterOptions {
   /** Null when the code does not settle the value, and undefined when it states none. */
   basepath: string | null | undefined;
   hasRewrite: boolean;
-}
-
-function routerBasepath({ isPossible, hasUnread, value }: SettingReading): RouterOptions["basepath"] {
-  if (isPossible) return null;
-  return value === undefined && hasUnread ? null : value;
 }
 
 /** Whether a file can make a router, without reading its syntax. */
@@ -582,7 +584,8 @@ export function readRouterOptions(source: string, jsx: boolean): RouterOptions[]
   const tokens = scanTypeScriptSyntaxTokens(source, jsx);
   const lookup = valueLookup(tokens);
   return firstArguments(tokens, routerFactoryNames(tokens)).map((options) => {
+    const basepath = readSetting(lookup, options, "basepath", null);
     const rewrite = readSetting(lookup, options, "rewrite", null);
-    return { basepath: routerBasepath(readSetting(lookup, options, "basepath", null)), hasRewrite: rewrite.isPossible || rewrite.isStated };
+    return { basepath: basepath.isPossible || basepath.endsUnread ? null : basepath.value, hasRewrite: rewrite.isPossible || rewrite.isStated };
   });
 }

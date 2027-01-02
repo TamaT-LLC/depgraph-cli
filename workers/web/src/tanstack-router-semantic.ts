@@ -266,6 +266,9 @@ function joinRoutePath(parent: string, child: string): string {
   return `/${parent}/${child}`.replace(/\/{2,}/gu, "/");
 }
 
+/** The pattern of the route with a URL. That of `/` is the base path itself. */
+const patternOf = (base: string, url: string): string => (url === "/" ? base : joinRoutePath(base, url));
+
 /** Joins as `init` of a TanStack Router route does: an index route keeps its trailing slash. */
 function childPosition(parent: RoutePosition | null, segment: RouteSegment | null): RoutePosition | null {
   if (parent === null || segment === null) return null;
@@ -921,7 +924,7 @@ export function collectTanStackRouterSemanticDelta(
       continue;
     }
     const base = packageBaseFor(declaration.relativePath);
-    const pattern = position.url === "/" ? base : joinRoutePath(base, position.url);
+    const pattern = patternOf(base, position.url);
     const owner = input.ownerForPath(declaration.relativePath);
     const declared = routeNode(
       framework,
@@ -1209,7 +1212,7 @@ export function collectTanStackRouterSemanticDelta(
   const virtualRoute = ({ type, routeId, url }: VirtualRoute, { relativePath }: VirtualRouteSource): SemanticRoute => {
     const base = packageBaseFor(relativePath);
     const owner = input.ownerForPath(relativePath);
-    const pattern = url === "/" ? base : joinRoutePath(base, url);
+    const pattern = patternOf(base, url);
     const node = addNode(routeNode(
       framework,
       owner,
@@ -1373,8 +1376,10 @@ export function collectTanStackRouterSemanticDelta(
   /** The one route that a mask names. `/posts` is not its index route `/posts/`. */
   const maskSource = (from: string, relativePath: string): SemanticRoute | null => {
     const routes = routeTargets(from, relativePath);
-    const named = routes.length === 1 ? routes : routes.filter((route) => route.pattern === joinRoutePath(packageBaseFor(relativePath), from) && !sharesUrl(route));
-    return named.length === 1 ? named[0]! : null;
+    const pattern = patternOf(packageBaseFor(relativePath), from);
+    const named = routes.length === 1 ? routes : routes.filter((route) => route.pattern === pattern);
+    const main = named.length === 1 ? named : named.filter((route) => !sharesUrl(route));
+    return main.length === 1 ? main[0]! : null;
   };
   // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
   for (const mask of maskCalls) {

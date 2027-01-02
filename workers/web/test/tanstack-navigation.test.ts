@@ -366,13 +366,18 @@ test("a route mask starts from the route itself, not from others with its URL", 
   const model = await scanApp(context, {
     "src/routes/posts/$id.lazy.tsx": route("createLazyFileRoute", "/posts/$id"),
     "src/routes/index.tsx": route("createFileRoute", "/"),
+    "src/routes/news.lazy.tsx": route("createLazyFileRoute", "/news"),
+    "src/routes/news/index.tsx": route("createFileRoute", "/news/"),
     "src/router.tsx": `
-      import { createRouteMask } from ${ROUTER};
-      export const masks = [createRouteMask({ from: "/posts/$id", to: "/posts" }), createRouteMask({ from: "/", to: "/posts" })];
+      import { createRouteMask, createRouter } from ${ROUTER};
+      const masks = [
+        createRouteMask({ from: "/posts/$id", to: "/posts" }), createRouteMask({ from: "/", to: "/posts" }), createRouteMask({ from: "/news", to: "/posts" }),
+      ];
+      export const router = createRouter({ routeMasks: masks, basepath: "/app" });
     `,
   });
   assert.deepEqual(navigations(model, "masks_to").map((edge) => edge.replace("tanstack-router:", "")).sort(), [
-    "tanstack-file-route:/ -> /posts", "tanstack-file-route:/posts/$id -> /posts",
+    "tanstack-file-route:/app -> /app/posts", "tanstack-file-route:/app/posts/$id -> /app/posts", "tanstack-lazy-file-route:/app/news -> /app/posts",
   ]);
 });
 
