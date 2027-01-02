@@ -269,6 +269,17 @@ test("reads linkOptions where they are used", async (context) => {
   assert.deepEqual(navigations(model, "masks_to"), ["Imported -> /login"]);
 });
 
+test("a require or require.resolve of the same specifier does not change where imported options come from", async (context) => {
+  const optionsTo = (to: string): string => `import { linkOptions } from ${ROUTER}; export const shared = linkOptions({ to: "${to}" });`;
+  const model = await scanApp(context, {
+    "package.json": JSON.stringify({ ...JSON.parse(appFiles["package.json"]!), imports: { "#options": { import: "./src/options.mts", require: "./src/options.cts" } } }),
+    "src/options.mts": optionsTo("/posts"),
+    "src/options.cts": optionsTo("/login"),
+    "src/nav.tsx": `import { Link } from ${ROUTER}; import { shared } from "#options"; export const others = [require("#options"), require.resolve("#options")]; export function App() { return <Link {...shared}>x</Link>; }`,
+  });
+  assert.deepEqual(navigations(model), ["App -> /posts"]);
+});
+
 test("an option that later code can replace has no known target", async (context) => {
   const model = await scanApp(context, {
     "src/options.ts": 'export const shared = { to: "/login" }; export function change(key: "to") { shared[key] = "/posts"; }',

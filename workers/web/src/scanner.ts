@@ -117,6 +117,8 @@ import {
 } from "./analysis-unit";
 
 const PARSED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro"]);
+/** The declarations that bind or export names of another module. */
+const STATIC_MODULE_KINDS: ReadonlySet<string> = new Set(["import", "reexport"]);
 const SOURCE_READ_CONCURRENCY = 64;
 const MAX_SEMANTIC_OWNERSHIP_DEPTH = 512;
 const MAX_SEMANTIC_TYPE_DESCRIPTOR_DEPTH = 64;
@@ -3669,7 +3671,8 @@ export async function scan(
         : resolved;
       graph.dependency(node, dependency, resolution, generated);
       graph.countSite(relative, resolution.status);
-      if (isTanStackFile && !dependency.typeOnly) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
+      // A `require` of the same specifier can lead to another file.
+      if (isTanStackFile && STATIC_MODULE_KINDS.has(dependency.kind)) tanStackModuleFiles.set(`${relative}\0${dependency.specifier}`, onlyFile(root, resolution));
     }
   }
   progress.complete("syntax_dependency_resolution", { source_files: scanFiles.length });
