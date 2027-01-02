@@ -1,6 +1,6 @@
 import type { ComponentNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
-import { EXPRESSION_PREFIXES } from "./astro-regex-repair";
+import { canStartValue } from "./astro-regex-repair";
 import { attributeCode, childrenOf } from "./astro-template";
 import { parseAstroUncached, scanTypeScriptSyntaxTokens } from "./imports";
 import { memoize } from "./memoize";
@@ -20,9 +20,8 @@ interface AttributeTemplate {
 
 const TAG_START = /<[\w$>]/u;
 
-/** What can come before a tag: what can come before any expression, or the text or the tag before it. */
-const TAG_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
-  ...EXPRESSION_PREFIXES,
+/** What comes before a tag inside another tag. */
+const MARKUP_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
   SyntaxKind.CloseBraceToken,
   SyntaxKind.GreaterThanToken,
   SyntaxKind.JsxText,
@@ -34,12 +33,14 @@ function startsTypeParameters([, , next, afterNext]: readonly SyntaxKind[]): boo
   return next === SyntaxKind.CommaToken || (next === SyntaxKind.ExtendsKeyword && afterNext === SyntaxKind.Identifier);
 }
 
+const canStartTag = (kinds: readonly SyntaxKind[], index: number): boolean => MARKUP_PREFIXES.has(kinds[index - 1]) || canStartValue(kinds, index);
+
 /** The code with a space for each `<` that starts no tag, as in a comparison or in `Array<Post>`. */
 function withoutOperators(code: string): string {
   const tokens = scanTypeScriptSyntaxTokens(code, true);
   const kinds = tokens.map(({ kind }) => kind);
   const operators = tokens.filter(({ kind }, index) => (
-    kind === SyntaxKind.LessThanToken && (!TAG_PREFIXES.has(kinds[index - 1]) || startsTypeParameters(kinds.slice(index, index + 4)))
+    kind === SyntaxKind.LessThanToken && (!canStartTag(kinds, index) || startsTypeParameters(kinds.slice(index, index + 4)))
   ));
   return operators.reduce((text, { start }) => `${text.slice(0, start)} ${text.slice(start + 1)}`, code);
 }
