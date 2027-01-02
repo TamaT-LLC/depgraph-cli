@@ -78,12 +78,23 @@ struct Checkpoint {
     payload: HealthRangeCheckpointPayload,
 }
 
+/// [`Checkpoint`] without its payload.
 #[derive(Serialize)]
-struct CheckpointRef<'a> {
+struct CheckpointHead<'a> {
     contract: &'static str,
     key: &'a HealthRangeCheckpointKey,
     payload_digest: String,
-    payload: &'a HealthRangeCheckpointPayload,
+}
+
+/// What is stored for a range that needs more than its budget.
+/// `maximum_findings` bounds the analysis like the budget in the plan, which is
+/// part of `key`.
+fn overrun_marker(key: &HealthRangeCheckpointKey, maximum_findings: usize) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        HEALTH_RANGE_CHECKPOINT_CONTRACT_VERSION,
+        key,
+        maximum_findings,
+    ))?)
 }
 
 /// Sidecar directory `<store parent>/.depgraph/health-range-checkpoints-v1/<store name digest>/`.
@@ -124,36 +135,36 @@ impl HealthRangeCheckpointStore {
         &self.directory
     }
 
+    fn path(&self, key: &HealthRangeCheckpointKey) -> Result<PathBuf> {
+        Ok(self.directory.join(format!("{}.json", key.digest()?)))
+    }
+
+    fn overrun_path(&self, key: &HealthRangeCheckpointKey) -> Result<PathBuf> {
+        Ok(self
+            .directory
+            .join(format!("{}.overrun.json", key.digest()?)))
+    }
+
+    /// Whether [`Self::read`] will probably find a checkpoint.
+    pub(crate) fn may_have(&self, key: &HealthRangeCheckpointKey) -> bool {
+        self.path(key).is_ok_and(|path| path.exists())
+    }
+
     /// A missing, truncated, mismatched, or modified checkpoint is a miss.
     pub fn read(
         &self,
         key: &HealthRangeCheckpointKey,
     ) -> Result<Option<HealthRangeCheckpointPayload>> {
-        let path = self.directory.join(format!("{}.json", key.digest()?));
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = read_file(&self.path(key)?, self.max_bytes)? else {
+            return Ok(None);
         };
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() > self.max_bytes as u64
-        {
-            return Ok(None);
-        }
-        let file = open_checkpoint(&path)?;
-        let mut bytes = Vec::new();
-        file.take(self.max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > self.max_bytes {
-            return Ok(None);
-        }
         let Ok(checkpoint) = serde_json::from_slice::<Checkpoint>(&bytes) else {
             return Ok(None);
         };
         if checkpoint.contract != HEALTH_RANGE_CHECKPOINT_CONTRACT_VERSION
             || checkpoint.key != *key
-            || checkpoint.payload_digest != payload_digest(&checkpoint.payload)?
+            || checkpoint.payload_digest
+                != payload_digest(&serde_json::to_vec(&checkpoint.payload)?)
         {
             return Ok(None);
         }
@@ -167,25 +178,60 @@ impl HealthRangeCheckpointStore {
         key: &HealthRangeCheckpointKey,
         payload: &HealthRangeCheckpointPayload,
     ) -> Result<bool> {
-        let checkpoint = CheckpointRef {
+        let payload = serde_json::to_vec(payload)?;
+        let mut head = serde_json::to_vec(&CheckpointHead {
             contract: HEALTH_RANGE_CHECKPOINT_CONTRACT_VERSION,
             key,
-            payload_digest: payload_digest(payload)?,
-            payload,
-        };
-        let bytes = serde_json::to_vec(&checkpoint)?;
-        if bytes.len() > self.max_bytes {
+            payload_digest: payload_digest(&payload),
+        })?;
+        // The payload is the last field of `Checkpoint`. It is serialized once,
+        // for the digest and for the file.
+        head.pop();
+        head.extend_from_slice(b",\"payload\":");
+        let parts = [head.as_slice(), &payload, b"}"];
+        if parts.iter().map(|part| part.len()).sum::<usize>() > self.max_bytes {
             return Ok(false);
         }
-        // Tempfiles stay on the same filesystem; persist replaces one complete
-        // generation atomically, so a concurrent reader sees either generation.
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        let target = self.directory.join(format!("{}.json", key.digest()?));
-        file.persist(target).map_err(|error| error.error)?;
-        self.prune()?;
+        self.replace(&self.path(key)?, &parts)?;
         Ok(true)
+    }
+
+    /// Remembers that the range overran its budget, so that a later request
+    /// splits it without analyzing it first.
+    pub(crate) fn write_overrun(
+        &self,
+        key: &HealthRangeCheckpointKey,
+        maximum_findings: usize,
+    ) -> Result<()> {
+        self.replace(
+            &self.overrun_path(key)?,
+            &[&overrun_marker(key, maximum_findings)?],
+        )
+    }
+
+    pub(crate) fn has_overrun(
+        &self,
+        key: &HealthRangeCheckpointKey,
+        maximum_findings: usize,
+    ) -> bool {
+        let is_marked = || {
+            let marker = overrun_marker(key, maximum_findings)?;
+            let found = read_file(&self.overrun_path(key)?, marker.len())?;
+            anyhow::Ok(found == Some(marker))
+        };
+        is_marked().unwrap_or(false)
+    }
+
+    /// Tempfiles stay on the same filesystem; persist replaces one complete
+    /// generation atomically, so a concurrent reader sees either generation.
+    fn replace(&self, path: &Path, parts: &[&[u8]]) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        self.prune()
     }
 
     fn prune(&self) -> Result<()> {
@@ -235,6 +281,24 @@ fn ensure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reads a file of at most `max_bytes`; `None` if there is no such regular file.
+fn read_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > max_bytes as u64
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    open_checkpoint(path)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes).filter(|bytes| bytes.len() <= max_bytes))
+}
+
 fn open_checkpoint(path: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -246,11 +310,8 @@ fn open_checkpoint(path: &Path) -> Result<fs::File> {
     Ok(options.open(path)?)
 }
 
-fn payload_digest(payload: &HealthRangeCheckpointPayload) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(payload)?)
-    ))
+fn payload_digest(payload_json: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(payload_json))
 }
 
 #[cfg(test)]
@@ -294,6 +355,27 @@ mod tests {
         text = text.replace("\"work_used\":42", "\"work_used\":43");
         fs::write(&path, text)?;
         assert!(reopened.read(&key("a"))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_overrun_is_found_only_under_its_key_and_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("depgraph.sqlite");
+        fs::write(&store_path, b"")?;
+        let checkpoints =
+            HealthRangeCheckpointStore::open(&store_path, MAX_HEALTH_RANGE_CHECKPOINT_BYTES)?;
+        assert!(!checkpoints.has_overrun(&key("a"), 10));
+        checkpoints.write_overrun(&key("a"), 10)?;
+        assert!(checkpoints.has_overrun(&key("a"), 10));
+        assert!(!checkpoints.has_overrun(&key("a"), 11));
+        assert!(!checkpoints.has_overrun(&key("b"), 10));
+        assert!(checkpoints.read(&key("a"))?.is_none());
+
+        let path = checkpoints.overrun_path(&key("a"))?;
+        let text = fs::read_to_string(&path)?;
+        fs::write(&path, text.replace("sha256:plan", "sha256:other"))?;
+        assert!(!checkpoints.has_overrun(&key("a"), 10));
         Ok(())
     }
 

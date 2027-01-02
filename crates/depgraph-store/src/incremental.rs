@@ -18,6 +18,7 @@ use super::{
     AdapterLogRecord, ScanHealthProvenance, Store,
     analysis_dependency_coverage::load_analysis_dependency_coverage,
     bind_scan_health_provenance_in_transaction, completed_snapshot_identity, ensure_scan_staging,
+    graph_rows::{EdgeRow, JsonView, NodeRow, SiteRow},
     ingest_event_in_transaction, insert_node, load_completed_snapshot_record,
     promote_completed_snapshot, required_str, upsert_edge_row, upsert_site_row,
     validate_scan_health_provenance,
@@ -206,7 +207,11 @@ impl Store {
             ],
         )?;
         bind_scan_health_provenance_in_transaction(&tx, scan_id, provenance)?;
-        insert_node(&tx, scan_id, &serde_json::to_value(next)?)?;
+        insert_node(
+            &tx,
+            scan_id,
+            &NodeRow::of(JsonView::Parsed(&serde_json::to_value(next)?))?,
+        )?;
         tx.execute(
             "INSERT INTO adapter_logs(scan_id, adapter, stderr, truncated)
              VALUES (?1, 'web', ?2, ?3)",
@@ -1303,13 +1308,25 @@ fn apply_delta_mutations(
     delete_delta_ids(tx, "nodes", scan_id, &delta.node_deletes)?;
 
     for node in delta.node_upserts.values() {
-        insert_node(tx, scan_id, &serde_json::to_value(node)?)?;
+        insert_node(
+            tx,
+            scan_id,
+            &NodeRow::of(JsonView::Parsed(&serde_json::to_value(node)?))?,
+        )?;
     }
     for site in delta.site_upserts.values() {
-        upsert_site_row(tx, scan_id, &site.id, &serde_json::to_value(site)?)?;
+        upsert_site_row(
+            tx,
+            scan_id,
+            &SiteRow::of(JsonView::Parsed(&serde_json::to_value(site)?))?,
+        )?;
     }
     for edge in delta.edge_upserts.values() {
-        upsert_edge_row(tx, scan_id, &edge.id, &serde_json::to_value(edge)?)?;
+        upsert_edge_row(
+            tx,
+            scan_id,
+            &EdgeRow::of(JsonView::Parsed(&serde_json::to_value(edge)?))?,
+        )?;
     }
     for (key, evidence) in &delta.evidence_upserts {
         upsert_delta_evidence(tx, scan_id, key, evidence)?;
@@ -1705,15 +1722,12 @@ fn delete_owned_records(
     Ok(())
 }
 
-fn delete_ids(
-    tx: &Transaction<'_>,
+pub(super) fn delete_ids(
+    tx: &Connection,
     table: &str,
     scan_id: &str,
-    ids: &BTreeSet<String>,
+    ids: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
     let sql = match table {
         "nodes" => "DELETE FROM nodes WHERE scan_id=?1 AND id=?2",
         "sites" => "DELETE FROM sites WHERE scan_id=?1 AND id=?2",
@@ -1723,7 +1737,7 @@ fn delete_ids(
     };
     let mut statement = tx.prepare_cached(sql)?;
     for id in ids {
-        statement.execute(params![scan_id, id])?;
+        statement.execute(params![scan_id, id.as_ref()])?;
     }
     Ok(())
 }

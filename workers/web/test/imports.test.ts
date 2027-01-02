@@ -1,3 +1,4 @@
+import { transform as transformAstro } from "@astrojs/compiler";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -7,12 +8,13 @@ import {
   extractDependencies,
   extractPotentialTypeScriptModuleSpecifiers,
   ModuleResolver,
-  parseStaticJsonc,
   scanTypeScriptFileOnce,
   scanTypeScriptSyntaxTokens,
   scanTypeScriptSyntaxTokensWithTrivia,
   type RawDependency,
 } from "../src/imports";
+import { parseStaticJsonc } from "../src/static-jsonc";
+import { MAX_GLOB_MATCHES } from "../src/glob-imports";
 import { analyzeTypeScriptProject } from "../src/typescript-compiler";
 import { canonicalizeCondition, WEB_CONDITION } from "../src/types";
 import { discoverWorkspace, selectPackageInstallCandidates } from "../src/workspace";
@@ -47,6 +49,7 @@ test("static JSONC parsing preserves string content and rejects unterminated com
     parseStaticJsonc('\uFEFF{/* leading */"compilerOptions":{"paths":{"literal":[",}",],},},}'),
     { compilerOptions: { paths: { literal: [",}"] } } },
   );
+  assert.deepEqual(parseStaticJsonc('{"quote\\",]":"\\\\",}'), { 'quote",]': "\\" });
   assert.equal(parseStaticJsonc('{"compilerOptions": {}} /* unterminated'), null);
   assert.equal(parseStaticJsonc('["top-level arrays are not configs"]'), null);
 });
@@ -878,6 +881,112 @@ test("absent or falsy exports disable semantic package self-name resolution", as
     assert.ok(semantic.targets.every((target) => target.kind !== "file"), label);
     assert.ok(!semantic.targets.some((target) => target.kind === "workspace_package"), label);
   }
+});
+
+test("the custom conditions of a tsconfig select the exports for types", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-custom-conditions-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const contents: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+    "tsconfig.base.json": JSON.stringify({ compilerOptions: { customConditions: ["@w/source"] } }),
+    "packages/lib/package.json": JSON.stringify({
+      name: "@w/lib",
+      version: "1.0.0",
+      exports: {
+        ".": { "@w/source": "./src/index.ts", types: "./dist/index.d.ts", default: "./dist/index.js" },
+        "./source-only": { "@w/source": "./src/index.ts" },
+        "./internal": { "@w/source": "./src/index.ts", default: null },
+        "./*": { "@w/source": "./src/*.ts", types: "./dist/*.d.ts" },
+        "./mode": { require: "./src/index.ts", types: "./dist/index.d.ts" },
+        "./missing": { "@w/source": "./src/missing.ts", default: "./dist/missing.js" },
+        "./invalid": { browser: "../invalid.js", node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
+        "./blocked": { browser: null, node: { "@w/source": "./src/index.ts", default: "./dist/index.js" } },
+      },
+    }),
+    "packages/lib/src/index.ts": "export const v = 1;\n",
+  };
+  const configs = { inherits: { extends: "../../tsconfig.base.json" }, resets: { extends: "../../tsconfig.base.json", compilerOptions: { customConditions: [] } }, lacks: {}, partly: { files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }] }, mode: { compilerOptions: { customConditions: ["require"] } }, unread: { extends: ["../../tsconfig.base.json", "@company/tsconfig"] } };
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", files: ["main.ts"] });
+  for (const [name, config] of Object.entries(configs)) {
+    contents[`packages/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0", dependencies: { "@w/lib": "workspace:*", published: "1.0.0" }, imports: { "#lib": { "@w/source": "@w/lib" }, "#published": { "@w/source": "./main.ts", default: "published" } } });
+    contents[`packages/${name}/tsconfig.json`] = JSON.stringify(config);
+    contents[`packages/${name}/main.ts`] = "export {};\n";
+  }
+  const write = async (relatives: string[]): Promise<void> => {
+    for (const relative of relatives) {
+      await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+      await writeFile(path.join(root, relative), contents[relative] ?? "export {};\n");
+    }
+  };
+  const load = async (relatives: string[]) => {
+    await write(relatives);
+    const files = relatives.map((relative) => path.join(root, relative));
+    const workspace = await discoverWorkspace(root, files);
+    const resolver = await ModuleResolver.create(workspace, files);
+    const main = (name: string): string => path.join(root, `packages/${name}/main.ts`);
+    const resolve = (name: string, specifier: string, useTypesCondition: boolean) => (
+      resolver.resolve(rawDependency(specifier, { useTypesCondition }), main(name), workspace.packages.find((record) => record.name === name)!)
+    );
+    const outcomeOf = async (name: string, specifier: string, useTypesCondition: boolean): Promise<string> => {
+      const { status, precision, targets } = await resolve(name, specifier, useTypesCondition);
+      const found = targets.map((target) => target.kind === "file" ? path.relative(root, target.absolutePath) : target.kind);
+      return [status, precision, ...found].join(" ");
+    };
+    const mappingFor = async (specifier: string, ...names: string[]): Promise<readonly string[] | undefined> => (
+      (await resolver.compilerConfigFor([], names.map((name) => ({ specifier, sourceFile: main(name) })))).paths[specifier]
+    );
+    const typesReasonOf = async (name: string, specifier: string) => (await resolve(name, specifier, true)).reason;
+    return { outcomeOf, typesReasonOf, mappingFor };
+  };
+
+  const unbuilt = await load(Object.keys(contents));
+  const source = "packages/lib/src/index.ts";
+  assert.equal(await unbuilt.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await unbuilt.outcomeOf("inherits", "#lib", true), `resolved exact ${source}`);
+  for (const name of ["resets", "lacks"]) assert.equal(await unbuilt.outcomeOf(name, "@w/lib", true), "unresolved heuristic", name);
+  for (const name of ["inherits", "lacks"]) {
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/source-only", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/internal", false), `candidates heuristic ${source}`, name);
+    assert.equal(await unbuilt.outcomeOf(name, "@w/lib/missing", false), "unresolved heuristic", name);
+  }
+  assert.deepEqual(await unbuilt.mappingFor("@w/lib", "inherits"), [source]);
+  assert.equal(await unbuilt.mappingFor("@w/lib", "inherits", "lacks"), undefined, "one table cannot serve both");
+
+  const declaration = "packages/lib/dist/index.d.ts";
+  const built = await load([...Object.keys(contents), declaration, "packages/lib/dist/generated.d.ts", "packages/lib/dist/index.js"]);
+  assert.equal(await built.outcomeOf("inherits", "@w/lib", true), `resolved exact ${source}`);
+  assert.equal(await built.outcomeOf("lacks", "@w/lib", true), `resolved exact ${declaration}`);
+  assert.deepEqual(await built.mappingFor("@w/lib", "inherits"), [source]);
+  for (const importers of [["lacks", "resets"], ["inherits", "lacks"]]) assert.deepEqual(await built.mappingFor("@w/lib", ...importers), [declaration]);
+  assert.deepEqual(await built.mappingFor("@w/lib/generated", "inherits"), ["packages/lib/dist/generated.d.ts"], "without a source, the next branch applies");
+  assert.equal(await built.outcomeOf("lacks", "@w/lib/mode", true), `resolved exact ${declaration}`);
+  assert.equal(await built.outcomeOf("mode", "@w/lib/mode", true), `resolved exact ${source}`);
+  for (const specifier of ["@w/lib/invalid", "@w/lib/blocked"]) assert.equal(await built.outcomeOf("lacks", specifier, false), "unresolved heuristic", specifier);
+  for (const name of ["partly", "unread"]) {
+    assert.equal(await built.outcomeOf(name, "@w/lib", true), `candidates overapprox ${declaration} ${source}`, name);
+    assert.equal(await built.outcomeOf(name, "#lib", true), `candidates overapprox ${source}`, name);
+    assert.deepEqual(await built.mappingFor("@w/lib", name), [declaration], name);
+    assert.equal(await built.outcomeOf(name, "#published", true), `candidates overapprox external_package packages/${name}/main.ts`, name);
+  }
+
+  contents["packages/partly/tsconfig.test.json"] = JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { paths: { "@w/lib": ["./mock.ts"], "@app/*": ["./*"] } }, files: ["main.ts"] });
+  const aliased = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts", "packages/partly/logo.png"]);
+  assert.equal(await aliased.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} packages/partly/mock.ts`, "the project with the condition has the alias");
+  assert.equal(await aliased.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "nothing lists the package that the other project means");
+  assert.equal(await aliased.typesReasonOf("partly", "@app/mock"), "path_alias_differs_between_projects");
+  assert.equal(await aliased.typesReasonOf("partly", "@app/logo.png"), "asset_type_declaration_unavailable");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.test.json" }, { path: "./tsconfig.unread.json" }], compilerOptions: { customConditions: ["other"], paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { paths: { "@app/*": ["./*"] } } });
+  contents["packages/partly/tsconfig.unread.json"] = JSON.stringify({ extends: ["./tsconfig.base.json", "@company/tsconfig"], files: ["main.ts"] });
+  const uncertain = await load([...Object.keys(contents), "packages/partly/mock.ts"]);
+  assert.equal(await uncertain.outcomeOf("partly", "@app/mock", true), "candidates overapprox packages/partly/mock.ts", "an unread config may replace the alias");
+
+  contents["packages/partly/tsconfig.json"] = JSON.stringify({ files: ["main.ts"], references: [{ path: "./tsconfig.unread.json" }] });
+  contents["packages/partly/tsconfig.base.json"] = JSON.stringify({ compilerOptions: { customConditions: ["@w/source"], paths: { "@w/lib": ["./mock.ts"] } } });
+  const replaceable = await load([...Object.keys(contents), declaration, "packages/partly/mock.ts"]);
+  assert.equal(await replaceable.outcomeOf("partly", "@w/lib", true), `candidates overapprox ${declaration} ${source} packages/partly/mock.ts`, "without the alias, the condition applies");
 });
 
 test("package exports use ordered first-match profiles, type fallbacks, and fail-closed partial branches", async (context) => {
@@ -1772,6 +1881,47 @@ const computed = import(name, { with: { type: "json" } });
   assert.equal(result.parseErrors.length, 0);
 });
 
+test("JavaScript files are read with the JSX lexical rules", () => {
+  const jsx = 'import { c } from "./c.js";\nexport const App = () => <p>Don\'t {c} it`s</p>; export const later = () => import("./d.js");\n';
+  const read = (file: string, source: string) => {
+    const { dependencies, parseErrors } = extractDependencies(`/repo/${file}`, file, source);
+    return { specifiers: dependencies.map((dependency) => dependency.specifier), errors: parseErrors.map((error) => error.message) };
+  };
+  for (const file of ["App.js", "App.mjs", "App.cjs", "App.jsx", "App.JS"]) {
+    assert.deepEqual(read(file, jsx), { specifiers: ["./c.js", "./d.js"], errors: [] }, file);
+    assert.ok(extractPotentialTypeScriptModuleSpecifiers(`/repo/${file}`, jsx).includes("./d.js"), file);
+  }
+  // `.ts` has no JSX: there `<T>value` is a type assertion.
+  assert.deepEqual(read("assertion.ts", 'const value = <T>"it`s"; import("./d.js"); "</T>";\n').specifiers, ["./d.js"]);
+
+  // A comparison is not an element, even when text later looks like its closing tag.
+  for (const comparison of ["a <n", "a[0] <n", "f() <n", "0 <n", "10n <n", "'a' <n", "`a` <n", "i++ <n", "i-- <n", "null <n", "/a/ <n", "'a'\n<n", "'a'\u2028<n", "a.type\nb = 'a'\n<n", "type\nb = 'a'\n<n", "of <n", "typeof of <n", "0 || of <n", "(of <n)", "list.of <n"]) {
+    const source = `const smaller = ${comparison} && 2 >1; const text = "it's </n>"; import("./d.js");\n`;
+    assert.deepEqual(read("compare.js", source), { specifiers: ["./d.js"], errors: [] }, comparison);
+  }
+  // After the binding of a `for`, `of` puts an element on its right side.
+  for (const binding of ["const x", "const [x]", "const { x }", "x.y", "x[0]", "const of", "of", "x!", "x.default", "const package", "const type"]) {
+    const source = `for (${binding} of <p>it's</p>) {} import("./d.js");\n`;
+    assert.deepEqual(read("loop.js", source), { specifiers: ["./d.js"], errors: [] }, binding);
+  }
+  for (const newline of ["\n", "\r\n", "\u2028", "\u2029"]) {
+    for (const declaration of ['import "./c.js"', 'export * from "./c.js"']) {
+      const source = `${declaration}${newline}<p>it's</p>; import("./d.js")\n`;
+      assert.deepEqual(read("statement.js", source), { specifiers: ["./c.js", "./d.js"], errors: [] }, JSON.stringify([declaration, newline]));
+    }
+  }
+});
+
+test("an element after a type alias that ends with a string is not a comparison", () => {
+  for (const alias of ['type Status = "ok"', "export type Status = 'ok' | 'ng'", 'type Status = | Other.Name | "ok"', 'type Status = null | -1 | true | undefined | "ok"']) {
+    for (const newline of ["\n", "\u2028"]) {
+      const { dependencies, parseErrors } = extractDependencies("/repo/alias.tsx", "alias.tsx", `${alias}${newline}<p>it's</p>; import("./d.js");\n`);
+      assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./d.js"], alias);
+      assert.deepEqual(parseErrors, [], alias);
+    }
+  }
+});
+
 test("import.meta expressions are not dependency declarations", async () => {
   const source = `
 const metadata = (import.meta, { from: "ghost" });
@@ -1781,6 +1931,34 @@ const resolved = import.meta.resolve("also-not-a-static-import");
   assert.deepEqual(analysis.get("meta.ts"), []);
   const result = extractDependencies("/repo/meta.ts", "meta.ts", source, analysis.typeOnlyDependencyRanges.get("meta.ts"));
   assert.deepEqual(result.dependencies, []);
+  assert.deepEqual(result.parseErrors, []);
+});
+
+test("import.defer and import.source load a module like import()", () => {
+  const source = `
+const deferred = () => import.defer("./deferred");
+const source = () => import.source("./module.wasm", { with: {} });
+const computed = () => import.defer(name);
+const missing = () => import . defer();
+import.defer("./before-block")
+{ const block = 1; }
+const member = loader.import.defer("./member")
+const required = require("./required")
+const meta = import.meta("./meta");
+import defer * as namespace from "./static";
+`;
+  const result = extractDependencies("/repo/phases.ts", "phases.ts", source);
+  assert.deepEqual(result.dependencies.map(({ kind, edgeKind, specifier, literal, evidence }) => (
+    { kind, edgeKind, specifier, literal, start: evidence.start_column, end: evidence.end_column }
+  )), [
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./deferred", literal: true, start: 24, end: 50 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./module.wasm", literal: true, start: 22, end: 66 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "name", literal: false, start: 24, end: 42 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "", literal: false, start: 23, end: 39 },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./before-block", literal: true, start: 1, end: 31 },
+    { kind: "require", edgeKind: "imports", specifier: "./required", literal: true, start: 18, end: 39 },
+    { kind: "import", edgeKind: "imports", specifier: "./static", literal: true, start: 1, end: 44 },
+  ]);
   assert.deepEqual(result.parseErrors, []);
 });
 
@@ -1862,6 +2040,195 @@ function returnedFromJsDoc() {}
     { kind: "type_import", edgeKind: "imports", specifier: "./jsdoc-return", typeOnly: true },
   ]);
   assert.equal(jsResult.parseErrors.length, 0);
+});
+
+test("comments that name a file are type-only imports", async () => {
+  const sources = new Map([
+    ["src/main.ts", `/// <reference path="./globals.d.ts" />
+/// <reference path='sub\\sibling.d.ts' />
+/// <reference types="node" />
+/// <reference lib="dom" />
+export const value = 1;
+/// <reference path="./late.d.ts" />
+`],
+    ["src/tag.js", `/** @import { T } from "./a.js" */
+/** @type {T} */ export const value = 1;
+/**
+ * @import D, * as N from './b.js'
+ * @import {
+ *   U
+ * } from "./c.js"
+ * Prose such as import { X } from "./prose.js" is no tag.
+ */
+export const other = import("./runtime.js");
+/** @import E from "./end.js" */
+`],
+    ["src/typedef.js", `/**
+ * @import { T } from "./a.js"
+ * @typedef {T} Alias
+ */
+`],
+    ["src/prose.ts", `/** @import { T } from "./a.js" */
+export const value = 1;
+`],
+  ]);
+  const analysis = await analyzeTypeScriptProject(sources);
+  const extracted = [...sources].map(([file, source]) => {
+    const { dependencies, parseErrors } = extractDependencies(
+      `/repo/${file}`, file, source, analysis.typeOnlyDependencyRanges.get(file), undefined, analysis.commentDependencies.get(file),
+    );
+    assert.deepEqual(parseErrors, []);
+    return dependencies.map(({ kind, edgeKind, specifier, typeOnly, evidence }) => (
+      `${evidence.start_line}:${evidence.start_column}-${evidence.end_line}:${evidence.end_column} ${kind} ${edgeKind} ${specifier} ${typeOnly}`
+    ));
+  });
+  assert.deepEqual(extracted, [
+    [
+      "1:22-1:36 type_import imports ./globals.d.ts true",
+      "2:22-2:38 type_import imports ./sub/sibling.d.ts true",
+    ],
+    [
+      "1:5-1:32 type_import imports ./a.js true",
+      "4:4-4:35 type_import imports ./b.js true",
+      "5:4-7:19 type_import imports ./c.js true",
+      "10:22-10:44 dynamic_import lazy_imports ./runtime.js false",
+      "11:5-11:30 type_import imports ./end.js true",
+    ],
+    ["2:4-2:31 type_import imports ./a.js true"],
+    [],
+  ]);
+});
+
+test("import.meta.glob reads the literal patterns and whether they are eager", () => {
+  const globOf = (call: string): string => {
+    const { dependencies, parseErrors } = extractDependencies("/repo/main.ts", "main.ts", `export const pages = ${call};`);
+    assert.deepEqual(parseErrors, []);
+    assert.equal(dependencies.length, 1, call);
+    const { kind, edgeKind, literal, globPatterns } = dependencies[0]!;
+    assert.equal(literal, false);
+    return `${kind} ${edgeKind} ${globPatterns?.join(" ") ?? "computed"}`;
+  };
+  assert.equal(globOf('import.meta.glob("./a/*.ts")'), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf("import.meta.glob(`./a/*.ts`,)"), "dynamic_import lazy_imports ./a/*.ts");
+  assert.equal(globOf('import.meta.glob<{ load: (<T>(value: T) => () => Set<Set<T>>) }>(["./a/*.ts", "!./a/b.ts",], { eager: true })'), "import imports ./a/*.ts !./a/b.ts");
+  assert.equal(globOf('import.meta.glob("./a/*.md", { eager: false, query: "?raw" })'), "dynamic_import lazy_imports ./a/*.md");
+  for (const call of [
+    "import.meta.glob()",
+    "import.meta.glob([])",
+    "import.meta.glob(pattern)",
+    "import.meta.glob(`./${name}/*.ts`)",
+    'import.meta.glob("./a" + "/*.ts")',
+    'import.meta.glob(["./a/*.ts", pattern])',
+    'import.meta.glob("./*.ts", options)',
+    'import.meta.glob("./*.ts", { ...options })',
+    'import.meta.glob("./*.ts", { base: "./a" })',
+    'import.meta.glob("./*.ts", { exhaustive: true })',
+    'import.meta.glob("./*.ts", { caseSensitive: false })',
+    'import.meta.glob("./*.ts", { ["base"]: "./a" })',
+    'import.meta.glob("./*.ts", { eager })',
+  ]) assert.equal(globOf(call), "dynamic_import lazy_imports computed", call);
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "base", query: { eager: true } })'), "dynamic_import lazy_imports ./*.ts");
+  assert.equal(globOf('import.meta.glob("./*.ts", { import: "eager", "eager": true })'), "import imports ./*.ts");
+  assert.equal(globOf('import.meta.glob<<T>() => T>("./*.ts")'), "dynamic_import lazy_imports ./*.ts");
+  const typed = extractDependencies("/repo/main.ts", "main.ts", 'import.meta.glob<typeof import("./types")>("./a/*.ts", { import: "default" }); import("./next");');
+  assert.deepEqual(typed.dependencies.map(({ specifier, globPatterns }) => globPatterns?.join() ?? specifier), ["./a/*.ts", "./types", "./next"]);
+  const other = extractDependencies("/repo/main.ts", "main.ts", "import.meta.glob; import.meta.globs('./*.ts'); vite.import.meta.glob('./*.ts');");
+  assert.deepEqual(other.dependencies, []);
+});
+
+test("import.meta.glob makes a site for each matching file", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const main = "app/src/[id]/main.ts";
+  const relatives = [
+    "package.json", "app/package.json", main, "app/src/[id]/a.ts", "app/src/[id]/deep/b.ts", "app/src/[id]/.hidden.ts", "app/src/x,y.ts", "app/src/@core/ui/Page.ts", "app/.config/pages/a.ts", "app/.config/pages/a.test.ts",
+    "app/src/pages/one.ts", "app/src/pages/two.ts", "app/src/pages/post.md", "app/src/pages-old/one.ts", "app/src/docs/LICENSE", "src/pages/outside.ts",
+    "shared/one.ts", "shared/one.test.ts",
+  ];
+  const files = relatives.map((relative) => path.join(root, relative));
+  await Promise.all(files.map(async (file) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, file.endsWith("package.json") ? `{"name":"${path.basename(path.dirname(file)).toLowerCase()}"}` : "");
+  }));
+  const workspace = await discoverWorkspace(root, files);
+  const owner = workspace.packages.find(({ relativePath }) => relativePath === "app")!;
+  const resolver = await ModuleResolver.create(workspace, files);
+  const sitesOf = async (...patterns: string[]): Promise<string[]> => {
+    const sites = await resolver.resolveSites({ ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: patterns }, path.join(root, main), owner);
+    return sites.map(({ dependency, resolution }) => {
+      const target = resolution.targets[0];
+      if (target?.kind !== "file") return `${resolution.status} ${resolution.reason}`;
+      assert.equal(path.resolve(root, path.dirname(main), dependency.specifier), target.absolutePath);
+      return `${resolution.status} ${dependency.specifier}`;
+    });
+  };
+  assert.deepEqual(await sitesOf("./*.ts"), ["resolved ./a.ts"]);
+  assert.deepEqual(await sitesOf("./**/*.ts"), ["resolved ./a.ts", "resolved ./deep/b.ts"]);
+  assert.deepEqual(await sitesOf("../pages/*.{ts,md}", "!../pages/two.ts"), ["resolved ../pages/one.ts", "resolved ../pages/post.md"]);
+  assert.deepEqual(await sitesOf("/src/pages/*.ts", "!**/one.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("/src//docs/../pages/two.ts"), ["resolved ../pages/two.ts"]);
+  assert.deepEqual(await sitesOf("../**/one.ts"), ["resolved ../pages-old/one.ts", "resolved ../pages/one.ts"]);
+  assert.deepEqual(await sitesOf("../docs/*"), ["resolved ../docs/LICENSE"]);
+  assert.deepEqual(await sitesOf("../\\[id\\]/*.ts"), ["resolved ./a.ts"]);
+  for (const pattern of ["../[id]/*.ts", "../[!a]*/*.ts", "./*.(ts|js)", "./{1..99999}.ts", "./{deep,../pages}/*.ts", `./${"{a,b,c}".repeat(6)}.ts`, `./{x,{${"a,".repeat(31)}b}}.ts`, "./{a.ts", `./${"{a},b}".repeat(16)}.ts`, "../\\!a/*.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), ["unresolved glob_pattern_unsupported"], pattern);
+  }
+  for (const pattern of ["./{x,y,z,w,v,u,{a,b,c,d,e,f}}.ts", `./{{${"x,".repeat(30)}a},b}.ts`, `./{a,b}${",".repeat(40)}.ts`, "./*/../{a,b}.ts"]) {
+    assert.deepEqual(await sitesOf(pattern), pattern.includes(",,") ? [] : ["resolved ./a.ts"], pattern);
+  }
+  assert.deepEqual(await sitesOf("../../../shared/*.ts", "!**/*.test.ts"), ["resolved ../../../shared/one.ts"]);
+  assert.deepEqual(await sitesOf("/shared/one.ts"), [], "a glob from the root of the package does not reach the repository root");
+  assert.deepEqual(await sitesOf("../../.config/pages/*.ts", "!**/*.test.ts"), ["resolved ../../.config/pages/a.ts"]);
+  assert.deepEqual(await sitesOf("../*.ts", "!../x,y.ts"), []);
+  assert.deepEqual(await sitesOf("../@core/ui/*.ts", "!**/ui/**"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf("../@core/ui/?age.ts", "../@core/ui/*page.ts"), ["resolved ../@core/ui/Page.ts"]);
+  assert.deepEqual(await sitesOf(`${"../".repeat(30)}outside/*.ts`, "./*.ts"), ["resolved ./a.ts"]);
+  for (const exclusion of ["!./deep", "!./deep/", "!**/deep"]) {
+    assert.deepEqual(await sitesOf("./**/*.ts", exclusion), ["resolved ./a.ts"], exclusion);
+  }
+  assert.deepEqual(await sitesOf("./deep/**/*.ts", "!./*"), ["resolved ./deep/b.ts"], "Vite starts inside the excluded directory");
+  assert.deepEqual(await sitesOf("!./a.ts"), []);
+  assert.deepEqual(await sitesOf("./missing/*.ts"), []);
+  assert.deepEqual(await sitesOf("./*.ts", "@/pages/*.ts"), ["unresolved glob_alias_unsupported"]);
+});
+
+test("import.meta.glob with too many matches stays one unresolved site", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-glob-limit-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const manifest = path.join(root, "package.json");
+  await writeFile(manifest, '{"name":"demo"}');
+  const pages = Array.from({ length: MAX_GLOB_MATCHES + 1 }, (_, index) => path.join(root, "pages", `${index}.ts`));
+  const workspace = await discoverWorkspace(root, [manifest]);
+  const sitesWith = async (files: string[]) => {
+    const resolver = await ModuleResolver.create(workspace, [manifest, ...files]);
+    const dependency = { ...rawDependency("", { kind: "dynamic_import" }), literal: false, globPatterns: ["./pages/*.ts"] };
+    return await resolver.resolveSites(dependency, path.join(root, "main.ts"), workspace.packages[0]!);
+  };
+  assert.equal((await sitesWith(pages.slice(1))).length, MAX_GLOB_MATCHES);
+  assert.deepEqual((await sitesWith(pages)).map(({ resolution }) => resolution.reason), ["glob_match_limit_exceeded"]);
+});
+
+test("a referenced path names one file, without the lookup of a module", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-web-reference-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = ["package.json", "main.ts", "legacy.js", "legacy.d.ts", "script.js", "only.ts", "globals.d.ts", "types/index.d.ts"]
+    .map((relative) => path.join(root, relative));
+  await mkdir(path.join(root, "types"));
+  await Promise.all(files.map((file, index) => writeFile(file, index === 0 ? '{"name":"demo"}' : "export {};\n")));
+  const workspace = await discoverWorkspace(root, files);
+  const resolver = await ModuleResolver.create(workspace, files);
+  const targetOf = async (specifier: string): Promise<string> => {
+    const dependency: RawDependency = { ...rawDependency(specifier, { kind: "type_import", typeOnly: true }), isFilePath: true };
+    const { targets, reason } = await resolver.resolve(dependency, files[1]!, workspace.packages[0]!);
+    const target = targets[0];
+    return target?.kind === "file" ? path.relative(root, target.absolutePath) : String(reason);
+  };
+  assert.equal(await targetOf("./legacy.js"), "legacy.js");
+  assert.equal(await targetOf("./globals"), "globals.d.ts");
+  assert.equal(await targetOf("./legacy"), "legacy.d.ts");
+  assert.equal(await targetOf("./script"), "script.js");
+  assert.equal(await targetOf("./only.js"), "relative_target_not_found");
+  assert.equal(await targetOf("./types"), "relative_target_not_found");
 });
 
 test("const assertions are not parser diagnostics or named type dependencies", async () => {
@@ -2065,14 +2432,184 @@ const afterRequire = require("./after-require")
   assert.ok(malformedResult.parseErrors.some((error) => /CloseBraceToken expected/u.test(error.message)));
 });
 
-test("Astro extraction only scans frontmatter and preserves source spans", () => {
-  const source = `---\nimport Card from "../Card.astro";\n---\n<script>import("runtime-only")</script>`;
-  const result = extractDependencies("/repo/page.astro", "page.astro", source);
-  assert.equal(result.dependencies.length, 1);
-  assert.equal(result.dependencies[0]?.specifier, "../Card.astro");
-  assert.equal(result.dependencies[0]?.evidence.start_line, 2);
-  assert.equal(result.dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
-  assert.equal(result.dependencies[0]?.evidence.extractor_version, "4.0.0");
+function astroDependencies(source: string) {
+  const { dependencies, parseErrors, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(parseErrors, []);
+  return dependencies;
+}
+
+test("Astro extraction scans frontmatter and preserves source spans", () => {
+  const dependencies = astroDependencies(`---\nimport Card from "../Card.astro";\n---\n<Card />`);
+  assert.equal(dependencies.length, 1);
+  assert.equal(dependencies[0]?.specifier, "../Card.astro");
+  assert.equal(dependencies[0]?.evidence.start_line, 2);
+  assert.equal(dependencies[0]?.evidence.extractor, "astro-compiler-frontmatter");
+  assert.equal(dependencies[0]?.evidence.extractor_version, "4.0.0");
+  assert.equal(dependencies[0]?.environment, undefined);
+});
+
+test("Astro extraction reads processed scripts and template expressions with exact spans", () => {
+  const source = [
+    "---",
+    'import Card from "../Card.astro";',
+    "---",
+    '<p>日本語😀 {(await import("../lazy")).value}</p>',
+    "{items.map((item) => <li title={await import(\"./title\")}>{import('./item')}</li>)}",
+    '<Card {...await import("./spread")} label=`あ&amp;&amp;${import("./label")}` />',
+    '<script src="../scripts/card.ts"></script>',
+    "<script>",
+    '  import { track } from "../scripts/track";',
+    '  import "./effect";',
+    '  if (1 < 2) import("./on-demand");',
+    "</script>",
+    '{show && <script>import "./conditional";</script>}',
+  ].join("\r\n");
+  const lines = source.split("\r\n");
+  assert.deepEqual(astroDependencies(source).map(({ kind, edgeKind, specifier, environment, evidence }) => ({
+    kind, edgeKind, specifier, environment, extractor: evidence.extractor,
+    text: lines[evidence.start_line - 1]!.slice(evidence.start_column - 1, evidence.end_column - 1),
+  })), [
+    { kind: "import", edgeKind: "imports", specifier: "../Card.astro", environment: undefined, extractor: "astro-compiler-frontmatter", text: 'import Card from "../Card.astro"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "../lazy", environment: "server", extractor: "astro-compiler-expression", text: 'import("../lazy")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./title", environment: "server", extractor: "astro-compiler-expression", text: 'import("./title")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./item", environment: "server", extractor: "astro-compiler-expression", text: "import('./item')" },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./spread", environment: "server", extractor: "astro-compiler-expression", text: 'import("./spread")' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./label", environment: "server", extractor: "astro-compiler-expression", text: 'import("./label")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "../scripts/card.ts", environment: "browser", extractor: "astro-compiler-script", text: 'src="../scripts/card.ts"' },
+    { kind: "import", edgeKind: "imports", specifier: "../scripts/track", environment: "browser", extractor: "astro-compiler-script", text: 'import { track } from "../scripts/track"' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./effect", environment: "browser", extractor: "astro-compiler-script", text: 'import "./effect"' },
+    { kind: "dynamic_import", edgeKind: "lazy_imports", specifier: "./on-demand", environment: "browser", extractor: "astro-compiler-script", text: 'import("./on-demand")' },
+    { kind: "side_effect_import", edgeKind: "side_effect_imports", specifier: "./conditional", environment: "browser", extractor: "astro-compiler-script", text: 'import "./conditional"' },
+  ]);
+});
+
+test("Astro extraction reads an expression around the elements that it contains", () => {
+  const source = [
+    '<p>{fn(`a ${<b>1</b>} b`, import("./after-element"))}</p>',
+    '{ok ? `${n ? `<i>` : ""}` : import("./after-tag-text")}',
+    '<Card icon={<p>Don\'t {import("./in-attribute")}</p>} />',
+    '<Card icon={<p>import("./prose")</p>} />',
+    '{items.map((item) => <p>Don\'t import("./text") {import("./nested")}</p>)}',
+    '{a < b && c > d ? import("./compared") : null}',
+  ].join("\n");
+  assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), [
+    "./after-element", "./after-tag-text", "./in-attribute", "./nested", "./compared",
+  ]);
+});
+
+test("Astro extraction matches the scripts that the Astro compiler processes", async () => {
+  const body = 'import "./a";';
+  const cases: Array<[source: string, isExtracted: boolean]> = [
+    [`<script>${body}</script>`, true],
+    ['<script src="./a"></script>', true],
+    ["<script src='./a'></script>", true],
+    ["<script src=./a></script>", true],
+    ["<script src=`./a`></script>", true],
+    [`<script src="./a">import "./ignored";</script>`, true],
+    ['<script>export * from "./a";</script>', true],
+    [`<script hoist>${body}</script>`, true],
+    ['<script hoist src="./a"></script>', true],
+    ['<script hoist src="./a" defer></script>', true],
+    ['<script hoist is:inline src="./a"></script>', false],
+    [`<script hoist type="module">${body}</script>`, true],
+    ['<script hoist={true} src="./a"></script>', true],
+    ['<script hoist={false} src="./a"></script>', false],
+    ['<script hoist="{true}" src="./a"></script>', false],
+    ['<script hoist=`true` src="./a"></script>', false],
+    ['<script hoist="false" src="./a"></script>', false],
+    ['<script src="./a" src="./b"></script>', false],
+    [`<script hoist is:inline>${body}</script>`, false],
+    [`<custom-element><script>${body}</script></custom-element>`, true],
+    [`<svg><path d="M0"></svg><script>${body}</script>`, true],
+    [`<template><li>é</template><script>${body}</script>`, true],
+    [`<svg><svg><path></svg><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><svg><script>${body}</script></svg>`, false],
+    [`<svg><path><svg-icon/><svg/></svg><script>${body}</script>`, true],
+    [`<svg><svg data-x="/>"></svg><script>${body}</script></svg>`, false],
+    [`<svg><svg style={{ a: { b: 1 } }}></svg><script>${body}</script></svg>`, false],
+    [`<template>{"</template>"}<script>${body}</script></template>`, false],
+    [`<svg viewBox={"</svg>"}><script>${body}</script></svg>`, false],
+    [`<svg><path></svg><script is:inline>"<svg>"</script><script>${body}</script>`, true],
+    [`<svg><path></svg><style>/* <svg> */</style><script>${body}</script>`, true],
+    [`<template><script is:inline>"</template>"</script><script>${body}</script></template>`, false],
+    [`<svg><path></svg><title>a <svg> b</title><script>${body}</script>`, true],
+    [`<svg><path></svg><div is:raw><svg></div><script>${body}</script>`, true],
+    [`<template><li>x</template><Template><script>${body}</script></Template>`, true],
+    [`<template data-a={f("{")}><li>x</template ><script>${body}</script>`, true],
+    [`<svg><path><script>${body}</script></svg>`, false],
+    ["<script {hoist} src=\"./a\"></script>", false],
+    [`<script {...hoist}>${body}</script>`, false],
+    [`<svg><path>{size}</svg><script>${body}</script>`, true],
+    [`<svg><g data-x="</svg>"><script>${body}</script></g></svg>`, false],
+    [`<svg><!-- </svg> --><script>${body}</script></svg>`, false],
+    [`<svg>{show && <script>${body}</script>}</svg>`, true],
+    [`<script is:inline>${body}</script>`, false],
+    [`<script type="module">${body}</script>`, false],
+    [`<script define:vars={{ show }}>${body}</script>`, false],
+    [`<script {...show}>${body}</script>`, false],
+    ['<script is:inline src="./a"></script>', false],
+    ['<script src={"./a"}></script>', false],
+    [`<svg><g><script>${body}</script></g></svg>`, false],
+    [`<noscript><script>${body}</script></noscript>`, false],
+    [`<template><script>${body}</script></template>`, false],
+    [`<div is:raw><script>${body}</script></div>`, false],
+    [`<!-- <script>${body}</script> -->`, false],
+  ];
+  for (const [source, isExtracted] of cases) {
+    const compiled = await transformAstro(source, { filename: "/repo/page.astro", resolvePath: async (specifier) => specifier });
+    assert.equal(compiled.scripts.length, isExtracted ? 1 : 0, `compiler: ${source}`);
+    assert.deepEqual(astroDependencies(source).map(({ specifier }) => specifier), isExtracted ? ["./a"] : [], source);
+  }
+});
+
+test("Astro extraction reads valid scripts without parse errors", () => {
+  const scripts = [
+    "const half = (a + b) / 2, other = c.if(a) / 3; import './a'; // it's",
+    "import { from } from './a'; from([1]);",
+    "a.replace?.(/[(']/, b); import './a';",
+    "const half = { valueOf() { return 4; } }\n/ 2; import './a'; // it's",
+    "const names = { import: 'Import', export: 'Export' }.import; import './a';",
+  ];
+  for (const script of scripts) {
+    const { dependencies, parseErrors } = extractDependencies("/repo/page.astro", "page.astro", `<script>${script}</script>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], script);
+    assert.deepEqual(parseErrors, [], script);
+  }
+});
+
+test("Astro extraction reads the frontmatter after a comment that is not ASCII", () => {
+  const source = '<!-- 日本語のコメント日本語のコメント -->\n---\nimport "./b";\n---\n<script>import "./a";</script>';
+  const { dependencies, fallbackReason } = extractDependencies("/repo/page.astro", "page.astro", source);
+  assert.equal(fallbackReason, undefined);
+  assert.deepEqual(dependencies.map(({ specifier }) => specifier).sort(), ["./a", "./b"]);
+});
+
+test("Astro extraction finds code after characters that the compiler counts as line breaks", () => {
+  for (const separator of ["\u2028", "\u2029", "\r"]) {
+    const dependencies = astroDependencies(`<p>a${separator}b</p>\n<script>import "./a";</script>\n<p>x</p>`);
+    assert.deepEqual(dependencies.map(({ specifier }) => specifier), ["./a"], JSON.stringify(separator));
+  }
+});
+
+test("Astro extraction leaves out sources that Astro does not bundle and text that only looks like code", () => {
+  assert.deepEqual(astroDependencies([
+    '<script src="/public.js"></script>',
+    '<script src="https://example.com/a.js"></script>',
+    '<script src="//example.com/a.js"></script>',
+    '<script src=""></script>',
+    '<p>import("./prose")</p>',
+    '<p title="import(\'./attribute\')">{/* import("./comment") */ "import(\'./string\')"}</p>',
+    '<style>@import "./a.css";</style>',
+  ].join("\n")), []);
+});
+
+test("Astro extraction reports syntax errors in scripts but not in expression fragments", () => {
+  const broken = extractDependencies("/repo/page.astro", "page.astro", '<script>import { a from "./a"; (</script>');
+  assert.ok(broken.parseErrors.length > 0);
+  assert.ok(broken.parseErrors.every((error) => error.evidence.extractor === "astro-compiler-script"));
+  const fragments = astroDependencies('{import("./a").then((m) => <b>{m.x}</b>)}');
+  assert.deepEqual(fragments.map(({ specifier }) => specifier), ["./a"]);
 });
 
 test("Astro compiler failures retain an explicit tokenizer fallback reason", () => {
@@ -2334,7 +2871,22 @@ snapshots:
     ["annotated markers", `# generated\n--- # environment\n${environment}--- # application\n${peer1}`],
     ["application document only", `---\n${peer1}`],
     ["quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies":')}`],
+    ["space before the colon of an application section", `---\n${peer1.replace("dependencies:", "dependencies :")}`],
+    ["space before the colon of a quoted application section", `---\n${peer1.replace("dependencies:", '"dependencies" :')}`],
   ]) assert.deepEqual(await select(lock!), single, label);
+
+  // A key without a value reads the same with a comment or in quotes.
+  for (const [key, rewritten] of [
+    ["importers:", "importers: # all"],
+    ["  .:", "  .: # root"],
+    ["  .:", "  packages/empty: {} # none\n\n  .:"],
+    ["  .:", "  'a # b':"],
+    ["  .:", "  'it''s':"],
+    ["  .:", '  "a\\"b" : # quoted'],
+  ] as const) {
+    const lock = `---\n${environment.replace(key, rewritten)}\n---\n${peer1}`;
+    assert.deepEqual(await select(lock), single, rewritten);
+  }
 
   // A reformatted application document keeps its locked instances.
   const reformatted = await select(`---\n${peer1.replace("    dependencies:", "      dependencies:")}`);
@@ -2345,6 +2897,8 @@ snapshots:
   for (const importer of [
     `  .: {dependencies: ${lib}}\n`,
     `  .: {dependencies:\n      ${lib}}\n`,
+    `  .: {dependencies: # locked\n      ${lib}}\n`,
+    `  'a: # b': {dependencies: ${lib}}\n`,
     `  .:\n    {\n      dependencies:\n        ${lib},\n    }\n`,
     `  .:\n    dependenciesMeta: {}\n  packages/a:\n      dependencies:\n        ${lib}\n`,
   ]) {
@@ -2361,7 +2915,7 @@ snapshots:
 
   // An environment document alone locks nothing for the application.
   // pnpm ends that document with a marker even when nothing follows.
-  for (const lock of [beforeApplication, `---\n${environment}`]) {
+  for (const lock of [beforeApplication, `---\n${environment}`, `---\n${environment.replace("  .:", "  .: # root")}`]) {
     const environmentOnly = await select(lock);
     assert.deepEqual(environmentOnly.instances, []);
     assert.deepEqual(environmentOnly.issues, []);
@@ -2374,18 +2928,83 @@ snapshots:
 
   // Duplicate keys inside one document, and more than one application
   // document, leave the selection open instead of picking the first or last.
-  const everyInstance = ["pnpm:lib@1.0.0", "pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
+  const everyInstance = ["pnpm:lib@1.0.0(peer@1.0.0)", "pnpm:lib@1.0.0(peer@2.0.0)"];
   const duplicated = application("1.0.0(peer@1.0.0)\n        version: 1.0.0(peer@2.0.0)");
-  for (const [label, lock] of [
+  for (const [label, lock, instances = everyInstance] of [
     ["duplicate version", `${beforeApplication}${duplicated}`],
     ["two application documents", `---\n${peer1}\n---\n${peer2}`],
     ["two application documents after the environment", `${beforeApplication}${peer1}\n---\n${peer2}`],
-    ["trailing environment document", `${peer1}\n---\n${environment}`],
-  ]) {
-    const ambiguous = await select(lock!);
+    ["trailing environment document", `${peer1}\n---\n${environment}`, ["pnpm:lib@1.0.0", ...everyInstance]],
+  ] as [string, string, string[]?][]) {
+    const ambiguous = await select(lock);
     assert.equal(ambiguous.status, "candidates", label);
-    assert.deepEqual(ambiguous.locators, everyInstance, label);
+    assert.deepEqual(ambiguous.locators, instances, label);
   }
+});
+
+test("pnpm snapshots, not the registry metadata in packages, are the installed instances", async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-snapshots-"));
+  context.after(async () => rm(root, { recursive: true, force: true }));
+  const packages = `packages:
+
+  react-dom@18.3.1:
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      react: ^18.3.1
+
+  '@types/react@18.3.1':
+    resolution: {integrity: sha512-b}
+
+  react@18.3.1:
+    resolution: {integrity: sha512-c}
+`;
+  const snapshots = `
+snapshots:
+
+  react-dom@18.3.1(react@18.3.1):
+    dependencies:
+      react: 18.3.1
+
+  '@types/react@18.3.1': {}
+
+  react@18.3.1: {} # no dependencies
+`;
+  const files = ["package.json", "pnpm-lock.yaml"].map((name) => path.join(root, name));
+  await writeFile(files[0]!, JSON.stringify({ name: "app", packageManager: "pnpm@12.29.0" }));
+  const instances = async (lock: string) => {
+    await writeFile(files[1]!, lock);
+    const { lockInstances } = await discoverWorkspace(root, files);
+    return [...lockInstances.values()].flat().map(({ locator }) => locator).sort();
+  };
+  const others = ["pnpm:@types/react@18.3.1", "pnpm:react@18.3.1"];
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${snapshots}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${snapshots}${packages}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // The value of a snapshot can be on the line of its key.
+  const reformatted = snapshots.replace(/ {2}react-dom.*:\n {4}dependencies:\n {6}react: 18.3.1\n/u, "  react-dom@18.3.1(react@18.3.1): {dependencies: {react: 18.3.1}}\n");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${reformatted}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A description stays when no install of its version can be read.
+  const unread = snapshots.replace("react-dom@18.3.1(react@18.3.1):", "react-dom@18.3.1(react@18.3.1): &anchor");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unread}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
+  const unmerged = snapshots.replace("  '@types", "<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> branch\n  '@types");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${unmerged}`), [others[0], "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // An install without the optional peer stays beside the one that has it.
+  const both = snapshots.replace("  react-dom", "  react-dom@18.3.1: {}\n\n  react-dom");
+  assert.deepEqual(await instances(`lockfileVersion: '9.0'\n\n${packages}${both}`), [others[0], "pnpm:react-dom@18.3.1", "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]]);
+  // A patched version is named in `patchedDependencies` without its peers.
+  const patched = snapshots.replace("react-dom@18.3.1(", "react-dom@18.3.1(patch_hash=abc)(");
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\npatchedDependencies:\n  react-dom@18.3.1:\n    hash: abc\n    path: patches/react-dom.patch\n\n${packages}${patched}`),
+    [others[0], "pnpm:react-dom@18.3.1(patch_hash=abc)(react@18.3.1)", others[1]],
+  );
+  // js-yaml writes a long key as `? key`.
+  const longPeer = `(${"p".repeat(1_024)}@1.0.0)`;
+  const long = snapshots.replace("  react-dom", `  ? react-dom@18.3.1${longPeer} # long\n  : dependencies:\n      react: 18.3.1\n\n  react-dom`);
+  assert.deepEqual(
+    await instances(`lockfileVersion: '9.0'\n\n${packages}${long}`),
+    [others[0], `pnpm:react-dom@18.3.1${longPeer}`, "pnpm:react-dom@18.3.1(react@18.3.1)", others[1]],
+  );
+  // Before version 9, `packages` lists the installs.
+  assert.deepEqual(await instances(`lockfileVersion: '6.0'\n\n${packages}`), [others[0], "pnpm:react-dom@18.3.1", others[1]]);
 });
 
 /** Package targets of `name` from `app`, beside a sibling that locks another version. */
@@ -2395,6 +3014,7 @@ async function pnpmAppSelection(context: TestContext, options: {
   packages: string[];
   overrides?: string;
   name?: string;
+  manifests?: Record<string, Record<string, unknown>>;
 }): Promise<ReturnType<typeof selectPackageInstallCandidates>> {
   const root = await mkdtemp(path.join(os.tmpdir(), "depgraph-pnpm-specifier-"));
   context.after(async () => rm(root, { recursive: true, force: true }));
@@ -2418,6 +3038,7 @@ ${options.app}
 packages:
 
 ${options.packages.map((key) => `  ${key}:\n    resolution: {integrity: sha512-a}\n`).join("\n")}`,
+    ...Object.fromEntries(Object.entries(options.manifests ?? {}).map(([directory, manifest]) => [`${directory}/package.json`, JSON.stringify(manifest)])),
   };
   for (const [relative, source] of Object.entries(sources)) {
     await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
@@ -2440,6 +3061,14 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
     ["2.1.0 - 2.9.0", "2.1.3"],
     ["work:^2.1.0", "work:2.1.3"],
     ["^3.0.0-beta.1", "3.0.0-canary.1"],
+    // pnpm 11 reads a range after `npm:` as a version of the alias itself.
+    ["npm:^2.1.0", "2.1.3"],
+    ["npm:2.x", "2.1.3"],
+    ["npm:2||3", "2.1.3"],
+    ["npm:x", "2.1.3"],
+    ["npm:2.1.x-0", "2.1.3"],
+    ["npm:", "2.1.3"],
+    ["npm:^3.0.0-beta.1", "3.0.0-canary.1"],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
@@ -2453,6 +3082,183 @@ test("pnpm importers settle specifiers that semver cannot read", async (context)
       precision: "exact",
       reason: "package_instance_from_lockfile_importer",
     }, specifier);
+  }
+});
+
+test("pnpm importers link to the packages of the workspace", async (context) => {
+  const importer = "package_instance_from_lockfile_importer";
+  const override = "package_instance_from_lockfile_override";
+  const missing = "explicit_local_package_target_not_found";
+  const linked = "pnpm:workspace:lib@1.0.0#packages/lib";
+  for (const [declared, specifier, version, targets, reason] of [
+    ["^1.0.0", "^1.0.0", "link:../lib", [linked], importer],
+    ["catalog:", "catalog:", "link:../lib", [linked], importer],
+    ["^5.0.0", "workspace:*", "link:../lib", [linked], override],
+    ["catalog:", "catalog:", "file:packages/lib(ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", "lib@file:packages/lib(@scope/ms@2.0.0)", [linked], importer],
+    ["catalog:", "catalog:", `file:packages/lib(${"0123abcd".repeat(4)})`, [linked], importer],
+    ["catalog:", "catalog:", "file:packages/lib(patch_hash=0123abcd)", [linked], importer],
+    // The analysis plan does not know another name of the package, or a package of another workspace.
+    ["catalog:", "catalog:", "renamed@file:packages/other(ms@2.0.0)", ["pnpm:renamed@file:packages/other(ms@2.0.0)"], importer],
+    ["catalog:", "catalog:", "link:../../nested/lib", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../other", [linked, "pnpm:lib@catalog:"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../gone", [], missing],
+    ["catalog:", "catalog:", "link:../other/dist", [], missing],
+    ["^1.0.0", "^1.0.0", "link:../moved", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+    ["catalog:", "catalog:", "link:../../../outside", [], missing],
+    // An archive is an instance of the lockfile.
+    ["catalog:", "catalog:", "file:lib.tgz", ["pnpm:lib@file:lib.tgz"], importer],
+    // The lockfile is older than the manifest of the package or of the importer.
+    ["^2.0.0", "^2.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    ["^2.0.0", "^2.0.0", "file:packages/lib(ms@2.0.0)", ["pnpm:lib@file:packages/lib(ms@2.0.0)"], null],
+    ["^2.0.0", "^1.0.0", "link:../lib", ["pnpm:lib@^2.0.0"], "version_from_manifest_range"],
+    // `publishConfig.directory` links to a directory inside the package.
+    ["^1.0.0", "^1.0.0", "link:../lib/dist", [linked, "pnpm:lib@^1.0.0"], "workspace_and_external_package_candidates"],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: declared } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.includes("file:") ? [version.startsWith("file:") ? `lib@${version}` : version] : [],
+      overrides: "overrides:\n  lib: workspace:*\n",
+      manifests: { "packages/lib": { name: reason === missing ? "unrelated" : "lib", version: "1.0.0" }, "packages/other": { name: "renamed", version: "1.0.0" }, nested: { name: "nested", workspaces: ["lib"] }, "nested/lib": { name: "lib", version: "1.0.0" } },
+    });
+    const label = `${declared} ${version}`;
+    assert.deepEqual([...selection.workspacePackages, ...selection.externalInstances].map(({ locator }) => locator), targets, label);
+    assert.equal(selection.reason, reason, label);
+    assert.equal(selection.precision === "exact", reason === importer || reason === override, label);
+  }
+});
+
+test("a pnpm link stands for the package that its specifier and the lockfile name", async (context) => {
+  for (const [specifier, version, lib, isLinked] of [
+    // pnpm writes these links, whether or not the version fits.
+    ["workspace:^1.0.0", "link:../lib", "1.2.0", true],
+    ["workspace:^2.0.0", "link:../lib", "1.0.0", true],
+    ["workspace:lib@^2.0.0", "link:../lib", "1.0.0", true],
+    ["workspace:1.0.0-beta.1", "link:../lib", "1.0.0-beta.1", true],
+    ["workspace:latest", "link:../lib", "1.0.0", true],
+    ["workspace:^", "link:../lib", "1.0.0", true],
+    ["workspace:../lib", "link:../lib", "1.0.0", true],
+    // The lockfile or the specifier names another package, which was at that path.
+    ["catalog:", "renamed@file:packages/lib(ms@2.0.0)", "1.0.0", false],
+    ["npm:other@^1.0.0", "link:../lib", "1.0.0", false],
+    ["workspace:other@*", "link:../lib", "1.0.0", false],
+    ["workspace:@scope/lib@*", "link:../lib", "1.0.0", false],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      name: "lib",
+      manifest: { dependencies: { lib: "^5.0.0" } },
+      app: pnpmLockedImport("dependencies", "lib", `'${specifier}'`, version),
+      packages: version.startsWith("renamed@") ? [version] : [],
+      overrides: `overrides:\n  lib: '${specifier}'\n`,
+      manifests: { "packages/lib": { name: "lib", version: lib } },
+    });
+    const label = `${specifier} ${version} ${lib}`;
+    assert.equal(selection.workspacePackages.length === 1 && selection.precision === "exact", isLinked, label);
+    if (version.startsWith("renamed@")) assert.deepEqual(selection.externalInstances.map(({ locator }) => locator), [`pnpm:${version}`]);
+  }
+});
+
+test("a pnpm importer can link to the published directory of the workspace root", async (context) => {
+  const selection = await pnpmAppSelection(context, {
+    name: "root",
+    manifest: { dependencies: { root: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "root", "'catalog:'", "link:../../dist"),
+    packages: [],
+  });
+  assert.deepEqual(selection.workspacePackages.map(({ relativePath }) => relativePath), ["."]);
+});
+
+test("pnpm importers name the package behind an alias", async (context) => {
+  for (const [specifier, version, name, installed, alias = "ms"] of [
+    ["npm:semver@^6.3.0", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@latest", "semver@7.8.6", "semver", "7.8.6"],
+    ["npm:semver", "/semver@6.3.2", "semver", "6.3.2"],
+    ["npm:semver@<=6", "semver@6.3.2", "semver", "6.3.2"],
+    ["npm:7zip-bin", "7zip-bin@5.2.0", "7zip-bin", "5.2.0"],
+    ["npm:2.js@^1.0.0", "2.js@1.0.0", "2.js", "1.0.0"],
+    ["npm:2.4-lib@^1", "2.4-lib@1.0.0", "2.4-lib", "1.0.0"],
+    ["npm:x", "x@1.0.0", "x", "1.0.0"],
+    ["1.2.3-other.tgz", "other@file:1.2.3-other.tgz", "other", "file:1.2.3-other.tgz"],
+    ["~/pkgs/other.tgz", "other@file:../pkgs/other.tgz", "other", "file:../pkgs/other.tgz"],
+    ["jsr:^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6", "@std/path"],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@1.1.6", "@jsr/std__path", "1.1.6"],
+    ["catalog:", "@scope/other-core@8.4.0(@scope/peer@1.0.0)", "@scope/other-core", "8.4.0"],
+    ["work:semver@^6", "semver@work:6.3.2", "semver", "work:6.3.2"],
+    ["https://example.test/other.tgz", "other@https://example.test/other.tgz", "other", "https://example.test/other.tgz"],
+  ] as const) {
+    const lockKey = version.replace(/^\//u, "");
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { [alias]: specifier } },
+      app: pnpmLockedImport("dependencies", `'${alias}'`, `'${specifier}'`, `'${version}'`),
+      packages: ["ms@2.1.3", "semver@5.7.2", `'${lockKey}'`],
+      name: alias,
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: installed, locator: `pnpm:${lockKey}`, name }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, `${specifier} ${version}`);
+  }
+  // An override of a catalog entry replaces the declared range in the lockfile.
+  const overridden = await pnpmAppSelection(context, {
+    manifest: { dependencies: { ms: "catalog:" } },
+    app: pnpmLockedImport("dependencies", "ms", "npm:@scope/other-core@8.4.0", "'@scope/other-core@8.4.0'"),
+    packages: ["ms@2.1.3", "'@scope/other-core@8.4.0'"],
+    overrides: "overrides:\n  ms: npm:@scope/other-core@8.4.0\n",
+  });
+  assert.deepEqual(overridden.externalInstances, [{ version: "8.4.0", locator: "pnpm:@scope/other-core@8.4.0", name: "@scope/other-core" }]);
+  assert.equal(overridden.reason, "package_instance_from_lockfile_override");
+});
+
+test("pnpm importers reject an alias that the lockfile contradicts", async (context) => {
+  for (const [specifier, version, packages] of [
+    ["npm:semver@^6.3.0", "semver@7.8.6", ["semver@7.8.6"]],
+    ["npm:semver@^6.3.0", "semver@6.3.2", ["semver@7.8.6"]],
+    ["npm:kleur@^4", "3.0.3", ["kleur@3.0.3"]],
+    // The version fits the range, but it belongs to another package.
+    ["npm:semver@^6", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:semver", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:@scope/semver@^6", "@other/semver@6.3.2", ["'@other/semver@6.3.2'"]],
+    ["npm:semver@^6", "6.3.2", ["kleur@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__fs@1.1.6", ["'@jsr/std__fs@1.1.6'"]],
+    ["^6", "other@6.3.2", ["other@6.3.2"]],
+    ["6||7", "other@6.3.2", ["other@6.3.2"]],
+    ["npm:^6", "other@6.3.2", ["other@6.3.2"]],
+    ["jsr:@std/path@^1.0.8", "@jsr/std__path@0.9.0", ["'@jsr/std__path@0.9.0'"]],
+    // pnpm 8 writes this for a private repository. It has no package named `git`.
+    ["git@example.test:org/kleur.git", "git@example.test+org/kleur/0a1b2c3", ["git@example.test+org/kleur/0a1b2c3"]],
+    ["git@192.0.2.1:org/kleur.git", "git@192.0.2.1+org/kleur/0a1b2c3", ["git@192.0.2.1+org/kleur/0a1b2c3"]],
+  ] as const) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { dependencies: { kleur: specifier } },
+      app: pnpmLockedImport("dependencies", "kleur", `'${specifier}'`, `'${version}'`),
+      packages: [...packages],
+      name: "kleur",
+    });
+    assert.notEqual(selection.precision, "exact", `${specifier} ${version}`);
+    assert.ok(selection.externalInstances.every((instance) => instance.name === undefined), `${specifier} ${version}`);
+  }
+});
+
+test("pnpm importers settle the version in every install section", async (context) => {
+  for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+    const selection = await pnpmAppSelection(context, {
+      manifest: { [section]: { ms: "^2.1.0" } },
+      app: pnpmLockedImport(section, "ms", "^2.1.0", "2.1.3"),
+      // The range alone allows both versions.
+      packages: ["ms@2.0.0", "ms@2.1.3", "ms@2.2.0"],
+    });
+    assert.deepEqual(selection, {
+      workspacePackages: [],
+      externalInstances: [{ version: "2.1.3", locator: "pnpm:ms@2.1.3" }],
+      declaredLocal: false,
+      precision: "exact",
+      reason: "package_instance_from_lockfile_importer",
+    }, section);
   }
 });
 
@@ -2537,10 +3343,19 @@ test("pnpm importers reject a version that contradicts its specifier", async (co
     ["^0", "0.5.0", false],
     ["^0.0", "0.0.5", false],
     ["^0.3", "0.4.0", true],
+    ["<=2", "2.5.0", false],
+    ["<=2", "3.0.0", true],
+    [">2", "2.5.0", true],
+    [">2 <=4.1", "4.1.7", false],
+    [">2 <=4.1", "4.2.0", true],
+    [">=2", "2.5.0", false],
+    ["<=2.5.0", "2.5.0", false],
+    ["npm:ms@<=2", "2.5.0", false],
+    ["npm:ms@^2", "3.0.0", true],
   ] as const) {
     const selection = await pnpmAppSelection(context, {
       manifest: { dependencies: { ms: specifier } },
-      app: pnpmLockedImport("dependencies", "ms", specifier, locked),
+      app: pnpmLockedImport("dependencies", "ms", `'${specifier}'`, locked),
       packages: [`ms@${locked}`, "ms@2.1.3"],
     });
     assert.equal(selection.reason === "package_instance_from_lockfile_importer", !contradicts, `${specifier} ${locked}`);

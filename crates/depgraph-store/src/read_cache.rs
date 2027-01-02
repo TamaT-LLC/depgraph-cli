@@ -322,7 +322,7 @@ fn data_version(connection: &Connection) -> Option<i64> {
 
 /// Whether the file `connection` has open is no longer the one its path names
 /// (`SQLITE_FCNTL_HAS_MOVED`), or `None` when SQLite cannot tell.
-fn has_moved(connection: &Connection) -> Option<bool> {
+pub(crate) fn has_moved(connection: &Connection) -> Option<bool> {
     let mut moved: std::ffi::c_int = 0;
     // SAFETY: the handle stays valid while `connection` is borrowed, and the
     // connection is only used from this thread for the call. The database name
@@ -337,6 +337,21 @@ fn has_moved(connection: &Connection) -> Option<bool> {
         )
     };
     (status == ffi::SQLITE_OK).then_some(moved != 0)
+}
+
+/// Opens the file of `connection` again, or answers `None` when it has none or
+/// its path may name another file by now.
+pub(crate) fn open_same_file<T>(
+    connection: &Connection,
+    open: impl FnOnce(&str) -> anyhow::Result<T>,
+) -> Option<T> {
+    let is_named_by_path = || has_moved(connection) == Some(false);
+    let path = connection
+        .path()
+        .filter(|path| !path.is_empty() && is_named_by_path())?;
+    let opened = open(path).ok()?;
+    // Only a check after the opening shows which file was opened.
+    is_named_by_path().then_some(opened)
 }
 
 /// The store path of a connection that may use the cache, or `None` when the

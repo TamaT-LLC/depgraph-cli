@@ -209,7 +209,7 @@ IssueやPull Requestを作成する前に[CONTRIBUTING.md](CONTRIBUTING.md)を�
 
 ## 開発に参加する
 
-開発用の固定ツールチェーンは、Rust 1.93.1、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0です。
+開発用の固定ツールチェーンは、Rust 1.101.0、Go 1.27.5、Node.js 24.18.0、pnpm 10.33.0です。
 `cargo xtask build`でCLIとワーカーをビルドし、`cargo xtask test`ですべての検査を実行します。
 開発の流れは[CONTRIBUTING.md](CONTRIBUTING.md)を参照してください。
 

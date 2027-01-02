@@ -1760,7 +1760,10 @@ impl ScanOperationDispatcher {
             Ok(input) => input,
             Err(_) => return self.failed(AgentErrorCode::InvalidArgument),
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
+        // The scan blocks its own thread while the Store takes a result. The
+        // workers of the other units go on beside it.
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
         {
