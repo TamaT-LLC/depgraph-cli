@@ -159,3 +159,17 @@ import * as Ui from "../components";
     "renders Widget -> package_not_declared_or_locked,external_package_files_unavailable",
   ]);
 });
+
+test("keeps the known components of an import that leads to several files", async (context) => {
+  const model = await scanSite(context, {
+    "package.json": '{"name":"site","private":true,"workspaces":["ui"],"dependencies":{"astro":"7.5.3","ui":"workspace:*"}}',
+    "ui/package.json": '{"name":"ui","exports":{"browser":"./a.ts","default":"./b.tsx"}}',
+    "ui/a.ts": 'export { Card } from "widgets";\n',
+    "ui/b.tsx": "export function Card() { return null; }\n",
+    "src/pages/index.astro": '---\nimport { Card } from "ui";\n---\n<Card />\n',
+  });
+  const names = new Map(model.nodes.map((node) => [node.id, node.display_name]));
+  const site = model.sites.find(({ kind, specifier }) => kind === "renders" && specifier === "Card");
+  assert.equal(site?.resolution_status, "candidates");
+  assert.deepEqual(site?.target_ids.map((id) => names.get(id)), ["Card"]);
+});

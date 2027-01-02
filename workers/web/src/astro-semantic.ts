@@ -950,8 +950,8 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
       const reexport = keys.length === 0 && !followed.includes(exportKey) ? reexports.get(exportKey) : undefined;
       if (reexport !== undefined) {
         const exported = await componentTargets(targetPath, { binding, ...reexport }, environment, [...followed, exportKey]);
-        if (exported.status !== "resolved") return { ...exported, properties };
-        targets.push(...exported.targets);
+        if (exported.status !== "resolved" && resolution.targets.length === 1) return { ...exported, properties };
+        if (hasKnownTargets(exported)) targets.push(...exported.targets);
       }
       for (const key of keys) {
         const component = componentForDefinition(key, environment);
