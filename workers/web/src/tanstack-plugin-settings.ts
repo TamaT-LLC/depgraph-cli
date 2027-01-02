@@ -398,7 +398,7 @@ interface SettingReading {
 }
 
 const NO_READING: SettingReading = { isStated: false, value: undefined, hasUnread: false, isPossible: false, endsUnread: false };
-const UNREAD: SettingReading = { ...NO_READING, hasUnread: true, endsUnread: true };
+const UNREAD: SettingReading = { ...NO_READING, hasUnread: true };
 
 /** The value of the later part, or else that of the earlier one, which a later part that only shows the setting hides. */
 function lastValue(earlier: SettingReading, later: SettingReading): SettingReading["value"] {
@@ -456,7 +456,7 @@ function stringOf(expression: Tokens): string | null {
 /** What misread tokens say about a setting. */
 function looseReading(tokens: Tokens, name: string): SettingReading {
   const value = looseSettings(tokens).stringOf(name);
-  return { ...UNREAD, isStated: value !== undefined, value };
+  return { ...UNREAD, isStated: value !== undefined, value, endsUnread: value === undefined };
 }
 
 /** Reads one setting from the options of a call, as running them would do. `holder` is the option whose object holds it. */
@@ -472,11 +472,17 @@ function readSetting(lookup: ValueLookup, options: Tokens, name: string, holder:
     readings.set(start, read);
     return read;
   };
+  /** The objects in a part, as those of `isDev ? { name: value } : {}`, show whether it can set the property. */
+  const unreadPart = (source: Tokens): SettingReading => ({
+    ...UNREAD,
+    isPossible: showsSetting(lookup, withoutCondition(source), [name, holder]),
+    endsUnread: source.every(({ kind }) => kind !== SyntaxKind.OpenBraceToken),
+  });
   const readExpression = (source: Tokens, depth: number): SettingReading => {
     const value = depth < MAX_DEPTH ? resolvedValue(lookup, source) : [];
     if (!hasMatchingBrackets(value)) return looseReading(value, name);
     const object = objectAtStart(value);
-    return object ? readObject(object, depth + 1) : { ...UNREAD, isPossible: showsSetting(lookup, withoutCondition(source), [name, holder]) };
+    return object ? readObject(object, depth + 1) : unreadPart(source);
   };
   const readProperty = (property: string, value: Tokens, depth: number): SettingReading => {
     if (property === holder) return { ...readSetting(lookup, value, name, null, depth), isStated: true };

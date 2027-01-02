@@ -1334,6 +1334,7 @@ const routerFile = (options: string, before = ""): string => (
 
 test("file routes get the base path that the source gives to the router", async (context) => {
   const stated = [
+    routerFile('{ basepath: "/app", ...(isDev ? { defaultPreload: "intent" } : {}), get context() { return {}; } }'),
     routerFile('{ routeTree, basepath: "/app" }'),
     routerFile("options", 'const base = { basepath: "app/" as const }; const options = { routeTree, ...base };'),
     'import { createRouter, type Register } from "@tanstack/react-router"; export const router = createRouter<Tree, Array<string>>({ basepath: "/app" });',

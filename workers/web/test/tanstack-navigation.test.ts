@@ -368,10 +368,13 @@ test("a route mask starts from the route itself, not from others with its URL", 
     "src/routes/index.tsx": route("createFileRoute", "/"),
     "src/routes/news.lazy.tsx": route("createLazyFileRoute", "/news"),
     "src/routes/news/index.tsx": route("createFileRoute", "/news/"),
+    "src/routes/shop/_layout.tsx": route("createFileRoute", "/shop/_layout"),
+    "src/routes/shop/_layout/index.tsx": route("createFileRoute", "/shop/_layout/"),
     "src/router.tsx": `
       import { createRouteMask, createRouter } from ${ROUTER};
       const masks = [
         createRouteMask({ from: "/posts/$id", to: "/posts" }), createRouteMask({ from: "/", to: "/posts" }), createRouteMask({ from: "/news", to: "/posts" }),
+        createRouteMask({ from: "/shop", to: "/posts" }),
       ];
       export const router = createRouter({ routeMasks: masks, basepath: "/app" });
     `,
@@ -379,6 +382,8 @@ test("a route mask starts from the route itself, not from others with its URL", 
   assert.deepEqual(navigations(model, "masks_to").map((edge) => edge.replace("tanstack-router:", "")).sort(), [
     "tanstack-file-route:/app -> /app/posts", "tanstack-file-route:/app/posts/$id -> /app/posts", "tanstack-lazy-file-route:/app/news -> /app/posts",
   ]);
+  // Only a layout has that URL.
+  assert.equal(maskDiagnostics(model).length, 1);
 });
 
 const maskDiagnostics = (model: ScanModel): string[] => model.diagnostics

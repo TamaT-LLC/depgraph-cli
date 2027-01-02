@@ -584,13 +584,13 @@ function isPathlessCodeRoute({ declaration }: SemanticRoute): boolean {
   return declaration?.segment?.path === null;
 }
 
-/** The root, and the half of a route that loads later. */
-const SECONDARY_KINDS: ReadonlySet<RouteDeclaration["kind"]> = new Set(["root", "lazy-file"]);
-
-/** Whether a route only has the URL of the route that a name means. */
-function sharesUrl({ declaration, entry }: SemanticRoute): boolean {
-  return (declaration !== null && SECONDARY_KINDS.has(declaration.kind)) || (entry !== null && isPathlessFileRoute(entry));
+/** Whether a route is the one that a name means, and not the root or a layout with its URL. */
+function isOwnUrl({ declaration, entry }: SemanticRoute): boolean {
+  return declaration?.kind !== "root" && !(entry && isPathlessFileRoute(entry));
 }
+
+/** The half of a route that loads later. It is the whole route without another half. */
+const isLazyHalf = ({ declaration }: SemanticRoute): boolean => declaration?.kind === "lazy-file";
 
 /** The strings that a target can be: one, or those of the branches of a condition. Null for a branch that is not a literal. */
 function literalTargets(expression: Expression): Array<string | null> {
@@ -1377,8 +1377,8 @@ export function collectTanStackRouterSemanticDelta(
   const maskSource = (from: string, relativePath: string): SemanticRoute | null => {
     const routes = routeTargets(from, relativePath);
     const pattern = patternOf(packageBaseFor(relativePath), from);
-    const named = routes.length === 1 ? routes : routes.filter((route) => route.pattern === pattern);
-    const main = named.length === 1 ? named : named.filter((route) => !sharesUrl(route));
+    const named = routes.length === 1 ? routes : routes.filter((route) => route.pattern === pattern && isOwnUrl(route));
+    const main = named.length === 1 ? named : named.filter((route) => !isLazyHalf(route));
     return main.length === 1 ? main[0]! : null;
   };
   // The router ignores the `from` of the mask when it resolves the target. It starts from that of the navigation, which can be anywhere.
