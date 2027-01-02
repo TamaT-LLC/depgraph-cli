@@ -14,8 +14,10 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +57,7 @@ type packageGroup struct {
 // or an effective local replace directive.
 type localModuleResolution struct {
 	workspaceMembers  map[string]bool
+	hasUnreadMember   bool // go.work uses a module that was not discovered
 	modulesByDir      map[string]Module
 	modulesByPath     map[string][]Module
 	replacementTarget map[string]map[string]string
@@ -76,6 +79,14 @@ func buildLocalModuleResolution(root string, modules []Module, work WorkFile) lo
 			return resolution.modulesByPath[modulePath][i].Dir < resolution.modulesByPath[modulePath][j].Dir
 		})
 	}
+
+	discoveredMembers := 0
+	for member := range resolution.workspaceMembers {
+		if _, discovered := resolution.modulesByDir[member]; discovered {
+			discoveredMembers++
+		}
+	}
+	resolution.hasUnreadMember = discoveredMembers < len(slices.Compact(slices.Sorted(slices.Values(work.Uses))))
 
 	workReplacements := map[string]Replacement{}
 	for _, replacement := range work.Replacements {
@@ -183,8 +194,12 @@ func (resolution localModuleResolution) replacementImport(sourceDir, importPath 
 
 // importDirectories returns the directories that the local modules visible from
 // source give to importPath. It returns none when a longer module path owns the
-// import and that module is not local to source.
+// import and that module is not local to source, or when go.work uses a module
+// whose path is not known.
 func (resolution localModuleResolution) importDirectories(source Module, importPath string) []string {
+	if path.Clean(importPath) != importPath || (resolution.hasUnreadMember && resolution.workspaceMembers[source.Dir]) {
+		return nil
+	}
 	longest := ""
 	var directories []string
 	consider := func(modulePath, moduleDir string) {
@@ -2186,8 +2201,8 @@ func (s *scannerState) extractFileDependencies(source *sourceFile, groups map[st
 				Condition: source.Condition, Precision: "exact", Evidence: bindingEvidence,
 			}
 			s.addSiteWithEdges(site, importEdgeKind(spec))
-		} else if s.isMissingLocalPackage(source.Module, value) {
-			s.addUnresolvedSite(source, importSiteKind(spec), value, "no Go package was found in the local module that the import path belongs to", bindingEvidence)
+		} else if !importableStandardPackages[value] && s.isMissingLocalPackage(source.Module, value) {
+			s.addMissingPackageSite(source, importSiteKind(spec), value, bindingEvidence)
 		} else {
 			properties := map[string]any{"ecosystem": "go", "import_path": value, "standard_library": importableStandardPackages[value]}
 			s.addExternalSite(source, importSiteKind(spec), value, importEdgeKind(spec), "external_system", "go-import:"+value, value, bindingEvidence, properties)
@@ -2221,30 +2236,62 @@ func (s *scannerState) isMissingLocalPackage(source *Module, importPath string) 
 	key := source.Dir + "\x00" + importPath
 	missing, known := s.missingLocalPackages[key]
 	if !known {
-		missing = s.findMissingLocalPackage(source, importPath)
+		directories := s.moduleResolution.importDirectories(*source, importPath)
+		missing = len(directories) > 0 && !slices.ContainsFunc(directories, s.mayContainGoPackage)
 		s.missingLocalPackages[key] = missing
 	}
 	return missing
 }
 
-func (s *scannerState) findMissingLocalPackage(source *Module, importPath string) bool {
-	directories := s.moduleResolution.importDirectories(*source, importPath)
-	for _, directory := range directories {
-		entries, err := os.ReadDir(directory)
-		if err != nil && !os.IsNotExist(err) {
-			return false
-		}
-		for _, entry := range entries {
-			if isGoSourceFileName(entry.Name()) && !s.inventory.excluded(relativePath(s.root, filepath.Join(directory, entry.Name()))) {
-				return false
-			}
+// mayContainGoPackage reports whether directory has Go files or whether that
+// cannot be told from the files that belong to this repository.
+func (s *scannerState) mayContainGoPackage(directory string) bool {
+	directory = canonicalPathForConfinement(directory)
+	if !isWithinRoot(s.root, directory) {
+		return true
+	}
+	// The core neither lists these directories nor notices changes in them.
+	for _, name := range strings.Split(relativePath(s.root, directory), "/") {
+		if name == "node_modules" || name == "target" || strings.HasPrefix(name, ".") && name != "." {
+			return true
 		}
 	}
-	return len(directories) > 0
+	entries, err := os.ReadDir(directory)
+	if err != nil && !os.IsNotExist(err) {
+		return true
+	}
+	for _, entry := range entries {
+		if isGoSourceFileName(entry.Name()) && !s.inventory.excluded(relativePath(s.root, filepath.Join(directory, entry.Name()))) {
+			return true
+		}
+	}
+	for os.IsNotExist(err) && directory != s.root {
+		directory = filepath.Dir(directory)
+		entries, err = os.ReadDir(directory)
+	}
+	// Git leaves an empty directory where a submodule is not checked out.
+	return err != nil || len(entries) == 0
+}
+
+// addMissingPackageSite records an import of a package that a local module
+// should contain. The target keeps the import path, by which health finds the
+// module requirement that the import uses.
+func (s *scannerState) addMissingPackageSite(source *sourceFile, kind, importPath string, evidence []Evidence) {
+	targetID := s.targetID("unknown_target", "go-import", importPath)
+	if err := addNode(s.nodes, Node{
+		ID: targetID, Kind: "unknown_target", Locator: "unknown:go-import:" + importPath, DisplayName: importPath,
+		Properties: map[string]any{"language": "go", "import_path": importPath},
+	}); err != nil {
+		s.diagnostics = append(s.diagnostics, Diagnostic{Code: "identity_conflict", Severity: "error", Message: err.Error(), Recoverable: false})
+	}
+	s.addUnresolvedSiteTo(source, targetID, kind, importPath, "no Go package was found in the local module that the import path belongs to", evidence)
 }
 
 func (s *scannerState) addUnresolvedSite(source *sourceFile, kind, specifier, reason string, evidence []Evidence) string {
-	unknownID := s.ensureUnknownNode()
+	return s.addUnresolvedSiteTo(source, s.ensureUnknownNode(), kind, specifier, reason, evidence)
+}
+
+func (s *scannerState) addUnresolvedSiteTo(source *sourceFile, unknownID, kind, specifier, reason string, evidence []Evidence) string {
 	line := 0
 	column := 0
 	if len(evidence) > 0 {
