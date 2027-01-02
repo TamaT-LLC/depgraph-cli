@@ -702,6 +702,10 @@ fn code_tokens<'a>(
                         interpolated = true;
                         tokens.push(Token::Punct(b'`'));
                         *at += 2;
+                        if has_jsx {
+                            // No value comes before the code in the braces.
+                            tokens.push(Token::Punct(b'{'));
+                        }
                         code_tokens(text, at, true, depth + 1, tokens, found, has_jsx)?;
                     } else if bytes[*at] == b'\\' {
                         *at += 1;
@@ -713,6 +717,9 @@ fn code_tokens<'a>(
                         *at += ch.len_utf8();
                         value.push(ch);
                     }
+                }
+                if has_jsx && !text[..*at].ends_with('`') {
+                    bail!("unclosed template in code beside JSX");
                 }
                 tokens.push(if interpolated {
                     Token::Punct(b'`')
@@ -774,6 +781,9 @@ fn code_tokens<'a>(
             _ => tokens.push(Token::Punct(byte)),
         }
     }
+    if has_jsx && stop_at_brace {
+        bail!("unclosed brace in code beside JSX");
+    }
     Ok(())
 }
 
@@ -806,11 +816,11 @@ fn opens_element(rest: &str, previous: Option<&Token<'_>>) -> bool {
         Some(Token::Punct(byte)) => !matches!(byte, b')' | b']' | b'`'),
         None => true,
     };
-    let (name, after_name) = split_jsx_name(rest);
+    let (_, after_name) = split_jsx_name(rest);
     let after_name = after_name.trim_start();
     // The type parameters of an arrow function, as in `<T,>() => {}`.
     let is_generic = after_name.starts_with(',') || after_name.starts_with("extends ");
-    can_start && !is_generic && (!name.is_empty() || rest.starts_with('>'))
+    can_start && !is_generic
 }
 
 fn split_jsx_name(text: &str) -> (&str, &str) {
@@ -1383,6 +1393,8 @@ mod tests {
             r#"const a = <>it's <img alt="it's" />{ok && <b.c d:e-f {...g}>'{require.resolve("lib")}</b.c>}</>;"#,
             r#"const a = <p on={() => <b>it's</b>}>'</p>, b = require.resolve("lib");"#,
             r#"const a = `${<p>it's {require.resolve("lib")}</p>}`;"#,
+            r#"const a = `${<p>// {require.resolve("lib")}</p>}`;"#,
+            r#"const a = < p>// {require.resolve("lib")}</p>;"#,
             r#"export default <p>// {require.resolve("lib")}</p>;"#,
             r#"const a = () => <p>// {require.resolve("lib")}</p >;"#,
             r#"const a = <p>ok</p>, b = (c) => /\/\//.test(c) ? require.resolve("lib") : d;"#,
