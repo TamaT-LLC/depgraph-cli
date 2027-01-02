@@ -8,6 +8,7 @@
   {"source": "include:\n  ./a.yaml:\n    \"*\"\n", "sources": ["./a.yaml"]},
   {"source": "\"inc\\u006Cude\":\n  ./a.yaml: [packages]\n", "sources": ["./a.yaml"]},
   {"source": "{\"include\": {\"./a.yaml\": \"*\", \"./b.yaml\": [\"catalog\"], \"./c.yaml\": [\"packages\"]}}\n", "sources": ["./a.yaml", "./c.yaml"]},
+  {"source": "includeWorkspaceRoot: true\n&c catalog:\n  a: 1\n", "sources": []},
   {"source": "{\"include\": []}\n", "sources": null},
   {"source": "x:\n  include:\n    ./a.yaml: '*'\n", "sources": []},
   {"source": "include:\n  ./a.yaml: '*'\ninclude:\n  ./b.yaml: '*'\n", "sources": null},

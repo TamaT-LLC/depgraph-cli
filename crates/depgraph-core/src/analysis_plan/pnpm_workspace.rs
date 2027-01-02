@@ -37,7 +37,11 @@ pub(super) fn pnpm_packages(
                 .collect(),
         )
     };
-    let lists = std::iter::once(pnpm_workspace_packages(source).filter(|_| sources.is_some()))
+    let own = pnpm_workspace_packages(source);
+    // pnpm accepts no second file that defines them, so only a workspace
+    // without its own depends on the others.
+    let is_known = sources.is_some() || own.as_ref().is_some_and(|own| !own.is_empty());
+    let lists = std::iter::once(own.filter(|_| is_known))
         .chain(
             included
                 .iter()
@@ -76,20 +80,22 @@ fn pattern_of_workspace(workspace: &str, file: &str, pattern: &str) -> String {
     let (negation, mut rest) = pattern
         .strip_prefix('!')
         .map_or(("", pattern), |rest| ("!", rest));
-    let mut directory = Some(parent_directory(file).to_owned());
-    while let Some((step, after)) = first_step(rest) {
-        directory = directory.and_then(|directory| join_relative(&directory, step));
-        rest = after.trim_start_matches('/');
-    }
     if rest.starts_with('/') {
         return pattern.to_owned();
     }
+    let mut directory = Some(parent_directory(file).to_owned());
+    while let Some((name, after)) = first_name(rest) {
+        directory = directory.and_then(|directory| join_relative(&directory, name));
+        rest = after.trim_start_matches('/');
+    }
     let base = match directory.as_deref() {
+        // `workspace_globs` applies no pattern that leaves the workspace.
+        None => "..",
+        Some(directory) if directory.contains(is_pattern_character) => "..",
         Some(directory) if directory == workspace => "",
         Some(directory) if workspace == REPOSITORY_ROOT => directory,
         Some(directory) if is_within(directory, workspace) => &directory[workspace.len() + 1..],
-        // `workspace_globs` applies no pattern that leaves the workspace.
-        _ => "..",
+        Some(_) => "..",
     };
     let path = [base, rest]
         .into_iter()
@@ -99,10 +105,14 @@ fn pattern_of_workspace(workspace: &str, file: &str, pattern: &str) -> String {
     format!("{negation}{}", if path.is_empty() { "." } else { &path })
 }
 
-/// A `.` or `..` at the start, and what follows it.
-fn first_step(path: &str) -> Option<(&str, &str)> {
+/// A directory at the start that is plain text, and what follows it.
+fn first_name(path: &str) -> Option<(&str, &str)> {
     let end = path.find('/').unwrap_or(path.len());
-    matches!(&path[..end], "." | "..").then(|| path.split_at(end))
+    (end > 0 && !path[..end].contains(is_pattern_character)).then(|| path.split_at(end))
+}
+
+fn is_pattern_character(ch: char) -> bool {
+    "*?[]{}()!\\".contains(ch)
 }
 
 /// The patterns of `packages`, or `None` when the file has a form that is not
@@ -127,8 +137,13 @@ fn read_setting(
     from_json: impl Fn(&Value) -> Option<Vec<String>>,
 ) -> Option<Vec<String>> {
     // Other settings alone tell nothing about it, whatever their form is.
+    let mut mentions = source
+        .match_indices(name)
+        .map(|(index, _)| &source[index + name.len()..]);
+    let is_mentioned =
+        mentions.any(|rest| !rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'));
     let mut quotes = source.match_indices('"').map(|(index, _)| &source[index..]);
-    if !source.contains(name) && !quotes.any(|text| after_double_quoted_key(text, name).is_some()) {
+    if !is_mentioned && !quotes.any(|text| after_double_quoted_key(text, name).is_some()) {
         return Some(Vec::new());
     }
     let text = source.replace("\r\n", "\n").replace('\r', "\n");
@@ -610,14 +625,17 @@ mod tests {
             (".", "config/ws.yaml", "!../packages/a", "!packages/a"),
             (".", "config/ws.yaml", "./tools/*", "config/tools/*"),
             (".", "config/ws.yaml", "..", "."),
-            (".", "config/ws.yaml", "../../x", "../x"),
+            (".", "config/ws.yaml", "../../x", ".."),
             (".", "ws.yaml", "packages/*", "packages/*"),
             ("web", "web/config/ws.yaml", "../apps/*", "apps/*"),
-            ("web", "config/ws.yaml", "../web/apps/*", "../web/apps/*"),
+            ("web", "config/ws.yaml", "../web/apps/*", "apps/*"),
             (".", "config/ws.yaml", "!!../a", "!!../a"),
             (".", "config/ws.yaml", "!(a|b)", "!(a|b)"),
             (".", "config/ws.yaml", "/a", "/a"),
-            ("web", "config/ws.yaml", "../other/*", "../other/*"),
+            ("web", "config/ws.yaml", "../other/*", "../*"),
+            (".", "!shared/ws.yaml", "./tools/*", "../*"),
+            (".", "!shared/ws.yaml", "../tools/*", "tools/*"),
+            (".", "config/ws.yaml", "local", "config/local"),
         ] {
             assert_eq!(
                 pattern_of_workspace(workspace, file, pattern),

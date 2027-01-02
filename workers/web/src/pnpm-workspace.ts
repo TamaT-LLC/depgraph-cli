@@ -147,7 +147,7 @@ function settingReader(
     const code = letter.charCodeAt(0).toString(16).replaceAll(/[a-f]/gu, (digit) => `[${digit}${digit.toUpperCase()}]`);
     return String.raw`(?:${letter}|\\x${code}|\\u00${code}|\\U000000${code})`;
   }).join("")}"`;
-  const mention = new RegExp(`${name}|${doubleQuoted}`, "u");
+  const mention = new RegExp(String.raw`${name}(?!\w)|${doubleQuoted}`, "u");
   const keys = new RegExp(String.raw`(?<![^\n])(?:${name}|${doubleQuoted}|'${name}')[ \t]*:(?=[ \t\n]|$)`, "gu");
 
   const readJson = (source: string): string[] | null => {

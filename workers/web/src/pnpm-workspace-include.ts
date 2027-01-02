@@ -24,18 +24,22 @@ function unreadPackages(reason: string): PnpmPackages {
   return { patterns: [], unread: reason };
 }
 
-/** The path of a directory from the workspace. Above the repository, only that it is outside is known. */
+/** Above the repository, or with a name that is no plain text in a pattern. */
+const UNUSABLE_DIRECTORY = /^\.\.(?:\/|$)|[*?[\]{}()!\\]/u;
+
+/** The path of a directory from the workspace. `workspaceGlobs` applies no pattern that starts with `..`. */
 function directoryFromWorkspace(workspace: string, directory: string): string {
-  return /^\.\.(?:\/|$)/u.test(directory) ? ".." : path.posix.relative(`/${workspace}`, `/${directory}`);
+  const relative = path.posix.relative(`/${workspace}`, `/${directory}`);
+  return [directory, relative].some((name) => UNUSABLE_DIRECTORY.test(name)) ? ".." : relative;
 }
 
 /** A pattern of an included file, which is relative to that file, as one of the workspace. */
 function patternOfWorkspace(workspace: string, file: string, pattern: string): string {
   // `workspaceGlobs` applies no pattern that starts with `!!`, `!(`, or `/`.
-  const parts = pattern.match(/^(!(?![!(]))?(?!!)((?:\.\.?(?:\/+|$))*)((?!\/).*)$/su);
+  const parts = pattern.match(/^(!(?![!(]))?(?![!/])((?:[^*?[\]{}()!\\/]+(?:\/+|$))*)(.*)$/su);
   if (parts === null) return pattern;
-  const [, negation = "", steps, rest] = parts;
-  const directory = directoryFromWorkspace(workspace, path.posix.join(path.posix.dirname(file), steps!));
+  const [, negation = "", names, rest] = parts;
+  const directory = directoryFromWorkspace(workspace, path.posix.join(path.posix.dirname(file), names!));
   return negation + ([directory, rest!].filter((part) => part !== "").join("/") || ".");
 }
 
@@ -62,12 +66,17 @@ function onlyList(lists: readonly (readonly string[])[]): PnpmPackages {
   return second === undefined ? { patterns, unread: null } : unreadPackages("more than one file defines `packages`, which pnpm does not accept");
 }
 
+/** pnpm accepts no second file that defines them, so only a workspace without its own depends on the others. */
+function withUnreadInclude(own: readonly string[]): PnpmPackages {
+  return own.length > 0 ? { patterns: own, unread: null } : unreadPackages(`\`include\` could not be read; ${INCLUDE_FORM}`);
+}
+
 /** The `packages` of a `pnpm-workspace.yaml` and of the files that it includes. */
 export async function pnpmPackages(workspaceFile: string, source: string, repository: RepositoryFiles): Promise<PnpmPackages> {
   const own = pnpmWorkspacePackages(source);
   if (own === null) return unreadPackages(`\`packages\` could not be read; ${LIST_FORM}`);
   const sources = pnpmPackagesSources(source);
-  if (sources === null) return unreadPackages(`\`include\` could not be read; ${INCLUDE_FORM}`);
+  if (sources === null) return withUnreadInclude(own);
   const included = await Promise.all(sources.map((name) => includedPackages(workspaceFile, name, repository)));
   return included.find(({ unread }) => unread !== null) ?? onlyList([own, ...included.map(({ patterns }) => patterns)]);
 }

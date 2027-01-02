@@ -62,6 +62,24 @@ test("a source of packages that is not read is reported", async (context) => {
   assert.deepEqual(await members(context, { "pnpm-workspace.yaml": "packages: [other]\ninclude:\n  ./config/ws.yaml: [packages]\n" }), unread);
 });
 
+test("the packages of the workspace do not depend on an include in a form that is not read", async (context) => {
+  assert.deepEqual(
+    await members(context, { "pnpm-workspace.yaml": "packages: [other]\ninclude: {./config/ws.yaml: [catalog]}\n" }),
+    { members: ["other"], unread: [] },
+  );
+});
+
+test("an included file can be outside the directory of the workspace", async (context) => {
+  const workspace = await discoverRepository(context, {
+    "web/package.json": JSON.stringify({ name: "web", private: true }),
+    "web/pnpm-workspace.yaml": "include:\n  ../config/ws.yaml: [packages]\n",
+    "config/ws.yaml": "packages:\n  - ../web/apps/*\n",
+    "web/apps/a/package.json": JSON.stringify({ name: "a" }),
+  });
+  assert.deepEqual(workspace.issues, []);
+  assert.equal(workspace.packages.find(({ name }) => name === "a")?.workspaceRoot, "web");
+});
+
 test("a pattern of an included file that is not applied is reported as in pnpm-workspace.yaml", async (context) => {
   for (const pattern of ["!!../packages/*", "!(a|b)", "../../packages/*"]) {
     assert.deepEqual(
@@ -70,4 +88,8 @@ test("a pattern of an included file that is not applied is reported as in pnpm-w
       pattern,
     );
   }
+  assert.deepEqual(
+    await members(context, { "pnpm-workspace.yaml": "include:\n  './!shared/ws.yaml': '*'\n", "!shared/ws.yaml": "packages:\n  - ./tools/*\n" }),
+    { members: [], unread: ["web.workspace_pattern_unsupported pnpm-workspace.yaml"] },
+  );
 });
