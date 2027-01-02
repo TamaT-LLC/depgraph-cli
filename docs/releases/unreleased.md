@@ -439,6 +439,11 @@ v0.7.8 以降の変更と互換性は [v0.8.0 リリースノート](v0.8.0.md) 
 - モノレポの `.astro` ファイルが別パッケージの `.astro` を import すると、`conflicting canonical shared node payload` のエラーで scan が終了コード 3 になっていました（#964）。今後は scan が終わります。
 - 別パッケージの部品をテンプレートで使うと、`web.astro_semantic_delta_discarded` が出て、その解析単位の Astro のグラフがすべて消えていました。今後はページとルートのグラフを残します。別パッケージや、大きいパッケージを分けて解析したときの別の組など、その解析単位が受け持たないファイルの部品は、理由 `astro_component_file_not_covered` の `unresolved` にし、`web.astro_component_unresolved` の診断を出します。`unresolved` があるため、その解析単位のフレームワークの解析は `incomplete` になります。
 
+## Astro のテンプレートだけが使う `.tsx` と `.jsx` のコンポーネントを解決する
+
+- `.astro` からだけ import した `.tsx`、`.jsx`、`.ts`、`.js` のコンポーネントが未解決になり、`client:load` などを付けても `hydrates` と `client_boundary` が出なかった誤りを直しました（#779）。これまでは、ほかのスクリプトが同じ名前を import しているときだけ解決していました。
+- 名前のない関数や `memo(…)` の結果を `export default` したコンポーネントは、これまでどおり未解決です。
+
 ## `import.defer()` と `import.source()` をモジュールの読み込みとして扱う
 
 - `import.defer("./x")` と `import.source("./x")` を、`import("./x")` と同じ `lazy_imports` の辺にします（#739）。リテラルでない引数は、`import()` と同じく未解決として残します。

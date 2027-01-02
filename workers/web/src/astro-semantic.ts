@@ -4,6 +4,7 @@ import type {
   ComponentNode as AstroComponentNode,
   FrontmatterNode,
   Node as AstroNode,
+  RootNode,
 } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
 import { frontmatterStart } from "./astro-template";
@@ -611,6 +612,42 @@ function collectAstroComponents(node: AstroNode, result: AstroComponentNode[]): 
   if ("children" in node) for (const child of node.children) collectAstroComponents(child, result);
 }
 
+interface ImportedComponent {
+  binding: ImportBinding;
+  record: ImportRecord;
+  importedName: string;
+}
+
+function importedNameOf(binding: ImportBinding, member: string | undefined): string | undefined {
+  if (binding.namespace) return member;
+  return member === undefined ? binding.importedName : undefined;
+}
+
+/** What a name such as `Card`, or `Ui.Card` of a namespace, imports. */
+function importedComponent(parsed: ParsedFrontmatter, reference: string): ImportedComponent | null {
+  const [root, member] = reference.split(".");
+  const imported = parsed.bindings.get(root!);
+  const importedName = imported && importedNameOf(imported.binding, member);
+  return importedName ? { ...imported, importedName } : null;
+}
+
+function frontmatterOf(root: RootNode): FrontmatterNode | null {
+  return root.children.find((node): node is FrontmatterNode => node.type === "frontmatter") ?? null;
+}
+
+/** The names under which the modules that a template takes its components from export them. */
+export function astroComponentExportNames(source: string): string[] {
+  let root: RootNode;
+  // The scan reports a file that the compiler cannot read when it collects the graph.
+  try { root = parseAstroCached(source).ast; } catch { return []; }
+  const components: AstroComponentNode[] = [];
+  collectAstroComponents(root, components);
+  const parsed = parseFrontmatter(source, frontmatterOf(root));
+  return components
+    .flatMap(({ name }) => [name, ...parsed.flows.get(name) ?? []])
+    .flatMap((reference) => importedComponent(parsed, reference)?.importedName ?? []);
+}
+
 function directiveFor(node: AstroComponentNode): { directive: AstroDirective | null; multiple: boolean } {
   const directives = node.attributes.filter((attribute) => (
     attribute.name.startsWith("client:") || attribute.name === "server:defer"
@@ -843,9 +880,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
   };
   const componentTargets = async (
     relativePath: string,
-    binding: ImportBinding,
-    record: ImportRecord,
-    importedName: string,
+    { binding, record, importedName }: ImportedComponent,
     environment: string,
   ): Promise<ResolvedTag> => {
     const properties = {
@@ -920,22 +955,8 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
     reference: string,
     environment: string,
   ): Promise<ResolvedTag | null> => {
-    const [root, member] = reference.split(".");
-    if (!root) return null;
-    const imported = parsed.bindings.get(root);
-    if (!imported) return null;
-    if (imported.binding.namespace) {
-      if (!member) return null;
-      return await componentTargets(relativePath, imported.binding, imported.record, member, environment);
-    }
-    if (member) return null;
-    return await componentTargets(
-      relativePath,
-      imported.binding,
-      imported.record,
-      imported.binding.importedName,
-      environment,
-    );
+    const component = importedComponent(parsed, reference);
+    return component && await componentTargets(relativePath, component, environment);
   };
   const resolveTag = async (
     relativePath: string,
@@ -1008,8 +1029,7 @@ export async function collectAstroSemanticDelta(input: AstroSemanticInput): Prom
         );
       }
     }
-    const frontmatter = parsedAstro.ast.children.find((node): node is FrontmatterNode => node.type === "frontmatter") ?? null;
-    const parsed = parseFrontmatter(source, frontmatter);
+    const parsed = parseFrontmatter(source, frontmatterOf(parsedAstro.ast));
     const occurrences: AstroComponentNode[] = [];
     collectAstroComponents(parsedAstro.ast, occurrences);
     occurrences.sort((left, right) => {

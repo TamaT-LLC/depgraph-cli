@@ -44,7 +44,7 @@ import {
   WEB_FRAMEWORK_SEMANTIC_CAPABILITY,
   type FrameworkSemanticDelta,
 } from "./framework-semantic";
-import { ASTRO_HTTP_METHODS, collectAstroSemanticDelta } from "./astro-semantic";
+import { ASTRO_HTTP_METHODS, astroComponentExportNames, collectAstroSemanticDelta } from "./astro-semantic";
 import { collectNextSemanticDelta, nextEntryExportNames } from "./next-semantic";
 import { collectTanStackRouterSemanticDelta, tanStackRouteFiles } from "./tanstack-router-semantic";
 import { collectTanStackStartSemanticDelta } from "./tanstack-start-semantic";
@@ -2738,13 +2738,13 @@ function compilerScope(unit: AnalysisUnitRequest, contextConfigPaths: ReadonlySe
   return new Set([...unit.source_paths, ...otherContextPaths, ...contextConfigPaths]);
 }
 
-/** Exports that the framework calls, so no import in the project has to name them. */
-function routeExportPaths(entries: readonly RouteEntry[]): readonly (readonly string[])[] {
+/** Exports that the framework calls or that an Astro template uses, so no import in a script has to name them. */
+function frameworkExportPaths(entries: readonly RouteEntry[], astroSources: ReadonlyMap<string, string>): readonly (readonly string[])[] {
   const hasAstroEndpoint = entries.some((entry) => entry.framework === "astro" && entry.entryKind === "endpoint");
   const nextExportNames = entries
     .filter((entry) => entry.framework === "next")
     .flatMap(nextEntryExportNames);
-  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames])].map((name) => [name]);
+  return [...new Set([...(hasAstroEndpoint ? ASTRO_HTTP_METHODS : []), ...nextExportNames, ...[...astroSources.values()].flatMap(astroComponentExportNames)])].map((name) => [name]);
 }
 
 function projectAnalysisUnitModel(
@@ -3371,7 +3371,6 @@ export async function scan(
   // repository path, raw project config, node_modules, or package metadata.
   const sourceCache = new Map<string, string | null>();
   const compilerSources = new Map<string, string>();
-  const astroSources = new Map<string, string>();
   const compilerScopePaths = analysisUnit === null ? null : compilerScope(analysisUnit, contextConfigPaths);
   const compilerFiles = sourceFiles.filter((file) => {
     if (!TYPESCRIPT_SOURCE_EXTENSIONS.has(path.extname(file).toLowerCase())) return false;
@@ -3560,6 +3559,9 @@ export async function scan(
     typeScriptPathRequests,
     analysisUnit?.stage === "syntax" ? [] : compilerModuleRequests(root, compilerSources, precompilerExtractions),
   );
+  const astroEntries = outputRouteEntries.filter((entry) => entry.framework === "astro");
+  const hasAstroSemantics = astroEntries.length > 0 && (analysisUnit === null || analysisUnit.stage === "semantic");
+  const astroSources = hasAstroSemantics ? await readAstroSources(root, scanFiles, sourceCache) : new Map<string, string>();
   const nativeTypeScript = await analyzeTypeScriptProject(
     compilerSources,
     { ...staticCompilerConfig, paths: { ...externalDeclarations.paths, ...staticCompilerConfig.paths } },
@@ -3567,7 +3569,7 @@ export async function scan(
     {
       externalDeclarations: externalDeclarations.files,
       jsonModules,
-      moduleExportPaths: routeExportPaths(outputRouteEntries),
+      moduleExportPaths: frameworkExportPaths(outputRouteEntries, astroSources),
       frameworkContextPaths,
       deferDependencyValidation: true,
       scanCache,
@@ -3696,7 +3698,6 @@ export async function scan(
     }
     node.properties.content_hash = contentHash(source);
     node.properties.analysis_hash = analysisHashByPath.get(relative) ?? analysisContentHash(source, relative);
-    if (extension === ".astro") astroSources.set(relative, source);
     const typeOnlyRanges = nativeTypeScript.typeOnlyDependencyRanges.get(relative) ?? [];
     const commentDependencies = nativeTypeScript.commentDependencies.get(relative) ?? [];
     const cachedExtraction = typeOnlyRanges.length + commentDependencies.length === 0 ? precompilerExtractions.get(relative) : undefined;
@@ -3945,8 +3946,7 @@ export async function scan(
       });
     }
   }
-  const astroEntries = outputRouteEntries.filter((entry) => entry.framework === "astro");
-  if (astroEntries.length > 0 && (analysisUnit === null || analysisUnit.stage === "semantic")) {
+  if (hasAstroSemantics) {
     frameworkAttempted = true;
     try {
       const result = await collectAstroSemanticDelta({
@@ -4417,6 +4417,21 @@ function normalizedJson(text: string, maxBytes: number): string | null {
   } catch {
     return null;
   }
+}
+
+/** Reads the Astro files by their path in the repository, and keeps what it read in the cache. */
+async function readAstroSources(root: string, files: readonly string[], sourceCache: Map<string, string | null>): Promise<Map<string, string>> {
+  const astroFiles = files.filter((file) => path.extname(file).toLowerCase() === ".astro");
+  const astroSources = new Map<string, string>();
+  for (let offset = 0; offset < astroFiles.length; offset += SOURCE_READ_CONCURRENCY) {
+    const batch = astroFiles.slice(offset, offset + SOURCE_READ_CONCURRENCY);
+    const sources = await readUtf8Batch(root, batch);
+    for (const [index, source] of sources.entries()) {
+      sourceCache.set(path.resolve(batch[index]!), source);
+      if (source !== null) astroSources.set(normalizeRelative(path.relative(root, batch[index]!)), source);
+    }
+  }
+  return astroSources;
 }
 
 async function readUtf8Batch(root: string, files: readonly string[]): Promise<Array<string | null>> {
