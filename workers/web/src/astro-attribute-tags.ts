@@ -1,5 +1,6 @@
 import type { ComponentNode, Node as AstroNode, RootNode } from "@astrojs/compiler/types";
 import { SyntaxKind } from "typescript/unstable/ast";
+import { EXPRESSION_PREFIXES } from "./astro-regex-repair";
 import { attributeCode, childrenOf } from "./astro-template";
 import { parseAstroUncached, scanTypeScriptSyntaxTokens } from "./imports";
 import { memoize } from "./memoize";
@@ -19,21 +20,26 @@ interface AttributeTemplate {
 
 const TAG_START = /<[\w$>]/u;
 
-/** What can come before `<` in a comparison or in `Array<Post>`, but not before a tag. */
-const OPERAND_ENDS: ReadonlySet<SyntaxKind | undefined> = new Set([
-  SyntaxKind.Identifier,
-  SyntaxKind.NumericLiteral,
-  SyntaxKind.StringLiteral,
-  SyntaxKind.NoSubstitutionTemplateLiteral,
-  SyntaxKind.TemplateTail,
-  SyntaxKind.CloseParenToken,
-  SyntaxKind.CloseBracketToken,
+/** What can come before a tag: what can come before any expression, or the text or the tag before it. */
+const TAG_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
+  ...EXPRESSION_PREFIXES,
+  SyntaxKind.CloseBraceToken,
+  SyntaxKind.GreaterThanToken,
+  SyntaxKind.JsxText,
 ]);
 
-/** The code with a space for each `<` that starts no tag. */
+/** Whether the kinds start with the type parameters of `<T,>(item: T) => item` or `<T extends Post>(…) => …`. */
+function startsTypeParameters([, , next, afterNext]: readonly SyntaxKind[]): boolean {
+  return next === SyntaxKind.CommaToken || (next === SyntaxKind.ExtendsKeyword && afterNext === SyntaxKind.Identifier);
+}
+
+/** The code with a space for each `<` that starts no tag, as in a comparison or in `Array<Post>`. */
 function withoutOperators(code: string): string {
-  const operators = scanTypeScriptSyntaxTokens(code, true)
-    .filter(({ kind }, index, tokens) => kind === SyntaxKind.LessThanToken && OPERAND_ENDS.has(tokens[index - 1]?.kind));
+  const tokens = scanTypeScriptSyntaxTokens(code, true);
+  const kinds = tokens.map(({ kind }) => kind);
+  const operators = tokens.filter(({ kind }, index) => (
+    kind === SyntaxKind.LessThanToken && (!TAG_PREFIXES.has(kinds[index - 1]) || startsTypeParameters(kinds.slice(index, index + 4)))
+  ));
   return operators.reduce((text, { start }) => `${text.slice(0, start)} ${text.slice(start + 1)}`, code);
 }
 

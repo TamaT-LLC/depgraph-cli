@@ -25,11 +25,32 @@ export interface AstroParse extends ParseResult {
   isMisread: boolean;
 }
 
-/** More regular expressions than this leave the template misread. */
-const MAX_REPAIRS = 64;
+/** What can come before a regular expression or a tag in code, and never before a division or a comparison. */
+export const EXPRESSION_PREFIXES: ReadonlySet<SyntaxKind | undefined> = new Set([
+  undefined,
+  SyntaxKind.AmpersandAmpersandToken,
+  SyntaxKind.BarBarToken,
+  SyntaxKind.ColonToken,
+  SyntaxKind.CommaToken,
+  SyntaxKind.EqualsGreaterThanToken,
+  SyntaxKind.EqualsToken,
+  SyntaxKind.OpenBraceToken,
+  SyntaxKind.OpenBracketToken,
+  SyntaxKind.OpenParenToken,
+  SyntaxKind.QuestionQuestionToken,
+  SyntaxKind.QuestionToken,
+  SyntaxKind.ReturnKeyword,
+  SyntaxKind.SemicolonToken,
+]);
+
+/** More repairs than this leave the template misread. Each one compiles the template again. */
+const MAX_REPAIRS = 16;
 
 /** What the compiler takes for a string or a brace also inside a regular expression. */
 const MISLEADING = /["'`{}]/gu;
+
+/** A regular expression as an argument, which is where most of them are. */
+const REGEX_ARGUMENT = /(?<=[(,]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n[])+\//gu;
 
 /** How each bracket changes the depth of the code after it. */
 export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
@@ -41,22 +62,29 @@ export const BRACKET_DEPTHS: ReadonlyMap<SyntaxKind, number> = new Map([
   [SyntaxKind.CloseBraceToken, -1],
 ]);
 
-/** Whether the code opens and closes its brackets. An expression that ends too early or too late does not. */
-function isBalanced({ tokens }: ExpressionCode): boolean {
+const isRegex = ({ kind }: Token): boolean => kind === SyntaxKind.RegularExpressionLiteral;
+
+/** Whether the token before the one at an index lets a regular expression start there. The scanner also takes `a! / 2` for the start of one. */
+const hasExpressionPrefix = (tokens: readonly Token[], index: number): boolean => EXPRESSION_PREFIXES.has(tokens[index - 1]?.kind);
+
+/** Whether the brackets of the code say that the expression ends too early or too late. */
+function isMisread({ tokens }: ExpressionCode): boolean {
+  if (tokens.some((token, index) => isRegex(token) && !hasExpressionPrefix(tokens, index))) return false;
   let depth = 0;
   const closesMore = tokens.some(({ kind }) => {
     depth += BRACKET_DEPTHS.get(kind) ?? 0;
     return depth < 0;
   });
-  return !closesMore && depth === 0;
+  return closesMore || depth !== 0;
 }
 
-/** Replaces the misleading characters of the first regular expression at or after the start of an expression. */
+/** Replaces the misleading characters of the first regular expression after an offset, and of all that are arguments. */
 function withoutMisleadingRegex(source: string, tokens: readonly Token[], offset: number): string {
-  const regex = tokens.find(({ kind, text }) => kind === SyntaxKind.RegularExpressionLiteral && text.search(MISLEADING) >= 0);
+  const regex = tokens.find((token, index) => isRegex(token) && hasExpressionPrefix(tokens, index) && token.text.search(MISLEADING) >= 0);
   if (!regex) return source;
   const start = offset + regex.start;
-  return source.slice(0, start) + regex.text.replace(MISLEADING, "_") + source.slice(start + regex.text.length);
+  const rest = source.slice(start + regex.text.length).replace(REGEX_ARGUMENT, (text) => text.replace(MISLEADING, "_"));
+  return source.slice(0, start) + regex.text.replace(MISLEADING, "_") + rest;
 }
 
 interface Attempt {
@@ -67,7 +95,7 @@ interface Attempt {
 
 function readOnce(source: string, { parse, expressionsOf }: AstroReader): Attempt {
   const result = parse(source);
-  return { source, result, misread: expressionsOf(source, result.ast).find((code) => !isBalanced(code)) };
+  return { source, result, misread: expressionsOf(source, result.ast).find(isMisread) };
 }
 
 function repaired(attempt: Attempt, reader: AstroReader, repairs = 0): Attempt {
